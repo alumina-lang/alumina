@@ -61,8 +61,12 @@ TREE_SITTER_SOURCES := $(shell find libraries/tree_sitter -type f -name '*.alu')
 ALUMINAC_COMMON_SOURCES := $(shell find libraries/aluminac-common -type f -name '*.alu')
 ALUMINAC_SOURCES := $(shell find src/aluminac -type f -name '*.alu')
 
+# LLVM, linked dynamically (its shared library, as distributions have it).
 # (Evaluated only where used, so that targets not needing LLVM do not either.)
-LLVM_LIBS = $(shell $(LLVM_CONFIG) --ldflags --libs --system-libs)
+LLVM_LIBS = $(shell $(LLVM_CONFIG) --link-shared --ldflags --libs --system-libs)
+# tree-sitter: e.g. TREE_SITTER_LIBS=/usr/local/lib/libtree-sitter.a to link it
+# statically (the Docker image does).
+TREE_SITTER_LIBS ?= -ltree-sitter
 
 .PHONY: check-llvm
 check-llvm:
@@ -111,7 +115,7 @@ ALUMINAC_MODULES = \
 	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
 	$(call alumina_modules,$(ALUMINAC_SOURCES),src/,/)
 ALUMINAC_DEPS = $(SYSROOT_FILES) $(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES) $(ALUMINAC_SOURCES) $(PARSER)
-ALUMINAC_LINK = -ltree-sitter $(PARSER) $(LLVM_LIBS) -lpthread
+ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS) -lpthread
 
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
@@ -123,7 +127,7 @@ $(STAGE1).c: $(BOOT) $(ALUMINAC_DEPS) | check-llvm
 # (Uninitialized locals filled with a pattern: the compiler reading one is
 # then a bug that shows, not one that depends on what the stack held.)
 $(STAGE1): $(STAGE1).c $(PARSER)
-	$(CC) -g -w -ftrivial-auto-var-init=pattern -o $@ $(STAGE1).c $(PARSER) -lm -lpthread -ltree-sitter $(LLVM_LIBS)
+	$(CC) -g -w -ftrivial-auto-var-init=pattern -o $@ $(STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
@@ -161,7 +165,7 @@ CODEGEN = $(BUILD_DIR)/tree-sitter-codegen
 CODEGEN_SOURCES := $(shell find tools/tree-sitter-codegen -type f -name '*.alu')
 
 $(CODEGEN): $(ALUMINAC) $(SYSROOT_FILES) $(TREE_SITTER_SOURCES) $(CODEGEN_SOURCES) $(PARSER)
-	$(ALUMINAC_CMD) --link-args "-ltree-sitter $(PARSER)" -o $@ \
+	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(call alumina_modules,$(TREE_SITTER_SOURCES),libraries/,/) \
 		$(call alumina_modules,$(CODEGEN_SOURCES),tools/,/)
 
@@ -204,7 +208,7 @@ $(TESTS_DIR)/lang: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES) $(MINICORO)
 # The libraries' unit tests (libraries/).
 $(TESTS_DIR)/libraries: $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(PARSER) $(MINICORO)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "-ltree-sitter $(PARSER) $(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 # aluminac's own unit tests.
@@ -256,7 +260,7 @@ ALUMINA_DOC_SOURCES := $(shell find tools/alumina-doc -type f -name '*.alu')
 DOC_INPUTS = $(call alumina_modules,$(SYSROOT_FILES),$(SYSROOT)/,/) $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 $(ALUMINA_DOC): $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(ALUMINA_DOC_SOURCES) $(PARSER)
-	$(ALUMINAC_CMD) --link-args "-ltree-sitter $(PARSER) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER) -lpthread" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/) \
 		$(call alumina_modules,$(ALUMINA_DOC_SOURCES),tools/,/)
 
@@ -270,7 +274,7 @@ $(BUILD_DIR)/doctest.alu: $(ALUMINA_DOC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) too
 	@mv $(BUILD_DIR)/~doctest/* $(BUILD_DIR)/ && rmdir $(BUILD_DIR)/~doctest
 
 $(BUILD_DIR)/doctest: $(BUILD_DIR)/doctest.alu $(ALUMINAC) $(PARSER) $(MINICORO)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "-ltree-sitter $(PARSER) $(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
 		$(BUILD_DIR)/doctest.alu $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 .PHONY: docs serve-docs watch-docs

@@ -142,18 +142,21 @@ Full list of missing features, open questions, bugs and ideas for the future is 
 
 Don't want to install anything? Try https://play.alumina-lang.net, an online compiler playground.
 
-You can do it with Podman/Docker:
+You can do it with Podman/Docker (the images are for Linux, x86_64 and aarch64):
 
 ```bash
 # With Podman
-alias alumina-boot='podman run -v $(pwd):/workspace ghcr.io/alumina-lang/alumina-boot:latest'
+alias aluminac='podman run -v $(pwd):/workspace ghcr.io/alumina-lang/aluminac:latest'
 # With Docker
-alias alumina-boot='docker run -u $(id -u ${USER}):$(id -g ${USER}) -v $(pwd):/workspace ghcr.io/alumina-lang/alumina-boot:latest'
+alias aluminac='docker run -u $(id -u ${USER}):$(id -g ${USER}) -v $(pwd):/workspace ghcr.io/alumina-lang/aluminac:latest'
 
-alumina-boot hello_world=./examples/hello_world.alu -o hello.c
-cc hello.c -o hello
+aluminac hello_world=./examples/hello_world.alu -o hello
 ./hello
 ```
+
+The program is linked in the container (Ubuntu 24.04), so it runs on a Linux with glibc 2.39 or newer. `ghcr.io/alumina-lang/alumina-boot` is `alumina-boot`, which compiles Alumina to C (`alumina-boot hello_world=./examples/hello_world.alu -o hello.c`, then `cc hello.c -o hello`).
+
+The images are built from the [Dockerfile](./Dockerfile): `docker build --target aluminac .` (`--target alumina-boot` is the default).
 
 Otherwise, follow the instructions to build it from source.
 
