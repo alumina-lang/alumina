@@ -1125,7 +1125,15 @@ impl Mono {
         let cached = self.ctx.struct_ty_cache.get(&cache_key);
         if cached.is_some() {
             if !self.tentative && self.ctx.struct_unreported.remove(&cache_key) {
+                // (The bounds may name the parameters.)
+                let outer_type_map = self.type_map;
+                self.type_map = outer_type_map.clone();
+                for i in 0usize..std::cmp::min(def.generic_params.len(), type_args.len()) {
+                    self.type_map.insert(def.generic_params[i].id._value, type_args[i]);
+                }
                 self.check_generic_bounds(def.generic_params, type_args, self.type_span);
+                self.type_map.free();
+                self.type_map = outer_type_map;
             }
             return cached.unwrap();
         }
@@ -1395,7 +1403,7 @@ impl Mono {
         //    vs `sum<SliceIterator<usize>, usize>`), so they are part of it.
         let cache_key = MonoKey::new(def.id, type_args);
         if self.ctx.local_fn_ids.contains(&def.id._value) {
-            cache_key.outer = self.current_fn_idx;
+            cache_key.outer = self.enclosing_instance(def.id._value);
         }
         let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
         if proto_gp_ids_opt.is_some() {
@@ -1601,6 +1609,7 @@ impl Mono {
             // (A copy: callers can pass type arguments on the stack.)
             type_args: self.ctx.arena.alloc_slice_copy(type_args),
             namespace: self.item_namespace(def.id._value, true),
+            outer: cache_key.outer,
         };
         self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
         self.ctx.ir_functions.push(placeholder);
@@ -1692,6 +1701,7 @@ impl Mono {
             span: def.span,
             type_args: &[],
             namespace: self.ctx.fn_namespace(def.id._value),
+            outer: self.current_fn_idx,
         };
         self.local_defs.clear();
         self.ctx.fn_indices.insert(body_fn.mangled_name, self.ctx.ir_functions.len());
@@ -3842,9 +3852,9 @@ impl Mono {
         }
         let ctx_idx = self.loop_contexts.len() - 1usize;
         let ctx = &self.loop_contexts[ctx_idx];
-        ctx.has_break = true;
         let mk_break = |=self| -> &IrExpr { self.alloc(IrExpr::of(IrTag::Break, self.ctx.never_ty)) };
         if expr.opt_expr().is_none() {
+            ctx.has_break = true;
             if ctx.has_value && !ctx.break_value_ty.is_void() {
                 self.report_mismatch(self.ctx.void_ty, ctx.break_value_ty, expr.span, Option::none());
             }
@@ -3875,8 +3885,10 @@ impl Mono {
         if ir_val.ty.is_never() {
             return ir_val;
         }
-        // (Lowering the value may have grown the contexts.)
+        // (Not before: `break return;` does not leave the loop here. Lowering
+        // the value may have grown the contexts.)
         ctx = &self.loop_contexts[ctx_idx];
+        ctx.has_break = true;
         if !ctx.has_value {
             ctx.break_value_ty = ir_val.ty;
             ctx.has_value = true;
@@ -7382,6 +7394,7 @@ impl Mono {
             span: expr.span,
             type_args: &[],
             namespace: namespace,
+            outer: self.current_fn_idx,
         };
         self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
         self.ctx.ir_functions.push(placeholder);
@@ -7508,12 +7521,39 @@ impl Mono {
         self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
     }
 
+    /// The instance of the function that the local function `id` is declared
+    /// in, as seen from the function being lowered (an index in `ir_functions`
+    /// plus one). It is that function itself, or one that it is declared in:
+    /// the local function may be called by itself or by its siblings.
+    fn enclosing_instance(self: &Mono, id: usize) -> usize {
+        let parent = self.ctx.local_parents.get(&id).map(|p: (usize, &[u8])| -> usize { p.0 });
+        let idx = self.current_fn_idx;
+        while idx > 0 && parent.is_some() {
+            let f = &self.ctx.ir_functions[idx - 1];
+            if f.id._value == parent.unwrap() {
+                return idx;
+            }
+            let f_parent = self.ctx.local_parents.get(&f.id._value);
+            if f_parent.is_some() && f_parent.unwrap().0 == parent.unwrap() {
+                return f.outer;
+            }
+            idx = f.outer;
+        }
+        // (It has been passed to the function being lowered.)
+        self.current_fn_idx
+    }
+
     /// The path of the function being lowered (`main::g<u8>`), "" if none.
     fn current_fn_path(self: &mut Mono) -> &[u8] {
-        if self.current_fn_idx == 0 {
+        self.fn_path(self.current_fn_idx)
+    }
+
+    /// The path of a function (its index in `ir_functions` plus one).
+    fn fn_path(self: &mut Mono, idx: usize) -> &[u8] {
+        if idx == 0 {
             return "";
         }
-        let f = &self.ctx.ir_functions[self.current_fn_idx - 1];
+        let f = &self.ctx.ir_functions[idx - 1];
         let buf = StringBuf::new();
         defer buf.free();
         write_item_path(&buf, f.namespace, f.name, f.type_args);
@@ -7530,16 +7570,10 @@ impl Mono {
             return self.ctx.fn_namespace(id);
         }
         let (parent_id, parent_name) = parent.unwrap();
-        if per_instance && self.current_fn_idx > 0 {
-            let current = &self.ctx.ir_functions[self.current_fn_idx - 1];
-            if current.id._value == parent_id {
-                return self.current_fn_path();
-            }
-            // (Used by an item in the same function, e.g. a local function
-            // calling another: in the same instance.)
-            let current_parent = self.ctx.local_parents.get(&current.id._value);
-            if current_parent.is_some() && current_parent.unwrap().0 == parent_id {
-                return current.namespace;
+        if per_instance {
+            let outer = self.enclosing_instance(id);
+            if outer > 0 && self.ctx.ir_functions[outer - 1].id._value == parent_id {
+                return self.fn_path(outer);
             }
         }
         // (Otherwise the function without its type arguments.)
