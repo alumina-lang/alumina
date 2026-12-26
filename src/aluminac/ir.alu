@@ -782,21 +782,59 @@ impl IrExpr {
         }
     }
 
-    /// Whether it is the address of a global or a function, maybe with a
-    /// known offset, and as large as an address.
+    /// Whether it is the address of a global or a function, maybe with an
+    /// offset, and as large as an address. The offset has to be small and
+    /// positive: the linker of macOS only stores addresses in or after the
+    /// program, and gets others wrong without saying so.
     fn is_linked_address(self: &IrExpr) -> bool {
+        let offset = self.linked_address_offset();
+        offset.is_some() && offset.unwrap() >= 0 && offset.unwrap() < 1 << 30
+    }
+
+    /// Whether there is an address with any other offset in it.
+    fn has_far_address(self: &IrExpr) -> bool {
+        if self.linked_address_offset().is_some() {
+            !self.is_linked_address()
+        } else {
+            self.children().any(IrExpr::has_far_address)
+        }
+    }
+
+    /// The value of an integer literal, by its type.
+    fn signed_literal(self: &IrExpr) -> i128 {
+        if self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_signed() {
+            let unused = 64 - std::cmp::min(self.ty.builtin().bit_width(), 64);
+            (((self.int_val() << unused) as i64) >> unused) as i128
+        } else {
+            self.int_val() as i128
+        }
+    }
+
+    /// The offset from the address of a global or a function that it is, if it
+    /// is one.
+    fn linked_address_offset(self: &IrExpr) -> Option<i128> {
+        use std::option::try;
+
         switch self.tag {
-            IrTag::FnRef => true,
-            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef,
+            IrTag::FnRef => Option::some(0),
+            IrTag::Ref => if self.lhs().tag == IrTag::GlobalRef { Option::some(0) } else { Option::none() },
             IrTag::Cast => {
                 let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
                     || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() == 64;
-                has_room && self.lhs().is_linked_address()
+                if has_room { self.lhs().linked_address_offset() } else { Option::none() }
             }
-            IrTag::Binary =>
-                (self.bin_op() == BinOp::Add || self.bin_op() == BinOp::Sub) && self.lhs().is_linked_address() && self.rhs().tag == IrTag::IntLit
-                    || self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit && self.rhs().is_linked_address(),
-            _ => false,
+            IrTag::Binary => {
+                if self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit {
+                    Option::some(self.rhs().linked_address_offset()? + self.lhs().signed_literal())
+                } else if self.bin_op() == BinOp::Add && self.rhs().tag == IrTag::IntLit {
+                    Option::some(self.lhs().linked_address_offset()? + self.rhs().signed_literal())
+                } else if self.bin_op() == BinOp::Sub && self.rhs().tag == IrTag::IntLit {
+                    Option::some(self.lhs().linked_address_offset()? - self.rhs().signed_literal())
+                } else {
+                    Option::none()
+                }
+            }
+            _ => Option::none(),
         }
     }
 

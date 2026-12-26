@@ -453,6 +453,9 @@ fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]
     if (name == "from" || name == "from_str") && scopes.get(scope).items.contains(&"from_slice") {
         return Option::some(format!("it is `{}::from_slice(...)`", ty).unwrap().as_slice());
     }
+    if name == "errno" {
+        return foreign_value_hint(name);
+    }
     Option::none()
 }
 
@@ -540,6 +543,18 @@ impl SyntaxErrorPlace {
         }
         let place = SyntaxErrorPlace { source: self.source, start: last.unwrap() + 1 - self.word_before().len(), end: self.end };
         place.char_before()
+    }
+
+    /// Whether it is the first thing in braces that follow the name of a type.
+    fn is_in_struct_literal(self: &SyntaxErrorPlace) -> bool {
+        let brace = self.before();
+        if brace.is_none() || self.source[brace.unwrap()] != '{' {
+            return false;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: brace.unwrap(), end: self.end };
+        let name = place.word_before();
+        self.is_after_type_arguments()
+            || !name.is_empty() && !is_unfinished(name) && !std::string::contains(" if while switch when for in ", format!(" {} ", SyntaxErrorPlace { source: self.source, start: place.before().unwrap() + 1 - name.len(), end: self.end }.word_before()).unwrap().as_slice())
     }
 
     /// Whether it is in the braces after type arguments (`S<i32> {`).
@@ -736,7 +751,8 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if text.starts_with("++") || text.starts_with("--") {
         return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
     }
-    if text[0] == '+' && char_before == '+' || text[0] == '-' && char_before == '-' {
+    let is_doubled = start > 0 && source[start - 1] == text[0];
+    if is_doubled && (text[0] == '+' || text[0] == '-') {
         return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
     }
     if text[0] == '|' || char_before == '|' && text.len() == word.len() && !word.is_empty() && char_after == '|' {
@@ -782,7 +798,8 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     // (`name` where there should be `name: ...`)
     let only_word = word.len() == text.len();
-    if (char_before == '{' || char_before == ',') && !word.is_empty() && !word[0].is_digit()
+    let may_be_field = char_before == ',' || place.is_in_struct_literal();
+    if may_be_field && !word.is_empty() && !word[0].is_digit()
         && text.len() > word.len() && text[word.len()] == ',' && !in_type && item != "switch" && place.statement_word() != "fn" {
         return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
     }
@@ -794,7 +811,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
                 format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice()
             });
         }
-        if (char_before == '{' || char_before == ',') && (char_after == '}' || char_after == ',') {
+        if may_be_field && (char_after == '}' || char_after == ',') {
             return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
         }
     }

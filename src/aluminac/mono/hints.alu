@@ -379,6 +379,17 @@ fn const_place(place: &IrExpr) -> &[u8] {
     }
 }
 
+/// Whether an integer literal is a value of the type.
+fn fits(literal: &Expr, ty: BuiltinType) -> bool {
+    let bits = ty.bit_width() - if ty.is_signed() { 1 } else { 0 };
+    let magnitude = literal.int_magnitude();
+    if literal.is_negative() {
+        ty.is_signed() && magnitude <= 1u128 << (bits as u128)
+    } else {
+        bits == 128 || magnitude < 1u128 << (bits as u128)
+    }
+}
+
 /// For a value that must be a number of type `wanted`: if it is a variable (or
 /// something calculated with one) whose type is only that of a literal.
 fn untyped_variable(m: &mut Mono, expr: &Expr, wanted: &IrTy) -> Option<&[u8]> {
@@ -399,7 +410,16 @@ fn untyped_variable(m: &mut Mono, expr: &Expr, wanted: &IrTy) -> Option<&[u8]> {
         return Option::none();
     }
     let value = variable.opt_expr().unwrap();
-    let suffix: &[u8] = if wanted.builtin().is_float() { ".0" } else { format!("{}", m.type_name(wanted)).unwrap().as_slice() };
+    let wanted_name = format!("{}", m.type_name(wanted)).unwrap().as_slice();
+    // (An index has to be a `usize`, and the value may not fit.)
+    if m.ctx.index_variables.contains(&id) || !wanted.builtin().is_float() && !fits(value, wanted.builtin()) {
+        return Option::some(format!("convert it: `{} as {}`", variable.str_val(), wanted_name).unwrap().as_slice());
+    }
+    let suffix: &[u8] = switch wanted.builtin() {
+        BuiltinType::F64 => ".0",
+        BuiltinType::F32 => ".0f32",
+        _ => wanted_name,
+    };
     Option::some(format!("`{0}` is an `{1}`, as numbers are if nothing else is said: declare it with `let {0} = {2}{3}{4}`",
         variable.str_val(), m.type_name(ty), if value.is_negative() { "-" } else { "" }, value.int_magnitude(), suffix).unwrap().as_slice())
 }
@@ -693,16 +713,19 @@ fn protocol(m: &mut Mono, ty: &IrTy, proto: &IrTy) -> Option<&[u8]> {
     }
     let def = m.ctx.protocol_defs.get(&proto.proto_id())?;
     // (`<` is that by `Comparable`, or by `equals` and `compare`.)
-    let is_ordered = std::string::contains(" operator_lt operator_lte operator_gt operator_gte ", format!(" {} ", m.current_fn_name).unwrap().as_slice());
-    let mixed_in = switch if is_ordered { "Comparable" } else { def.name } {
+    if def.name == "Comparable"
+        || std::string::contains(" operator_lt operator_lte operator_gt operator_gte ", format!(" {} ", m.current_fn_name).unwrap().as_slice()) {
+        let lexicographic = format!("to order its values{1}, add `mixin std::cmp::LexicographicComparable<{0}>;` to an `impl` of the type (instead of `DefaultEquatable`)",
+            m.type_name(ty), if ty.tag == IrTyTag::Struct { " by all of its fields" } else { "" }).unwrap();
+        if ty.tag == IrTyTag::Struct {
+            write!(&lexicographic, "; otherwise, a `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;`",
+                m.type_name(ty)).unwrap();
+        }
+        return Option::some(lexicographic.as_slice());
+    }
+    let mixed_in = switch def.name {
         "Equatable" => format!("mixin std::cmp::DefaultEquatable<{}>", m.type_name(ty)),
         "Hashable" => format!("mixin<H: std::hash::Hasher<H>> std::hash::DefaultHashable<{}, H>", m.type_name(ty)),
-        "Comparable" => return Option::some(if ty.tag == IrTyTag::Struct || ty.tag == IrTyTag::Enum {
-            format!("to order its values by all of its fields, add `mixin std::cmp::LexicographicComparable<{0}>;` to an `impl` of the type (instead of `DefaultEquatable`); otherwise, a `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;`",
-                m.type_name(ty))
-        } else { format!(
-            "to order its values, add `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;` to an `impl` of the type",
-            m.type_name(ty)) }.unwrap().as_slice()),
         _ => return Option::none(),
     };
     Option::some(format!("if that is by all of its fields, add `{};` to an `impl` of the type", mixed_in.unwrap()).unwrap().as_slice())

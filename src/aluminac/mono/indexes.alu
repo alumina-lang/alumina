@@ -6,7 +6,11 @@
 // alumina-boot would not compile it, this can only make more programs valid,
 // not change what one means.) What is assigned to, calculated with, or
 // compared with such a variable has its type, as there are no implicit
-// conversions of numbers.
+// conversions of numbers. (Except for `pointer += i`.)
+//
+// Only variables that would be an `i32` by default are of interest: those
+// that are initialized with such literals, or something calculated with them.
+// Any other has the type of its value.
 //
 // This goes by what the code looks like, before there are types. What is in a
 // `when` or a `for const` may not be compiled, so an index there only says
@@ -27,15 +31,23 @@ struct Pair {
     region: usize,
     a: &Expr,
     b: &Expr,
+    /// Whether it is `a += b` or similar, where `a` may be a pointer.
+    is_compound: bool,
 }
 
 struct Finder {
     /// The variables without a declared type.
     variables: HashMap<usize, Variable>,
+    /// Those with a value of a type that is only a default.
+    untyped: HashSet<usize>,
     pairs: Vector<Pair>,
     region: usize,
     regions: usize,
-    found: &mut HashSet<usize>,
+    /// The variables that must be a `usize`; what is wanted is those that are
+    /// untyped too.
+    found: HashSet<usize>,
+    /// The variables that are assigned to, or that there are pointers to.
+    changed: &mut HashSet<usize>,
     /// The variables of regions around the current one that are indices in it.
     outer: Vector<&Expr>,
 }
@@ -48,24 +60,26 @@ impl Finder {
         switch e.tag {
             ExprTag::Let => {
                 if e.opt_ty().is_none() && e.opt_expr().is_some() {
-                    self.variables.insert(e.id()._value, Variable { region: self.region, value: e.opt_expr().unwrap() });
+                    self.add_variable(e.id()._value, e.opt_expr().unwrap());
                 }
             }
             ExprTag::For => {
                 if e.lhs().tag == ExprTag::Range {
-                    self.variables.insert(e.id()._value, Variable { region: self.region, value: e.lhs() });
+                    self.add_variable(e.id()._value, e.lhs());
                 }
             }
+            ExprTag::Ref => self.may_change(e.lhs()),
             ExprTag::Index => self.must_be_index(e.rhs(), self.region),
             ExprTag::Assign => {
+                self.may_change(e.lhs());
                 let op = e.assign_op().bin_op();
                 if op.is_none() || !op.unwrap().is_shift() {
-                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs() });
+                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs(), is_compound: op.is_some() });
                 }
             }
             ExprTag::Binary => {
                 if e.bin_op().is_comparison() {
-                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs() });
+                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs(), is_compound: false });
                 }
             }
             ExprTag::When => {
@@ -106,6 +120,9 @@ impl Finder {
             // (Its body is a function of its own.)
             ExprTag::Lambda => {
                 for binding in e.closure_bindings() {
+                    if binding.bound_type == BoundType::ByReference {
+                        self.may_change(binding.value);
+                    }
                     self.visit(binding.value);
                 }
                 return;
@@ -127,6 +144,38 @@ impl Finder {
                 self.visit(pattern);
             }
             self.visit(arm.body);
+        }
+    }
+
+    fn may_change(self: &mut Finder, e: &Expr) {
+        if e.tag == ExprTag::Local {
+            self.changed.insert(e.id()._value);
+        }
+    }
+
+    fn add_variable(self: &mut Finder, id: usize, value: &Expr) {
+        self.variables.insert(id, Variable { region: self.region, value: value });
+        if self.is_untyped(value) {
+            self.untyped.insert(id);
+        }
+    }
+
+    /// Whether nothing in `e` says of which type it is, so that it is an `i32`
+    /// (or a range of them), and it could be a `usize`.
+    fn is_untyped(self: &Finder, e: &Expr) -> bool {
+        if e == null {
+            return true;
+        }
+        switch e.tag {
+            ExprTag::IntLit => e.type_suffix().is_none() && !e.is_negative(),
+            ExprTag::Local => self.untyped.contains(&e.id()._value),
+            ExprTag::Range => self.is_untyped(e.lhs()) && self.is_untyped(e.rhs()),
+            ExprTag::If => e.opt_expr().is_some() && self.is_untyped(e.lhs()) && self.is_untyped(e.opt_expr().unwrap()),
+            ExprTag::Block => {
+                let items = e.args();
+                !items.is_empty() && self.is_untyped(items[items.len() - 1])
+            }
+            _ => is_arithmetic(e) && self.is_untyped(e.lhs()) && self.is_untyped(e.rhs()),
         }
     }
 
@@ -187,25 +236,33 @@ fn is_arithmetic(e: &Expr) -> bool {
     e.tag == ExprTag::Binary && !e.bin_op().is_comparison() && !e.bin_op().is_logical() && !e.bin_op().is_shift()
 }
 
-/// Add the ids of such variables in the body of a function to `found`.
-fn find_index_variables(body: &Expr, found: &mut HashSet<usize>) {
-    let finder = Finder { variables: HashMap::new(), pairs: Vector::new(), region: 0, regions: 0, found: found, outer: Vector::new() };
+/// Add the ids of such variables in the body of a function to `found`, and
+/// those of the variables that may change to `changed`.
+fn find_index_variables(body: &Expr, found: &mut HashSet<usize>, changed: &mut HashSet<usize>) {
+    let finder = Finder { variables: HashMap::new(), untyped: HashSet::new(), pairs: Vector::new(), region: 0, regions: 0, found: HashSet::new(), changed: changed, outer: Vector::new() };
     defer {
         finder.variables.free();
+        finder.untyped.free();
+        finder.found.free();
         finder.pairs.free();
         finder.outer.free();
     };
-    let before = found.len();
+    let before = 0usize;
     finder.visit(body);
     // Until nothing more follows.
-    while found.len() > before {
-        before = found.len();
+    while finder.found.len() > before {
+        before = finder.found.len();
         for pair in finder.pairs {
             if finder.is_index(pair.a) {
                 finder.must_be_index(pair.b, pair.region);
-            } else if finder.is_index(pair.b) {
+            } else if finder.is_index(pair.b) && (!pair.is_compound || finder.is_untyped(pair.a)) {
                 finder.must_be_index(pair.a, pair.region);
             }
+        }
+    }
+    for id in finder.found {
+        if finder.untyped.contains(&id) {
+            found.insert(id);
         }
     }
 }

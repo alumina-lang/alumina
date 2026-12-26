@@ -2251,13 +2251,7 @@ impl Mono {
             ExprTag::Return => self.lower_return(expr),
             ExprTag::Yield => self.lower_yield(expr),
             ExprTag::Defered => self.lower_defered_value(expr),
-            ExprTag::Ref => {
-                // (What is done with a pointer to a pointer can change that.)
-                if expr.lhs().tag == ExprTag::Local {
-                    self.ctx.pointers_to_locals.remove(&expr.lhs().id()._value);
-                }
-                self.lower_ref(expr)
-            }
+            ExprTag::Ref => self.lower_ref(expr),
             ExprTag::Deref => self.lower_deref(expr),
             ExprTag::FieldAccess => self.lower_field_access(expr),
             ExprTag::TupleIndex => self.lower_tuple_index(expr),
@@ -2489,11 +2483,11 @@ impl Mono {
         self.report_mismatch(val.ty, expected_ty, expr.span, hints::mismatch(self, expr, val.ty, expected_ty))
     }
 
-    /// Find the variables in a function's body that are used as indices (once,
-    /// not for each of its instances).
+    /// Find the variables in a function's body that are used as indices, and
+    /// those that are changed (once, not for each of its instances).
     fn find_index_variables(self: &mut Mono, body: &Expr) {
         if self.ctx.index_bodies.insert(body as &void as usize) {
-            mono::indexes::find_index_variables(body, &self.ctx.index_variables);
+            mono::indexes::find_index_variables(body, &self.ctx.index_variables, &self.ctx.changed_variables);
         }
     }
 
@@ -4027,9 +4021,6 @@ impl Mono {
                 } else {
                     self.lower_assigned(expr, ir_lhs.ty)
                 };
-                if expr.lhs().tag == ExprTag::Local {
-                    self.ctx.pointers_to_locals.remove(&expr.lhs().id()._value);
-                }
                 self.mk_assign(ir_lhs, ir_rhs)
             }
             _ => self.unexpected(expr.span),
@@ -8950,8 +8941,11 @@ impl Mono {
             return;
         }
         let variable = self.pointed_variable(value);
-        if variable.is_some() {
+        if variable.is_some() && !self.ctx.changed_variables.contains(&expr.id()._value) {
             self.ctx.pointers_to_locals.insert(expr.id()._value, variable.unwrap());
+        } else {
+            // (It may point to one in another instance of the function.)
+            self.ctx.pointers_to_locals.remove(&expr.id()._value);
         }
     }
 
