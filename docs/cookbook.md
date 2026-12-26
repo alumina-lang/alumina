@@ -599,7 +599,7 @@ use std::fs::Path;
 use std::process::{Command, Stdio};
 use std::string::trim;
 
-let child = Command::new(Path::new("/bin/echo"))
+let child = Command::new(Path::new("echo"))
     .args(&["hello", "world"])
     .stdout(Stdio::Piped) // (Without this, it goes where that of this program goes.)
     .spawn()
@@ -610,7 +610,7 @@ println!("{}", output.stdout[..].trim()); // hello world
 println!("{}", output.status.success()); // true
 ```
 
-`Command::new(...).args(...).status()` only runs it and waits. The program is not looked for in `PATH`: `/bin/sh` with the arguments `"-c"` and a command does that.
+`Command::new(...).args(...).status()` only runs it and waits. Anything with pipes or `*` in it is for a shell: `Command::new(Path::new("sh")).args(&["-c", "ls *.txt | wc -l"])`.
 
 ## Measure time, wait, and pick random numbers
 

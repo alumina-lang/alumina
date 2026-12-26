@@ -131,4 +131,146 @@ fn errno_location() -> &mut c_int {
 #[link_name("__xpg_strerror_r")]
 extern "C" fn strerror_r(errnum: c_int, buf: &mut c_char, buflen: size_t) -> c_int;
 
+// The macros of C that the bindings do not have (these are used instead of those in them).
+
+/// Makes a set of file descriptors, for `select`, empty.
+fn FD_ZERO(set: &mut fd_set) {
+    *set = std::mem::zeroed();
+}
+
+/// Adds a file descriptor, which is smaller than `FD_SETSIZE`, to a set.
+fn FD_SET(fd: c_int, set: &mut fd_set) {
+    let byte = set as &mut u8 + (fd / 8) as usize;
+    *byte = *byte | (1u8 << (fd % 8) as usize);
+}
+
+/// Removes a file descriptor from a set.
+fn FD_CLR(fd: c_int, set: &mut fd_set) {
+    let byte = set as &mut u8 + (fd / 8) as usize;
+    *byte = *byte & ~(1u8 << (fd % 8) as usize);
+}
+
+/// Whether a file descriptor is in a set.
+fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
+    // (The first ones are in the lowest bits, and all platforms are little-endian.)
+    *(set as &u8 + (fd / 8) as usize) & (1u8 << (fd % 8) as usize) != 0
+}
+
+/// The size of `length` bytes with the padding after them, in control messages.
+fn _cmsg_align(length: usize) -> usize {
+    #[cfg(target_os = "macos")]
+    let align = 4usize;
+    #[cfg(not(target_os = "macos"))]
+    let align = std::mem::size_of::<usize>();
+
+    (length + align - 1) / align * align
+}
+
+/// The `cmsg_len` of a control message with `length` bytes of data.
+fn CMSG_LEN(length: c_uint) -> c_uint {
+    _cmsg_align(std::mem::size_of::<cmsghdr>()) as c_uint + length
+}
+
+/// The space that a control message with `length` bytes of data takes.
+fn CMSG_SPACE(length: c_uint) -> c_uint {
+    (_cmsg_align(std::mem::size_of::<cmsghdr>()) + _cmsg_align(length as usize)) as c_uint
+}
+
+/// The data of a control message (see `sendmsg`).
+fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
+    cmsg as &mut c_uchar + CMSG_LEN(0) as usize
+}
+
+/// The first control message, or null.
+fn CMSG_FIRSTHDR(mhdr: &msghdr) -> &mut cmsghdr {
+    #[allow(unnecessary_cast)]
+    if mhdr.msg_controllen as usize >= std::mem::size_of::<cmsghdr>() {
+        mhdr.msg_control as &mut cmsghdr
+    } else {
+        null
+    }
+}
+
+/// The control message after `cmsg`, or null.
+fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
+    // (It is after its padding.)
+    #[allow(unnecessary_cast)]
+    let next = cmsg as usize + CMSG_SPACE((cmsg.cmsg_len as usize - CMSG_LEN(0) as usize) as c_uint) as usize;
+    #[allow(unnecessary_cast)]
+    let end = mhdr.msg_control as usize + mhdr.msg_controllen as usize;
+    if next + std::mem::size_of::<cmsghdr>() <= end { next as &mut cmsghdr } else { null }
+}
+
 use libc::bindings::*;
+
+#[cfg(all(test, test_std))]
+#[docs(hide)]
+mod tests {
+    #[test]
+    fn test_select() {
+        let pipe: [c_int; 2];
+        assert_eq!(libc::pipe(&pipe[0]), 0);
+        defer {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        };
+
+        let set: fd_set;
+        FD_ZERO(&set);
+        FD_SET(pipe[0], &set);
+        FD_SET(63, &set);
+        FD_SET(64, &set);
+        assert!(FD_ISSET(pipe[0], &set) && FD_ISSET(63, &set) && FD_ISSET(64, &set) && !FD_ISSET(65, &set));
+        FD_CLR(63, &set);
+        FD_CLR(64, &set);
+        assert!(!FD_ISSET(63, &set) && !FD_ISSET(64, &set));
+
+        let timeout: timeval = std::mem::zeroed();
+        assert_eq!(libc::select(pipe[0] + 1, &set, null, null, &timeout), 0);
+        assert!(!FD_ISSET(pipe[0], &set));
+
+        let byte_to_write = 'x';
+        assert_eq!(libc::write(pipe[1], &byte_to_write as &c_void, 1) as i32, 1);
+        FD_SET(pipe[0], &set);
+        assert_eq!(libc::select(pipe[0] + 1, &set, null, null, null), 1);
+        assert!(FD_ISSET(pipe[0], &set));
+    }
+
+    #[test]
+    fn test_control_messages() {
+        // A file descriptor sent over a socket
+        let sockets: [c_int; 2];
+        assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, &sockets[0]), 0);
+        defer {
+            libc::close(sockets[0]);
+            libc::close(sockets[1]);
+        };
+
+        let byte = 1u8;
+        let buffer: [u64; 8] = std::mem::zeroed();
+        let vector = iovec { iov_base: &byte as &mut c_void, iov_len: 1 };
+        let message: msghdr = std::mem::zeroed();
+        message.msg_iov = &vector;
+        message.msg_iovlen = 1;
+        message.msg_control = &buffer as &mut c_void;
+        message.msg_controllen = std::util::cast(CMSG_SPACE(4));
+
+        let header = CMSG_FIRSTHDR(&message);
+        header.cmsg_level = libc::SOL_SOCKET;
+        header.cmsg_type = libc::SCM_RIGHTS;
+        header.cmsg_len = std::util::cast(CMSG_LEN(4));
+        *(CMSG_DATA(header) as &mut c_int) = sockets[0];
+        assert!(CMSG_NXTHDR(&message, header) == null);
+        assert_eq!(libc::sendmsg(sockets[0], &message, 0) as i32, 1);
+
+        buffer = std::mem::zeroed();
+        message.msg_controllen = std::util::cast(CMSG_SPACE(4));
+        assert_eq!(libc::recvmsg(sockets[1], &message, 0) as i32, 1);
+        let received = *(CMSG_DATA(CMSG_FIRSTHDR(&message)) as &mut c_int);
+        assert!(received > 0 && received != sockets[0]);
+        assert_eq!(libc::close(received), 0);
+        // (alumina-boot has no constants that are pointers to a fixed address.)
+        #[cfg(not(boot))]
+        assert!(libc::MAP_FAILED as usize == usize::max_value());
+    }
+}

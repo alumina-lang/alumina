@@ -242,7 +242,7 @@ fn print(formatter: &mut PanicFormatter, address: usize, frame: &Frame) -> fmt::
 
     loop {
         let name = if address == last_address { last } else { symbols.find(address) };
-        let is_same = times > 0 && last.is_some() && name.is_some() && last.unwrap() == name.unwrap();
+        let is_same = times > 0 && last.unwrap_or("") == name.unwrap_or("");
         if !is_same {
             if print_line(formatter, last, times)? {
                 lines += 1;
@@ -365,7 +365,10 @@ fn registers(context: &void) -> (usize, &Frame, usize) {
 
 /// Says why the program ends. It does so when this returns, by the same signal: the instruction
 /// runs again, and the signal has its default effect by then.
-fn on_invalid_access(_signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
+fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
+    // (`SA_RESETHAND` does this, but not in all emulators.)
+    libc::signal(signal, libc::SIG_DFL);
+
     let formatter = PanicFormatter::new();
     let _ = print_invalid_access(&formatter, info, context);
 }
