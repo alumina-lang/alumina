@@ -33,7 +33,7 @@ if [ ! -x "$ALUMINAC" ]; then
 fi
 
 SHARD="${SHARD:-0/1}"
-if ! [[ "$SHARD" =~ ^[0-9]+/[0-9]+$ ]] || [ "${SHARD%/*}" -ge "${SHARD#*/}" ]; then
+if ! [[ "$SHARD" =~ ^(0|[1-9][0-9]*)/[1-9][0-9]*$ ]] || [ "${SHARD%/*}" -ge "${SHARD#*/}" ]; then
     echo "error: SHARD is <i>/<n>, with i from 0 to n - 1 (not \`$SHARD\`)"
     exit 1
 fi

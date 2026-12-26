@@ -1363,6 +1363,227 @@ fn test_infer_from_unit_call() {
     assert_eq!(size_of_argument(unit_result().unwrap()), 0);
 }
 
+fn static_for_tuple_sum() -> i32 {
+    for const (a, b, c) in [(1, 2, 3), (4, 5, 6)] {
+        return a + b + c;
+    }
+}
+
+#[test]
+fn test_static_for_tuple() {
+    assert_eq!(static_for_tuple_sum(), 6);
+
+    let log = std::string::StringBuf::new();
+    defer log.free();
+    for const (name, n) in [("a", 1u8), ("bc", 2)] {
+        std::fmt::write!(&log, "{}{} ", name, n).unwrap();
+        for const (i, m) in [n, n + 1].iter().enumerate() {
+            let sum = i as u8 + m;
+            std::fmt::write!(&log, "{} ", sum).unwrap();
+        }
+    }
+    assert_eq!(log.as_slice(), "a1 1 3 bc2 2 4 ");
+
+    // The whole tuple, other compound values.
+    let sum = 0;
+    for const t in [(1, 2), (3, 4)] {
+        sum += t.0 * t.1;
+    }
+    for const o in [Option::some(100), Option::none()] {
+        sum += o.unwrap_or(1000);
+    }
+    assert_eq!(sum, 1114);
+}
+
+struct StaticCommand {
+    name: &[u8],
+    run: fn(i32) -> i32,
+}
+
+fn static_command_double(x: i32) -> i32 { x * 2 }
+fn static_command_negate(x: i32) -> i32 { -x }
+
+union StaticNumber {
+    int: u32,
+    float: f32,
+}
+
+const STATIC_COMMANDS: [StaticCommand; 2] = [
+    StaticCommand { name: "double", run: static_command_double },
+    StaticCommand { name: "negate", run: static_command_negate },
+];
+const STATIC_LIMIT: i32 = 6;
+const STATIC_LIMITS: [i32; 3] = [8, 9, 10];
+const STATIC_LIMIT_POINTER: &i32 = &STATIC_LIMITS[1];
+const STATIC_NUMBER: StaticNumber = StaticNumber { float: 1.5 };
+
+union StaticPointer {
+    byte: u8,
+    pointer: &i32,
+    text: &[u8],
+    run: fn(i32) -> i32,
+}
+
+struct StaticPointers {
+    first: u8,
+    pointer: StaticPointer,
+    last: u8,
+}
+
+const STATIC_POINTERS: [StaticPointers; 3] = [
+    StaticPointers { first: 1, pointer: StaticPointer { pointer: &STATIC_LIMIT }, last: 2 },
+    StaticPointers { first: 3, pointer: StaticPointer { text: "abc" }, last: 4 },
+    StaticPointers { first: 5, pointer: StaticPointer { byte: 7 }, last: 6 },
+];
+static static_union_pointer: StaticPointer = StaticPointer { run: static_command_double };
+static static_union_number: (u8, StaticNumber, u8) = (1, StaticNumber { int: 7 }, 2);
+const STATIC_FIELD_POINTER: &f32 = &STATIC_NUMBER.float;
+
+fn static_union_written_twice() -> StaticNumber {
+    let number = StaticNumber { int: 1 };
+    let float = &number.float;
+    *float = 2.5;
+    number
+}
+const STATIC_WRITTEN_TWICE: StaticNumber = static_union_written_twice();
+
+#[packed]
+union StaticPacked {
+    int: u32,
+    bytes: [u8; 5],
+}
+
+#[packed(2)]
+union StaticPacked2 {
+    long: u64,
+    bytes: [u8; 10],
+}
+
+#[align(32)]
+union StaticAligned {
+    int: u32,
+    byte: u8,
+}
+
+const STATIC_PACKED: (u8, StaticPacked, u8) = (1, StaticPacked { int: 0x01020304 }, 2);
+static static_packed: [StaticPacked; 2] = [StaticPacked { int: 5 }, StaticPacked { bytes: [1, 2, 3, 4, 5] }];
+static static_packed_2: (u8, StaticPacked2, u8) = (1, StaticPacked2 { long: 7 }, 2);
+static static_aligned: (u8, StaticAligned, u8) = (1, StaticAligned { int: 7 }, 2);
+
+#[test]
+fn test_constant_union_alignment() {
+    assert_eq!(STATIC_PACKED.1.int, 0x01020304);
+    assert_eq!(STATIC_PACKED.0 + STATIC_PACKED.2, 3);
+    assert_eq!(static_packed[0].int, 5);
+    assert_eq!(static_packed[1].bytes[0], 1);
+    assert_eq!(static_packed[1].bytes[4], 5);
+    assert_eq!(static_packed_2.1.long, 7);
+    assert_eq!(static_packed_2.0 + static_packed_2.2, 3);
+    assert_eq!(static_aligned.1.int, 7);
+    assert_eq!(static_aligned.0 + static_aligned.2, 3);
+    assert_eq!(&static_aligned.1 as usize % 32, 0);
+}
+
+protocol StaticShape<Self> {
+    fn area(self: &Self) -> i32;
+}
+
+struct StaticSquare { side: i32 }
+
+impl StaticSquare {
+    fn area(self: &StaticSquare) -> i32 { self.side * self.side }
+}
+
+fn static_area(shape: &dyn StaticShape<Self>) -> i32 { shape.area() }
+fn static_square_area(side: i32) -> i32 {
+    let square = StaticSquare { side: side };
+    static_area(&square)
+}
+const STATIC_AREA: i32 = static_square_area(3);
+
+#[test]
+fn test_dyn_in_const_evaluation() {
+    assert_eq!(STATIC_AREA, 9);
+}
+
+#[test]
+fn test_constant_unions() {
+    assert_eq!(*STATIC_POINTERS[0].pointer.pointer, 6);
+    assert_eq!(STATIC_POINTERS[1].pointer.text, "abc");
+    assert_eq!(STATIC_POINTERS[2].pointer.byte, 7);
+    let sum = 0u8;
+    for p in STATIC_POINTERS {
+        sum += p.first * 10 + p.last;
+    }
+    assert_eq!(sum, 102);
+    assert_eq!((static_union_pointer.run)(4), 8);
+    assert_eq!(static_union_number.0 + static_union_number.2, 3);
+    assert_eq!(static_union_number.1.int, 7);
+    assert_eq!(*STATIC_FIELD_POINTER, 1.5);
+    assert_eq!(STATIC_WRITTEN_TWICE.float, 2.5);
+
+    static_union_number.1 = StaticNumber { int: 8 };
+    assert_eq!(static_union_number.1.int, 8);
+    assert_eq!(static_union_number.2, 2);
+}
+
+fn static_heap_list() -> &[i32] {
+    let v: std::collections::Vector<i32> = std::collections::Vector::new();
+    v.push(4);
+    v.push(5);
+    v.as_slice()
+}
+
+#[test]
+fn test_static_for_pointers() {
+    let sum = 0;
+    for const command in STATIC_COMMANDS {
+        sum += command.name.len() as i32 * (command.run)(3);
+    }
+    assert_eq!(sum, 18);
+
+    // Pointers to constants, also in slices.
+    for const (n, p) in [(1, &STATIC_LIMIT), (2, &STATIC_LIMITS[2]), (3, STATIC_LIMIT_POINTER)] {
+        sum += n * *p;
+    }
+    assert_eq!(sum, 71);
+    for const s in [STATIC_LIMITS[1..], STATIC_LIMITS[..1]] {
+        sum += s[0] * s.len() as i32;
+    }
+    assert_eq!(sum, 97);
+    for const (n, p) in [(1, "abc".as_ptr()), (2, "def".as_ptr() + 1)] {
+        sum += n * *p as i32;
+    }
+    assert_eq!(sum, 396);
+
+    // What is computed while iterating may be on the evaluator's heap.
+    for const n in static_heap_list() {
+        sum += n;
+    }
+    assert_eq!(sum, 405);
+
+    for const n in [StaticNumber { int: 0x3f800000 }, StaticNumber { float: 1.0 }, STATIC_NUMBER] {
+        sum += (n.float * 2.0) as i32;
+    }
+    assert_eq!(sum, 412);
+    assert_eq!(STATIC_NUMBER.int, 0x3fc00000);
+}
+
+macro sum_of_products($it) {{
+    let sum = 0;
+    for a in $it { for b in $it { sum += a * b; } }
+    for const (a, _b) in [(1, 2)] { for const c in $it { sum += a * c; } }
+    sum
+}}
+
+#[test]
+fn test_loops_in_nested_macros() {
+    // (Each expansion has loop variables of its own.)
+    const INNER: i32 = 12;
+    assert_eq!(sum_of_products!([1, 2]), INNER);
+    assert_eq!(sum_of_products!([1, sum_of_products!([1, 2])]), 13 * 13 + 13);
+}
+
 fn defer_in_static_for(log: &mut std::string::StringBuf, stop: i32) -> bool {
     for const i in 0..3 {
         let name = '0' + i as u8;

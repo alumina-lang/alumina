@@ -108,13 +108,21 @@ $(BOOT): $(BOOT_SOURCES)
 
 boot: $(BOOT)
 
-.PHONY: lint-boot test-boot
+.PHONY: lint-boot test-boot test-boot-diag
 lint-boot:
 	cargo fmt -- --check
 	cargo clippy --all-targets
 
 test-boot:
 	cargo test --all-targets
+
+# The diagnostics tests (tests/diag): exactly what the annotations say, one
+# compilation each.
+BOOT_DIAG_TESTS = $(wildcard tests/diag/*$(TEST_FILTER)*.alu)
+test-boot-diag: $(BOOT)
+	@printf '%s\n' $(BOOT_DIAG_TESTS) \
+		| xargs -P 8 -I '{}' python3 tools/diag.py '{}' $(BOOT) --sysroot $(SYSROOT)
+	@echo "$(words $(BOOT_DIAG_TESTS)) diagnostics tests passed"
 
 ## ------------------------------ The grammar -------------------------------
 
@@ -334,7 +342,7 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 ## ---------------------------------- CI ------------------------------------
 
 .PHONY: check
-check: lint-boot test-boot bootstrap check-node-kinds test examples
+check: lint-boot test-boot test-boot-diag bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 

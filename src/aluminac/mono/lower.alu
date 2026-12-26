@@ -41,7 +41,7 @@ struct Mono {
     suppress_field_error: bool,
     // Compile-time constant replacements for static for loop variables.
     // When a local ID is in this map, lower_variable produces a literal instead of a Local ref.
-    const_replacements: HashMap<usize, ConstValue>,
+    const_replacements: HashMap<usize, StaticForVariable>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -113,10 +113,16 @@ struct FnState {
     yield_type: Option<&IrTy>,
     recv_type: &IrTy,
     loop_contexts: Vector<LoopContext>,
-    const_replacements: HashMap<usize, ConstValue>,
+    const_replacements: HashMap<usize, StaticForVariable>,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
+}
+
+/// The value of a `for const` loop's variable in the current iteration.
+struct StaticForVariable {
+    value: ConstValue,
+    ty: &IrTy,
 }
 
 struct LoopContext {
@@ -2389,9 +2395,9 @@ impl Mono {
         switch expr.tag {
             ExprTag::Local => {
                 // Check for compile-time constant replacement (static for loop variables)
-                let const_val = self.const_replacements.get(&expr.id()._value);
-                if const_val.is_some() {
-                    return self.constvalue_to_ir(const_val.unwrap(), self.ctx.void_ty);
+                let variable = self.const_replacements.get(&expr.id()._value);
+                if variable.is_some() {
+                    return self.constvalue_to_ir(variable.unwrap().value, variable.unwrap().ty);
                 }
                 let ty = self.local_types.get(&expr.id()._value);
                 let local_ty = if ty.is_some() { ty.unwrap() } else {
@@ -4194,6 +4200,11 @@ impl Mono {
             e.tag = IrTag::FloatLit;
             e._data.lit.float_val = val.float_val();
             self.ctx.arena.alloc(e) as &IrExpr
+        } else if val.tag == CValTag::Bytes && ty.tag == IrTyTag::Pointer {
+            // (A pointer to a string's bytes.)
+            let text = self.constvalue_to_ir(val, self.ctx.void_ty);
+            let ptr = self.mk_field(text, 0, self.ctx.make_ptr_ty(text.ty.inner(), true));
+            if ptr.ty.same_as(ty) { ptr } else { self.mk_cast(ptr, ty) }
         } else if val.tag == CValTag::Bytes {
             let ir_ty = if !ty.is_void() { ty } else {
                 self.ctx.make_slice_ty(self.ctx.intern_builtin_ty(BuiltinType::U8), true)
@@ -4247,6 +4258,15 @@ impl Mono {
             e.tag = IrTag::TupleLit;
             e._data.block.items = items;
             self.ctx.arena.alloc(e) as &IrExpr
+        } else if val.tag == CValTag::Struct && const_eval::is_union(ty) {
+            // (That of one of its fields.)
+            if val.fields().is_empty() {
+                return self.alloc(IrExpr::of(IrTag::Undef, ty));
+            }
+            let field = val.fields()[0];
+            let items = self.ctx.arena.alloc_slice::<&IrExpr>(1);
+            items[0] = self.constvalue_to_ir(field.value, ty.struct_ref().fields[field.field_idx as usize].ty);
+            self.alloc(IrExpr::union_lit(ty, field.field_idx, items))
         } else if val.tag == CValTag::Struct {
             let sr = ty.struct_ref();
             let items = self.ctx.arena.alloc_slice::<&IrExpr>(sr.fields.len());
@@ -4266,9 +4286,7 @@ impl Mono {
                 }
             }
             let e = IrExpr::void_expr(ty);
-            e.tag = IrTag::StructLit;
-            e._data.struct_lit = _IrStructLitData { items: items, ir_ty: ty };
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(IrExpr::struct_lit(ty, items))
         } else if val.tag == CValTag::FnPtr {
             if ty.tag == IrTyTag::Fn {
                 // Fn type is a ZST — no runtime value needed
@@ -4276,17 +4294,7 @@ impl Mono {
                 e.tag = IrTag::Zeroed;
                 self.ctx.arena.alloc(e) as &IrExpr
             } else {
-                // Function pointer — emit as FnRef cast to fn pointer
-                let fn_ty = self.ctx.make_fn_ty(val.fn_ref());
-                let e = IrExpr::void_expr(fn_ty);
-                e.tag = IrTag::FnRef;
-                e._data.fn_ref = val.fn_ref();
-                let fn_ref = self.ctx.arena.alloc(e) as &IrExpr;
-                if ty.tag == IrTyTag::FnPointer {
-                    self.mk_cast(fn_ref, ty)
-                } else {
-                    fn_ref
-                }
+                self.alloc(IrExpr::of_fn(ty, val.fn_ref()))
             }
         } else if val.tag == CValTag::Void || val.tag == CValTag::Uninitialized {
             self.alloc(IrExpr::of(IrTag::Zeroed, ty))
@@ -4304,10 +4312,15 @@ impl Mono {
         Option::some(if ptr.ty.same_as(ty) { ptr } else { self.mk_cast(ptr, ty) })
     }
 
-    /// The place of a baked allocation (`const_bake`) as that in a constant
-    /// global (the allocation's elements), or none for any other place.
+    /// The place in a constant, or of a baked allocation (`const_bake`) as
+    /// that in a constant global (the allocation's elements), or none for any
+    /// other place.
     fn const_place(self: &mut Mono, lv: &ConstLValue) -> Option<&IrExpr> {
         switch lv.tag {
+            CLVTag::ConstItem => {
+                let global = self.ctx.ir_globals.iter_ref().find(|=lv, g: &IrGlobal| -> bool { g.id._value == lv.id()._value })?;
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name })))
+            }
             CLVTag::Alloc => {
                 let idx = self.ctx.baked_globals.get(&lv.id()._value);
                 if idx.is_none() {
@@ -4355,17 +4368,17 @@ impl Mono {
         }
     }
 
-    /// Whether every pointer in a constant value is into a baked allocation
-    /// (and so the value can be a constant).
-    fn only_baked_pointers(self: &Mono, val: ConstValue) -> bool {
+    /// Whether every pointer in a constant value is into a constant or a
+    /// baked allocation (and so the value can be a constant).
+    fn only_constant_pointers(self: &Mono, val: ConstValue) -> bool {
         switch val.tag {
             CValTag::Pointer => {
                 let root = val.lvalue().root();
-                root.tag == CLVTag::Alloc && self.ctx.baked_allocs.contains(&root.id()._value)
+                root.tag == CLVTag::ConstItem || root.tag == CLVTag::Alloc && self.ctx.baked_allocs.contains(&root.id()._value)
             }
             CValTag::Lvalue => false,
-            CValTag::Tuple, CValTag::Array => val.elems().iter().all(|=self, e: ConstValue| -> bool { self.only_baked_pointers(e) }),
-            CValTag::Struct => val.fields().iter().all(|=self, f: ConstField| -> bool { self.only_baked_pointers(f.value) }),
+            CValTag::Tuple, CValTag::Array => val.elems().iter().all(|=self, e: ConstValue| -> bool { self.only_constant_pointers(e) }),
+            CValTag::Struct => val.fields().iter().all(|=self, f: ConstField| -> bool { self.only_constant_pointers(f.value) }),
             _ => true,
         }
     }
@@ -4820,7 +4833,14 @@ impl Mono {
         let iterable_ir = self.lower_expr(expr.lhs());
         let iterable_ty = iterable_ir.ty;
 
+        if iterable_ty.is_never() {
+            return iterable_ir;
+        }
         if iterable_ty.is_void() {
+            // (It may be one because of an error.)
+            if !self.ctx.diag.has_errors {
+                self.emit_diag(diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)));
+            }
             return self.mk_void();
         }
 
@@ -4875,50 +4895,75 @@ impl Mono {
         init_block_items[1] = ir_let_iter;
         let init_block = self.mk_block_void(init_block_items);
 
-        // The iterator's state lives in `sf_vars` across steps. Each step
+        // The iterator's state lives in `sf_vars` and a heap across steps. Each step
         // gets a fresh evaluator: lowering the body in between may grow
         // ir_functions / ir_globals, which the evaluator holds slices of.
         let sf_vars: HashMap<usize, ConstValue> = HashMap::new();
         defer sf_vars.free();
-        let init_result = self.const_evaluator(&sf_vars).eval(init_block);
-        if init_result.is_err() {
+        let init = self.const_evaluator(&sf_vars).outcome(init_block);
+        if init.value.is_none() {
+            self.report_const_outcome(init, expr.lhs().span);
             return self.mk_void();
+        }
+
+        // `next` returns an Option<T>: its fields are `_is_some` and `_inner`.
+        let elem_ty = if ir_next_call.ty.tag == IrTyTag::Struct && ir_next_call.ty.struct_ref().fields.len() == 2 {
+            ir_next_call.ty.struct_ref().fields[1].ty
+        } else {
+            self.ctx.void_ty
+        };
+        let names = expr.args();
+        if !names.is_empty() {
+            let message = if elem_ty.tag != IrTyTag::Tuple {
+                std::fmt::format!("type mismatch: expected 'tuple', got '{}'", self.type_name(elem_ty)).unwrap().as_slice()
+            } else if names.len() > elem_ty.elems().len() {
+                std::fmt::format!("too many loop variables (iterator yields `{}`)", self.type_name(elem_ty)).unwrap().as_slice()
+            } else {
+                ""
+            };
+            if !message.is_empty() {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, message));
+                return self.mk_void();
+            }
         }
 
         // 6. Drive iteration: const-eval .next() repeatedly, lower body per value
         let stmts: Vector<&IrExpr> = Vector::new();
-        let loop_var_id = expr.id()._value;
         let diverges = false;
 
         loop {
-            let next_result = self.const_evaluator(&sf_vars).eval(ir_next_call);
-            if next_result.is_err() { break; }
+            let evaluator = self.const_evaluator(&sf_vars);
+            evaluator.heap = init.heap;
+            let next = evaluator.outcome(ir_next_call);
+            if next.value.is_none() || next.value.unwrap().tag != CValTag::Struct {
+                self.report_const_outcome(next, expr.lhs().span);
+                break;
+            }
 
-            // Result is Option<T> struct: { _is_some: bool, _inner: T }
-            let opt_val = next_result.unwrap();
-            if opt_val.tag != CValTag::Struct { break; }
-
-            // Check _is_some (field index 0)
             let is_some = false;
-            for field in opt_val.fields().iter() {
-                if field.field_idx == 0u32 {
-                    is_some = field.value.int_val() != 0;
-                    break;
+            let value = ConstValue::make_void();
+            for field in next.value.unwrap().fields() {
+                switch field.field_idx {
+                    0 => is_some = field.value.int_val() != 0,
+                    1 => value = field.value,
+                    _ => {},
                 }
             }
             if !is_some { break; }
 
-            // Extract _inner (field index 1)
-            let inner_val = ConstValue::make_void();
-            for field in opt_val.fields().iter() {
-                if field.field_idx == 1u32 {
-                    inner_val = field.value;
-                    break;
-                }
+            self.adopt_baked(next.heap);
+            if !self.only_constant_pointers(value) {
+                self.report_const_failure(Option::some(const_eval::ConstEvalFailure::pointer_to_local(expr.lhs().span)), expr.lhs().span);
+                break;
             }
 
-            // Set the loop variable as a compile-time constant
-            self.const_replacements.insert(loop_var_id, inner_val);
+            if names.is_empty() {
+                self.const_replacements.insert(expr.id()._value, StaticForVariable { value: value, ty: elem_ty });
+            }
+            for i in 0usize..names.len() {
+                let elem = if value.tag == CValTag::Tuple { value.elems()[i] } else { ConstValue::make_uninitialized() };
+                self.const_replacements.insert(names[i].id()._value, StaticForVariable { value: elem, ty: elem_ty.elems()[i] });
+            }
             // Lambdas in the body can differ per iteration.
             self.lambda_cache.clear();
 
@@ -4952,8 +4997,10 @@ impl Mono {
             }
         }
 
-        // Clean up const replacement
-        self.const_replacements.remove(&loop_var_id);
+        self.const_replacements.remove(&expr.id()._value);
+        for name in names {
+            self.const_replacements.remove(&name.id()._value);
+        }
 
         if stmts.len() == 0 {
             return self.mk_void();
@@ -7637,22 +7684,21 @@ impl Mono {
                 }
                 if outcome.value.is_some() && outcome.value.unwrap().contains_pointer() {
                     self.adopt_baked(outcome.heap);
-                    if self.only_baked_pointers(outcome.value.unwrap()) {
-                        // Pointers into baked allocations, which become
-                        // constants of their own.
+                    if self.only_constant_pointers(outcome.value.unwrap()) {
+                        // (Baked allocations become constants of their own.)
                         self.ctx.const_values.insert(id._value, outcome.value.unwrap());
                         self.constvalue_to_ir(outcome.value.unwrap(), ty)
                     } else {
                         // Other pointers point into the evaluator's memory;
                         // the initializer is kept for codegen to fold (as
                         // addresses of globals, e.g. `&A[2]`).
+                        self.ctx.ir_globals[idx].const_failure = Option::some(const_eval::ConstEvalFailure::pointer_to_local(span));
                         init_ir
                     }
                 } else if outcome.value.is_some() {
                     self.ctx.const_values.insert(id._value, outcome.value.unwrap());
                     self.constvalue_to_ir(outcome.value.unwrap(), ty)
-                } else if outcome.failure.is_some() && outcome.failure.unwrap().code == const_eval::EvalError::Unsupported
-                    && !ty.is_zero_sized() {
+                } else if outcome.failure.is_some() && outcome.failure.unwrap().code.may_be_folded() && !ty.is_zero_sized() {
                     // Codegen may still fold it (e.g. addresses of globals);
                     // if not, it reports the failure.
                     self.ctx.ir_globals[idx].const_failure = outcome.failure;
@@ -7690,13 +7736,22 @@ impl Mono {
         idx
     }
 
+    /// An evaluation without a value: the panic or what could not be evaluated.
+    fn report_const_outcome(self: &mut Mono, outcome: const_eval::ConstEvalOutcome, span: Span) {
+        if outcome.panic_msg.is_empty() {
+            self.report_const_failure(outcome.failure, span);
+        } else {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, outcome.panic_msg));
+        }
+    }
+
     /// A constant that could not be evaluated (as alumina-boot, at the
     /// expression that could not be).
     fn report_const_failure(self: &mut Mono, failure: Option<const_eval::ConstEvalFailure>, fallback: Span) {
         let (span, reason) = if failure.is_some() && !failure.unwrap().span.is_empty() {
             (failure.unwrap().span, failure.unwrap().code.reason())
         } else {
-            (fallback, const_eval::EvalError::Unsupported.reason())
+            (fallback, if failure.is_some() { failure.unwrap().code } else { const_eval::EvalError::Unsupported }.reason())
         };
         // The calls it happened in, innermost first.
         let notes: Vector<diagnostics::CodeDiagnostic> = Vector::new();
@@ -8163,15 +8218,17 @@ impl Mono {
             let fi = &expr.field_inits()[expr.field_inits().len() - 1];
             // Find the field type in the struct def
             let field_ty = self.ctx.void_ty;
+            let field_idx: u32 = 0;
             for j in 0usize..ir_ty.struct_ref().fields.len() {
                 if ir_ty.struct_ref().fields[j].name == fi.name {
                     field_ty = ir_ty.struct_ref().fields[j].ty;
+                    field_idx = j as u32;
                     break;
                 }
             }
             let ir_fields = self.ctx.arena.alloc_slice::<&IrExpr>(1);
             ir_fields[0] = self.lower_expr_coerced(fi.value, field_ty);
-            return self.alloc(IrExpr::struct_lit(ir_ty, ir_fields));
+            return self.alloc(IrExpr::union_lit(ir_ty, field_idx, ir_fields));
         }
 
         // The initializers, as written (the first one for a field counts).

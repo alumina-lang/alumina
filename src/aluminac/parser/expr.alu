@@ -79,7 +79,7 @@ impl ExprParser {
             NodeKind::IfExpression => self.parse_if(node, span),
             NodeKind::SwitchExpression => self.parse_switch(node, span),
             NodeKind::WhileExpression => self.parse_while(node, span),
-            NodeKind::ForExpression => self.parse_for(node, span),
+            NodeKind::ForExpression => self.parse_for(node, span, ExprTag::For),
             NodeKind::LoopExpression => self.parse_loop(node, span),
             NodeKind::BreakExpression => self.parse_break(node, span),
             NodeKind::ContinueExpression => {
@@ -182,7 +182,7 @@ impl ExprParser {
                 // Turbofish as standalone expression: func::<T> used as a value (e.g. fn pointer)
                 self.parse_turbofish_value(node, span)
             },
-            NodeKind::StaticForExpression => self.parse_static_for(node, span),
+            NodeKind::StaticForExpression => self.parse_for(node, span, ExprTag::StaticFor),
             NodeKind::EtCeteraExpression => self.parse_et_cetera(node, span),
             NodeKind::EmptyStatement => self.alloc_void(span),
             NodeKind::LineComment => self.alloc_void(span),
@@ -1346,7 +1346,9 @@ impl ExprParser {
         self.ctx.alloc_expr(e)
     }
 
-    fn parse_for(self: &ExprParser, node: Node, span: Span) -> &Expr {
+    /// `for item in iterable { body }`, `for (a, b, ...) in iterable { body }`
+    /// and `for const` loops (`tag`).
+    fn parse_for(self: &ExprParser, node: Node, span: Span, tag: ExprTag) -> &Expr {
         let name_node = child_by!(node, FieldKind::Name);
         let iter_node = child_by!(node, FieldKind::Value);
         let body = child_by!(node, FieldKind::Body);
@@ -1359,7 +1361,7 @@ impl ExprParser {
         let loop_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
         let loop_parser = ExprParser::new(self.ctx, loop_scope);
 
-        let e = self.make_expr(ExprTag::For, span);
+        let e = self.make_expr(tag, span);
 
         if name_node.is_some() {
             // Simple case: for item in iterable { body }
@@ -2389,39 +2391,6 @@ impl ExprParser {
         self.alloc_void(span)
     }
 
-    fn parse_static_for(self: &ExprParser, node: Node, span: Span) -> &Expr {
-        // Grammar: for const name in value { body }
-        // Fields: name (identifier), value (expression), body (block)
-        let name_node = child_by!(node, FieldKind::Name);
-        let iter_node = child_by!(node, FieldKind::Value);
-        let body = child_by!(node, FieldKind::Body);
-
-        if name_node.is_none() || iter_node.is_none() || body.is_none() {
-            return self.alloc_void(span);
-        }
-
-        let name_node_val = name_node.unwrap();
-        let var_id = self.ctx.next_id();
-        let var_name = self.ctx.intern_str(self.ctx.node_text(name_node_val));
-
-        // Create a child scope for the loop so the loop variable is accessible in the body
-        let loop_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
-        let loop_parser = ExprParser::new(self.ctx, loop_scope);
-
-        // Register the loop variable in the child scope
-        self.ctx.scopes.add_item(loop_scope, NamedItem {
-            name: var_name,
-            kind: NamedItemKind::local(var_id),
-            span: self.ctx.make_span(name_node_val),
-        });
-
-        let e = self.make_expr(ExprTag::StaticFor, span);
-        e._data.for_expr.id = var_id;
-        e._data.for_expr.lhs = self.parse_expr(iter_node.unwrap()); // iter parsed in parent scope
-        e._data.for_expr.rhs = loop_parser.parse_expr(body.unwrap()); // body parsed in child scope
-        self.ctx.alloc_expr(e)
-    }
-
     /// `expr...` (a tuple's elements spliced into a tuple) or, in a macro
     /// body, `expr$...` (`expr` for each of the macro's `...` arguments).
     fn parse_et_cetera(self: &ExprParser, node: Node, span: Span) -> &Expr {
@@ -2841,6 +2810,13 @@ impl ExprParser {
             }
             ExprTag::For, ExprTag::StaticFor => {
                 e._data.for_expr.lhs = self.expand_macro_expr(e._data.for_expr.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+                // (Fresh ids for the variables, as for `let`.)
+                let var_id = self.ctx.next_id();
+                id_map.insert(e._data.for_expr.id._value, var_id);
+                e._data.for_expr.id = var_id;
+                for name in e._data.for_expr.args {
+                    id_map.insert(name.id()._value, self.ctx.next_id());
+                }
                 e._data.for_expr.rhs = self.expand_macro_expr(e._data.for_expr.rhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 if !e._data.for_expr.args.is_empty() {
                     e._data.for_expr.args = self.expand_macro_args_list(e._data.for_expr.args, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
