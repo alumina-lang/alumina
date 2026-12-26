@@ -19,7 +19,7 @@ The build has three stages: `alumina-boot` compiles `aluminac` to stage 1 (throu
 All the files of a program are compiled at once, with those of the standard library. `Compiler::compile` in [`main.alu`](../../src/aluminac/main.alu) runs the steps:
 
 1. **Parsing** ([`parser/`](../../src/aluminac/parser)). Tree-sitter makes a syntax tree of each file. *Pass 1* walks it and registers all items in scopes ([`scope.alu`](../../src/aluminac/scope.alu)). *Pass 2* makes the AST ([`ast.alu`](../../src/aluminac/ast.alu)), with names resolved and macros expanded (`parser/expr.alu`). Code excluded by `#[cfg(...)]` ([`cfg.alu`](../../src/aluminac/cfg.alu)) is skipped.
-2. **Monomorphization** ([`mono/`](../../src/aluminac/mono)). Starting from `main` and the other roots, functions are lowered to IR ([`ir.alu`](../../src/aluminac/ir.alu)) for each set of type arguments they are used with. This is where types are checked and inferred, methods and protocols are resolved, `when` is decided and constants are evaluated. Generic code is only checked in the instances that are used. Most of it is in `lower.alu`, the largest file by far; `infer.alu` infers type arguments.
+2. **Monomorphization** ([`mono/`](../../src/aluminac/mono)). Starting from `main` and the other roots, functions are lowered to IR ([`ir.alu`](../../src/aluminac/ir.alu)) for each set of type arguments they are used with. This is where types are checked and inferred, methods and protocols are resolved, `when` is decided and constants are evaluated. Only code that is used is checked, and generic code only in the instances that are used. Most of it is in `lower.alu`, the largest file by far; `infer.alu` infers type arguments.
 3. **Constant evaluation** ([`const_eval.alu`](../../src/aluminac/const_eval.alu)) is an interpreter of the IR, which monomorphization calls.
 4. **Code generation** ([`codegen/`](../../src/aluminac/codegen)). The functions that are reachable (`reach.alu`) are translated to LLVM IR, using LLVM's C API ([`llvm.alu`](../../src/aluminac/llvm.alu)). `abi.alu` has the C calling conventions and `debuginfo.alu` the debug information. [`layout.alu`](../../src/aluminac/layout.alu) decides on the sizes of types, for the earlier steps too.
 5. **Linking**: LLVM writes an object file, and the C compiler links it.
@@ -31,7 +31,7 @@ A few things to know when reading the code:
 - The AST and IR are allocated in an arena and freed all at once at the end.
 - An erroneous expression is reported where it is found and lowered to one of type `!`, which fits anywhere, so that there are no errors about the error.
 - Lowering an expression can be *tentative*: done only to learn its type, for inference. Errors are dropped then, and it is lowered again for real. Anything that is done once and cached must therefore not be done tentatively.
-- Lowered code must evaluate each operand once. `CompilationUnit::check_evaluated_once` verifies it, in all builds.
+- Lowered code must evaluate each operand once. `CompilationUnit::check_evaluated_once` verifies it, in all builds (unless `--no-verify` is given).
 
 ## Diagnostics
 
@@ -46,19 +46,19 @@ An error can be followed by a hint. For unresolved names and syntax errors they 
 | `make test-features` | programs that must run, or fail to compile with some error | `tests/aluminac/*.alu` |
 | `make test-diag` | where errors and warnings are, with hints | `tests/diag`, `tests/aluminac/hints.txt` |
 | `make test-driver` | command line options | `tests/aluminac/driver.sh` |
-| `make test-lang` | the language, with both compilers | `tests/lang` |
-| `make test-std` | the standard library | in the source |
+| `make test-lang` | the language | `tests/lang` |
+| `make test-std`, `make test-libraries` | the standard library and `libraries` | in the source |
 | `make test-unit` | functions of the compiler | in the source |
 | `make test-docs`, `make test-guide` | the examples in the library's documentation and in `docs` | |
 | `make test-debuginfo` | programs in lldb | `tests/debuginfo` |
 | `make bootstrap` | the compiler compiles itself to the same code | |
 | `make cross-check` | the feature tests with `alumina-boot` | |
 
-All of them take a few seconds and can run side by side. `TEST_FILTER=<name>` runs only some of the tests. `make check` runs everything that CI does.
+They can run side by side (`make -j4 ...`), and most take a few seconds, but `test-features` and `cross-check` a few minutes. To run only some of the tests, use `TEST_FILTER=<name>` with `test-features`, `test-diag`, `test-debuginfo` and `cross-check`, and `TEST_FLAGS="--filter <name>"` with `test-std`, `test-lang`, `test-unit`, `test-libraries` and `test-docs`. `make check` runs everything that CI does.
 
-Fixing a bug starts with a test that fails. For a program that is compiled wrong, that is a file in `tests/aluminac`; for a missing or wrong error, one in `tests/diag`, whose expected errors are those of `alumina-boot` (`python3 tools/diag.py --fix` writes them).
+Fixing a bug starts with a test that fails. For a program that is compiled wrong, that is a file in `tests/aluminac`; for a missing or wrong error, one in `tests/diag`, whose expected errors are those of `alumina-boot` (`python3 tools/diag.py --fix tests/diag/x.alu build/alumina-boot --sysroot sysroot` writes them).
 
 To find out why a program behaves differently than it should:
 
-- compile it with `alumina-boot` and compare: `build/alumina-boot --sysroot sysroot main=x.alu -o x.c && cc x.c -o x -lm`;
+- compile it with `alumina-boot` and compare: `build/alumina-boot --sysroot sysroot main=x.alu -o x.c && cc -w x.c -o x -lm`;
 - look at the LLVM IR: `aluminac x.alu --emit-llvm -o x.ll`.

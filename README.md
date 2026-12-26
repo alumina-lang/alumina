@@ -277,7 +277,7 @@ Issues, pull requests, and feature requests are most welcome.
 make test
 ```
 
-runs the tests of the compiler, the standard library, the language, the libraries, the diagnostics and the debug information, and the documentation's (every example in the standard library's documentation is compiled and run). The examples in [`docs`](./docs) are compiled and run too. They can be run separately, e.g. `make test-std` or `make test-docs`. `make check` runs everything CI does, including the bootstrap check (the compiler, compiled by itself, compiles itself to the same code), `alumina-boot`'s tests and the examples.
+runs the tests of the compiler, the standard library, the language, the libraries, the diagnostics and the debug information, and the documentation's (every example in the standard library's documentation is compiled and run). The examples in [`docs`](./docs) are compiled and run too. Each kind can be run separately, e.g. `make test-std`, `make test-docs` or `make test-guide`. `make check` runs everything CI does, including the bootstrap check (the compiler, compiled by itself, compiles itself to the same code), `alumina-boot`'s tests and the examples.
 
 Standard library contributions are especially welcome! Ideas for contribution:
 

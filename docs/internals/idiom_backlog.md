@@ -1,5 +1,7 @@
 # aluminac Idiomatic-Alumina Backlog
 
+(An audit from before most of this was done: the numbers and some of the names are out of date. What is left are ideas.)
+
 ## Executive summary
 
 aluminac is written in a consistent hand-ported-C style. Across ~20 audited source files there are roughly **1,100+ `is_some`/`is_none`/`unwrap` calls**, **~200 manual `for i in 0..len` index loops**, and **zero uses of the `?` try-operator or Option combinators** — even though the sysroot that aluminac itself compiles uses `?`, `.map`, `.and_then`, `.unwrap_or`, `.any`, `.find`, iterators, and `fmt` adapters throughout. So every idiom proposed here is one aluminac can already compile.

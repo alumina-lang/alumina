@@ -3,12 +3,14 @@
 
 Usage: guide_check.py <aluminac> <file.md>...
 
-Every ```rust block is a program: one of items without a `main` gets an empty
-one, and one with statements is the body of `main`. What follows `rust,` in the
+Every ```rust block is a program: one of items without a `main` gets one, and
+one with statements is the body of `main`. The functions and constants in it
+are used, as the compiler does not check what is not (except for generic
+functions, which the example must call to have them checked). What follows `rust,` in the
 fence says what else to expect:
 
     no_run        only compile it
-    compile_fail  there must be an error
+    compile_fail  there must be an error (that of `// error: ...`, if given)
     panics        the program must panic
     exit=<n>      the program must exit with <n>
     ignore        not a program
@@ -22,6 +24,8 @@ import concurrent.futures, os, re, subprocess, sys, tempfile
 
 FENCE = re.compile(r"^( *)```rust(?:,(\S+))?\n(.*?)^\1```$", re.M | re.S)
 ITEM = re.compile(r"(fn|struct|enum|union|protocol|impl|type|const|static|macro|mod|use|extern|#\[|//|\}|\s|$)")
+USED = re.compile(r"^(fn|const) (\w+)(?:\(|:| =)|^impl (\w+) \{$|^    (fn) (\w+)\(|^\}", re.M)
+TAG = re.compile(r"no_run|compile_fail|panics|ignore|exit=\d+|file=\w+\.alu")
 PRINTED = re.compile(r"println!\(.*\);\s*// (?:prints )?\"?(.*?)\"?$")
 
 
@@ -33,13 +37,34 @@ def examples(path):
         yield text.count("\n", 0, m.start()) + 1, (m.group(2) or "").split(","), code
 
 
+def uses(code):
+    """Statements that use the functions and constants that are not generic."""
+    impl, names = None, []
+    generic = set(re.findall(r"^(?:struct|enum|union) (\w+)<", code, re.M))
+    for m in USED.finditer(code):
+        if m.group(3):
+            impl = m.group(3)
+        elif m.group(4):
+            if impl and impl not in generic:
+                names.append(f"{impl}::{m.group(5)}")
+        elif m.group(1):
+            # (There may be another one for other platforms.)
+            before = code[:m.start()].splitlines()
+            if m.group(2) not in ("main", "_") and not (before and before[-1].startswith("#[")):
+                names.append(m.group(2))
+        else:
+            impl = None
+    return " ".join(f"let _ = {name};" for name in names)
+
+
 def program(code, line):
     # (Lines keep their numbers in the document.)
+    use = uses(code)
     if re.search(r"^(#\[.*\]\s*)?fn main\b", code, re.M):
-        return "\n" * line + code
+        return "\n" * line + code + f"\n#[export] fn used_by_guide_check() {{ {use} }}\n"
     if all(ITEM.match(l) for l in code.splitlines()):
-        return "\n" * line + code + "\nfn main() {}\n"
-    return "\n" * (line - 1) + "#[allow(unused_variable)] fn main() {\n" + code + "\n}\n"
+        return "\n" * line + code + f"\nfn main() {{ {use} }}\n"
+    return "\n" * (line - 1) + "#[allow(unused_variable)] fn main() {\n" + code + f"\n;{use}}}\n"
 
 
 def check(aluminac, path, line, tags, code):
@@ -57,7 +82,10 @@ def check(aluminac, path, line, tags, code):
         r = subprocess.run([aluminac, *flags, source, "-o", exe], capture_output=True, text=True, errors="replace")
         output = (r.stdout + r.stderr).replace(source, path)
         if "compile_fail" in tags:
-            return None if r.returncode == 1 and "error:" in output else "it compiles\n"
+            if r.returncode != 1 or "error:" not in output:
+                return "it compiles\n"
+            missing = [e for e in re.findall(r"// (error: .*)", code) if e not in output]
+            return f"there is no `{missing[0]}`, but\n{output}" if missing else None
         if r.returncode != 0:
             return output
         if "no_run" in tags:
@@ -93,7 +121,7 @@ def check_files(aluminac, path):
             with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
                 f.write(code)
         for command in ([aluminac, *files, "-o", "program"], [aluminac, "--debug", "--test", *files, "-o", "tests"], ["./tests"]):
-            r = subprocess.run(command, cwd=tmp, capture_output=True, text=True, errors="replace")
+            r = subprocess.run(command, cwd=tmp, capture_output=True, text=True, errors="replace", timeout=60)
             if r.returncode != 0 or "warning:" in r.stderr:
                 return f"{' '.join(command)}\n{r.stdout}{r.stderr}"
     return None
@@ -104,6 +132,16 @@ def main():
     aluminac = os.path.abspath(aluminac)
     jobs = [(aluminac, p, *e) for p in paths for e in examples(p)]
     failed = 0
+    for path in paths:
+        fences = re.findall(r"^\s*```\s*(rust\b.*)$", open(path, encoding="utf-8").read(), re.M)
+        if len(fences) != sum(j[1] == path for j in jobs):
+            failed += 1
+            print(f"{path}: FAIL: a block that is not closed, or has more than `rust,<tags>` in the fence")
+    for job in jobs:
+        for tag in job[3]:
+            if tag and not TAG.fullmatch(tag):
+                failed += 1
+                print(f"{job[1]}:{job[2]}: FAIL: unknown tag `{tag}`")
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for job, message in zip(jobs, pool.map(lambda j: check(*j), jobs)):
             if message is not None:
@@ -114,7 +152,8 @@ def main():
         if message is not None:
             failed += 1
             print(f"{path}: FAIL: {message}")
-    print(f"guide check: {len(jobs) - failed} passed; {failed} failed")
+    skipped = sum("ignore" in j[3] for j in jobs)
+    print(f"guide check: {len(jobs) - skipped - failed} passed; {failed} failed; {skipped} ignored")
     sys.exit(1 if failed else 0)
 
 
