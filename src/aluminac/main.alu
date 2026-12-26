@@ -920,6 +920,51 @@ impl ShellWord {
     }
 }
 
+/// What is to be done about a signal while `--run` compiles or runs a program.
+mod interrupted {
+    /// The directory to remove (as a C string), or null.
+    static DIRECTORY: &libc::c_char;
+    /// The program that is running, or 0.
+    static PROGRAM: libc::pid_t;
+
+    extern "C" fn handle(signal: libc::c_int) {
+        if PROGRAM > 0 {
+            // (Those from the terminal go to the program too.)
+            if signal == libc::SIGTERM || signal == libc::SIGHUP {
+                libc::kill(PROGRAM, signal);
+            }
+            return;
+        }
+        // (Only with functions that are safe to call here.)
+        if DIRECTORY != null {
+            let pid = libc::fork();
+            if pid == 0 {
+                let args: [&mut libc::c_char; 4] = [
+                    &"rm\0"[0] as &libc::c_char as &mut libc::c_char,
+                    &"-rf\0"[0] as &libc::c_char as &mut libc::c_char,
+                    DIRECTORY as &mut libc::c_char,
+                    null,
+                ];
+                libc::execv(&"/bin/rm\0"[0] as &libc::c_char, &args[0]);
+                libc::_exit(1);
+            } else if pid > 0 {
+                libc::waitpid(pid, null, 0);
+            }
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+
+    /// (Handlers, unlike ignored signals, are not inherited by programs.)
+    fn install() {
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            if libc::signal(signal, handle as fn(libc::c_int) as usize as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
 /// A directory for what `--run` compiles.
 fn create_temporary_directory() -> Option<StringBuf> {
     let parent = std::process::env().get("TMPDIR").unwrap_or("");
@@ -928,6 +973,8 @@ fn create_temporary_directory() -> Option<StringBuf> {
         path.free();
         return Option::none();
     }
+    interrupted::DIRECTORY = &path[0] as &libc::c_char;
+    // (The end of the C string stays in the memory after it.)
     path.pop();
     Option::some(path)
 }
@@ -942,14 +989,16 @@ fn remove_temporary_directory(path: &[u8]) {
 /// Run the compiled program; its exit code, as a shell would give it.
 fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
     // An interrupt from the terminal is for the program; what it leaves behind
-    // is still to be removed. (Handlers, unlike ignored signals, are not
-    // inherited by programs.)
-    extern "C" fn ignore(_signal: libc::c_int) {}
-    let handler = ignore as fn(libc::c_int) as usize as libc::sighandler_t;
-    libc::signal(libc::SIGINT, handler);
-    libc::signal(libc::SIGQUIT, handler);
+    // is still to be removed.
+    interrupted::install();
 
-    let status = std::process::Command::new(Path::new(program)).args(args).status();
+    let status = std::process::Command::new(Path::new(program)).args(args).spawn()
+        .and_then(|child: std::process::Child| -> std::io::Result<std::process::ExitStatus> {
+            interrupted::PROGRAM = child.pid;
+            let status = child.wait();
+            interrupted::PROGRAM = 0;
+            status
+        });
     if status.is_err() {
         eprintln!("error: cannot run `{}`: {}", program, status.unwrap_err());
         return 1;
@@ -957,7 +1006,8 @@ fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
     let status = status.unwrap();
     let signal = status.signal();
     if signal.is_some() {
-        if signal.unwrap() != libc::SIGINT {
+        // (As a shell: these are nothing unusual.)
+        if signal.unwrap() != libc::SIGINT && signal.unwrap() != libc::SIGPIPE {
             eprintln!("error: the program was ended by signal {}", signal.unwrap());
         }
         return 128 + signal.unwrap();
@@ -1100,6 +1150,7 @@ fn run(args: &[&[u8]]) -> i32 {
     if options.output_file.is_empty() {
         options.output_file = "a.out";
         if options.run {
+            interrupted::install();
             temporary = create_temporary_directory();
             if temporary.is_none() {
                 eprintln!("error: cannot create a temporary directory");

@@ -464,6 +464,11 @@ fn declaration(m: &mut Mono, item: usize, params: &[GenericParam]) -> Option<&[u
 /// where that depends on how it is written (otherwise, see `conversion`).
 fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u8]> {
     let is_literal = expr.tag == ExprTag::IntLit;
+    if expr.tag == ExprTag::StaticRef && ty.tag == IrTyTag::Array && expected.tag == IrTyTag::Slice && !expected.is_const()
+        && m.ctx.static_defs.get(&expr.id()._value).map(|d: &StaticDef| -> bool { d.is_const }).unwrap_or(false) {
+        let name = code_at(m, expr.span, "A");
+        return Option::some(format!("a constant cannot be changed: copy it, with `let copy = {};`, and give a slice of that: `copy[..]`", name).unwrap().as_slice());
+    }
     if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
         if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
             return Option::some(format!("write it as `{}{}.0`", if expr.is_negative() { "-" } else { "" }, expr.int_magnitude())
@@ -515,7 +520,8 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
     if expected.tag == IrTyTag::Slice {
         let slice = slice_type(m, pointee);
         // (`()` if it does not follow from the arguments.)
-        if slice.is_some() && (slice.unwrap().inner().same_as(expected.inner()) || expected.inner().is_void()) {
+        if slice.is_some() && (slice.unwrap().inner().same_as(expected.inner()) || expected.inner().is_void())
+            && (expected.is_const() || !slice.unwrap().is_const()) {
             return Option::some(format!("take a slice of it: `{}[..]`", code_at(m, span, "x").trim_prefix("&")).unwrap().as_slice());
         }
     }

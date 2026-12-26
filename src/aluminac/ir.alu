@@ -760,6 +760,35 @@ impl IrExpr {
         }
     }
 
+    /// Whether it is (made of) literals and addresses that the linker can
+    /// calculate, once the other arithmetic in it has been done.
+    fn is_known_to_linker(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
+            IrTag::Void, IrTag::Zeroed, IrTag::Undef => true,
+            IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit => self.children().all(IrExpr::is_known_to_linker),
+            _ => self.is_linked_address(),
+        }
+    }
+
+    /// Whether it is the address of a global or a function, maybe with a
+    /// known offset, and as large as an address.
+    fn is_linked_address(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::FnRef => true,
+            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef,
+            IrTag::Cast => {
+                let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
+                    || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() == 64;
+                has_room && self.lhs().is_linked_address()
+            }
+            IrTag::Binary =>
+                (self.bin_op() == BinOp::Add || self.bin_op() == BinOp::Sub) && self.lhs().is_linked_address() && self.rhs().tag == IrTag::IntLit
+                    || self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit && self.rhs().is_linked_address(),
+            _ => false,
+        }
+    }
+
     /// Whether it is a constant a global can be initialized with directly:
     /// literals, aggregates and arithmetic of them, and addresses of globals
     /// and functions.
@@ -1045,6 +1074,11 @@ impl ConstValue {
     }
 
     fn make_float(v: f64, bt: BuiltinType) -> ConstValue {
+        // (The value is one that an `f32` can have. Rounding the result of an
+        // operation on such values is as if it had been done with `f32`s.)
+        if bt == BuiltinType::F32 {
+            v = v as f32 as f64;
+        }
         ConstValue { tag: CValTag::Float, _data: _ConstValueData { float_data: _CVFloatData { builtin_type: bt, float_val: v } } }
     }
 

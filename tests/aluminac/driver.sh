@@ -375,6 +375,17 @@ ALU
 check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
 check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
 check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
+# Statics with addresses are constants, where possible.
+cat > addresses.alu <<'ALU'
+struct Data { base: &i32, size: usize }
+static VALUES: [i32; 4] = [1, 2, 3, 4];
+#[export] static DATA: Data = Data { base: &VALUES as &i32 + 1, size: 4 * 4 };
+#[export] static ADDRESS: (usize, i32) = (&VALUES as &void as usize, 3);
+fn main() {}
+ALU
+"$ALUMINAC" --no-sysroot --emit-llvm addresses.alu -o addresses.ll
+check static_addresses 1 "" grep "global_ctors\|zeroinitializer" addresses.ll
+
 check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 
 if [ "$FAIL" -ne 0 ]; then

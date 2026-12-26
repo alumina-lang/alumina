@@ -1053,23 +1053,28 @@ impl CodegenCtx {
             if src_kind == LLVMTypeKind::Integer && dst_kind == LLVMTypeKind::Integer {
                 let src_bits = LLVMGetIntTypeWidth(LLVMTypeOf(inner));
                 let dst_bits = LLVMGetIntTypeWidth(target_ty);
-                if src_bits > dst_bits {
-                    LLVMConstTrunc(inner, target_ty)
-                } else if src_bits < dst_bits {
-                    // LLVM 22 dropped zext as a constant expression; `inner`
-                    // is a ConstantInt here, so zero-extend host-side.
-                    LLVMConstInt(target_ty, LLVMConstIntGetZExtValue(inner), 0i32)
-                } else {
+                if src_bits == dst_bits {
                     inner
+                } else if LLVMIsAConstantInt(inner) as &void == null {
+                    // (The linker can only fill in whole addresses.)
+                    std::mem::zeroed::<LLVMValueRef>()
+                } else if src_bits > dst_bits {
+                    LLVMConstTrunc(inner, target_ty)
+                } else if expr.lhs().ty.tag == IrTyTag::Builtin && expr.lhs().ty.builtin().is_signed() {
+                    LLVMConstInt(target_ty, LLVMConstIntGetSExtValue(inner) as u64, 1i32)
+                } else {
+                    LLVMConstInt(target_ty, LLVMConstIntGetZExtValue(inner), 0i32)
                 }
             } else if src_kind == LLVMTypeKind::Pointer && dst_kind == LLVMTypeKind::Pointer {
                 LLVMConstBitCast(inner, target_ty)
             } else if src_kind == LLVMTypeKind::Integer && dst_kind == LLVMTypeKind::Pointer {
                 LLVMConstIntToPtr(inner, target_ty)
             } else if src_kind == LLVMTypeKind::Pointer && dst_kind == LLVMTypeKind::Integer {
-                LLVMConstPtrToInt(inner, target_ty)
+                if LLVMGetIntTypeWidth(target_ty) == 64 { LLVMConstPtrToInt(inner, target_ty) } else { std::mem::zeroed::<LLVMValueRef>() }
+            } else if LLVMTypeOf(inner) as &void == target_ty as &void {
+                inner
             } else {
-                LLVMConstBitCast(inner, target_ty)
+                std::mem::zeroed::<LLVMValueRef>()
             }
         }
         IrTag::Binary => {

@@ -4634,7 +4634,20 @@ impl Mono {
         }
         if expr.tag != IrTag::StructLit && expr.tag != IrTag::TupleLit && expr.tag != IrTag::ArrayLit {
             let value = self.arithmetic_result(expr);
-            return if value.is_some() { self.constvalue_to_ir(value.unwrap(), expr.ty) } else { expr };
+            if value.is_some() {
+                return self.constvalue_to_ir(value.unwrap(), expr.ty);
+            }
+            // (An address with an offset, for example.)
+            return switch expr.tag {
+                IrTag::Cast => self.mk_cast(self.with_arithmetic_done(expr.lhs()), expr.ty),
+                IrTag::Binary => {
+                    let result = *expr;
+                    result._data.bin.lhs = self.with_arithmetic_done(expr.lhs());
+                    result._data.bin.rhs = self.with_arithmetic_done(expr.rhs());
+                    self.alloc(result)
+                }
+                _ => expr,
+            };
         }
         let items = self.ctx.arena.alloc_slice::<&IrExpr>(expr.items().len());
         for (i, item) in expr.items().iter().enumerate() {
@@ -4786,6 +4799,8 @@ impl Mono {
                 let e = IrExpr::void_expr(ty);
                 e.tag = IrTag::Zeroed;
                 self.alloc(e)
+            } else if ty.tag == IrTyTag::Builtin && ty.builtin().is_integer() {
+                self.mk_cast(self.alloc(IrExpr::of_fn(self.ctx.make_ptr_ty(self.ctx.void_ty, true), val.fn_ref())), ty)
             } else {
                 self.alloc(IrExpr::of_fn(ty, val.fn_ref()))
             }
@@ -8173,19 +8188,26 @@ impl Mono {
                 }
             } else if is_extern || init_ir.is_plain_constant() && !init_ir.has_arithmetic() {
                 init_ir
-            } else if init_ir.is_plain_constant() && self.arithmetic_result(init_ir).is_some() {
-                self.constvalue_to_ir(self.arithmetic_result(init_ir).unwrap(), ty)
-            } else if def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal }) {
-                // (Each thread's is initialized with a constant.)
-                let value = self.arithmetic_result(init_ir);
-                if value.is_some() { self.constvalue_to_ir(value.unwrap(), ty) } else { init_ir }
             } else {
-                // Any other static initializer runs at startup (as in
-                // alumina-boot), after those of the statics it uses, which
-                // were emitted while it was lowered. (Folding it at compile
-                // time would lose its effects, e.g. on other statics.)
-                runtime_init = Option::some(init_ir);
-                init_ir
+                // (Each thread's is initialized with a constant.)
+                let is_thread_local = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal });
+                let is_plain = init_ir.is_plain_constant();
+                let result = if is_plain || is_thread_local { self.arithmetic_result(init_ir) } else { Option::none() };
+                let value = if result.is_some() {
+                    self.constvalue_to_ir(result.unwrap(), ty)
+                } else if is_plain || is_thread_local {
+                    self.with_arithmetic_done(init_ir)
+                } else {
+                    init_ir
+                };
+                if !is_thread_local && (!is_plain || !value.is_known_to_linker()) {
+                    // Any other static initializer runs at startup (as in
+                    // alumina-boot), after those of the statics it uses, which
+                    // were emitted while it was lowered. (Folding it at compile
+                    // time would lose its effects, e.g. on other statics.)
+                    runtime_init = Option::some(init_ir);
+                }
+                value
             });
             if runtime_init.is_some() {
                 self.ctx.ir_globals[idx].init = Option::none();
