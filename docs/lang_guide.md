@@ -278,6 +278,31 @@ fn main() {
 }
 ```
 
+In a generic function, they can use its parameters. Structs and constants are then different ones for each instance of the function (with `aluminac`; `alumina-boot` does not support this), while there is only one of each `static`:
+
+```rust
+fn swapped<A, B>(a: A, b: B) -> usize {
+    struct Pair {
+        b: B,
+        a: A,
+    }
+
+    impl Pair {
+        fn size(self: &Pair) -> usize {
+            std::mem::size_of::<A>() + std::mem::size_of::<B>()
+        }
+    }
+
+    let pair = Pair { a: a, b: b };
+    pair.size()
+}
+
+fn main() {
+    assert_eq!(swapped(1u8, 2u32), 5);
+    assert_eq!(swapped(1u64, 2u64), 16);
+}
+```
+
 ## Foreign functions
 
 Functions have internal linkage by default (are `static` in C terminology). When compiling a library, the function can be exported using the `#[export]` attribute. The names of exported functions will not be mangled and can appear in any module in the program.

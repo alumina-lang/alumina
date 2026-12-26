@@ -437,8 +437,12 @@ impl Item<'_> {
             Item::StaticOrConst(StaticOrConst {
                 placeholders,
                 attributes,
+                is_local,
                 ..
-            }) => placeholders.is_empty() && attributes.contains(&Attribute::Export),
+            }) => {
+                // (Those in functions are compiled with the function.)
+                placeholders.is_empty() && !is_local && attributes.contains(&Attribute::Export)
+            }
             _ => false,
         }
     }

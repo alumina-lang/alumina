@@ -1,0 +1,116 @@
+// BOOT_DIVERGES: in alumina-boot, structs in generic functions cannot use their parameters
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// Structs, constants and the methods of structs that are declared in a generic
+// function can use its parameters, and are different ones for each instance.
+
+use std::cmp::Equatable;
+use std::mem::size_of;
+
+fn size_of_value<T>(_v: &T) -> usize { size_of::<T>() }
+
+struct Outer<K> { k: K }
+impl Outer<K> {
+    // (The impl's parameters, too.)
+    fn sizes<V>(self: &Outer<K>, v: V) -> (usize, usize) {
+        struct Pair<X> { k: K, v: V, x: X }
+        impl Pair<X> { fn size_of_v(self: &Pair<X>) -> usize { size_of::<V>() } }
+
+        let p = Pair { k: self.k, v: v, x: 1u8 };
+        (size_of_value(&p), p.size_of_v())
+    }
+}
+
+fn with_methods<T>(value: T) -> T {
+    struct Holder { value: T }
+    impl Holder {
+        fn new(value: T) -> Holder { Holder { value: value } }
+        fn get(self: &Holder) -> T { self.value }
+    }
+    Holder::new(value).get()
+}
+
+fn shadowed<T>(_v: T) -> usize {
+    struct Holder<T> { value: T }
+    let h = Holder { value: 7u64 };
+    size_of_value(&h)
+}
+
+fn with_arguments<T>(v: T) -> usize {
+    struct Pair<U> { u: U, t: T }
+    let p: Pair<u8> = Pair::<u8> { u: 1, t: v };
+    size_of_value(&p)
+}
+
+fn equal<T>(a: T, b: T) -> bool {
+    struct Wrapped { value: T }
+    impl Wrapped {
+        fn equals(self: &Wrapped, other: &Wrapped) -> bool { self.value == other.value }
+        mixin Equatable<Wrapped>;
+    }
+    Wrapped { value: a } == Wrapped { value: b }
+}
+
+fn nested<T>() -> usize {
+    fn inner<U>() -> usize {
+        struct Pair { t: T, u: U }
+        const SIZE: usize = size_of::<Pair>();
+        SIZE
+    }
+    inner::<u8>() + 100 * inner::<u32>()
+}
+
+fn array_len<T>() -> usize {
+    const N: usize = size_of::<T>();
+    let a: [u8; N];
+    a.len()
+}
+
+fn in_closure<T>(v: T) -> T {
+    let f = |=v| -> T {
+        struct Holder { value: T }
+        impl Holder { fn get(self: &Holder) -> T { self.value } }
+        (Holder { value: v }).get()
+    };
+    f()
+}
+
+fn in_union<T>() -> usize {
+    union U { t: T, byte: u8 }
+    size_of::<U>()
+}
+
+// (A static is the same one for all.)
+fn count<T>() -> i32 {
+    #[export]
+    static COUNT: i32 = 0;
+    COUNT += 1;
+    COUNT
+}
+
+fn main() -> i32 {
+    let (size, size_of_v) = (Outer { k: 1u8 }).sizes(1u32);
+    assert_eq!(size, 12);
+    assert_eq!(size_of_v, 4);
+    let (size, size_of_v) = (Outer { k: 1u64 }).sizes(1u8);
+    assert_eq!(size, 16);
+    assert_eq!(size_of_v, 1);
+
+    assert_eq!(with_methods(1u8), 1);
+    assert_eq!(with_methods(100000u32), 100000);
+    assert_eq!(with_methods("abc"), "abc");
+    assert_eq!(shadowed(1u8), 8);
+    assert_eq!(with_arguments(1u8), 2);
+    assert_eq!(with_arguments(1u32), 8);
+    assert!(equal(1, 1) && !equal(1, 2));
+    assert!(equal("a", "a") && !equal("a", "b"));
+    assert_eq!(nested::<u8>(), 802);
+    assert_eq!(nested::<u64>(), 1616);
+    assert_eq!(array_len::<u8>() + array_len::<u64>(), 9);
+    assert_eq!(in_closure(5u8), 5);
+    assert_eq!(in_closure("x"), "x");
+    assert_eq!(in_union::<u8>() + in_union::<u64>(), 9);
+    assert_eq!(count::<u8>() + count::<u32>() + count::<u8>(), 6);
+    0
+}
