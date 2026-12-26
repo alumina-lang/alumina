@@ -63,6 +63,12 @@ fn main() {
 ALU
 
 echo '#[export] fn main(_argc: i32, _argv: &&u8) -> i32 { 7 }' > exported_main.alu
+cat > link_name_main.alu <<'ALU'
+#[export]
+#[cfg_attr(target_os = "macos", link_name("_main"))]
+#[cfg_attr(not(target_os = "macos"), link_name("main"))]
+fn start(_argc: i32, _argv: &&u8) -> i32 { 9 }
+ALU
 echo 'mod inner { fn main() {} }' > inline_module_main.alu
 
 # An installation: the standard library is found next to the compiler, also
@@ -96,6 +102,10 @@ compile_and_run_exported_main() {
     "$ALUMINAC" exported_main.alu -o exported_main && ./exported_main
 }
 check exported_main 7 "" compile_and_run_exported_main
+compile_and_run_link_name_main() {
+    "$ALUMINAC" link_name_main.alu -o link_name_main && ./link_name_main
+}
+check link_name_main 9 "" compile_and_run_link_name_main
 check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" inline_module_main.alu
 check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
