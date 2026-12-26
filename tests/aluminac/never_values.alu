@@ -32,6 +32,40 @@ fn unreached(n: i32) -> i32 {
     if x == 3 || x.is_some() { y } else { x as i32 }
 }
 
+// (A `let` whose value diverges does so as well, also in an operand.)
+static ZERO: usize = 0;
+
+fn diverging_let(n: i32) -> i32 {
+    let add = |a: i32, b: i32| -> i32 { a + b };
+    let a = [1, 2, 3];
+    let x = if n == 0 {
+        add(1, { let x: i32 = return 10; x })
+    } else if n == 1 {
+        a[{ let x: usize = return 11; x }]
+    } else {
+        add({ let (x, _y): (i32, i32) = return 12; x }, { let _y: i32 = return 13; 3 })
+    };
+    x
+}
+
+fn captured() -> i32 {
+    let x = { return 7; 1 };
+    let c = |=x| -> i32 { x };
+    c()
+}
+
+fn never_first(x: !) -> i32 {
+    loop {
+        if ZERO != 0 { break x; }
+        break 4;
+    }
+}
+
+struct Never { x: ! }
+
+fn never_field(n: &Never) -> i32 { n.x }
+fn never_index(x: !) -> i32 { let a = [1, 2]; a[x] }
+
 fn main() -> i32 {
     let o: Option<!> = Option::none();
     assert!(o.is_none() && !o.is_some());
@@ -48,5 +82,14 @@ fn main() -> i32 {
 
     assert_eq!(unreached(3), 3);
     assert_eq!(unreached(0), 7);
+    assert_eq!(diverging_let(0) + diverging_let(1) + diverging_let(2), 33);
+    assert_eq!(captured(), 7);
+
+    let n: Never;
+    assert_eq!(never_first(n.x), 4);
+    if ZERO != 0 {
+        never_field(&n);
+        never_index(n.x);
+    }
     0
 }
