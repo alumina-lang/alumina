@@ -308,6 +308,27 @@ println!("{}", numbers.iter().find_index(|x: i32| -> bool { x == 3 }).unwrap());
 
 `|=limit, ...|` uses the value of a variable around the function, `|&limit, ...|` refers to the variable itself.
 
+## Combine two sets
+
+```rust
+use std::collections::HashSet;
+
+let a: HashSet<i32> = HashSet::from_iter(&(1..=4));
+defer a.free();
+let b: HashSet<i32> = HashSet::from_iter(&(3..=6));
+defer b.free();
+
+let either = a.clone();
+defer either.free();
+either.extend(&b.iter());
+println!("{}", either.len()); // 6
+
+let both = a.clone();
+defer both.free();
+both.retain(|&b, x: &i32| -> bool { b.contains(x) });
+println!("{}", both.len()); // 2
+```
+
 # Types
 
 ## Compare my own type with `==`, or use it as a key
