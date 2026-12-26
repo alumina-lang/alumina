@@ -99,6 +99,7 @@ fn main(args: &[&[u8]]) -> i32 {
 
 - Functions that can fail return a `Result`. `?` takes the value out of one, or returns from the function with the error. The `defer`s before it still run.
 - `text[..]` is a slice of the whole string: the `StringBuf` owns the memory, the slice only points to it.
+- A number without a type is an `i32`, or an `f64` with a decimal point, unless what it is used for tells something else. `0usize` or `1.5f32` say which type it is. Lengths and positions are of type `usize`.
 - The value of `main` is the exit code. (`main` can also return a `Result` itself. If it is an error, the program prints it and exits with 1.)
 
 The words are counted in another file, `words.alu`. Each file is a module, named after the file, which is why `main.alu` can say `use words::count_words;`. There is nothing else to declare.
@@ -171,7 +172,7 @@ aluminac --test main.alu words.alu -o wordcount-test
 ./wordcount-test
 ```
 
-`./wordcount-test --help` lists its options, for example to run only some of the tests.
+`./wordcount-test no_words` runs only the tests with that in their names.
 
 ## Check it
 

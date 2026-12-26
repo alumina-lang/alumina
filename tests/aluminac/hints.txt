@@ -113,7 +113,7 @@ fn main() {}
 > hint: the string is not closed
 fn main() { let s = "abc; }
 
-> hint: only `{}` and `{0}` stand for arguments, which follow the string (e.g. `"{}", x`); other formats are functions, e.g. `std::fmt::hex(x)`
+> hint: only `{}` and `{0}` stand for arguments, which follow the string (e.g. `"{}", x`); other formats are functions, e.g. `std::fmt::hex(x)`, and a brace itself is `{{` or `}}`
 fn main() { let x = 1; println!("{x}"); }
 
 # ---------------------------------- Types ----------------------------------
@@ -164,7 +164,7 @@ fn main() { f(P { x: 1 }); }
 > hint: dereference it with `*`
 fn main() { let x = 1; let p = &x; let _y: i32 = p; }
 
-> hint: numbers of different types are converted with `as`, e.g. `x as f64`
+> hint: write it as `1.0`
 fn main() { let _x = 1.5 + 1; }
 
 > hint: a function that returns something has a return type: `-> i32`
@@ -688,3 +688,101 @@ fn main() { println!("{}", " a".trim_left()); }
 > hint: it is `push(...)`
 use std::collections::Deque;
 fn main() { let d: Deque<i32> = Deque::new(); defer d.free(); d.push_back(1); d.add(2); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 0usize`
+fn f(_i: usize) {}
+fn main() { let i = 0; i += 1; f(i); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 0usize`
+fn main() { let x: [i32; 3]; x[..].fill(1); let i = 0; while i < x.len() { i += 1; } }
+
+> hint: `n` is an `i32`, as numbers are if nothing else is said: declare it with `let n = 0usize`
+fn main() { let x: [i32; 3]; x[..].fill(1); let n = 0; n += x.len(); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 1usize`
+fn main() { let start = 0usize; let i = 1; start = i + 1; println!("{}", start); }
+
+> hint: write it as `0.0`
+fn main() { let r = 1.5; if r == 0 { println!("z"); } }
+
+> warning: this is one case, the bitwise `|` of two numbers
+> hint: cases are separated by `,`: `1, 2 => ...`
+fn main() { let x = 3; switch x { 1 | 2 => println!("a"), _ => {} } }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> Option<&i32> { let x = 1; Option::some(&x) }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+struct P { x: &i32 }
+fn f() -> (P, i32) { let x = 1; (P { x: &x }, 1) }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> &i32 { let x = 1; let p = &x; p }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: `x` is a copy of the element; `iter_ref()` gives pointers to the elements themselves
+fn f(v: &[i32]) -> Option<&i32> { for x in v { if x == 1 { return Option::some(&x); } } Option::none() }
+fn main() { let _ = f(&[1]); }
+
+> hint: compare a slice of it: `s[..]`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::from_slice("a"); defer s.free(); assert_eq!(s, "a"); }
+
+> hint: a key can be given as a slice with `get_borrowed("a")`
+use std::collections::HashMap;
+use std::string::StringBuf;
+fn main() { let m: HashMap<StringBuf, i32> = HashMap::new(); defer m.free(); let _ = m.get("a"); }
+
+> hint: a byte is found with `find_char(b).is_some()` (with `use std::string::find_char;`)
+use std::string::contains;
+fn main() { let b = 'a'; println!("{}", "abc".contains(b)); }
+
+> error: 2 generic parameters expected, 1 found
+> hint: it is declared as `Hashable<Self, H>`
+use std::hash::Hashable;
+fn f<K: Hashable<K>>(_k: K) {}
+fn main() { f(1); }
+
+> hint: in this `impl`, `free` is that of the type; the other one is `std::mem::free`
+use std::mem::free;
+struct N { v: i32 }
+struct L { n: &mut N }
+impl L { fn free(self: &mut L) { free(self.n); } }
+fn main() { let l = L { n: std::mem::alloc::<N>() }; l.free(); }
+
+> hint: a field is initialized with `t: t`
+struct P { t: i32, pos: i32 }
+fn main() { let t = 1; let p = P { t, pos: 0 }; }
+
+> hint: its members are `Alpha` and `Beta`
+enum K { Alpha, Beta }
+fn main() { let _k = K::Alfa; }
+
+> hint: did you mean `K::Alpha`?
+enum K { Alpha, Beta }
+fn main() { let _k = K::Alpa; }
+
+> hint: there is no `++`: `x += 1`
+fn main() { let i = 0; i++; }
+
+> hint: anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself
+fn main() { let x = 1; let _f = move || { x }; }
+
+> hint: anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`
+fn main() { for i in (0..3).map(|x| { x + 1 }) { println!("{}", i); } }
+
+> hint: a `switch` without a default arm has no value: if the others are all there are, add `_ => unreachable!()`
+enum E { A, B }
+fn name(e: E) -> &[u8] { switch e { E::A => "a", E::B => "b" } }
+fn main() { println!("{}", name(E::A)); }
+
+> hint: `?` returns the error as it is: convert it before, with `.map_err(std::io::Error::from_fmt)?`
+use std::fmt::write;
+fn f(b: &mut std::string::StringBuf) -> std::io::Result<()> { write!(b, "x")?; std::io::Result::ok(()) }
+fn main() { let _ = f(null); }

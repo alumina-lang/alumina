@@ -152,6 +152,9 @@ fn infer_call(
     defer literals.free();
     let untyped: Vector<(usize, &IrTy)> = Vector::new();
     defer untyped.free();
+    // The type parameters that were bound by an argument of that type.
+    let direct: Vector<usize> = Vector::new();
+    defer direct.free();
     if tuple_args && params.len() == 1 {
         // (#[tuple_args]: the arguments are the elements of the parameter.)
         let arg_tys = m.ctx.arena.alloc_slice::<&IrTy>(args.len());
@@ -164,9 +167,6 @@ fn infer_call(
             inf.unify(m, params[0].ty, m.ctx.make_tuple_ty(arg_tys));
         }
     } else {
-        // The type parameters that were bound by an argument of that type.
-        let direct: Vector<usize> = Vector::new();
-        defer direct.free();
         for i in 0usize..std::cmp::min(params.len(), args.len()) {
             let arg = args[i];
             let ty = m.lower_expr_tentative(arg).ty;
@@ -198,6 +198,7 @@ fn infer_call(
     }
     m.inside_arg_inference = saved_inside;
 
+    make_const(m, inf, params, ret, direct[..]);
     from_hint(m, inf, ret);
     for (i, ty) in implied.iter().enumerate() {
         if !ty.is_void() {
@@ -213,6 +214,25 @@ fn infer_call(
             inf.unify(m, params[i].ty, ty);
         }
         from_bounds(m, inf, params, args);
+    }
+}
+
+/// Where a call makes something of its arguments (`Option::some(&x)`), and one
+/// with constant pointers is expected (`Option<&T>`), have it take those.
+fn make_const(m: &mut Mono, inf: &mut Inference, params: &[FnParam], ret: &Ty, direct: &[usize]) {
+    // (Only if nothing else depends on the type parameters: a result of the
+    // type itself can still be converted.)
+    if direct.is_empty() || ret.tag == TyTag::Placeholder
+        || params.iter_ref().any(|=inf, p: &FnParam| -> bool { inf.parameter(p.ty).is_none() })
+        || inf.params.iter_ref().any(|p: &GenericParam| -> bool { !p.bounds.is_empty() }) {
+        return;
+    }
+    let expected = Inference::new(m, inf.params);
+    from_hint(m, &expected, ret);
+    for param in direct {
+        if expected.found[param] && expected.types[param] == const_type(m, inf.types[param]) {
+            inf.types[param] = expected.types[param];
+        }
     }
 }
 

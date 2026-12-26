@@ -111,7 +111,8 @@ protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
 /// Write a formatted string into a given formatter.
 ///
 /// It can also be written directly to a stream, i.e. what implements [io::Writable], such as a
-/// [std::fs::File]. This is not buffered: use an [io::BufferedWriter] to write a lot.
+/// [std::fs::File]; the result is an [io::Result] then. This is not buffered: use an
+/// [io::BufferedWriter] to write a lot.
 ///
 /// ## Example
 /// ```
@@ -125,12 +126,20 @@ protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
 /// ```
 macro write($fmt, $fmt_str, $arg...) {
     let fmt = $fmt;
-    let fmt = when internal::is_stream(fmt) { &StreamFormatter::new(fmt) } else { fmt };
-    format_args!(
+    when internal::is_stream(fmt) {
+        let stream = StreamFormatter::new(fmt);
+        stream.finish(format_args!(
+            macros::bind!(internal::static_format_args, &stream),
+            $fmt_str,
+            $arg$...
+        ))
+    } else {
+        format_args!(
             macros::bind!(internal::static_format_args, fmt),
             $fmt_str,
             $arg$...
-    )
+        )
+    }
 }
 
 /// Write a formatted string and a newline into a given formatter.
@@ -242,34 +251,41 @@ impl NullFormatter {
 /// Consider also using [io::BufferedWriter], which implements [Formatter] directly to wrap the stream
 /// in order to avoid performance penalty as string formatting usually performs many small writes.
 struct StreamFormatter<W: io::Writable<W>> {
-    inner: &mut W
+    inner: &mut W,
+    /// What the stream returned when it could not be written to.
+    error: Option<io::Error>,
 }
 
 impl StreamFormatter<W: io::Writable<W>> {
     fn new(inner: &mut W) -> StreamFormatter<W> {
         StreamFormatter {
-            inner: inner
+            inner: inner,
+            error: Option::none(),
         }
+    }
+
+    /// The result of having formatted something, with the error of the stream if there was one.
+    fn finish(self: &StreamFormatter<W>, result: Result) -> io::Result<()> {
+        if result.is_ok() {
+            return io::Result::ok(());
+        }
+        io::Result::err(if self.error.is_some() { self.error.unwrap() } else { io::Error::from_fmt(result.unwrap_err()) })
     }
 
     /// @ Formatter::write_str
     #[inline]
     fn write_str(self: &mut StreamFormatter<W>, buf: &[u8]) -> Result {
-        when typing::matches::<W, Formattable<W>>() {
-            self.inner.write_str(buf)
-        } else {
-            self.inner.write_all(buf).map_err(Error::from::<io::Error>)
+        let result = self.inner.write_all(buf);
+        if result.is_err() {
+            self.error = Option::some(result.unwrap_err());
         }
+        result.map_err(Error::from::<io::Error>)
     }
 
     /// @ Formatter::write_byte
     #[inline]
     fn write_byte(self: &mut StreamFormatter<W>, byte: u8) -> Result {
-        when typing::matches::<W, Formattable<W>>() {
-            self.inner.write_byte(byte)
-        } else {
-            self.write_str(mem::slice::from_raw(&byte, 1))
-        }
+        self.write_str(mem::slice::from_raw(&byte, 1))
     }
 
     mixin Formatter<StreamFormatter<W>>;
@@ -590,6 +606,7 @@ mod internal {
     struct GenericPadAdapter<T: Formattable<T>> {
         len: usize,
         pad: u8,
+        at_end: bool,
         inner: T
     }
 
@@ -606,12 +623,15 @@ mod internal {
                 res[..]
             };
 
+            if self.at_end {
+                fmt.write_str(s)?;
+            }
             if s.len() < self.len {
                 for _ in (0usize..self.len - s.len()) {
                     fmt.write_byte(self.pad)?;
                 }
             }
-            fmt.write_str(s)
+            if self.at_end { Result::ok(()) } else { fmt.write_str(s) }
         }
     }
 
@@ -932,8 +952,25 @@ fn repeat<T: Formattable<T>>(inner: T, times: usize) -> internal::RepeatAdapter<
 ///
 /// println!("{}", "ha".pad_with(5, ' ')); // prints '   ha'
 /// ```
+///
+/// See also [pad_end].
 fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericPadAdapter<T> {
-    internal::GenericPadAdapter { len: len, pad: pad, inner: val }
+    internal::GenericPadAdapter { len: len, pad: pad, at_end: false, inner: val }
+}
+
+/// Pads arbitrary formattable value on the right with a specified character.
+///
+/// ## Example
+/// ```
+/// use std::fmt::{format, pad_end, pad_with};
+///
+/// let row = format!("{}|{}", "tea".pad_end(6, ' '), 12.pad_with(4, ' ')).unwrap();
+/// defer row.free();
+///
+/// assert_eq!(row[..] as &[u8], "tea   |  12");
+/// ```
+fn pad_end<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericPadAdapter<T> {
+    internal::GenericPadAdapter { len: len, pad: pad, at_end: true, inner: val }
 }
 
 /// Writes a single [u8] as a character (byte).
@@ -1177,5 +1214,37 @@ mod tests {
         assert_eq!(format_in!(&text, "{}", debug(&list)).unwrap(),
             "PointsToFirst { items: [1, 2], first: 1, all: [1, 2] }");
     }
-}
 
+    #[test]
+    fn test_write_to_stream() {
+        // The error is that of the stream, also through a pointer.
+        struct Full { room: usize }
+        impl Full {
+            use io::Writable;
+            fn write(self: &mut Full, buf: &[u8]) -> io::Result<usize> {
+                if buf.len() > self.room {
+                    return io::Result::err(io::Error::custom("full"));
+                }
+                self.room -= buf.len();
+                io::Result::ok(buf.len())
+            }
+            fn flush(self: &mut Full) -> io::Result<()> {
+                io::Result::ok(())
+            }
+            mixin Writable<Full>;
+        }
+
+        fn fill(stream: &mut Full) -> io::Result<()> {
+            write!(stream, "{}", 12)?;
+            writeln!(stream, "{}", 345)?;
+            io::Result::ok(())
+        }
+
+        let stream = Full { room: 6 };
+        assert!(fill(&stream).is_ok());
+        assert_eq!(stream.room, 0);
+        let stream = Full { room: 4 };
+        let text: [u8; 20];
+        assert_eq!(format_in!(&text, "{}", fill(&stream).unwrap_err()).unwrap(), "full");
+    }
+}

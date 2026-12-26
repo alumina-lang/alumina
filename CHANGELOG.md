@@ -17,13 +17,17 @@ If you have used `alumina-boot`:
 - Array indexes are checked in debug mode, like those of slices, and so are the divisors of integers.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
+- Enums are compared with their own `compare`, if they have one: with `mixin LexicographicComparable<E>;`, `E::A < E::B`.
+- A variable that is initialized with a number without a type and used as an index is a `usize`.
 - The integer in a `Result` that `main` returns is the exit code.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::expect` and `Option::filter`; `HashMap::get_or_insert`, `keys` and `values`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
+- `write!` and `writeln!` to a file or another stream return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
+- Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
 - Inserting past the end of a `Vector` panics in debug mode.
 

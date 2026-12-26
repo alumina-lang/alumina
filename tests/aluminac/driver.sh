@@ -335,6 +335,20 @@ echo 'fn main() { let unused = 1; helper(); } fn helper() { std::compile_note!("
 check json_note 0 "note hello note.alu" json_diagnostics note.alu
 check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
 
+# The options of the test runner.
+cat > tests.alu <<'ALU'
+#[cfg(test)]
+mod tests {
+    #[test] fn test_one() {}
+    #[test] fn test_two() {}
+}
+ALU
+check test_runner 0 "" "$ALUMINAC" --test tests.alu -o tests
+check test_runner_all 0 "running 2 tests (0 filtered out)" ./tests
+check test_runner_filter 0 "running 1 tests (1 filtered out)" ./tests --filter two
+check test_runner_name 0 "running 1 tests (1 filtered out)" ./tests one
+check test_runner_unknown 1 "usage: ./tests" ./tests --unknown
+
 # The same program is compiled to the same code each time.
 cat > type_ids.alu <<'ALU'
 use std::fmt::debug;

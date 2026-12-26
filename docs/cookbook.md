@@ -102,14 +102,16 @@ println!("{}", u16::parse("http").unwrap_or(80)); // 80
 Each `{}` is replaced with the next value (`{0}` with the first one). How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
 
 ```rust
-use std::fmt::{debug, hex, pad_with, precision, repeat, zero_pad};
+use std::fmt::{debug, hex, pad_end, pad_with, precision, repeat, zero_pad};
 
 println!("[{}]", 42.pad_with(6, ' ')); // [    42]
+println!("[{}]", "tea".pad_end(6, ' ')); // [tea   ]
 println!("[{}]", 42.zero_pad(6)); // [000042]
 println!("[{}]", 255.hex()); // [ff]
 println!("[{}]", 3.14159.precision(2)); // [3.14]
 println!("[{}]", "-".repeat(10)); // [----------]
 println!("{}", (1, "a").debug()); // (1, "a")
+println!("{{{}}}", 1); // {1}
 ```
 
 # Input and output
@@ -133,6 +135,24 @@ for line in lines {
 ```
 
 Each line is only there until the next one is read. To keep it, copy it (`StringBuf::from_slice(line)`).
+
+To ask for something, read a single line:
+
+```rust,no_run
+use std::io::{BufferedReader, StdioStream, read_line};
+use std::string::StringBuf;
+
+let stdin = StdioStream::stdin();
+let reader = BufferedReader::new(&stdin, 4096);
+defer reader.free();
+let name = StringBuf::new();
+defer name.free();
+
+print!("Your name? ");
+if reader.read_line(&name).unwrap() { // false at the end of the input
+    println!("Hello, {}!", name);
+}
+```
 
 ## Read and write files
 
@@ -170,7 +190,7 @@ if exists(path) {
 }
 ```
 
-To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end.
+Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end.
 
 ## Use the command line's arguments
 
@@ -208,7 +228,8 @@ for (i, x) in v.iter().enumerate() {
     println!("{}: {}", i, x); // 0: 1
 }
 
-// To change the elements, iterate over pointers to them.
+// To change the elements, iterate over pointers to them. (`iter_ref()` gives pointers to elements
+// that are only read: `x` above is a copy.)
 for x in v.iter_mut() {
     *x *= 10;
 }
@@ -249,6 +270,18 @@ let seen: HashSet<i32> = HashSet::new();
 defer seen.free();
 seen.insert(1);
 println!("{}", seen.contains(&1)); // true
+```
+
+A map with keys that own their memory can be asked with a slice, and frees them with `free_all`:
+
+```rust
+use std::collections::HashMap;
+use std::string::StringBuf;
+
+let map: HashMap<StringBuf, i32> = HashMap::new();
+defer map.free_all();
+map.insert(StringBuf::from_slice("one"), 1);
+println!("{}", map.get_borrowed("one").unwrap()); // 1
 ```
 
 ## Transform, filter and search
@@ -296,6 +329,8 @@ let points: HashSet<Point> = HashSet::new();
 defer points.free();
 points.insert(Point { x: 1, y: 2 });
 ```
+
+It is the same for an `enum`. To compare with `<`, and to sort, use [`LexicographicComparable`](https://docs.alumina-lang.net/std/cmp/LexicographicComparable.html) instead of `DefaultEquatable`: it compares the fields from the first to the last, or the values of an enum.
 
 ## Print my own type
 

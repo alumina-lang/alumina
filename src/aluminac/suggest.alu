@@ -86,6 +86,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     // The first segment that does not resolve, in the module (or type) that
     // those before it lead to.
     let module: Option<u32> = Option::none();
+    let container: Option<NamedItem> = Option::none();
     let failing = 0usize;
     if segments[0].is_empty() {
         module = Option::some(0u32);
@@ -94,6 +95,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         let first = scopes.resolve_scoped(scope_idx, segments[0]);
         if first.is_some() {
             module = Option::some(first.unwrap().kind.scope_idx);
+            container = first;
             failing = 1;
         }
     }
@@ -103,6 +105,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             break;
         }
         module = Option::some(item.unwrap().kind.scope_idx);
+        container = item;
         failing += 1;
     }
     if failing > last {
@@ -136,6 +139,10 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     }
     if module.is_some() && name == "env" && segments[last] == "args" {
         return Option::some("the arguments of the program are those of `fn main(args: &[&[u8]])`");
+    }
+
+    if failing == last && container.is_some() && container.unwrap().kind.tag == NamedItemTag::Enum {
+        return members_hint(scopes, module.unwrap(), std::string::join("::", &segments[..last].iter())[..], name);
     }
 
     let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
@@ -180,6 +187,36 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         path.push('!');
     }
     Option::some(format!("did you mean `{}`?", path).unwrap().as_slice())
+}
+
+/// For something that an enum (its scope and path) does not have.
+fn members_hint(scopes: &ScopeArena, scope_idx: u32, path: &[u8], name: &[u8]) -> Option<&[u8]> {
+    let best = BestMatch::new(name);
+    let members: Vector<NamedItem> = Vector::new();
+    defer members.free();
+    for (item_name, item) in scopes.get(scope_idx).items {
+        best.consider(item_name);
+        if item.kind.tag == NamedItemTag::EnumVariant {
+            members.push(item);
+        }
+    }
+    if best.best.is_some() {
+        return Option::some(format!("did you mean `{}::{}`?", path, best.best.unwrap()).unwrap().as_slice());
+    }
+    if members.is_empty() {
+        return Option::none();
+    }
+    std::cmp::sort_by_key(members.as_slice_mut(), |item: &NamedItem| -> u32 { item.span.start });
+    let hint = StringBuf::from_slice("its members are ");
+    let shown = std::cmp::min(members.len(), 8);
+    for (i, item) in members[..shown].iter().enumerate() {
+        let separator = if i == 0 { "" } else if i + 1 == members.len() { " and " } else { ", " };
+        write!(&hint, "{}`{}`", separator, item.name).unwrap();
+    }
+    if shown < members.len() {
+        hint.extend_from_slice(", ...");
+    }
+    Option::some(hint.as_slice())
 }
 
 /// For a name that is a variant of an enum in scope, which is written with
@@ -412,6 +449,7 @@ fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
         "Ok" => "it is `Result::ok`",
         "Err" => "it is `Result::err`",
         "NULL", "nullptr", "nil" => "it is `null`",
+        "move" => "anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself",
         "print", "printf" => "print with the macro `println!`, e.g. `println!(\"{}\", x)`",
         _ => return Option::none(),
     };
@@ -590,7 +628,10 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if text.starts_with("++") || text.starts_with("--") {
         return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
     }
-    if text[0] == '|' {
+    if text[0] == '+' && char_before == '+' || text[0] == '-' && char_before == '-' {
+        return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
+    }
+    if text[0] == '|' || char_before == '|' && text.len() == word.len() && !word.is_empty() && char_after == '|' {
         return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
     }
     if text[0] == '"' {
@@ -633,6 +674,10 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     // (`name` where there should be `name: ...`)
     let only_word = word.len() == text.len();
+    if (char_before == '{' || char_before == ',') && !word.is_empty() && !word[0].is_digit()
+        && text.len() == word.len() + 1 && text[word.len()] == ',' {
+        return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+    }
     if only_word && !word[0].is_digit() {
         if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {
             return Option::some(if place.statement_word() == "macro" {

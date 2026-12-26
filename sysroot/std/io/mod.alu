@@ -817,6 +817,37 @@ fn read_until<R: BufferedReadable<R>>(r: &mut R, delim: u8, buf: &mut string::St
     }
 }
 
+/// Reads a line, without its line terminator, and appends it to `buf`.
+///
+/// Returns `false` if there is none, at the end of the stream. See also [lines].
+///
+/// ## Example
+/// ```
+/// use std::io::{SliceReader, read_line};
+/// use std::string::StringBuf;
+///
+/// let stream = SliceReader::new("Hello\r\nWorld");
+/// let line = StringBuf::new();
+/// defer line.free();
+///
+/// assert!(stream.read_line(&line).unwrap());
+/// assert_eq!(line[..] as &[u8], "Hello");
+/// line.clear();
+/// assert!(stream.read_line(&line).unwrap());
+/// assert_eq!(line[..] as &[u8], "World");
+/// assert!(!stream.read_line(&line).unwrap());
+/// ```
+fn read_line<R: BufferedReadable<R>>(r: &mut R, buf: &mut string::StringBuf) -> Result<bool> {
+    let read = r.read_until('\n', buf)?;
+    if read > 0 && buf[buf.len() - 1] == '\n' {
+        buf.pop();
+        if read > 1 && buf[buf.len() - 1] == '\r' {
+            buf.pop();
+        }
+    }
+    Result::ok(read > 0)
+}
+
 /// Iterator that reads the inner stream line by line.
 ///
 /// An iterator over the lines of a buffered reader. The iterator maintains an internal
@@ -851,20 +882,13 @@ impl LineIterator<R: BufferedReadable<R>> {
     fn next(self: &mut LineIterator<R>) -> Option<Result<&[u8]>> {
         self.line_buf.clear();
 
-        let res = self.reader.read_until('\n', &self.line_buf);
+        let res = self.reader.read_line(&self.line_buf);
         if res.is_err() {
             return Option::some(Result::err(res.unwrap_err()));
         }
 
-        if res.unwrap() == 0 {
+        if !res.unwrap() {
             return Option::none();
-        }
-
-        if self.line_buf.iter().next_back() == Option::some('\n') {
-            self.line_buf.pop();
-            if self.line_buf.iter().next_back() == Option::some('\r') {
-                self.line_buf.pop();
-            }
         }
 
         Option::some(Result::ok(self.line_buf[..] as &[u8]))

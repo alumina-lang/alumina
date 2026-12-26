@@ -711,6 +711,29 @@ const foo: i32 = 1;
 let a: foo; // a is zero-sized. This is valid, but not at all useful.
 ```
 
+## Numbers
+
+The type of a number follows from what it is used for. If nothing tells, it is an `i32`, or an `f64` if it has a decimal point. A suffix says which one it is: `1u8`, `0usize`, `1.5f32`.
+
+```rust
+let a: u8 = 1; // u8
+let b = 1; // i32
+let c = 1usize; // usize
+
+assert_eq!(b as usize, c); // there are no implicit conversions
+```
+
+With `aluminac`, a variable without a type that is used as an index is a `usize`:
+
+```rust
+let values = [1, 2, 3];
+let i = 0; // usize
+while i < values.len() {
+    println!("{}", values[i]);
+    i += 1;
+}
+```
+
 
 ## Fixed-size arrays
 
@@ -1448,7 +1471,8 @@ let b = switch a + 1 {
 };
 ```
 
-Is equivalent to
+is equivalent to
+
 ```rust
 let a = 5;
 
@@ -1463,6 +1487,8 @@ let b = if tmp == 1 {
     "many"
 };
 ```
+
+An arm can have several values: `1, 2 => "a few",`. If the `switch` has a value, there has to be a `_` arm, also if the others are all that there can be (`_ => unreachable!()`).
 
 ## Defer expressions
 

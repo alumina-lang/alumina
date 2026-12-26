@@ -668,7 +668,7 @@ impl Mono {
             TyTag::Named => {
                 let item_ref = ItemRef { id: ty.id() };
                 let params = self.type_generic_params(ty.id()).unwrap_or(&[]);
-                self.check_generic_arity(params, &[], self.type_span);
+                self.check_generic_arity(ty.id()._value, params, &[], self.type_span);
                 self.resolve_named_type(item_ref, self.default_type_args(params))
             }
             TyTag::Generic => {
@@ -679,7 +679,7 @@ impl Mono {
                     // fewer for defaulted ones.)
                     let params = self.type_generic_params(item_ref.id);
                     if params.is_some() {
-                        resolved_args = self.check_generic_arity(params.unwrap(), resolved_args, self.type_span);
+                        resolved_args = self.check_generic_arity(item_ref.id._value, params.unwrap(), resolved_args, self.type_span);
                     }
                     self.resolve_named_type(item_ref, resolved_args)
                 } else {
@@ -1868,6 +1868,9 @@ impl Mono {
 
         // Lower body (may recursively call mono_function)
         self.fn_scope = true;
+        if body_expr.is_some() {
+            self.find_index_variables(body_expr.unwrap());
+        }
         let body: Option<&IrExpr> = if is_coroutine && body_expr.is_some() {
             Option::some(self.lower_coroutine(def, body_expr.unwrap(), params))
         } else {
@@ -2040,7 +2043,7 @@ impl Mono {
     /// (e.g. `&[T; 0]` to `&[T]`, or `&mut T` to `&T`), in which case it is
     /// coerced in place, so that all of them produce the same representation.
     /// `unit_note` explains where an implicit `()` branch comes from.
-    fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: Span, unit_note: &[u8]) -> &IrTy {
+    fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: Span, unit_hint: &[u8]) -> &IrTy {
         let result_ty = self.ctx.never_ty;
         if !branches.iter().all(|b: &IrExpr| -> bool { b.ty.is_never() }) {
             for b in branches.iter_mut() {
@@ -2101,12 +2104,11 @@ impl Mono {
                 ).unwrap().as_slice(),
             ), if are_numbers {
                 Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(float)).unwrap().as_slice())
+            } else if !unit_hint.is_empty() && (result_ty.is_void() || branch.ty.is_void()) {
+                Option::some(unit_hint)
             } else {
                 Option::none()
             });
-            if !unit_note.is_empty() && (result_ty.is_void() || branch.ty.is_void()) && !self.tentative {
-                self.ctx.diag.attach(diagnostics::CodeDiagnostic::generic_note(span, unit_note));
-            }
             // (An error, which the uses of the value need not repeat.)
             return self.ctx.never_ty;
         }
@@ -2249,7 +2251,13 @@ impl Mono {
             ExprTag::Return => self.lower_return(expr),
             ExprTag::Yield => self.lower_yield(expr),
             ExprTag::Defered => self.lower_defered_value(expr),
-            ExprTag::Ref => self.lower_ref(expr),
+            ExprTag::Ref => {
+                // (What is done with a pointer to a pointer can change that.)
+                if expr.lhs().tag == ExprTag::Local {
+                    self.ctx.pointers_to_locals.remove(&expr.lhs().id()._value);
+                }
+                self.lower_ref(expr)
+            }
             ExprTag::Deref => self.lower_deref(expr),
             ExprTag::FieldAccess => self.lower_field_access(expr),
             ExprTag::TupleIndex => self.lower_tuple_index(expr),
@@ -2481,13 +2489,33 @@ impl Mono {
         self.report_mismatch(val.ty, expected_ty, expr.span, hints::mismatch(self, expr, val.ty, expected_ty))
     }
 
+    /// Find the variables in a function's body that are used as indices (once,
+    /// not for each of its instances).
+    fn find_index_variables(self: &mut Mono, body: &Expr) {
+        if self.ctx.index_bodies.insert(body as &void as usize) {
+            mono::indexes::find_index_variables(body, &self.ctx.index_variables);
+        }
+    }
+
+    /// Lower `arg`, an argument of `call`, which calls `def`, for a parameter
+    /// of a type.
+    fn lower_argument(self: &mut Mono, call: &Expr, def: &FnDef, arg: &Expr, expected_ty: &IrTy) -> &IrExpr {
+        let val = self.lower_expr_adapted(arg, expected_ty);
+        let coerced = self.try_coerce(val, expected_ty);
+        if coerced.is_some() {
+            return coerced.unwrap();
+        }
+        let hint = hints::argument(self, call, def, arg, val.ty, expected_ty);
+        self.report_mismatch(val.ty, expected_ty, arg.span, if hint.is_some() { hint } else { hints::mismatch(self, arg, val.ty, expected_ty) })
+    }
+
     /// Lower the body of a function (or an anonymous one), whose value is the
     /// one it returns.
     fn lower_fn_body(self: &mut Mono, body: &Expr) -> &IrExpr {
         let value = self.lower_expr_adapted(body, self.return_type);
         let coerced = self.try_coerce(value, self.return_type);
         if coerced.is_some() {
-            self.check_returned_pointer(body, coerced.unwrap().ty);
+            self.check_returned_pointer(body);
             return coerced.unwrap();
         }
         // Point at the value, not at the whole body.
@@ -2502,53 +2530,100 @@ impl Mono {
         self.report_mismatch(value.ty, self.return_type, result.span, hint)
     }
 
-    /// Warn if what a function returns is (the address of) one of its own
-    /// variables, or a slice of one.
-    fn check_returned_pointer(self: &mut Mono, value: &Expr, ty: &IrTy) {
-        if self.tentative || ty.tag != IrTyTag::Pointer && ty.tag != IrTyTag::Slice {
+    /// Warn if what a function returns is a pointer to one of its own
+    /// variables (or a slice of one), or has one in it.
+    fn check_returned_pointer(self: &mut Mono, value: &Expr) {
+        if self.tentative {
             return;
         }
         switch value.tag {
             ExprTag::Block => {
                 if !value.args().is_empty() {
-                    self.check_returned_pointer(value.args()[value.args().len() - 1], ty);
+                    self.check_returned_pointer(value.args()[value.args().len() - 1]);
                 }
             }
             ExprTag::If => {
-                self.check_returned_pointer(value.lhs(), ty);
+                self.check_returned_pointer(value.lhs());
                 if value.opt_expr().is_some() {
-                    self.check_returned_pointer(value.opt_expr().unwrap(), ty);
+                    self.check_returned_pointer(value.opt_expr().unwrap());
                 }
             }
-            ExprTag::Cast => self.check_returned_pointer(value.lhs(), ty),
-            ExprTag::Ref => self.report_returned_pointer(value, value.lhs()),
-            ExprTag::Index => {
-                if value.rhs().tag == ExprTag::Range && self.lower_expr_tentative(value.lhs()).ty.tag == IrTyTag::Array {
-                    self.report_returned_pointer(value, value.lhs());
+            ExprTag::TupleLit => {
+                for item in value.args() {
+                    self.check_returned_pointer(item);
                 }
             }
-            _ => {}
+            ExprTag::StructLit => {
+                for field in value.field_inits() {
+                    self.check_returned_pointer(field.value);
+                }
+            }
+            ExprTag::Call => {
+                if value.args().len() == 1 && self.is_wrapper(value.lhs()) {
+                    self.check_returned_pointer(value.args()[0]);
+                }
+            }
+            _ => {
+                let variable = self.pointed_variable(value);
+                if variable.is_some() {
+                    self.report_returned_pointer(value, variable.unwrap());
+                }
+            }
         }
     }
 
-    /// The same for a pointer to `place` in particular.
-    fn report_returned_pointer(self: &mut Mono, value: &Expr, place: &Expr) {
-        // The variable it is a part of, if it is one of the function's.
+    /// Whether a function is `Option::some`, `Result::ok` or `Result::err`.
+    fn is_wrapper(self: &mut Mono, function: &Expr) -> bool {
+        let def = if function.tag == ExprTag::FnRef { self.ctx.fn_defs.get(&function.id()._value) } else { Option::none() };
+        if def.is_none() || !(def.unwrap().name == "some" || def.unwrap().name == "ok" || def.unwrap().name == "err") {
+            return false;
+        }
+        let namespace = self.ctx.fn_namespace(def.unwrap().id._value);
+        namespace == "std::option::Option" || namespace == "std::result::Result"
+    }
+
+    /// The variable of the function that `value` is a pointer to (or to a part
+    /// of), or a slice of, as far as that can be told by looking at it.
+    fn pointed_variable(self: &mut Mono, value: &Expr) -> Option<&Expr> {
+        while value.tag == ExprTag::Cast
+            && (value.ty().tag == TyTag::Pointer || value.ty().tag == TyTag::Slice || value.ty().tag == TyTag::Dyn) {
+            value = value.lhs();
+        }
+        let place = switch value.tag {
+            ExprTag::Ref => value.lhs(),
+            ExprTag::Index => {
+                if value.rhs().tag != ExprTag::Range || self.lower_expr_tentative(value.lhs()).ty.tag != IrTyTag::Array {
+                    return Option::none();
+                }
+                value.lhs()
+            }
+            ExprTag::Local => return self.ctx.pointers_to_locals.get(&value.id()._value),
+            _ => return Option::none(),
+        };
         while place.tag == ExprTag::FieldAccess || place.tag == ExprTag::TupleIndex || place.tag == ExprTag::Index {
             let ty = self.lower_expr_tentative(place.lhs()).ty;
             if ty.tag == IrTyTag::Pointer || place.tag == ExprTag::Index && ty.tag != IrTyTag::Array {
-                return;
+                return Option::none();
             }
             place = place.lhs();
         }
         let id = place.id()._value;
         if place.tag != ExprTag::Local && place.tag != ExprTag::Param || self.local_types.get(&id).is_none()
             || self.const_replacements.contains(&id) {
-            return;
+            return Option::none();
         }
+        Option::some(place)
+    }
+
+    fn report_returned_pointer(self: &mut Mono, value: &Expr, variable: &Expr) {
+        let name = hints::quoted_code_at(self, variable.span, "a variable of the function");
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(value.span, "dangling_pointer",
-            std::fmt::format!("this points to {}, which is gone when the function returns", hints::quoted_code_at(self, place.span, "a variable of the function")).unwrap().as_slice()),
-            Option::some("return the value itself, or have the caller pass a pointer to where it goes"));
+            std::fmt::format!("this points to {}, which is gone when the function returns", name).unwrap().as_slice()),
+            Option::some(if self.ctx.loop_elements.contains(&variable.id()._value) {
+                std::fmt::format!("{} is a copy of the element; `iter_ref()` gives pointers to the elements themselves", name).unwrap().as_slice()
+            } else {
+                "return the value itself, or have the caller pass a pointer to where it goes"
+            }));
     }
 
     /// Report that a value has a wrong type. Returns an expression of the
@@ -2875,7 +2950,7 @@ impl Mono {
                 let sd = self.ctx.static_defs.get(&expr.id()._value);
                 if sd.is_some() {
                     let params = sd.unwrap().generic_params;
-                    self.check_generic_arity(params, &[], expr.span);
+                    self.check_generic_arity(expr.id()._value, params, &[], expr.span);
                     self.lower_static_ref(sd.unwrap(), self.default_type_args(params))
                 } else {
                     let r = IrExpr::void_expr(self.ctx.void_ty);
@@ -3433,7 +3508,7 @@ impl Mono {
         let result_ty = self.unify_branches(bodies.as_slice_mut(), outer_expected, span, if has_default {
             ""
         } else {
-            "a `switch` without a default arm (`_ =>`) has type `()`"
+            "a `switch` without a default arm has no value: if the others are all there are, add `_ => unreachable!()`"
         });
 
         // Build the chain from the innermost `else` (the default) outwards.
@@ -3448,9 +3523,13 @@ impl Mono {
             // cond: _switch == p1 || _switch == p2 || ...
             let cond: &IrExpr = null;
             for pat in arm.pattern {
+                if pat.tag == ExprTag::Binary && pat.bin_op() == BinOp::BitOr && pat.lhs().tag == ExprTag::IntLit && pat.rhs().tag == ExprTag::IntLit {
+                    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(pat.span, "bit_or_in_case",
+                        "this is one case, the bitwise `|` of two numbers"), Option::some("cases are separated by `,`: `1, 2 => ...`"));
+                }
                 // Patterns are compared with the value, so they get its type as hint.
                 let pat_val = self.lower_expr_hinted(pat, ir_value.ty);
-                let eq = self.lower_binary_op(BinOp::Eq, tmp_read, pat_val, pat.span);
+                let eq = self.lower_binary_op(BinOp::Eq, tmp_read, pat_val, pat.span, Option::none());
                 cond = if cond as &void == null { eq } else { self.mk_binary(BinOp::Or, cond, eq, self.ctx.bool_ty) };
             }
             chain = self.mk_if(cond, bodies[i], Option::some(chain));
@@ -3474,7 +3553,8 @@ impl Mono {
     }
 
     /// Apply a binary operator (but not an assigning one) to its operands.
-    fn lower_binary_op(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+    /// `operands` is how they are written, if they are.
+    fn lower_binary_op(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr, span: Span, operands: Option<(&Expr, &Expr)>) -> &IrExpr {
         let fallback_ty = if op.is_comparison() || op.is_logical() { self.ctx.bool_ty } else { ir_lhs.ty };
         if ir_lhs.ty.is_never() || ir_rhs.ty.is_never() {
             return self.mk_binary(op, self.mk_never(ir_lhs), self.mk_never(ir_rhs), fallback_ty);
@@ -3498,7 +3578,7 @@ impl Mono {
                 }
             }
         }
-        if op.is_comparison() && (lhs_tag == IrTyTag::Struct || lhs_tag == IrTyTag::Slice || lhs_tag == IrTyTag::Tuple) {
+        if op.is_comparison() && (lhs_tag == IrTyTag::Struct || lhs_tag == IrTyTag::Slice || lhs_tag == IrTyTag::Tuple || lhs_tag == IrTyTag::Enum) {
             let overload = self.try_operator_overload(op, ir_lhs, ir_rhs);
             if overload.is_some() {
                 return overload.unwrap();
@@ -3508,7 +3588,7 @@ impl Mono {
         if (lhs_tag == IrTyTag::Array || lhs_tag == IrTyTag::Tuple) && op.is_equality() && ir_lhs.ty == ir_rhs.ty {
             return self.mk_binary(op, ir_lhs, ir_rhs, self.ctx.bool_ty);
         }
-        self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, span);
+        self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, span, operands);
         self.mk_error()
     }
 
@@ -3607,7 +3687,7 @@ impl Mono {
         }
     }
 
-    fn report_invalid_binop(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span) {
+    fn report_invalid_binop(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span, operands: Option<(&Expr, &Expr)>) {
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!(
@@ -3616,7 +3696,7 @@ impl Mono {
                 self.type_name(lhs),
                 self.type_name(rhs),
             ).unwrap().as_slice(),
-        ), hints::operator(self, op, lhs, rhs));
+        ), hints::operands(self, op, lhs, rhs, operands).or_else(|=self, =op, =lhs, =rhs| -> Option<&[u8]> { hints::operator(self, op, lhs, rhs) }));
     }
 
     /// Lower a tuple literal. Its elements get the expected tuple's element
@@ -3846,7 +3926,7 @@ impl Mono {
                 lhs_hint = self.literal_operand_hint(op, expr.lhs(), expr.rhs(), lhs_hint);
                 let ir_lhs = self.lower_expr_hinted(expr.lhs(), lhs_hint);
                 let ir_rhs = self.lower_expr_hinted(expr.rhs(), self.operand_hint(op, ir_lhs.ty));
-                self.lower_binary_op(op, ir_lhs, ir_rhs, expr.span)
+                self.lower_binary_op(op, ir_lhs, ir_rhs, expr.span, Option::some((expr.lhs(), expr.rhs())))
             }
             ExprTag::Unary => {
                 // A negated integer literal is a negative literal (as in
@@ -3909,7 +3989,7 @@ impl Mono {
                     let ir_rhs = self.lower_expr_hinted(expr.rhs(), self.operand_hint(op, ir_lhs.ty));
                     if !ir_lhs.ty.is_never() && !ir_rhs.ty.is_never()
                         && self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, expr.span).is_none() {
-                        self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, expr.span);
+                        self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, expr.span, Option::some((expr.lhs(), expr.rhs())));
                     }
                     ir_rhs = self.check_divisor(op, ir_rhs, expr.span);
                     if ir_lhs.is_simple_place() {
@@ -3927,12 +4007,31 @@ impl Mono {
                 let ir_rhs = if ir_lhs.ty.is_never() {
                     self.lower_expr(expr.rhs())
                 } else {
-                    self.lower_expr_coerced(expr.rhs(), ir_lhs.ty)
+                    self.lower_assigned(expr, ir_lhs.ty)
                 };
+                if expr.lhs().tag == ExprTag::Local {
+                    self.ctx.pointers_to_locals.remove(&expr.lhs().id()._value);
+                }
                 self.mk_assign(ir_lhs, ir_rhs)
             }
             _ => self.unexpected(expr.span),
         }
+    }
+
+    /// The value that is assigned to a place of a type.
+    fn lower_assigned(self: &mut Mono, assignment: &Expr, ty: &IrTy) -> &IrExpr {
+        let val = self.lower_expr_adapted(assignment.rhs(), ty);
+        let coerced = self.try_coerce(val, ty);
+        if coerced.is_some() {
+            return coerced.unwrap();
+        }
+        // (Either can be a variable whose type is only a default.)
+        let hint = hints::untyped_variable(self, assignment.rhs(), ty);
+        if hint.is_none() {
+            hint = hints::untyped_variable(self, assignment.lhs(), val.ty);
+        }
+        self.report_mismatch(val.ty, ty, assignment.rhs().span,
+            if hint.is_some() { hint } else { hints::mismatch(self, assignment.rhs(), val.ty, ty) })
     }
 
     /// The condition of an `if` or `while` (a `bool`).
@@ -4142,6 +4241,9 @@ impl Mono {
             return self.lower_for_iterator(expr);
         }
 
+        if self.ctx.index_variables.contains(&expr.id()._value) {
+            self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
+        }
         let (ir_start, ir_end, iter_ty) = self.lower_range_bounds(range_expr);
 
         let loop_var_id = expr.id();
@@ -4263,7 +4365,7 @@ impl Mono {
         if expr.opt_expr().is_some() {
             let ret_expr = expr.opt_expr().unwrap();
             let ir_val = self.lower_expr_coerced(ret_expr, self.return_type);
-            self.check_returned_pointer(ret_expr, ir_val.ty);
+            self.check_returned_pointer(ret_expr);
             let result = IrExpr::void_expr(self.ctx.never_ty);
             result.tag = IrTag::Return;
             result._data.ret.opt_expr = Option::some(ir_val);
@@ -4290,11 +4392,18 @@ impl Mono {
     //            let item = _opt.unwrap();
     //            body } }
     fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
+        if expr.lhs().tag == ExprTag::Range && self.ctx.index_variables.contains(&expr.id()._value) {
+            self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
+        }
         let iterable_ir = self.lower_expr(expr.lhs());
         let iterable_ty = iterable_ir.ty;
 
         if iterable_ty.is_never() {
             return self.mk_never(iterable_ir);
+        }
+
+        if !self.is_range_ty(iterable_ty) {
+            self.ctx.loop_elements.insert(expr.id()._value);
         }
 
         // Try calling .iter() on the iterable to get an iterator.
@@ -7180,20 +7289,20 @@ impl Mono {
     /// Report explicit generic arguments whose number does not fit the item's
     /// generic parameters (trailing defaulted ones may be omitted).
     /// Returns those of `args` that there are parameters for.
-    fn check_generic_arity(self: &mut Mono, params: &[GenericParam], args: &[&IrTy], span: Span) -> &[&IrTy] {
+    fn check_generic_arity(self: &mut Mono, item: usize, params: &[GenericParam], args: &[&IrTy], span: Span) -> &[&IrTy] {
         let given = args.len();
         let required = params.len();
         while required > 0 && params[required - 1].default_ty.is_some() {
             required -= 1;
         }
         if given < required || given > params.len() {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
                 span,
                 std::fmt::format!(
                     "{} generic parameter{} expected, {} found",
                     params.len(), if params.len() == 1 { "" } else { "s" }, given,
                 ).unwrap().as_slice(),
-            ));
+            ), hints::declaration(self, item, params));
         }
         args[..std::cmp::min(given, params.len())]
     }
@@ -7379,7 +7488,7 @@ impl Mono {
         // The other arguments are expected to have the parameters' types.
         for i in 0usize..expr.args().len() {
             ir_args[1 + i] = if i + 1 < ir_fn.params.len() {
-                self.lower_expr_coerced(expr.args()[i], ir_fn.params[1 + i].ty)
+                self.lower_argument(expr, def, expr.args()[i], ir_fn.params[1 + i].ty)
             } else {
                 self.lower_expr(expr.args()[i])
             };
@@ -7593,7 +7702,7 @@ impl Mono {
             // `slice::empty()` infers `Ptr` from `&mut [u8]`).
             if (1usize + i) < ir_fn.params.len() {
                 let pty = ir_fn.params[1usize + i].ty;
-                ir_args[1 + i] = self.lower_expr_coerced(expr.args()[i], pty);
+                ir_args[1 + i] = self.lower_argument(expr, def, expr.args()[i], pty);
             } else {
                 ir_args[1 + i] = self.lower_expr(expr.args()[i]);
             }
@@ -7747,6 +7856,7 @@ impl Mono {
 
         // Lower body; its value is expected to have the return type.
         self.fn_scope = true;
+        self.find_index_variables(expr.lhs());
         let body = self.lower_fn_body(expr.lhs());
 
         self.ctx.ir_functions[idx].body = Option::some(body);
@@ -8239,7 +8349,7 @@ impl Mono {
             if sd_opt.is_some() && sd_opt.unwrap().generic_params.len() > 0 {
                 let type_args = self.resolve_types(expr.type_args());
                 let params = sd_opt.unwrap().generic_params;
-                return self.lower_static_ref(sd_opt.unwrap(), self.check_generic_arity(params, type_args, expr.span));
+                return self.lower_static_ref(sd_opt.unwrap(), self.check_generic_arity(0, params, type_args, expr.span));
             }
         }
 
@@ -8287,7 +8397,7 @@ impl Mono {
 
                 // Explicit generic arguments are all or nothing (as in
                 // alumina-boot); only defaulted trailing ones may be left out.
-                resolved_type_args = self.check_generic_arity(def.generic_params, resolved_type_args, expr.span);
+                resolved_type_args = self.check_generic_arity(0, def.generic_params, resolved_type_args, expr.span);
 
                 // If fewer explicit type args than generic params, infer the rest
                 let call_ta = resolved_type_args;
@@ -8334,7 +8444,7 @@ impl Mono {
                 let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
                 for i in 0usize..expr.args().len() {
                     if i < ir_fn.params.len() {
-                        ir_args[i] = self.lower_expr_coerced(expr.args()[i], ir_fn.params[i].ty);
+                        ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
                     } else {
                         ir_args[i] = self.lower_expr(expr.args()[i]);
                     }
@@ -8390,7 +8500,7 @@ impl Mono {
                         let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
                         for i in 0usize..expr.args().len() {
                             if i < ir_fn.params.len() {
-                                ir_args[i] = self.lower_expr_coerced(expr.args()[i], ir_fn.params[i].ty);
+                                ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
                             } else {
                                 ir_args[i] = self.lower_expr(expr.args()[i]);
                             }
@@ -8447,7 +8557,7 @@ impl Mono {
                     let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
                     for i in 0usize..expr.args().len() {
                         if i < ir_fn.params.len() {
-                            ir_args[i] = self.lower_expr_coerced(expr.args()[i], ir_fn.params[i].ty);
+                            ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
                         } else {
                             ir_args[i] = self.lower_expr(expr.args()[i]);
                         }
@@ -8783,6 +8893,21 @@ impl Mono {
         self.mk_block(ir_stmts)
     }
 
+    /// Remember what is needed for diagnostics about an initialized variable.
+    fn note_variable(self: &mut Mono, expr: &Expr) {
+        let value = expr.opt_expr().unwrap();
+        if value.tag == ExprTag::IntLit {
+            if value.type_suffix().is_none() && expr.opt_ty().is_none() {
+                self.ctx.untyped_variables.insert(expr.id()._value, expr);
+            }
+            return;
+        }
+        let variable = self.pointed_variable(value);
+        if variable.is_some() {
+            self.ctx.pointers_to_locals.insert(expr.id()._value, variable.unwrap());
+        }
+    }
+
     fn lower_let(self: &mut Mono, expr: &Expr) -> &IrExpr {
         // (A declared type that was reported as erroneous, which stands as
         // `()`, is the value's.)
@@ -8796,10 +8921,15 @@ impl Mono {
             self.check_value_type(declared.unwrap(), expr.span);
             declared.unwrap()
         } else if expr.opt_expr().is_some() {
-            let hint = self.local_type_hints.get(&expr.id()._value).unwrap_or(self.ctx.no_hint);
+            let hint = if self.ctx.index_variables.contains(&expr.id()._value) {
+                self.ctx.intern_builtin_ty(BuiltinType::USize)
+            } else {
+                self.local_type_hints.get(&expr.id()._value).unwrap_or(self.ctx.no_hint)
+            };
             let ir_init = self.lower_expr_hinted(expr.opt_expr().unwrap(), hint);
             let inferred = ir_init.ty;
             self.local_types.insert(expr.id()._value, inferred);
+            self.note_variable(expr);
             self.local_defs.push(IrLocalDef {
                 id: expr.id(),
                 ty: inferred,
@@ -8820,6 +8950,7 @@ impl Mono {
         });
 
         if expr.opt_expr().is_some() {
+            self.note_variable(expr);
             let init_val = self.lower_expr_coerced(expr.opt_expr().unwrap(), var_ty);
             self.mk_let(expr.id(), var_ty, init_val)
         } else {

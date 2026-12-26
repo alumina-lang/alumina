@@ -360,6 +360,106 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
     Option::some(hint)
 }
 
+/// For a value that must be a number of type `wanted`: if it is a variable (or
+/// something calculated with one) whose type is only that of a literal.
+fn untyped_variable(m: &mut Mono, expr: &Expr, wanted: &IrTy) -> Option<&[u8]> {
+    if !is_number(wanted) {
+        return Option::none();
+    }
+    if expr.tag == ExprTag::Binary && !expr.bin_op().is_comparison() && !expr.bin_op().is_shift() {
+        let hint = untyped_variable(m, expr.lhs(), wanted);
+        return if hint.is_some() { hint } else { untyped_variable(m, expr.rhs(), wanted) };
+    }
+    if expr.tag != ExprTag::Local {
+        return Option::none();
+    }
+    let id = expr.id()._value;
+    let variable = m.ctx.untyped_variables.get(&id)?;
+    let ty = m.local_types.get(&id)?;
+    if ty.same_as(wanted) {
+        return Option::none();
+    }
+    let value = variable.opt_expr().unwrap();
+    let suffix: &[u8] = if wanted.builtin().is_float() { ".0" } else { format!("{}", m.type_name(wanted)).unwrap().as_slice() };
+    Option::some(format!("`{0}` is an `{1}`, as numbers are if nothing else is said: declare it with `let {0} = {2}{3}{4}`",
+        variable.str_val(), m.type_name(ty), if value.is_negative() { "-" } else { "" }, value.int_magnitude(), suffix).unwrap().as_slice())
+}
+
+/// For an argument of `call`, which calls `def`, of a wrong type.
+fn argument(m: &mut Mono, call: &Expr, def: &FnDef, arg: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u8]> {
+    let shadowed = shadowed_function(m, call, def);
+    if shadowed.is_some() {
+        return shadowed;
+    }
+    let namespace = m.ctx.fn_namespace(def.id._value);
+    if !namespace.starts_with("std") {
+        return Option::none();
+    }
+    // (The values that are compared follow the location.)
+    if (def.name == "assert_eq" || def.name == "assert_ne") && call.args().len() == 5 && ty.tag == IrTyTag::Slice {
+        let slice = slice_type(m, expected);
+        if slice.is_some() && slice.unwrap().inner().same_as(ty.inner()) {
+            return Option::some(format!("compare a slice of it: `{}[..]`", code_at(m, call.args()[3].span, "x")).unwrap().as_slice());
+        }
+    }
+    if expected.tag == IrTyTag::Pointer && ty.tag == IrTyTag::Slice && call.lhs().tag == ExprTag::FieldAccess {
+        let slice = slice_type(m, expected.inner());
+        let borrowing: &[u8] = switch def.name {
+            "get" => "get_borrowed",
+            "get_ref" => "get_borrowed_ref",
+            "get_mut" => "get_borrowed_mut",
+            "contains" => "contains_borrowed",
+            "remove" => "remove_borrowed",
+            _ => "",
+        };
+        if !borrowing.is_empty() && slice.is_some() && slice.unwrap().inner().same_as(ty.inner()) {
+            return Option::some(format!("a key can be given as a slice with `{}({})`", borrowing, code_at(m, arg.span, "...")).unwrap().as_slice());
+        }
+    }
+    if def.name == "contains" && namespace == "std::string" && ty.tag == IrTyTag::Builtin && ty.builtin() == BuiltinType::U8 {
+        return Option::some(format!("a byte is found with `find_char({}).is_some()` (with `use std::string::find_char;`)", code_at(m, arg.span, "...")).unwrap().as_slice());
+    }
+    Option::none()
+}
+
+/// For a call of a function by its name only which means one of the type whose
+/// `impl` it is in, if there is one of that name outside of it too.
+fn shadowed_function(m: &mut Mono, call: &Expr, def: &FnDef) -> Option<&[u8]> {
+    if call.lhs().tag != ExprTag::FnRef || code_at(m, call.lhs().span, "") != def.name {
+        return Option::none();
+    }
+    for scope in m.ctx.scopes.scopes {
+        let item = scope.items.get(&def.name);
+        if item.is_none() || item.unwrap().kind.tag != NamedItemTag::Method || item.unwrap().kind.id2()._value != def.id._value
+            || scope.parent.is_none() {
+            continue;
+        }
+        let outside = m.ctx.scopes.resolve(scope.parent.unwrap(), def.name)?;
+        if outside.kind.tag != NamedItemTag::Function || outside.kind.id()._value == def.id._value {
+            return Option::none();
+        }
+        let path = m.ctx.fn_namespace(outside.kind.id()._value);
+        return Option::some(format!("in this `impl`, `{0}` is that of the type; the other one is `{1}::{0}`", def.name, path).unwrap().as_slice());
+    }
+    Option::none()
+}
+
+/// For a wrong number of type arguments of an item (its id).
+fn declaration(m: &mut Mono, item: usize, params: &[GenericParam]) -> Option<&[u8]> {
+    let name = m.ctx.protocol_defs.get(&item).map(|p: &ProtocolDef| -> &[u8] { p.name })
+        .or_else(|=m, =item| -> Option<&[u8]> { m.ctx.struct_defs.get(&item).map(|s: &StructDef| -> &[u8] { s.name }) })
+        .or_else(|=m, =item| -> Option<&[u8]> { m.ctx.type_aliases.get(&item).map(|a: &TypeAlias| -> &[u8] { a.name }) })?;
+    if params.is_empty() {
+        return Option::some(format!("`{}` has none", name).unwrap().as_slice());
+    }
+    let hint = format!("it is declared as `{}<", name).unwrap();
+    for (i, param) in params.iter().enumerate() {
+        write!(&hint, "{}{}", if i > 0 { ", " } else { "" }, param.name).unwrap();
+    }
+    hint.extend_from_slice(">`");
+    Option::some(hint.as_slice())
+}
+
 /// For making the value of `expr`, of type `ty`, one of the expected type,
 /// where that depends on how it is written (otherwise, see `conversion`).
 fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u8]> {
@@ -370,6 +470,10 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
                 .unwrap().as_slice());
         }
         if ty.builtin().is_numeric() && expected.builtin().is_numeric() {
+            let hint = untyped_variable(m, expr, expected);
+            if hint.is_some() {
+                return hint;
+            }
             return Option::some(format!("convert it with `as {}`", m.type_name(expected)).unwrap().as_slice());
         }
         if ty.builtin().is_integer() && expected.builtin() == BuiltinType::Bool {
@@ -389,7 +493,13 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
 /// For making a value of type `ty` (at `span`) one of the expected type.
 fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[u8]> {
     if in_try(m, span) && is_std_type(ty, "Result") && is_std_type(expected, "Result") {
-        return Option::some("`?` returns the error as it is: convert it before, with `.map_err(...)?`");
+        let (error, wanted) = (ty.struct_ref().type_args[1], expected.struct_ref().type_args[1]);
+        return Option::some(if is_std_type(error, "Error") && error.struct_ref().namespace.starts_with("std::fmt")
+            && is_std_type(wanted, "Error") && wanted.struct_ref().namespace.starts_with("std::io") {
+            "`?` returns the error as it is: convert it before, with `.map_err(std::io::Error::from_fmt)?`"
+        } else {
+            "`?` returns the error as it is: convert it before, with `.map_err(...)?`"
+        });
     }
     if expected.tag == IrTyTag::Pointer && expected.inner().same_as(ty) {
         return Option::some("take its address with `&`");
@@ -447,6 +557,24 @@ fn no_return_type(m: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
         return Option::none();
     }
     Option::some(format!("a function that returns something has a return type: `-> {}`", m.type_name(ty)).unwrap().as_slice())
+}
+
+/// For an operator that is not there for its operands, by how they are written.
+fn operands(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, operands: Option<(&Expr, &Expr)>) -> Option<&[u8]> {
+    if operands.is_none() || !is_number(lhs) || !is_number(rhs) || op.is_shift() || op.is_logical() {
+        return Option::none();
+    }
+    let (l, r) = operands.unwrap();
+    for (expr, other) in [(l, rhs), (r, lhs)] {
+        if expr.tag == ExprTag::IntLit && expr.type_suffix().is_none() && other.builtin().is_float() {
+            return mismatch(m, expr, if expr == l { lhs } else { rhs }, other);
+        }
+        let hint = untyped_variable(m, expr, other);
+        if hint.is_some() {
+            return hint;
+        }
+    }
+    Option::none()
 }
 
 /// For an operator that is not there for its operands.

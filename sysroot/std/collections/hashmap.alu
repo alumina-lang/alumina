@@ -165,6 +165,9 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     }
 
     /// Inserts a value into the map under a given key.
+    ///
+    /// If there is a value under an equal key already, it is replaced and returned. The map keeps
+    /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
     fn insert(self: &mut HashMap<K, V, H>, key: K, value: V) -> Option<V> {
         if self._buckets.len() == 0 {
             self.rehash(INITIAL_SIZE);
@@ -517,9 +520,41 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
 
 impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: Hasher<H> = DefaultHash> {
     /// Retreives the value by given borrowing of a key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: HashMap<StringBuf, i32> = HashMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    ///
+    /// assert_eq!(map.get_borrowed("one"), Option::some(1));
+    /// ```
     fn get_borrowed(self: &HashMap<K, V, H>, key: B) -> Option<V> {
         let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
         Option::some(self._get_slot(hash_of::<B, H>(&key), comparer)?.item.1)
+    }
+
+    /// Returns `true` if there is a value under a key, given a borrowing of it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: HashMap<StringBuf, i32> = HashMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    ///
+    /// assert!(map.contains_borrowed("one"));
+    /// assert!(!map.contains_borrowed("two"));
+    /// ```
+    fn contains_borrowed(self: &HashMap<K, V, H>, key: B) -> bool {
+        self.get_borrowed_ref(key).is_some()
     }
 
     /// Retreives a pointer to the value by given borrowing of a key.
@@ -1131,5 +1166,38 @@ mod tests {
         k.free();
 
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn test_enum_keys() {
+        use hash::{DefaultHashable, Hasher};
+        use cmp::DefaultEquatable;
+
+        enum Color { Red, Green }
+        impl Color {
+            mixin DefaultEquatable<Color>;
+            mixin<H: Hasher<H>> DefaultHashable<Color, H>;
+        }
+        enum Plain { A, B }
+        struct Key { plain: Plain, n: i32 }
+        impl Key {
+            mixin DefaultEquatable<Key>;
+            mixin<H: Hasher<H>> DefaultHashable<Key, H>;
+        }
+
+        let map: HashMap<Color, i32> = HashMap::new();
+        defer map.free();
+        map.insert(Color::Red, 1);
+        map.insert(Color::Green, 2);
+        map.insert(Color::Red, 3);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&Color::Red).unwrap(), 3);
+        assert_eq!(map.get(&Color::Green).unwrap(), 2);
+
+        let map: HashMap<Key, i32> = HashMap::new();
+        defer map.free();
+        map.insert(Key { plain: Plain::B, n: 1 }, 5);
+        assert_eq!(map.get(&Key { plain: Plain::B, n: 1 }).unwrap(), 5);
+        assert!(!map.contains(&Key { plain: Plain::A, n: 1 }));
     }
 }
