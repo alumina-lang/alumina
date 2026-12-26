@@ -82,6 +82,11 @@ struct MonoCtx {
     /// Instances whose type arguments do not satisfy the parameters' bounds,
     /// which was not reported as they were only used tentatively.
     struct_unreported: HashSet<MonoKey>,
+    /// The names of the exported items compiled so far.
+    exported: HashSet<&[u8]>,
+    /// The enums whose variants' values are being evaluated, with where that
+    /// value is.
+    enums_in_progress: HashMap<MonoKey, Span>,
     /// The protocol instances whose arguments' bounds have been checked.
     checked_protocols: HashSet<MonoKey>,
     /// Whether types conform to protocols (with arguments), by
@@ -151,6 +156,9 @@ struct MonoCtx {
     // multiple `&T as &dyn Proto` coercions for the same T/Proto.
     // (protocols tuple, implementing type), by identity
     dyn_vtable_cache: HashMap<(usize, usize), &IrExpr>,
+    // The constants passed to `#[track_caller]` functions, by the file, start
+    // and expansion of the span of the call.
+    locations: HashMap<(u32, u32, u32), &IrExpr>,
 
     // Function ids that were declared inside another function's body. Their
     // mono cache is keyed against the outer mono's cache_key so that each
@@ -220,6 +228,8 @@ impl MonoCtx {
             struct_cache: HashMap::new(),
             struct_ty_cache: HashMap::new(),
             struct_unreported: HashSet::new(),
+            exported: HashSet::new(),
+            enums_in_progress: HashMap::new(),
             checked_protocols: HashSet::new(),
             conformance_cache: HashMap::new(),
             enum_cache: HashMap::new(),
@@ -252,6 +262,7 @@ impl MonoCtx {
             proto_method_proto_gp_ids: HashMap::new(),
             mono_stack: Vector::new(),
             dyn_vtable_cache: HashMap::new(),
+            locations: HashMap::new(),
             local_fn_ids: HashSet::new(),
             local_parents: HashMap::new(),
             closure_counts: HashMap::new(),
@@ -645,12 +656,15 @@ impl MonoCtx {
         self.struct_cache.free();
         self.struct_ty_cache.free();
         self.struct_unreported.free();
+        self.exported.free();
+        self.enums_in_progress.free();
         self.checked_protocols.free();
         self.conformance_cache.free();
         self.enum_cache.free();
         self.ty_cache.free();
         self.mono_stack.free();
         self.dyn_vtable_cache.free();
+        self.locations.free();
     }
 }
 
@@ -719,15 +733,17 @@ fn monomorphize(
             // sense of the body. For example, sysroot's `entrypoint<UserMain>`
             // is `#[export]` but only meaningful once UserMain is the user's
             // main function (handled via the entrypoint_glue lang item, not
-            // the generic export root).
-            if is_root && fn_def.generic_params.len() == 0 {
+            // the generic export root). One that uses the parameters of the
+            // generic function around it is compiled with the function.
+            if is_root && fn_def.generic_params.is_empty() && fn_def.captures.is_empty() {
                 let mono = Mono::new(&ctx);
                 mono.mono_function(fn_def, &[]);
                 mono.free();
             }
         } else if item.tag == ItemTag::Static {
             let def = item.static_def();
-            if def.generic_params.is_empty() && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export }) {
+            // (As for functions.)
+            if def.generic_params.is_empty() && def.captures.is_empty() && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export }) {
                 let mono = Mono::new(&ctx);
                 mono.lower_static_ref(def, &[]);
                 mono.free();
@@ -834,6 +850,7 @@ impl MonoCtx {
             type_args: &[],
             namespace: "",
             outer: 0,
+            tracked: 0,
         });
     }
 

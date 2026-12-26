@@ -376,7 +376,7 @@ impl CodegenCtx {
     }
 
     fn struct_cache_key(self: &CodegenCtx, s: &IrStructRef) -> StructKey {
-        StructKey { id: s.id._value, type_args: s.type_args }
+        StructKey { id: s.id._value, type_args: s.type_args, captured: s.captured }
     }
 
     fn llvm_struct_type(self: &mut CodegenCtx, s: &IrStructRef) -> LLVMTypeRef {
@@ -402,7 +402,7 @@ impl CodegenCtx {
 
         // Create named struct for forward reference support
         // Use mangled_name if available, fall back to struct name with unique suffix
-        let struct_name = if s.type_args.len() > 0 {
+        let struct_name = if !s.type_args.is_empty() || !s.captured.is_empty() {
             let counter = self.struct_name_counter;
             self.struct_name_counter = self.struct_name_counter + 1usize;
             self.mangle_struct_name(s.name, counter)
@@ -1730,16 +1730,18 @@ fn generate(
 struct StructKey {
     id: usize,
     type_args: &[&IrTy],
+    captured: &[&IrTy],
 }
 
 impl StructKey {
     fn equals(self: &StructKey, other: &StructKey) -> bool {
-        self.id == other.id && same_types(self.type_args, other.type_args)
+        self.id == other.id && same_types(self.type_args, other.type_args) && same_types(self.captured, other.captured)
     }
 
     fn hash<H: std::hash::Hasher<H>>(self: &StructKey, hasher: &mut H) {
         self.id.hash(hasher);
         hash_types(self.type_args, hasher);
+        hash_types(self.captured, hasher);
     }
 
     mixin std::cmp::Equatable<StructKey>;

@@ -153,9 +153,11 @@ impl Option<T> {
     /// opt.unwrap(); // panics
     /// ```
     #[inline(always)]
+    #[track_caller]
     fn unwrap(self: Option<T>) -> T {
         #[cold]
         #[inline(never)]
+        #[track_caller]
         fn unwrap_panic() -> ! {
             panic!("called `Option::unwrap()` on a `none` value")
         }
@@ -165,6 +167,33 @@ impl Option<T> {
         } else {
             unwrap_panic();
         }
+    }
+
+    /// Returns a value, if present, panics with the message otherwise.
+    ///
+    /// ## Examples
+    /// ```
+    /// assert_eq!(Option::some(42).expect("no answer"), 42);
+    /// ```
+    /// ```panics
+    /// let opt: Option<i32> = Option::none();
+    ///
+    /// opt.expect("no answer"); // panics
+    /// ```
+    #[inline(always)]
+    #[track_caller]
+    fn expect(self: Option<T>, message: &[u8]) -> T {
+        #[cold]
+        #[inline(never)]
+        #[track_caller]
+        fn expect_panic(message: &[u8]) -> ! {
+            panic!("{}", message)
+        }
+
+        if self.is_none() {
+            expect_panic(message);
+        }
+        self._inner
     }
 
     /// Convert the option into a [std::result::Result].
@@ -656,6 +685,11 @@ mod tests {
         let opt1 = Option::some(42);
 
         assert!(opt1.unwrap() == 42);
+    }
+
+    #[test]
+    fn option_expect() {
+        assert_eq!(Option::some(1).expect("one"), 1);
     }
 
     #[test]

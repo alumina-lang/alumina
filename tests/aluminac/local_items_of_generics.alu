@@ -1,0 +1,254 @@
+// BOOT_DIVERGES: in alumina-boot, structs in generic functions cannot use their parameters
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// Structs, constants and the methods of structs that are declared in a generic
+// function can use its parameters, and are different ones for each instance.
+
+use std::cmp::Equatable;
+use std::mem::size_of;
+
+fn size_of_value<T>(_v: &T) -> usize { size_of::<T>() }
+
+struct Outer<K> { k: K }
+impl Outer<K> {
+    // (The impl's parameters, too.)
+    fn sizes<V>(self: &Outer<K>, v: V) -> (usize, usize) {
+        struct Pair<X> { k: K, v: V, x: X }
+        impl Pair<X> { fn size_of_v(self: &Pair<X>) -> usize { size_of::<V>() } }
+
+        let p = Pair { k: self.k, v: v, x: 1u8 };
+        (size_of_value(&p), p.size_of_v())
+    }
+}
+
+fn with_methods<T>(value: T) -> T {
+    struct Holder { value: T }
+    impl Holder {
+        fn new(value: T) -> Holder { Holder { value: value } }
+        fn get(self: &Holder) -> T { self.value }
+    }
+    Holder::new(value).get()
+}
+
+fn shadowed<T>(_v: T) -> usize {
+    struct Holder<T> { value: T }
+    let h = Holder { value: 7u64 };
+    size_of_value(&h)
+}
+
+fn with_arguments<T>(v: T) -> usize {
+    struct Pair<U> { u: U, t: T }
+    let p: Pair<u8> = Pair::<u8> { u: 1, t: v };
+    size_of_value(&p)
+}
+
+fn equal<T>(a: T, b: T) -> bool {
+    struct Wrapped { value: T }
+    impl Wrapped {
+        fn equals(self: &Wrapped, other: &Wrapped) -> bool { self.value == other.value }
+        mixin Equatable<Wrapped>;
+    }
+    Wrapped { value: a } == Wrapped { value: b }
+}
+
+fn nested<T>() -> usize {
+    fn inner<U>() -> usize {
+        struct Pair { t: T, u: U }
+        const SIZE: usize = size_of::<Pair>();
+        SIZE
+    }
+    inner::<u8>() + 100 * inner::<u32>()
+}
+
+fn array_len<T>() -> usize {
+    const N: usize = size_of::<T>();
+    let a: [u8; N];
+    a.len()
+}
+
+fn in_closure<T>(v: T) -> T {
+    let f = |=v| -> T {
+        struct Holder { value: T }
+        impl Holder { fn get(self: &Holder) -> T { self.value } }
+        (Holder { value: v }).get()
+    };
+    f()
+}
+
+fn in_union<T>() -> usize {
+    union U { t: T, byte: u8 }
+    size_of::<U>()
+}
+
+// (A static is the same one for all.)
+fn count<T>() -> i32 {
+    #[export]
+    static COUNT: i32 = 0;
+    COUNT += 1;
+    COUNT
+}
+
+// Its methods can be called on the type, and need nothing more than those of
+// other types to match a protocol.
+protocol Sized<Self> {
+    fn width() -> usize;
+}
+
+fn width_of<S: Sized<S>>() -> usize { S::width() }
+
+fn on_type<T>() -> usize {
+    struct Holder { value: std::option::Option<T> }
+    impl Holder {
+        fn empty() -> Holder { Holder { value: std::option::Option::none() } }
+        fn width() -> usize { size_of::<T>() }
+        mixin Sized<Holder>;
+    }
+    type Alias = Holder;
+    let h = Alias::empty();
+    size_of_value(&h) * 100 + width_of::<Holder>() * 10 + Alias::width()
+}
+
+// An `impl`'s parameters are its own: not those of the fields or of other
+// `impl`s. (`A` is the function's in the struct and in the second `impl`.)
+fn in_impls<A>(a: A) -> usize {
+    struct Pair<X> { x: X, a: A }
+    impl Pair<A> { fn first(self: &Pair<A>) -> usize { size_of::<A>() } }
+    impl Pair<Y> { fn second(self: &Pair<Y>) -> usize { size_of::<Y>() * 10 + size_of::<A>() } }
+    impl Pair { fn of<Z>(self: &Pair<Z>) -> usize { size_of::<Z>() } }
+    let p = Pair { x: 1u16, a: a };
+    size_of_value(&p) * 10000 + p.first() * 1000 + p.second() * 10 + p.of()
+}
+
+// What does not use the parameters is the same for all instances (here:
+// otherwise there would be no end of them).
+fn depth<T>(_v: T, n: i32) -> i32 {
+    struct Level { n: i32 }
+    if n == 0 { 0 } else { 1 + depth(Level { n: n }, n - 1) }
+}
+
+fn next_id<T>(_v: T) -> i32 {
+    struct Counter { n: i32 }
+    impl Counter { fn next(self: &mut Counter) -> i32 { self.n += 1; self.n } }
+    static IDS: Counter = Counter { n: 0 };
+    IDS.next()
+}
+
+// (They use them through another item, too.)
+fn through<T>(v: T) -> usize {
+    struct Inner { t: T }
+    struct Middle { inner: Inner }
+    impl Middle {
+        fn deep(self: &Middle) -> usize {
+            struct Deep { t: T, m: Middle }
+            size_of::<Deep>()
+        }
+    }
+    const SIZE: usize = size_of::<Middle>();
+    let m = Middle { inner: Inner { t: v } };
+    m.deep() * 100 + SIZE
+}
+
+// Names mean what they do where they are written, also if they are used
+// through another item from where they mean something else.
+fn shadowed_parameter<T>(_v: T) -> usize {
+    struct Value { t: T }
+    fn inner<T>() -> usize {
+        struct Other { t: T, v: Value }
+        size_of::<Other>()
+    }
+    inner::<u8>()
+}
+
+fn shadowed_item<T>(_v: T) -> usize {
+    struct Value { t: T }
+    struct Middle { v: Value }
+    fn inner() -> usize {
+        struct Value { u: u8 }
+        struct Other { m: Middle }
+        size_of::<Other>() * 10 + size_of::<Value>()
+    }
+    inner()
+}
+
+// (A constant as the index of a tuple.)
+fn tuple_index<T>(_v: T) -> i32 {
+    const K: usize = size_of::<T>() / 8;
+    struct Holder { x: (i32, i32) }
+    impl Holder { fn get(self: &Holder) -> i32 { self.x.(K) } }
+    (Holder { x: (10, 20) }).get()
+}
+
+// (As a `&dyn` of several protocols, for a type of another instance.)
+protocol First<Self> { fn first(self: &Self) -> usize; }
+protocol Second<Self> { fn second(self: &Self) -> usize; }
+
+fn with_dyn<T, F: Fn(&dyn (First<Self> + Second<Self>)) -> usize>(f: F) -> usize {
+    struct Holder { t: T }
+    impl Holder {
+        fn first(self: &Holder) -> usize { size_of::<T>() }
+        fn second(self: &Holder) -> usize { size_of::<Holder>() + size_of::<T>() }
+        mixin First<Holder>;
+        mixin Second<Holder>;
+    }
+    let h: Holder;
+    f(&h) + size_of::<T>()
+}
+
+fn sizes(d: &dyn (First<Self> + Second<Self>)) -> usize { d.first() * 100 + d.second() * 10 }
+
+// A comment or the name of a field is not a use of a parameter called n.
+fn same_name<n>(_v: n, d: i32) -> i32 {
+    // (There would be no end of the instances.)
+    struct Level {
+        // the n of the level
+        n: i32
+    }
+    impl Level { fn get(self: &Level) -> i32 { self.n } }
+    let level = Level { n: d };
+    if level.get() == 0 { 0 } else { 1 + same_name(level, d - 1) }
+}
+
+fn main() -> i32 {
+    let (size, size_of_v) = (Outer { k: 1u8 }).sizes(1u32);
+    assert_eq!(size, 12);
+    assert_eq!(size_of_v, 4);
+    let (size, size_of_v) = (Outer { k: 1u64 }).sizes(1u8);
+    assert_eq!(size, 16);
+    assert_eq!(size_of_v, 1);
+
+    assert_eq!(with_methods(1u8), 1);
+    assert_eq!(with_methods(100000u32), 100000);
+    assert_eq!(with_methods("abc"), "abc");
+    assert_eq!(shadowed(1u8), 8);
+    assert_eq!(with_arguments(1u8), 2);
+    assert_eq!(with_arguments(1u32), 8);
+    assert!(equal(1, 1) && !equal(1, 2));
+    assert!(equal("a", "a") && !equal("a", "b"));
+    assert_eq!(nested::<u8>(), 802);
+    assert_eq!(nested::<u64>(), 1616);
+    assert_eq!(array_len::<u8>() + array_len::<u64>(), 9);
+    assert_eq!(in_closure(5u8), 5);
+    assert_eq!(in_closure("x"), "x");
+    assert_eq!(in_union::<u8>() + in_union::<u64>(), 9);
+    assert_eq!(on_type::<u8>(), 211);
+    assert_eq!(on_type::<u64>(), 1688);
+    assert_eq!(in_impls(1u8), 42212);
+    assert_eq!(in_impls(1u64), 162282);
+    assert_eq!(depth(1u8, 5), 5);
+    assert_eq!(next_id(1u8), 1);
+    assert_eq!(next_id("a"), 2);
+    assert_eq!(through(1u8), 201);
+    assert_eq!(through(1u64), 1608);
+    assert_eq!(shadowed_parameter(1u8), 2);
+    assert_eq!(shadowed_parameter(1u64), 16);
+    assert_eq!(shadowed_item(1u8), 11);
+    assert_eq!(shadowed_item(1u64), 81);
+    assert_eq!(tuple_index(1u8), 10);
+    assert_eq!(tuple_index(1u64), 20);
+    assert_eq!(same_name(1u8, 5), 5);
+    assert_eq!(with_dyn::<u8, sizes>(sizes), 121);
+    assert_eq!(with_dyn::<u16, sizes>(sizes), 242);
+    assert_eq!(count::<u8>() + count::<u32>() + count::<u8>(), 6);
+    0
+}

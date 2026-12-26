@@ -42,6 +42,15 @@ struct Mono {
     // Compile-time constant replacements for static for loop variables.
     // When a local ID is in this map, lower_variable produces a literal instead of a Local ref.
     const_replacements: HashMap<usize, StaticForVariable>,
+    // While the type arguments of a method of a local type are inferred
+    // (see enter_type): what the generic parameters stand for in the call's
+    // arguments. E.g. in `f<T>`, for `s.m(T::x())` where `s` is a local type
+    // of another instance of `f`, `m`'s parameters have the `T` of that
+    // instance, but `T::x()` has that of the one being lowered.
+    caller_type_map: Option<HashMap<usize, &IrTy>>,
+    // In a `#[track_caller]` function: the parameter that has the location of
+    // the call (see `IrFunction::tracked`).
+    caller_location: Option<&IrExpr>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -114,6 +123,8 @@ struct FnState {
     recv_type: &IrTy,
     loop_contexts: Vector<LoopContext>,
     const_replacements: HashMap<usize, StaticForVariable>,
+    caller_type_map: Option<HashMap<usize, &IrTy>>,
+    caller_location: Option<&IrExpr>,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
@@ -158,6 +169,8 @@ impl Mono {
             resolving_protocols: Vector::new(),
             suppress_field_error: false,
             const_replacements: HashMap::new(),
+            caller_type_map: Option::none(),
+            caller_location: Option::none(),
             current_fn_idx: 0usize,
             bound_check_depth: 0usize,
             loop_contexts: Vector::new(),
@@ -189,6 +202,8 @@ impl Mono {
             recv_type: self.recv_type,
             loop_contexts: self.loop_contexts,
             const_replacements: self.const_replacements,
+            caller_type_map: self.caller_type_map,
+            caller_location: self.caller_location,
             inference_incomplete: self.inference_incomplete,
             fn_scope: self.fn_scope,
             in_defer: self.in_defer,
@@ -205,6 +220,8 @@ impl Mono {
         self.yield_type = Option::none();
         self.loop_contexts = Vector::new();
         self.const_replacements = HashMap::new();
+        self.caller_type_map = Option::none();
+        self.caller_location = Option::none();
         self.inference_incomplete = false;
         saved
     }
@@ -229,6 +246,8 @@ impl Mono {
         self.recv_type = saved.recv_type;
         self.loop_contexts = saved.loop_contexts;
         self.const_replacements = saved.const_replacements;
+        self.caller_type_map = saved.caller_type_map;
+        self.caller_location = saved.caller_location;
         self.inference_incomplete = saved.inference_incomplete;
         self.fn_scope = saved.fn_scope;
         self.in_defer = saved.in_defer;
@@ -275,55 +294,6 @@ impl Mono {
         } else {
             self.emit_diag(diag);
         }
-    }
-
-    /// A hint for a field that a type does not have.
-    fn field_hint(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&[u8]> {
-        let method = self.ctx.scopes.get(self.method_scope(ty)).items.get(&name);
-        if self.method_scope(ty) != 0 && method.is_some() && method.unwrap().kind.tag == NamedItemTag::Method {
-            let def = self.ctx.fn_defs.get(&method.unwrap().kind.id()._value);
-            return Option::some(if def.is_some() && def.unwrap().params.len() > 0 && def.unwrap().params[0].name == "self" {
-                std::fmt::format!("`{0}` is a method: `{0}()`", name).unwrap().as_slice()
-            } else {
-                std::fmt::format!("`{0}` is a function of the type: `{1}::{0}()`", name, self.type_name(ty)).unwrap().as_slice()
-            });
-        }
-        if ty.tag != IrTyTag::Struct {
-            return Option::none();
-        }
-        let best = suggest::BestMatch::new(name);
-        for field in ty.struct_ref().fields.iter_ref() {
-            best.consider(field.name);
-        }
-        let similar = best.best?;
-        Option::some(std::fmt::format!("did you mean `{}`?", similar).unwrap().as_slice())
-    }
-
-    /// A hint for a method that a type does not have.
-    fn method_hint(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&[u8]> {
-        if name == "fmt" {
-            return Option::some(std::fmt::format!(
-                "to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `{}` does not have",
-                self.type_name(ty)).unwrap().as_slice());
-        }
-        let scope_idx = self.method_scope(ty);
-        let best = suggest::BestMatch::new(name);
-        if scope_idx != 0 {
-            for (method, item) in self.ctx.scopes.get(scope_idx).items {
-                if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
-                    best.consider(method);
-                }
-            }
-        }
-        if best.best.is_some() {
-            return Option::some(std::fmt::format!("did you mean `{}`?", best.best.unwrap()).unwrap().as_slice());
-        }
-        // (A function can be called like a method where it is in scope.)
-        suggest::import_hint(self.ctx.scopes, name, suggest::Wanted::Function, true, |=self, =ty, item: scope::NamedItem| -> bool {
-            self.ctx.fn_defs.get(&item.kind.id()._value)
-                .map(|=ty, def: &FnDef| -> bool { def.params.len() > 0 && may_take(def.params[0].ty, ty) })
-                .unwrap_or(false)
-        })
     }
 
     /// What an expression that was reported as erroneous lowers to: `!`,
@@ -596,13 +566,13 @@ impl Mono {
                 let inner_ty = self.resolve_type(ty.inner());
                 let size: usize = if ty.typeof_expr() as &void as usize != 0 {
                     let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-                    let ir_size = self.lower_expr_coerced(ty.typeof_expr(), usize_ty);
-                    let val = self.try_const_eval_u64(ir_size);
-                    if val.is_some() {
-                        val.unwrap() as usize
-                    } else {
-                        ty.array_size()
+                    let ir_size = self.lower_constant(ty.typeof_expr(), Option::some(usize_ty));
+                    let outcome = self.evaluate(ir_size, false);
+                    let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
+                    if value.is_none() && !ir_size.ty.is_never() {
+                        self.report_const_outcome(outcome, ty.typeof_expr().span);
                     }
+                    value.unwrap_or(0) as usize
                 } else {
                     ty.array_size()
                 };
@@ -634,33 +604,19 @@ impl Mono {
             }
             TyTag::Named => {
                 let item_ref = ItemRef { id: ty.id() };
-                self.resolve_named_type(item_ref, &[])
+                let params = self.type_generic_params(ty.id()).unwrap_or(&[]);
+                self.check_generic_arity(params, &[], self.type_span);
+                self.resolve_named_type(item_ref, self.default_type_args(params))
             }
             TyTag::Generic => {
-                let resolved_args = self.ctx.arena.alloc_slice::<&IrTy>(ty.elems().len());
-                for i in 0usize..ty.elems().len() {
-                    resolved_args[i] = self.resolve_type(ty.elems()[i]);
-                }
+                let resolved_args = self.resolve_types(ty.elems());
                 if ty.inner().tag == TyTag::Named {
                     let item_ref = ItemRef { id: ty.inner().id() };
                     // (As many arguments as the item has parameters, or
                     // fewer for defaulted ones.)
-                    let id = item_ref.id._value;
-                    let params: Option<&[GenericParam]> = if self.ctx.struct_defs.get(&id).is_some() {
-                        Option::some(self.ctx.struct_defs.get(&id).unwrap().generic_params)
-                    } else if self.ctx.protocol_defs.get(&id).is_some() {
-                        Option::some(self.ctx.protocol_defs.get(&id).unwrap().generic_params)
-                    } else if self.ctx.type_aliases.get(&id).is_some() {
-                        Option::some(self.ctx.type_aliases.get(&id).unwrap().generic_params)
-                    } else {
-                        Option::none()
-                    };
+                    let params = self.type_generic_params(item_ref.id);
                     if params.is_some() {
-                        self.check_generic_arity(params.unwrap(), resolved_args.len(), self.type_span);
-                        // (Extra ones were reported.)
-                        if resolved_args.len() > params.unwrap().len() {
-                            resolved_args = resolved_args[0..params.unwrap().len()];
-                        }
+                        resolved_args = self.check_generic_arity(params.unwrap(), resolved_args, self.type_span);
                     }
                     self.resolve_named_type(item_ref, resolved_args)
                 } else {
@@ -706,7 +662,7 @@ impl Mono {
                     };
                 }
                 let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-                let idx = self.try_const_eval_u64(self.lower_expr_coerced(index, usize_ty));
+                let idx = self.try_const_eval_u64(self.lower_constant(index, Option::some(usize_ty)));
                 if idx.is_none() {
                     self.emit_diag(diagnostics::CodeDiagnostic::generic_error(index.span, "tuple index must be a constant"));
                     return self.ctx.void_ty;
@@ -770,7 +726,7 @@ impl Mono {
                 result.ty
             }
             TyTag::When => {
-                let cond_ir = self.lower_expr(ty.typeof_expr());
+                let cond_ir = self.lower_constant(ty.typeof_expr(), Option::none());
                 let cond_val = self.try_const_eval_bool(cond_ir);
                 if cond_val.is_some() && cond_val.unwrap() {
                     self.resolve_type(ty.inner())
@@ -787,6 +743,8 @@ impl Mono {
                         std::fmt::format!("unresolved item `{}`", ty.defered_name()).unwrap().as_slice()));
                     return self.ctx.void_ty;
                 }
+                let outer_type_map = self.enter_type(self.resolve_type(ty.inner()));
+                defer self.leave_type(outer_type_map);
                 self.resolve_named_type(ItemRef { id: def.unwrap().id }, &[])
             }
             TyTag::Unresolved => self.ctx.void_ty,
@@ -870,7 +828,7 @@ impl Mono {
         if self.expected_type.tag == IrTyTag::Struct
             && self.expected_type.struct_ref().id._value == struct_id
             && self.expected_type.struct_ref().type_args.len() > 0 {
-            return self.expected_type;
+            return self.mono_struct(sd.unwrap(), self.expected_type.struct_ref().type_args);
         }
 
         // Otherwise, infer them from the field values (which are lowered
@@ -932,7 +890,7 @@ impl Mono {
         // Check if it's an enum
         let enum_def = self.ctx.enum_defs.get(&item_ref.id._value);
         if enum_def.is_some() {
-            return self.mono_enum(enum_def.unwrap(), type_args);
+            return self.mono_enum(enum_def.unwrap());
         }
 
         // Check if it's a type alias
@@ -1045,11 +1003,7 @@ impl Mono {
                                     return self.mono_struct(sd.unwrap(), args_ty.elems());
                                 }
                             } else if t.tag == IrTyTag::Enum {
-                                let id_val = t.enum_ref().id._value;
-                                let ed = self.ctx.enum_defs.get(&id_val);
-                                if ed.is_some() {
-                                    return self.mono_enum(ed.unwrap(), args_ty.elems());
-                                }
+                                return t;
                             }
                         }
                     }
@@ -1070,9 +1024,7 @@ impl Mono {
             // target (on top of the enclosing context, as for structs).
             let outer_type_map = self.type_map;
             self.type_map = outer_type_map.clone();
-            for i in 0usize..std::cmp::min(alias.generic_params.len(), type_args.len()) {
-                self.type_map.insert(alias.generic_params[i].id._value, type_args[i]);
-            }
+            self.bind_type_params(alias.generic_params, type_args);
             let result = self.resolve_type(alias.target);
             self.type_map.free();
             self.type_map = outer_type_map;
@@ -1171,10 +1123,98 @@ impl Mono {
         inferred
     }
 
+    /// What the generic parameters `ids` are where the code being lowered is.
+    fn current_types(self: &mut Mono, ids: &[Id]) -> &[&IrTy] {
+        let types = self.ctx.arena.alloc_slice::<&IrTy>(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            types[i] = self.type_map.get(&id._value).unwrap_or(self.ctx.void_ty);
+        }
+        types
+    }
+
+    fn concat_types(self: &mut Mono, a: &[&IrTy], b: &[&IrTy]) -> &[&IrTy] {
+        if b.is_empty() {
+            return a;
+        }
+        let types = self.ctx.arena.alloc_slice::<&IrTy>(a.len() + b.len());
+        a.copy_to_nonoverlapping(&types[0]);
+        b.copy_to_nonoverlapping(&types[a.len()]);
+        types
+    }
+
+    /// Make the generic parameters of the function around a local type stand
+    /// for what they are in `ty`, in order to use a method of it, until
+    /// `leave_type`.
+    fn enter_type(self: &mut Mono, ty: &IrTy) -> Option<HashMap<usize, &IrTy>> {
+        let captured = ty.captured();
+        if captured.is_empty() {
+            return Option::none();
+        }
+        let ids = if ty.tag == IrTyTag::Struct {
+            self.ctx.struct_defs.get(&ty.struct_ref().id._value).unwrap().captures
+        } else {
+            self.ctx.enum_defs.get(&ty.enum_ref().id._value).unwrap().captures
+        };
+        let outer = self.type_map;
+        self.type_map = outer.clone();
+        for (i, id) in ids.iter().enumerate() {
+            self.type_map.insert(id._value, captured[i]);
+        }
+        Option::some(outer)
+    }
+
+    fn leave_type(self: &mut Mono, outer: Option<HashMap<usize, &IrTy>>) {
+        if outer.is_some() {
+            self.type_map.free();
+            self.type_map = outer.unwrap();
+        }
+    }
+
+    /// Make the generic parameters stand for what they do in the arguments of
+    /// the call being inferred, until `leave_caller`.
+    fn enter_caller(self: &mut Mono) -> Option<(HashMap<usize, &IrTy>, HashMap<usize, &IrTy>)> {
+        if self.caller_type_map.is_none() {
+            return Option::none();
+        }
+        let callee = (self.type_map, self.caller_type_map.unwrap());
+        self.type_map = callee.1.clone();
+        self.caller_type_map = Option::none();
+        Option::some(callee)
+    }
+
+    fn leave_caller(self: &mut Mono, callee: Option<(HashMap<usize, &IrTy>, HashMap<usize, &IrTy>)>) {
+        if callee.is_some() {
+            self.type_map.free();
+            self.type_map = callee.unwrap().0;
+            self.caller_type_map = Option::some(callee.unwrap().1);
+        }
+    }
+
+    /// Make `params` stand for `type_args` in the types resolved from now on.
+    fn bind_type_params(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) {
+        for i in 0usize..std::cmp::min(params.len(), type_args.len()) {
+            self.type_map.insert(params[i].id._value, type_args[i]);
+        }
+    }
+
     fn complete_type_args(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) -> &[&IrTy] {
         if type_args.len() == 0 || type_args.len() >= params.len() {
             return type_args;
         }
+        self.with_default_type_args(params, type_args)
+    }
+
+    /// The type arguments of an item named without any, if they all have
+    /// defaults.
+    fn default_type_args(self: &mut Mono, params: &[GenericParam]) -> &[&IrTy] {
+        if params.iter().all(|p: GenericParam| -> bool { p.default_ty.is_some() }) {
+            self.with_default_type_args(params, &[])
+        } else {
+            &[]
+        }
+    }
+
+    fn with_default_type_args(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) -> &[&IrTy] {
         let full = self.ctx.arena.alloc_slice::<&IrTy>(params.len());
         let outer_type_map = self.type_map;
         self.type_map = outer_type_map.clone();
@@ -1197,16 +1237,15 @@ impl Mono {
         let type_args = self.complete_type_args(def.generic_params, type_args);
 
         // Check cache
-        let cache_key = MonoKey::new(def.id, type_args);
+        let captured = self.current_types(def.captures);
+        let cache_key = MonoKey::new(def.id, self.concat_types(type_args, captured));
         let cached = self.ctx.struct_ty_cache.get(&cache_key);
         if cached.is_some() {
             if !self.tentative && self.ctx.struct_unreported.remove(&cache_key) {
                 // (The bounds may name the parameters.)
                 let outer_type_map = self.type_map;
                 self.type_map = outer_type_map.clone();
-                for i in 0usize..std::cmp::min(def.generic_params.len(), type_args.len()) {
-                    self.type_map.insert(def.generic_params[i].id._value, type_args[i]);
-                }
+                self.bind_type_params(def.generic_params, type_args);
                 self.check_generic_bounds(def.generic_params, type_args, self.type_span);
                 self.type_map.free();
                 self.type_map = outer_type_map;
@@ -1226,9 +1265,7 @@ impl Mono {
         // the enclosing function's generics); the bindings must not leak out.
         let outer_type_map = self.type_map;
         self.type_map = outer_type_map.clone();
-        for i in 0usize..std::cmp::min(def.generic_params.len(), type_args.len()) {
-            self.type_map.insert(def.generic_params[i].id._value, type_args[i]);
-        }
+        self.bind_type_params(def.generic_params, type_args);
         // The type arguments must satisfy the parameters' bounds (checked
         // once per instance, where it is first used).
         if !self.check_generic_bounds(def.generic_params, type_args, self.type_span) && self.tentative {
@@ -1251,6 +1288,7 @@ impl Mono {
             scope_idx: scope_idx,
             // (A copy: callers can pass type arguments on the stack.)
             type_args: self.ctx.arena.alloc_slice_copy(type_args),
+            captured: captured,
             is_packed: is_packed,
             attributes: def.attributes,
             namespace: self.ctx.type_namespace(scope_idx),
@@ -1308,13 +1346,39 @@ impl Mono {
         result
     }
 
-    fn mono_enum(self: &mut Mono, def: &EnumDef, type_args: &[&IrTy]) -> &IrTy {
-        let cache_key = MonoKey::new(def.id, type_args);
+    fn mono_enum(self: &mut Mono, def: &EnumDef) -> &IrTy {
+        let captured = self.current_types(def.captures);
+        let cache_key = MonoKey::new(def.id, captured);
         let cached = self.ctx.enum_cache.get(&cache_key);
         if cached.is_some() {
             let idx = cached.unwrap();
             return self.ctx.arena.alloc(IrTy::mk_enum(self.ctx.ir_enums[idx]));
         }
+
+        let variants = self.ctx.arena.alloc_slice::<IrEnumVariant>(def.variants.len());
+        for (i, variant) in def.variants.iter().enumerate() {
+            variants[i] = IrEnumVariant { name: variant.name, value: 0 };
+        }
+        let ir_enum = IrEnumRef {
+            id: def.id,
+            name: def.name,
+            underlying: self.ctx.intern_builtin_ty(BuiltinType::I32),
+            variants: variants,
+            scope_idx: def.scope_idx,
+            captured: captured,
+            attributes: def.attributes,
+            namespace: self.ctx.type_namespace(def.scope_idx),
+        };
+
+        // A variant's value that depends on the enum itself.
+        let evaluated = self.ctx.enums_in_progress.get(&cache_key);
+        if evaluated.is_some() {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(evaluated.unwrap(),
+                "the values of an enum's variants cannot depend on the enum itself"));
+            return self.ctx.arena.alloc(IrTy::mk_enum(ir_enum));
+        }
+        let stored_key = cache_key.stored(self.ctx.arena);
+        defer self.ctx.enums_in_progress.remove(&stored_key);
 
         // (Once for all uses: also if the first one is tentative.)
         let tentative = self.tentative;
@@ -1328,6 +1392,7 @@ impl Mono {
         let underlying = if def.underlying_type.is_some() {
             self.resolve_type(def.underlying_type.unwrap())
         } else if def.variants.len() > 0 && def.variants[0].value.is_some() {
+            self.ctx.enums_in_progress.insert(stored_key, def.variants[0].value.unwrap().span);
             let first = self.lower_expr(def.variants[0].value.unwrap());
             if first.ty.tag == IrTyTag::Builtin && first.ty.builtin().is_integer() {
                 first.ty
@@ -1341,14 +1406,14 @@ impl Mono {
         // Two-pass approach matching alumina-boot:
         // 1) Process variants with explicit values first
         // 2) Auto-increment non-valued variants from 0, skipping taken values
-        let variants = self.ctx.arena.alloc_slice::<IrEnumVariant>(def.variants.len());
         let taken_values: HashSet<u64> = HashSet::new();
 
         // Pass 1: evaluate all explicit values
         for i in 0usize..def.variants.len() {
             if def.variants[i].value.is_some() {
                 let val_expr = def.variants[i].value.unwrap();
-                let ir_expr = self.lower_expr_coerced(val_expr, underlying);
+                self.ctx.enums_in_progress.insert(stored_key, val_expr.span);
+                let ir_expr = self.lower_constant(val_expr, Option::some(underlying));
                 let const_val = self.try_const_eval_u64(ir_expr);
                 if const_val.is_some() {
                     let v = const_val.unwrap();
@@ -1363,10 +1428,7 @@ impl Mono {
                         self.emit_diag(diagnostics::CodeDiagnostic::generic_error(val_expr.span,
                             std::fmt::format!("duplicate enum value (also of `{}`)", other).unwrap().as_slice()));
                     }
-                    variants[i] = IrEnumVariant {
-                        name: def.variants[i].name,
-                        value: v,
-                    };
+                    variants[i].value = v;
                 } else {
                     if ir_expr.tag != IrTag::Void { // (One of another type has been reported.)
                         self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
@@ -1374,10 +1436,6 @@ impl Mono {
                             "enum variant value must be a constant integer",
                         ));
                     }
-                    variants[i] = IrEnumVariant {
-                        name: def.variants[i].name,
-                        value: 0u64,
-                    };
                 }
             }
         }
@@ -1398,30 +1456,15 @@ impl Mono {
                     counter += 1;
                 }
                 taken_values.insert(counter);
-                variants[i] = IrEnumVariant {
-                    name: def.variants[i].name,
-                    value: counter,
-                };
+                variants[i].value = counter;
                 counter += 1;
             }
         }
 
-        // Use scope_idx directly from EnumDef
-        let enum_scope_idx = def.scope_idx;
-
-        let ir_enum = IrEnumRef {
-            id: def.id,
-            name: def.name,
-            underlying: underlying,
-            variants: variants,
-            scope_idx: enum_scope_idx,
-            attributes: def.attributes,
-            namespace: self.ctx.type_namespace(enum_scope_idx),
-        };
-
+        ir_enum.underlying = underlying;
         let idx = self.ctx.ir_enums.len();
         self.ctx.ir_enums.push(ir_enum);
-        self.ctx.enum_cache.insert(cache_key.stored(self.ctx.arena), idx);
+        self.ctx.enum_cache.insert(stored_key, idx);
 
         self.ctx.arena.alloc(IrTy::mk_enum(self.ctx.ir_enums[idx]))
     }
@@ -1478,9 +1521,11 @@ impl Mono {
         //    among `def.generic_params` (e.g. `sum<SliceIterator<i32>, i32>`
         //    vs `sum<SliceIterator<usize>, usize>`), so they are part of it.
         let cache_key = MonoKey::new(def.id, type_args);
-        if self.ctx.local_fn_ids.contains(&def.id._value) {
+        let is_exported = def.attributes.iter().any(|a: Attribute| -> bool { a.names_symbol() });
+        if self.ctx.local_fn_ids.contains(&def.id._value) && !(is_exported && def.captures.is_empty()) {
             cache_key.outer = self.enclosing_instance(def.id._value);
         }
+        cache_key.args = self.concat_types(type_args, self.current_types(def.captures));
         let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
         if proto_gp_ids_opt.is_some() {
             let pgp_ids = proto_gp_ids_opt.unwrap();
@@ -1548,6 +1593,9 @@ impl Mono {
         for gi in type_args.len()..def.generic_params.len() {
             carried_ids.push(def.generic_params[gi].id._value);
         }
+        for id in def.captures {
+            carried_ids.push(id._value);
+        }
         for id in carried_ids {
             let bound = outer_type_map.get(&id);
             if bound.is_some() {
@@ -1556,11 +1604,7 @@ impl Mono {
         }
 
         // Set up generic substitution
-        if def.generic_params.len() > 0 && type_args.len() > 0 {
-            for i in 0usize..std::cmp::min(def.generic_params.len(), type_args.len()) {
-                self.type_map.insert(def.generic_params[i].id._value, type_args[i]);
-            }
-        }
+        self.bind_type_params(def.generic_params, type_args);
         // Fill in defaults for any generic param whose type-arg slot is missing
         // (caller supplied fewer than declared) or void (inference couldn't bind
         // it). Required for sysroot signatures like
@@ -1667,6 +1711,13 @@ impl Mono {
             self.ctx.mangle_path(namespace, def.name, cache_key.args)
         };
 
+        if (keep_name || link_name.is_some()) && def.body.is_some() {
+            self.check_exported_once(mangled, def.span);
+        }
+
+        let body_expr: Option<&Expr> = if bounds_ok { def.body } else { Option::none() };
+        let is_coroutine = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Coroutine });
+
         // Reserve index and cache it BEFORE lowering the body
         // to handle recursive functions
         let idx = self.ctx.ir_functions.len();
@@ -1686,20 +1737,45 @@ impl Mono {
             type_args: self.ctx.arena.alloc_slice_copy(type_args),
             namespace: self.item_namespace(def.id._value, true),
             outer: cache_key.outer,
+            tracked: 0,
         };
-        self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
+        // The body of a `#[track_caller]` function is that of another one,
+        // which takes the location too. This one is what is called where the
+        // caller is not known, e.g. through a function pointer.
+        let body_idx = idx;
+        // (Not those that are called from elsewhere, as they are declared.)
+        if body_expr.is_some() && !keep_name && link_name.is_none() && def.abi.is_none() && !is_coroutine
+            && !def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::StaticCtor })
+            && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TrackCaller }) {
+            body_idx = idx + 1;
+            placeholder.mangled_name = self.ctx.mangle_path(placeholder.namespace, "{untracked}", &[]);
+            placeholder.tracked = body_idx + 1;
+        }
+        self.ctx.fn_indices.insert(placeholder.mangled_name, idx);
         self.ctx.ir_functions.push(placeholder);
+        if body_idx != idx {
+            let location = IrParam { id: self.ctx.id_gen.next_id(), ty: self.location_type(), name: "caller" };
+            self.local_types.insert(location.id._value, location.ty);
+            self.caller_location = Option::some(self.mk_local(location.id, location.ty));
+            let tracked_params = self.ctx.arena.alloc_slice::<IrParam>(params.len() + 1);
+            params.copy_to_nonoverlapping(&tracked_params[0]);
+            tracked_params[params.len()] = location;
+            let tracked = placeholder;
+            tracked.mangled_name = mangled;
+            tracked.params = tracked_params;
+            tracked.tracked = 0;
+            self.ctx.fn_indices.insert(mangled, body_idx);
+            self.ctx.ir_functions.push(tracked);
+        }
         self.ctx.fn_cache.insert(cache_key.stored(self.ctx.arena), idx);
         self.ctx.signatures_in_progress.pop();
 
         // Update the mono-context fingerprint so nested fns we encounter
         // while lowering the body key their cache against this mono.
         let prev_fn_idx = self.current_fn_idx;
-        self.current_fn_idx = idx + 1;
+        self.current_fn_idx = body_idx + 1;
 
         // Lower body (may recursively call mono_function)
-        let body_expr: Option<&Expr> = if bounds_ok { def.body } else { Option::none() };
-        let is_coroutine = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Coroutine });
         self.fn_scope = true;
         let body: Option<&IrExpr> = if is_coroutine && body_expr.is_some() {
             Option::some(self.lower_coroutine(def, body_expr.unwrap(), params))
@@ -1732,8 +1808,20 @@ impl Mono {
         self.type_map = outer_type_map;
 
         // Update the placeholder with the actual body and local defs
-        self.ctx.ir_functions[idx].body = body;
-        self.ctx.ir_functions[idx].local_defs = self.leave_fn(saved_fn_state);
+        self.ctx.ir_functions[body_idx].body = body;
+        self.ctx.ir_functions[body_idx].local_defs = self.leave_fn(saved_fn_state);
+        if body_idx != idx {
+            // (Its location is that of the function itself.)
+            let args = self.ctx.arena.alloc_slice::<&IrExpr>(params.len());
+            for (i, param) in params.iter().enumerate() {
+                args[i] = self.mk_local(param.id, param.ty);
+            }
+            let caller = self.caller_location;
+            self.caller_location = Option::none();
+            let call = self.mk_tracked_call(&self.ctx.ir_functions[body_idx], args, self.location(def.span));
+            self.caller_location = caller;
+            self.ctx.ir_functions[idx].body = Option::some(call);
+        }
 
         self.current_fn_name = prev_fn_name;
         self.ctx.pop_mono_frame();
@@ -1778,6 +1866,7 @@ impl Mono {
             type_args: &[],
             namespace: self.ctx.fn_namespace(def.id._value),
             outer: self.current_fn_idx,
+            tracked: 0,
         };
         self.local_defs.clear();
         self.ctx.fn_indices.insert(body_fn.mangled_name, self.ctx.ir_functions.len());
@@ -1961,9 +2050,15 @@ impl Mono {
     /// an error, unless lowered only tentatively, where it means "no type
     /// from this argument" (see `inference_incomplete`).
     fn type_hint_required(self: &mut Mono, span: Span) -> &IrExpr {
+        self.type_hint_required_with(span, Option::none())
+    }
+
+    fn type_hint_required_with(self: &mut Mono, span: Span, hint: Option<&[u8]>) -> &IrExpr {
         self.inference_incomplete = true;
-        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, "type hint required"),
-            Option::some("its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)"));
+        if !self.ctx.diag.is_error_in_macro(span) {
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, "type hint required"),
+                hint.or_else(|=self, =span| -> Option<&[u8]> { Option::some(hints::type_arguments(self, span)) }));
+        }
         if self.tentative { self.mk_void() } else { self.mk_error() }
     }
 
@@ -1974,11 +2069,23 @@ impl Mono {
         let (saved, saved_incomplete) = (self.tentative, self.inference_incomplete);
         self.tentative = true;
         self.inference_incomplete = false;
+        let callee = self.enter_caller();
         let result = self.lower_expr(expr);
+        self.leave_caller(callee);
         self.tentative_incomplete = self.inference_incomplete;
         self.tentative = saved;
         self.inference_incomplete = saved_incomplete;
         result
+    }
+
+    /// Lower an expression that is evaluated now, of type `ty` if there is one.
+    /// In a `#[track_caller]` function, where that is called from is not known
+    /// yet: the location is that of the expression.
+    fn lower_constant(self: &mut Mono, expr: &Expr, ty: Option<&IrTy>) -> &IrExpr {
+        let caller = self.caller_location;
+        self.caller_location = Option::none();
+        defer { self.caller_location = caller; };
+        if ty.is_some() { self.lower_expr_coerced(expr, ty.unwrap()) } else { self.lower_expr(expr) }
     }
 
     /// Lower an expression without a type hint.
@@ -2039,10 +2146,16 @@ impl Mono {
             ExprTag::Cast => self.lower_cast(expr),
             ExprTag::TypeCheck => self.lower_type_check(expr),
             ExprTag::StructLit => self.lower_struct_lit(expr),
+            ExprTag::CallerLocation => {
+                let ptr = self.location(expr.span);
+                let location = self.mk_deref(ptr, ptr.ty.inner());
+                self.mk_field(location, expr.index_val() as u32, location.ty.elems()[expr.index_val()])
+            }
             ExprTag::Call, ExprTag::TurbofishValue => {
                 let call = self.lower_call(expr);
                 if expr.tag == ExprTag::Call && call.tag == IrTag::Call {
                     self.check_arg_count(call, expr);
+                    call = self.track_call(call, expr.span);
                     // `#[inline(ir)]` functions are called by their bodies.
                     let target = call.call_target();
                     if target.tag == CallKind::Direct {
@@ -2254,36 +2367,7 @@ impl Mono {
         if coerced.is_some() {
             return coerced.unwrap();
         }
-        self.report_mismatch(val.ty, expected_ty, expr.span, self.mismatch_hint(expr, val.ty, expected_ty))
-    }
-
-    /// How to make a value of type `ty` one of the expected type.
-    fn mismatch_hint(self: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u8]> {
-        use std::fmt::format;
-
-        let is_literal = expr.tag == ExprTag::IntLit;
-        if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
-            if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
-                return Option::some(format!("write it as `{}{}.0`", if expr.is_negative() { "-" } else { "" }, expr.int_magnitude())
-                    .unwrap().as_slice());
-            }
-            if ty.builtin().is_numeric() && expected.builtin().is_numeric() {
-                return Option::some(format!("convert it with `as {}`", self.type_name(expected)).unwrap().as_slice());
-            }
-            if ty.builtin().is_integer() && expected.builtin() == BuiltinType::Bool {
-                return Option::some(if is_literal { "write `true` or `false`" } else { "compare it with a number, e.g. `x != 0`" });
-            }
-        }
-        if expr.tag == ExprTag::Assign && expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::Bool {
-            return Option::some("`=` assigns, `==` compares");
-        }
-        if expected.tag == IrTyTag::Pointer && expected.inner().same_as(ty) {
-            return Option::some("take its address with `&`");
-        }
-        if ty.tag == IrTyTag::Pointer && ty.inner().same_as(expected) {
-            return Option::some("dereference it with `*`");
-        }
-        Option::none()
+        self.report_mismatch(val.ty, expected_ty, expr.span, hints::mismatch(self, expr, val.ty, expected_ty))
     }
 
     /// Lower the body of a function (or an anonymous one), whose value is the
@@ -2297,21 +2381,13 @@ impl Mono {
         // Point at the value, not at the whole body.
         let result = if body.tag == ExprTag::Block && !value.ty.is_void() { body.args()[body.args().len() - 1] } else { body };
         let hint = if self.return_type.is_void() {
-            self.no_return_type_hint(value.ty)
+            hints::no_return_type(self, value.ty)
         } else if value.ty.is_void() {
             Option::some("a function returns its last expression, which has no `;` after it")
         } else {
-            self.mismatch_hint(result, value.ty, self.return_type)
+            hints::mismatch(self, result, value.ty, self.return_type)
         };
         self.report_mismatch(value.ty, self.return_type, result.span, hint)
-    }
-
-    fn no_return_type_hint(self: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
-        // (The types of functions have no names.)
-        if ty.tag == IrTyTag::Fn || ty.tag == IrTyTag::Closure {
-            return Option::none();
-        }
-        Option::some(std::fmt::format!("a function that returns something has a return type: `-> {}`", self.type_name(ty)).unwrap().as_slice())
     }
 
     /// Report that a value has a wrong type. Returns an expression of the
@@ -2321,8 +2397,14 @@ impl Mono {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
                 "anonymous functions that bind environment variables cannot be coerced to a function pointer"));
         } else {
-            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(
-                span, self.ir_type_name(expected), self.ir_type_name(ty)), hint);
+            // (Different types can have the same name.)
+            let (expected_name, name) = (self.ir_type_name(expected), self.ir_type_name(ty));
+            if expected_name == name {
+                expected_name = self.ir_type_path(expected);
+                name = self.ir_type_path(ty);
+            }
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(span, expected_name, name),
+                hint.or_else(|=self, =ty, =expected, =span| -> Option<&[u8]> { hints::conversion(self, ty, expected, span) }));
         }
         self.alloc(IrExpr::void_expr(expected))
     }
@@ -2529,10 +2611,7 @@ impl Mono {
                         let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
                         if mixin_ast_args.is_some() {
                             let ast_args = mixin_ast_args.unwrap();
-                            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                            for i in 0usize..ast_args.len() {
-                                resolved[i] = self.resolve_type(ast_args[i]);
-                            }
+                            let resolved = self.resolve_types(ast_args);
                             let _ = self.bind_proto_generics(def, resolved);
                         }
                     }
@@ -2577,7 +2656,9 @@ impl Mono {
             ExprTag::StaticRef => {
                 let sd = self.ctx.static_defs.get(&expr.id()._value);
                 if sd.is_some() {
-                    self.lower_static_ref(sd.unwrap(), &[])
+                    let params = sd.unwrap().generic_params;
+                    self.check_generic_arity(params, &[], expr.span);
+                    self.lower_static_ref(sd.unwrap(), self.default_type_args(params))
                 } else {
                     let r = IrExpr::void_expr(self.ctx.void_ty);
                     self.alloc(r)
@@ -2588,7 +2669,7 @@ impl Mono {
                 let enum_def = self.ctx.enum_defs.get(&expr.id()._value);
                 if enum_def.is_some() {
                     let def = enum_def.unwrap();
-                    let enum_ty = self.mono_enum(def, &[]);
+                    let enum_ty = self.mono_enum(def);
                     // Find variant value by matching variant id
                     let variant_val: u64 = 0;
                     for i in 0usize..def.variants.len() {
@@ -2715,42 +2796,7 @@ impl Mono {
     // creates references to both operands, and emits a call.
     // Look up a method by name in a type's scope and return its FnDef if found.
     fn find_method_in_scope(self: &mut Mono, ty: &IrTy, method_name: &[u8]) -> Option<&FnDef> {
-        let scope_idx: u32 = 0u32;
-        switch ty.tag {
-            IrTyTag::Struct => {
-                scope_idx = ty.struct_ref().scope_idx;
-            }
-            IrTyTag::Enum => {
-                scope_idx = ty.enum_ref().scope_idx;
-            }
-            IrTyTag::Slice => {
-                scope_idx = self.ctx.get_lang_item("slice")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-            }
-            IrTyTag::Tuple => {
-                scope_idx = self.ctx.get_lang_item("builtin_tuple")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-            }
-            IrTyTag::Builtin => {
-                // `T::method()` where T resolves to a builtin (i32 / u32 / …) —
-                // look up the `#[lang(builtin_X)]` struct's scope so its methods
-                // (`max_value`, `min_value`, …) are visible to lower_defered_call.
-                // Surfaced by sysroot's `parse_integer<T: Integer>` body's
-                // `T::max_value()`.
-                let lang_name = ty.builtin().lang_name();
-                if lang_name.len() > 0 {
-                    scope_idx = self.ctx.get_lang_item(lang_name)
-                        .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                        .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                        .unwrap_or(scope_idx);
-                }
-            }
-            _ => {}
-        }
+        let scope_idx = self.method_scope(ty);
         if scope_idx == 0u32 {
             return Option::none();
         }
@@ -2770,29 +2816,11 @@ impl Mono {
 
     // Call a method on a type, monomorphizing it with the type's type args.
     fn call_method_on_type(self: &mut Mono, def: &FnDef, ty: &IrTy, ir_lhs: &IrExpr, ir_rhs: &IrExpr, ret_ty: &IrTy) -> &IrExpr {
-        // Find the type's scope to consult mixin info.
-        let scope_idx: u32 = 0u32;
-        switch ty.tag {
-            IrTyTag::Struct => {
-                scope_idx = ty.struct_ref().scope_idx;
-            }
-            IrTyTag::Enum => {
-                scope_idx = ty.enum_ref().scope_idx;
-            }
-            IrTyTag::Slice => {
-                scope_idx = self.ctx.get_lang_item("slice")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-            }
-            IrTyTag::Tuple => {
-                scope_idx = self.ctx.get_lang_item("builtin_tuple")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-            }
-            _ => {}
-        }
+        let caller_type_map = self.enter_type(ty);
+        defer self.leave_type(caller_type_map);
+
+        // The type's scope has the mixin info.
+        let scope_idx = self.method_scope(ty);
 
         // Mixin'd protocol methods (e.g. Equatable's `not_equals` reached via
         // `mixin Equatable<RangeFull<T>>`) take the protocol's generic args,
@@ -2810,21 +2838,16 @@ impl Mono {
             let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, def.id._value);
             if impl_gp_ids.is_some() {
                 let ids = impl_gp_ids.unwrap();
-                if ty.tag == IrTyTag::Struct {
-                    let n_gp = std::cmp::min(ids.len(), ty.struct_ref().type_args.len());
-                    for gi in 0usize..n_gp {
-                        self.type_map.insert(ids[gi]._value, ty.struct_ref().type_args[gi]);
-                    }
-                } else if ty.tag == IrTyTag::Tuple && ids.len() == 1 {
+                for i in 0usize..std::cmp::min(ids.len(), ty.type_args().len()) {
+                    self.type_map.insert(ids[i]._value, ty.type_args()[i]);
+                }
+                if ty.tag == IrTyTag::Tuple && ids.len() == 1 {
                     // Tuple's impl is `impl tuple<Tup: Tuple>` — the single
                     // impl-generic Tup binds to the whole tuple type.
                     self.type_map.insert(ids[0]._value, ty);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             // Bind protocol generics (Self + others) via type_map; the
             // remaining slots after that are the method's own generics that
             // mono_function will assign positionally to def.generic_params.
@@ -2835,8 +2858,7 @@ impl Mono {
             // appear in no parameter fall back positionally to the receiver
             // struct's own type args (an `impl Foo<T>` method's T).
             let operand_ty = self.ctx.make_ptr_ty(ty, true);
-            let fallback: &[&IrTy] = if ty.tag == IrTyTag::Struct { ty.struct_ref().type_args } else { &[] };
-            self.infer_type_args_from_ir(def, &[operand_ty, operand_ty], fallback)
+            self.infer_type_args_from_ir(def, &[operand_ty, operand_ty], ty.type_args())
         };
 
         // For protocol methods, also bind Self in type_map to the underlying type
@@ -2892,7 +2914,12 @@ impl Mono {
                 // are not applied (so with `type Result<T> = Result<T, Error>`,
                 // `Result::ok(())` can still be a `Result<(), fmt::Error>`).
                 let target = if alias.target.tag == TyTag::Generic { alias.target.inner() } else { alias.target };
-                concrete_ty = self.resolve_type(target);
+                // (`Vector::new()`: its arguments are inferred.)
+                concrete_ty = if target.tag == TyTag::Named {
+                    self.resolve_named_type(ItemRef { id: target.id() }, &[])
+                } else {
+                    self.resolve_type(target)
+                };
                 // Restore saved type_map entries
                 for gi in 0usize..alias.generic_params.len() {
                     if had_params[gi] {
@@ -2930,6 +2957,9 @@ impl Mono {
         let method_def = self.find_method_in_scope(concrete_ty, method_name);
         let def = method_def?;
 
+        let caller_type_map = self.enter_type(concrete_ty);
+        defer self.leave_type(caller_type_map);
+
         // Build type args from the concrete type's struct type args.
         // Only use them when the count matches the method's generic params,
         // indicating the method's generics correspond to the struct's type params
@@ -2937,9 +2967,8 @@ impl Mono {
         // When counts differ, the method has its own generic params independent
         // of the struct (e.g. `impl Option { fn transpose<T, E>(...) }`).
         let method_type_args: &[&IrTy] = &[];
-        if concrete_ty.tag == IrTyTag::Struct
-            && concrete_ty.struct_ref().type_args.len() == def.generic_params.len() {
-            method_type_args = concrete_ty.struct_ref().type_args;
+        if concrete_ty.type_args().len() == def.generic_params.len() {
+            method_type_args = concrete_ty.type_args();
         }
 
         // Handle turbofish type args on the call itself (e.g. T::method::<U>(args))
@@ -2977,7 +3006,9 @@ impl Mono {
                 }
             }
             let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+            self.caller_type_map = caller_type_map;
             mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
+            self.caller_type_map = Option::none();
             for (i, param) in def.generic_params.iter().enumerate() {
                 if !inf.found[i] && param.default_ty.is_none() {
                     return Option::some(self.type_hint_required(expr.span));
@@ -2994,25 +3025,7 @@ impl Mono {
         // dispatch in lower_call's non-generic-fn branch.
         let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
         if proto_gp_ids_opt.is_some() {
-            let receiver_scope_idx: u32 = 0u32;
-            switch concrete_ty.tag {
-                IrTyTag::Struct => {
-                    receiver_scope_idx = concrete_ty.struct_ref().scope_idx;
-                }
-                IrTyTag::Enum => {
-                    receiver_scope_idx = concrete_ty.enum_ref().scope_idx;
-                }
-                IrTyTag::Builtin => {
-                    let lang_name = concrete_ty.builtin().lang_name();
-                    if lang_name.len() > 0 {
-                        receiver_scope_idx = self.ctx.get_lang_item(lang_name)
-                            .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                            .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                            .unwrap_or(receiver_scope_idx);
-                    }
-                }
-                _ => {}
-            }
+            let receiver_scope_idx = self.method_scope(concrete_ty);
             if receiver_scope_idx != 0u32 {
                 let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(receiver_scope_idx, def.id._value);
                 if mixin_ast_args.is_some() {
@@ -3027,10 +3040,7 @@ impl Mono {
                     if ast_args.len() > 0 {
                         self.bind_placeholders_from_ast_vs_ir(ast_args[0], concrete_ty);
                     }
-                    let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                    for i in 0usize..ast_args.len() {
-                        resolved[i] = self.resolve_type(ast_args[i]);
-                    }
+                    let resolved = self.resolve_types(ast_args);
                     let _ = self.bind_proto_generics(def, resolved);
                 }
             }
@@ -3038,6 +3048,8 @@ impl Mono {
 
         let fn_idx = self.mono_function(def, method_type_args);
         let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+        self.leave_type(caller_type_map);
+        caller_type_map = Option::none();
 
         // Lower call arguments, coercing to parameter types
         let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
@@ -3071,8 +3083,21 @@ impl Mono {
             _ => "",
         };
         if !lang_name.is_empty() && self.ctx.get_lang_item(lang_name).is_some() {
-            // (As in alumina-boot, the right operand must coerce to the left's type.)
-            let rhs = self.check_and_coerce(ir_rhs, ir_lhs.ty, ir_rhs.span);
+            // The right operand must coerce to the left's type, except that a
+            // `&mut [T]` can be compared with a `&[T]` too.
+            let coerced = self.try_coerce(ir_rhs, ir_lhs.ty);
+            if coerced.is_none() && ir_lhs.ty.tag == IrTyTag::Slice && ir_rhs.ty.tag == IrTyTag::Slice {
+                let lhs = self.try_coerce(ir_lhs, ir_rhs.ty);
+                if lhs.is_some() {
+                    ir_lhs = lhs.unwrap();
+                    coerced = Option::some(ir_rhs);
+                }
+            }
+            let rhs = if coerced.is_some() {
+                coerced.unwrap()
+            } else {
+                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs))
+            };
             return self.call_lang_fn(
                 lang_name,
                 &[ir_lhs.ty],
@@ -3112,7 +3137,9 @@ impl Mono {
                 // compare returns Ordering enum (i8: -1=Less, 0=Equal, 1=Greater)
                 let type_args = self.ctx.arena.alloc_slice::<&IrTy>(1);
                 type_args[0] = ir_lhs.ty;
+                let caller_type_map = self.enter_type(ir_lhs.ty);
                 let fn_idx = self.mono_function(compare_def.unwrap(), type_args);
+                self.leave_type(caller_type_map);
                 let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
                 let ordering_ty = ir_fn.return_type;
 
@@ -3209,7 +3236,7 @@ impl Mono {
                 cond = if cond as &void == null { eq } else { self.mk_binary(BinOp::Or, cond, eq, self.ctx.bool_ty) };
             }
             chain = self.mk_if(cond, bodies[i], Option::some(chain));
-            (chain as &mut IrExpr).ty = result_ty;
+            if !chain.diverges() { (chain as &mut IrExpr).ty = result_ty; }
         }
 
         let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
@@ -3332,8 +3359,7 @@ impl Mono {
             }
             // Enums, function pointers and unit values compare for equality.
             IrTyTag::Enum => {
-                let same = rhs.tag == IrTyTag::Enum && lhs.enum_ref().id._value == rhs.enum_ref().id._value;
-                if same && op.is_equality() { Option::some(result) } else { Option::none() }
+                if lhs.same_as(rhs) && op.is_equality() { Option::some(result) } else { Option::none() }
             }
             IrTyTag::FnPointer, IrTyTag::Void => {
                 if lhs == rhs && op.is_equality() { Option::some(result) } else { Option::none() }
@@ -3343,16 +3369,6 @@ impl Mono {
     }
 
     fn report_invalid_binop(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span) {
-        let numbers = lhs.tag == IrTyTag::Builtin && rhs.tag == IrTyTag::Builtin
-            && lhs.builtin().is_numeric() && rhs.builtin().is_numeric();
-        let hint: Option<&[u8]> = if numbers && !lhs.same_as(rhs) {
-            Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(lhs))
-                .unwrap().as_slice())
-        } else if op == BinOp::Add && lhs.tag == IrTyTag::Slice && rhs.tag == IrTyTag::Slice {
-            Option::some("strings are joined with e.g. `std::fmt::format!(\"{}{}\", a, b)`")
-        } else {
-            Option::none()
-        };
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!(
@@ -3361,7 +3377,7 @@ impl Mono {
                 self.type_name(lhs),
                 self.type_name(rhs),
             ).unwrap().as_slice(),
-        ), hint);
+        ), hints::operator(self, op, lhs, rhs));
     }
 
     /// Lower a tuple literal. Its elements get the expected tuple's element
@@ -3472,7 +3488,9 @@ impl Mono {
                 self.tentative = true;
                 let saved_incomplete = self.inference_incomplete;
                 self.inference_incomplete = false;
+                let callee = self.enter_caller();
                 let arg_ty = self.lower_expr_hinted(args[arg_idx.unwrap()], hint).ty;
+                self.leave_caller(callee);
                 let incomplete = self.inference_incomplete;
                 self.inference_incomplete = saved_incomplete;
                 self.tentative = saved;
@@ -3533,6 +3551,14 @@ impl Mono {
         for i in 0usize..after {
             self.unify_type_for_inference(param_tys[at + 1 + i], arg_tys[spread_end + i], inferred, found, generic_params);
         }
+    }
+
+    fn resolve_types(self: &mut Mono, tys: &[&Ty]) -> &[&IrTy] {
+        let resolved = self.ctx.arena.alloc_slice::<&IrTy>(tys.len());
+        for (i, ty) in tys.iter().enumerate() {
+            resolved[i] = self.resolve_type(ty);
+        }
+        resolved
     }
 
     /// Resolve the types of a tuple or parameter list, splicing in the
@@ -3935,11 +3961,11 @@ impl Mono {
         let mk_break = |=self| -> &IrExpr { self.alloc(IrExpr::of(IrTag::Break, self.ctx.never_ty)) };
         if expr.opt_expr().is_none() {
             ctx.has_break = true;
-            if ctx.has_value && !ctx.break_value_ty.is_void() {
+            if ctx.has_value && !ctx.break_value_ty.is_void() && !ctx.break_value_ty.is_never() {
                 self.report_mismatch(self.ctx.void_ty, ctx.break_value_ty, expr.span, Option::none());
             }
             // (`()` is the type of the loop.)
-            if ctx.allows_value && !ctx.has_value {
+            if ctx.allows_value && (!ctx.has_value || ctx.break_value_ty.is_never()) {
                 ctx.break_value_ty = self.ctx.void_ty;
                 ctx.has_value = true;
             }
@@ -4133,6 +4159,9 @@ impl Mono {
         }
         let ir_next_call = next_result.unwrap();
         let opt_ty = ir_next_call.ty; // Option<T>
+        if !self.check_yields_option(iter_ty, opt_ty, expr.lhs().span) {
+            return self.mk_error();
+        }
 
         // Create local for the option
         let opt_var_id = self.ctx.id_gen.next_id();
@@ -4372,7 +4401,6 @@ impl Mono {
                     items[i] = self.constvalue_to_ir(field_val, sr.fields[i].ty);
                 }
             }
-            let e = IrExpr::void_expr(ty);
             self.alloc(IrExpr::struct_lit(ty, items))
         } else if val.tag == CValTag::FnPtr {
             if ty.tag == IrTyTag::Fn {
@@ -4490,14 +4518,7 @@ impl Mono {
         }
 
         let self_ty = type_args[0];
-        let scope_idx: u32 = 0u32;
-
-        // Find the scope for the concrete type
-        if self_ty.tag == IrTyTag::Struct {
-            scope_idx = self_ty.struct_ref().scope_idx;
-        } else if self_ty.tag == IrTyTag::Enum {
-            scope_idx = self_ty.enum_ref().scope_idx;
-        }
+        let scope_idx = if self_ty.tag == IrTyTag::Struct || self_ty.tag == IrTyTag::Enum { self.method_scope(self_ty) } else { 0 };
 
         if scope_idx == 0u32 {
             return Option::none();
@@ -4569,7 +4590,9 @@ impl Mono {
             self.type_map.remove(&collected_ids[k]);
         }
 
+        let caller_type_map = self.enter_type(self_ty);
         let result = self.mono_function(concrete_def_v, type_args);
+        self.leave_type(caller_type_map);
 
         // Restore the bindings the dispatcher had set, so the caller's
         // context isn't disturbed by the redirect.
@@ -4582,8 +4605,6 @@ impl Mono {
         Option::some(result)
     }
 
-    // Check if a type conforms to a user-defined protocol.
-    // A type conforms if it has all the required methods from the protocol.
     /// The scope holding a type's methods: its own impl scope for a struct or
     /// enum, otherwise the `#[lang(builtin_*)]` / `#[lang(slice)]` struct the
     /// sysroot declares them on. 0 if the type has no methods.
@@ -4627,51 +4648,54 @@ impl Mono {
     }
 
     fn check_protocol_conformance_uncached(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
+        self.protocol_mismatch(ty, proto, proto_args).is_none()
+    }
+
+    /// Why `ty` does not have the methods of `proto`: the method, and what is
+    /// said before and after it.
+    fn protocol_mismatch(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Option<(&[u8], &[u8], &[u8])> {
         // A `dyn` conforms to its protocols (as in alumina-boot).
         let dyn_protos = self.dyn_protocols(ty);
         if dyn_protos.is_some() && dyn_protos.unwrap().iter().any(|=proto, p: &IrTy| -> bool {
             p.tag == IrTyTag::Protocol && p.proto_id() == proto.id._value
         }) {
-            return true;
+            return Option::none();
         }
-        let scope_idx = self.method_scope(ty);
-        if scope_idx == 0u32 {
-            // No scope means no methods - can't conform unless protocol has no methods
-            return proto.methods.len() == 0;
-        }
-
-        // Check each protocol method exists in the type's scope, AND that the
-        // type's method's generic-bounds are satisfiable for this receiver. The
-        // bound check matters for cases like `Option<()> is Formattable`:
-        // Option's `fmt<T: Formattable<T, F>, F>` body calls `T.fmt(...)` which
-        // fails to mono for T=(). Without the bound check, conformance would be
-        // true (fmt found by name) and downstream code (panic chain via
-        // dyn_format_arg, iter::test_fuse, ...) tries to mono Option<()>::fmt
-        // and crashes mid-mono with a confusing diagnostic.
+        let outer_type_map = self.enter_type(ty);
+        defer self.leave_type(outer_type_map);
         for method in proto.methods.iter_ref() {
-            let found = self.ctx.scopes.get(scope_idx).items.get(&method.name);
-            if found.is_none() {
-                return false;
+            let candidate = self.method_def(ty, method.name);
+            if candidate.is_none() {
+                return Option::some(("missing method ", method.name, ""));
             }
-            let item = found.unwrap();
-            let fn_id_val = if item.kind.tag == scope::NamedItemTag::Method {
-                item.kind.id2()._value
-            } else if item.kind.tag == scope::NamedItemTag::Function {
-                item.kind.id()._value
-            } else {
-                continue;
-            };
-            let m_def = self.ctx.fn_defs.get(&fn_id_val);
-            if m_def.is_none() { continue; }
-            if proto_args.len() == proto.generic_params.len()
-                && !self.has_protocol_signature(m_def.unwrap(), method, proto, proto_args) {
-                return false;
+            let candidate = candidate.unwrap();
+            if proto_args.len() == proto.generic_params.len() && method.generic_params.is_empty() {
+                let type_args = self.protocol_method_args(candidate, method, proto, proto_args);
+                if type_args.is_err() {
+                    return Option::some(("", method.name, type_args.unwrap_err()));
+                }
             }
-            if !self.check_method_bounds_satisfied(m_def.unwrap(), ty) {
-                return false;
+            // The method's own bounds have to hold too: `Option<()>` is not
+            // `Formattable`, as its `fmt` needs a `T` that is.
+            if !self.check_method_bounds_satisfied(candidate, ty) {
+                return Option::some(("the bounds of ", method.name, " are not satisfied"));
             }
         }
-        true
+        Option::none()
+    }
+
+    /// The method (or associated function) `name` of a type.
+    fn method_def(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&FnDef> {
+        let scope_idx = self.method_scope(ty);
+        if scope_idx == 0 {
+            return Option::none();
+        }
+        let kind = self.ctx.scopes.get(scope_idx).items.get(&name)?.kind;
+        switch kind.tag {
+            NamedItemTag::Method => self.ctx.fn_defs.get(&kind.id2()._value),
+            NamedItemTag::Function => self.ctx.fn_defs.get(&kind.id()._value),
+            _ => Option::none(),
+        }
     }
 
     /// `Ptr: PointerOf<T>` with `Ptr` inferred gives `T`.
@@ -4690,18 +4714,17 @@ impl Mono {
         }
     }
 
-    /// Whether `candidate` (a method of a type) has the signature of the
-    /// protocol's `method`, as alumina-boot decides it: its generic
-    /// parameters are inferred from the protocol's signature (with `Self`
-    /// and the protocol's parameters bound), which must then be its own.
-    fn has_protocol_signature(self: &mut Mono, candidate: &FnDef, method: &FnDef, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
-        // (The protocol's own, by a mixin; a generic protocol method is not
-        // compared.)
-        if candidate.id._value == method.id._value || !method.generic_params.is_empty() {
-            return true;
+    /// The type arguments with which `candidate` (a method of a type) has the
+    /// signature of the protocol's `method`, or why it has not. As in
+    /// alumina-boot, they are inferred from the protocol's signature (with
+    /// `Self` and the protocol's parameters bound). They are followed by those
+    /// of the protocol that `candidate` is from, if it is mixed in.
+    fn protocol_method_args(self: &mut Mono, candidate: &FnDef, method: &FnDef, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Result<&[&IrTy], &[u8]> {
+        if candidate.id._value == method.id._value {
+            return Result::ok(proto_args);
         }
         if candidate.params.len() != method.params.len() {
-            return false;
+            return Result::err(" has wrong number of parameters");
         }
         // (Tentatively: resolving types, e.g. `typeof(...)`, lowers code, which
         // must leave no diagnostics or temporaries.)
@@ -4718,9 +4741,7 @@ impl Mono {
         };
 
         // The protocol's signature for these arguments.
-        for (i, gp) in proto.generic_params.iter().enumerate() {
-            self.type_map.insert(gp.id._value, proto_args[i]);
-        }
+        self.bind_type_params(proto.generic_params, proto_args);
         let expected = self.ctx.arena.alloc_slice::<&IrTy>(method.params.len());
         for (i, param) in method.params.iter().enumerate() {
             expected[i] = self.resolve_type(param.ty);
@@ -4750,18 +4771,20 @@ impl Mono {
         self.unify_type_for_inference(candidate.return_type, expected_ret, inferred, found, params.as_slice());
         self.infer_from_pointer_bounds(params.as_slice(), inferred, found);
         for i in 0usize..n {
-            // (A type hint would be needed.)
             if !found[i] {
-                return false;
+                return Result::err(" would need a type hint");
             }
             self.type_map.insert(params[i].id._value, inferred[i]);
         }
         for (i, param) in candidate.params.iter().enumerate() {
             if !self.resolve_type(param.ty).same_as(expected[i]) {
-                return false;
+                return Result::err(" has parameters of wrong type");
             }
         }
-        self.resolve_type(candidate.return_type).same_as(expected_ret)
+        if !self.resolve_type(candidate.return_type).same_as(expected_ret) {
+            return Result::err(" has a wrong return type");
+        }
+        Result::ok(inferred as &[&IrTy])
     }
 
     /// Verify that `m_def`'s generic-parameter bounds (if any) are satisfiable
@@ -4878,7 +4901,7 @@ impl Mono {
     /// `std::typing::type_name`.
     /// A type, formatted as its name.
     fn type_name(self: &Mono, ty: &IrTy) -> mono::names::TypeName {
-        mono::names::TypeName { ty: ty, ctx: self.ctx }
+        mono::names::TypeName { ty: ty, ctx: self.ctx, with_paths: false }
     }
 
     /// A type's name (as a string that lives as long as the IR).
@@ -4891,10 +4914,17 @@ impl Mono {
         self.ctx.arena.alloc_slice_copy(name.as_slice())
     }
 
+    /// A type's name with the paths of the structs and enums in it.
+    fn ir_type_path(self: &mut Mono, ty: &IrTy) -> &[u8] {
+        let name = std::fmt::format!("{}", mono::names::TypeName { ty: ty, ctx: self.ctx, with_paths: true }).unwrap();
+        defer name.free();
+        self.ctx.arena.alloc_slice_copy(name.as_slice())
+    }
+
     // Lower "when" (static if) expression: evaluate condition at compile time
     fn lower_when(self: &mut Mono, expr: &Expr) -> &IrExpr {
         // Lower the condition expression
-        let ir_cond = self.lower_expr(expr.cond());
+        let ir_cond = self.lower_constant(expr.cond(), Option::none());
 
         // Try to const-evaluate the condition
         let cond_result = self.try_const_eval_bool(ir_cond);
@@ -4917,7 +4947,7 @@ impl Mono {
     // with the loop variable available as a compile-time constant.
     fn lower_static_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
         // 1. Lower the iterable
-        let iterable_ir = self.lower_expr(expr.lhs());
+        let iterable_ir = self.lower_constant(expr.lhs(), Option::none());
         let iterable_ty = iterable_ir.ty;
 
         if iterable_ty.is_never() {
@@ -4975,6 +5005,9 @@ impl Mono {
             return self.mk_error();
         }
         let ir_next_call = next_call.unwrap();
+        if !self.check_yields_option(iter_ty, ir_next_call.ty, expr.lhs().span) {
+            return self.mk_error();
+        }
 
         // 5. Build initialization block and const-evaluate it
         let init_block_items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
@@ -4994,11 +5027,7 @@ impl Mono {
         }
 
         // `next` returns an Option<T>: its fields are `_is_some` and `_inner`.
-        let elem_ty = if ir_next_call.ty.tag == IrTyTag::Struct && ir_next_call.ty.struct_ref().fields.len() == 2 {
-            ir_next_call.ty.struct_ref().fields[1].ty
-        } else {
-            self.ctx.void_ty
-        };
+        let elem_ty = ir_next_call.ty.struct_ref().fields[1].ty;
         let names = expr.args();
         if !names.is_empty() {
             let message = if elem_ty.tag != IrTyTag::Tuple {
@@ -5162,9 +5191,9 @@ impl Mono {
         }
         let scope_idx = self.method_scope(resolved_ty);
         let method_type_args: &[&IrTy] = &[];
-        if resolved_ty.tag == IrTyTag::Struct {
-            method_type_args = resolved_ty.struct_ref().type_args;
-        } else if resolved_ty.tag == IrTyTag::Slice && scope_idx != 0 {
+        if resolved_ty.tag != IrTyTag::Slice {
+            method_type_args = resolved_ty.type_args();
+        } else if scope_idx != 0 {
             let type_args = self.ctx.arena.alloc_slice::<&IrTy>(1);
             type_args[0] = self.ctx.make_ptr_ty(resolved_ty.inner(), false);
             method_type_args = type_args;
@@ -5187,6 +5216,9 @@ impl Mono {
         let fn_def = self.ctx.fn_defs.get(&fn_id._value);
         let def = fn_def?;
 
+        let caller_types = self.enter_type(resolved_ty);
+        defer self.leave_type(caller_types);
+
         // The protocol bindings are for instantiating this method only (see
         // try_lower_method_call).
         let caller_type_map = self.type_map.clone();
@@ -5204,17 +5236,13 @@ impl Mono {
                 self.bind_placeholders_from_ast_vs_ir(ast_args[0], resolved_ty);
             }
             let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
-            if impl_gp_ids.is_some() && resolved_ty.tag == IrTyTag::Struct {
+            if impl_gp_ids.is_some() {
                 let ids = impl_gp_ids.unwrap();
-                let n_gp = std::cmp::min(ids.len(), resolved_ty.struct_ref().type_args.len());
-                for gi in 0usize..n_gp {
-                    self.type_map.insert(ids[gi]._value, resolved_ty.struct_ref().type_args[gi]);
+                for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
+                    self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             // Bind protocol generics (Self + others) from the mixin's args via
             // type_map; what remains is the method's own.
             let consumed = self.bind_proto_generics(def, resolved);
@@ -5321,7 +5349,7 @@ impl Mono {
             if expr.str_val().len() > 0usize && !self.suppress_field_error {
                 let ty_name = self.ir_type_name(actual_obj.ty);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_field(expr.span, expr.str_val(), ty_name),
-                    self.field_hint(actual_obj.ty, expr.str_val()));
+                    hints::field(self, actual_obj.ty, expr.str_val()));
             }
             return self.mk_error();
         }
@@ -5345,7 +5373,7 @@ impl Mono {
         // The index is a literal (`t.0`) or a constant expression (`t.(i)`).
         let idx: usize = if expr.opt_expr().is_some() {
             let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-            let ir_idx = self.lower_expr_coerced(expr.opt_expr().unwrap(), usize_ty);
+            let ir_idx = self.lower_constant(expr.opt_expr().unwrap(), Option::some(usize_ty));
             let val = self.try_const_eval_u64(ir_idx);
             if val.is_none() {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
@@ -5391,10 +5419,12 @@ impl Mono {
         }
         // (Other than slices and arrays, only collections, which are
         // indexed as slices, are indexable.)
-        if derefed.ty.tag != IrTyTag::Slice && derefed.ty.tag != IrTyTag::Array && derefed.ty.tag != IrTyTag::Struct {
+        if derefed.ty.tag != IrTyTag::Slice && derefed.ty.tag != IrTyTag::Array
+            && (derefed.ty.tag != IrTyTag::Struct || self.find_method_in_scope(derefed.ty, "as_slice").is_none()) {
             self.lower_expr(expr.rhs());
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span,
-                std::fmt::format!("cannot index into a value of type `{}`", self.type_name(derefed.ty)).unwrap().as_slice()));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span,
+                std::fmt::format!("cannot index into a value of type `{}`", self.type_name(derefed.ty)).unwrap().as_slice()),
+                hints::index(self, derefed.ty, expr.lhs()));
             return self.mk_error();
         }
 
@@ -5492,6 +5522,18 @@ impl Mono {
         }
 
         if indexee.ty.tag == IrTyTag::Array {
+            // (The bounds check, if they are enabled.)
+            let len = indexee.ty.array_size() as u64;
+            // (`t[0]` of an empty array is what generic code writes to name the
+            // type of its elements.)
+            if ir_index.tag == IrTag::IntLit && ir_index.int_val() >= len && len > 0 {
+                self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.rhs().span, "index_out_of_bounds",
+                    std::fmt::format!("the index is out of bounds: the length of the array is {}", len).unwrap().as_slice()));
+            }
+            if (ir_index.tag != IrTag::IntLit || ir_index.int_val() >= len) && !ir_index.ty.is_never() {
+                ir_index = self.call_lang_fn("array_index", &[], &[self.mk_int_lit(usize_ty, len), ir_index], expr.span)
+                    .unwrap_or(ir_index);
+            }
             return self.mk_index(indexee, ir_index, indexee.ty.inner());
         }
 
@@ -5595,7 +5637,7 @@ impl Mono {
     fn tuple_range_bounds(self: &mut Mono, range: &Expr, len: usize) -> Option<(usize, usize)> {
         let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
         let bound = |&self, =usize_ty, e: &Expr| -> Option<usize> {
-            let v = self.try_const_eval_u64(self.lower_expr_coerced(e, usize_ty));
+            let v = self.try_const_eval_u64(self.lower_constant(e, Option::some(usize_ty)));
             if v.is_none() {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(e.span, "tuple slice bounds must be constants"));
             }
@@ -5696,6 +5738,16 @@ impl Mono {
         let params = proto_method.params.len() - 1;
         if expr.args().len() != params {
             return Option::some(self.wrong_arg_count(expr.span, params, expr.args().len()));
+        }
+
+        let self_ty = proto_method.params[0].ty;
+        if type_args.len() > 1 && type_args[1].is_const() && self_ty.tag == TyTag::Pointer && !self_ty.is_const() {
+            let mutable = self.ctx.arena.alloc_slice_copy::<&IrTy>(type_args);
+            mutable[1] = self.ctx.make_ptr_ty(type_args[1].inner(), false);
+            let dyn_def = self.ctx.struct_defs.get(&dyn_struct_ty.struct_ref().id._value).unwrap();
+            self.emit_diag(diagnostics::CodeDiagnostic::type_mismatch(expr.lhs().lhs().span,
+                self.ir_type_name(self.mono_struct(dyn_def, mutable)), self.ir_type_name(dyn_struct_ty)));
+            return Option::some(self.mk_error());
         }
 
         // The dyn struct value: deref if ir_obj is a pointer.
@@ -5813,49 +5865,11 @@ impl Mono {
             return cached;
         }
 
-        // Resolve impl scope so we can look up method implementations.
-        // For Slice impl_ty, dispatch lands on the `#[lang(slice)]` struct's
-        // methods with the slice's element-pointer type as the Ptr generic.
-        let impl_scope_idx: u32 = 0u32;
-        let slice_ptr_ty: &IrTy = self.ctx.void_ty;
-        let slice_lang_struct_id: usize = 0usize;
-        switch impl_ty.tag {
-            IrTyTag::Struct => {
-                impl_scope_idx = impl_ty.struct_ref().scope_idx;
-            }
-            IrTyTag::Enum => {
-                impl_scope_idx = impl_ty.enum_ref().scope_idx;
-            }
-            IrTyTag::Slice => {
-                let lang_id = self.ctx.get_lang_item("slice");
-                if lang_id.is_some() {
-                    let lang_item_id = lang_id.unwrap();
-                    let sd = self.ctx.struct_defs.get(&lang_item_id);
-                    if sd.is_some() {
-                        impl_scope_idx = sd.unwrap().scope_idx;
-                        slice_lang_struct_id = lang_item_id;
-                        let elem_ty = impl_ty.inner();
-                        slice_ptr_ty = self.ctx.make_ptr_ty(elem_ty, impl_ty.is_const());
-                    }
-                }
-            }
-            IrTyTag::Builtin => {
-                let lang_name = impl_ty.builtin().lang_name();
-                if lang_name.len() > 0 {
-                    impl_scope_idx = self.ctx.get_lang_item(lang_name)
-                        .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                        .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                        .unwrap_or(impl_scope_idx);
-                }
-            }
-            _ => {}
-        }
-        if impl_scope_idx == 0u32 {
-            return Option::none();
-        }
-
         // Opaque `fn()` element type for the vtable array.
         let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty);
+
+        let outer_types = self.enter_type(impl_ty);
+        defer self.leave_type(outer_types);
 
         // Collect a fn pointer for each method in each protocol of the tuple.
         let entries: Vector<&IrExpr> = Vector::new();
@@ -5872,138 +5886,28 @@ impl Mono {
             }
             let proto = proto_def_opt.unwrap();
 
+            // The protocol, of this type.
+            let proto_args = self.ctx.arena.alloc_slice_copy::<&IrTy>(proto_ty.proto_type_args());
+            if !proto_args.is_empty() {
+                proto_args[0] = impl_ty;
+            }
+            let mismatch = self.protocol_mismatch(impl_ty, proto, proto_args);
+            if mismatch.is_some() {
+                self.report_protocol_mismatch(impl_ty, self.ctx.make_protocol_ty(proto_id, proto_args), mismatch.unwrap(), self.type_span);
+                return Option::none();
+            }
+
             for proto_method in proto.methods.iter_ref() {
-                // Find the impl's method by name.
-                let item_opt = self.ctx.scopes.get(impl_scope_idx).items.get(&proto_method.name);
-                if item_opt.is_none() {
-                    // Method missing — push a null pointer so the slot exists.
-                    let null_e = IrExpr::void_expr(opaque_fn_ty);
-                    null_e.tag = IrTag::NullLit;
-                    entries.push(self.alloc(null_e));
-                    continue;
+                let fn_def = self.method_def(impl_ty, proto_method.name).unwrap();
+                let matched = self.protocol_method_args(fn_def, proto_method, proto, proto_args);
+                if matched.is_err() {
+                    // (Already reported, by the conversion to the `dyn` type.)
+                    return Option::none();
                 }
-                let item = item_opt.unwrap();
-                let fn_id_val = if item.kind.tag == scope::NamedItemTag::Method {
-                    item.kind.id2()._value
-                } else if item.kind.tag == scope::NamedItemTag::Function {
-                    item.kind.id()._value
-                } else {
-                    0usize
-                };
-                if fn_id_val == 0usize {
-                    entries.push(self.alloc(IrExpr::of(IrTag::NullLit, opaque_fn_ty)));
-                    continue;
-                }
-                let fn_def_opt = self.ctx.fn_defs.get(&fn_id_val);
-                if fn_def_opt.is_none() {
-                    entries.push(self.alloc(IrExpr::of(IrTag::NullLit, opaque_fn_ty)));
-                    continue;
-                }
-                let fn_def = fn_def_opt.unwrap();
-
-                // Bind the impl method's generic context. There are two cases
-                // and they're now distinguished structurally — by whether the
-                // method came from a protocol mixin — rather than by length-
-                // matching arithmetic on `impl_args.len() + proto_non_self_count`
-                // (which was four branches and never closed cleanly).
-                //
-                //   - impl method: `fn_def.generic_params` is `[impl's, own]`.
-                //     Pass `[impl_args..., proto_non_self_args...]` so the
-                //     method's own slots line up with proto's non-Self.
-                //   - protocol method (mixin'd into this impl): now uniform
-                //     with impl methods — `fn_def.generic_params` is just the
-                //     method's own. The protocol's generics (Self + others)
-                //     are bound via `bind_proto_generics` from the dyn
-                //     protocol's args, with `impl_ty` overriding Self.
-                let proto_args = proto_ty.proto_type_args();
-                let impl_args: &[&IrTy] = switch impl_ty.tag {
-                    IrTyTag::Struct => impl_ty.struct_ref().type_args,
-                    IrTyTag::Slice => {
-                        let buf = self.ctx.arena.alloc_slice::<&IrTy>(1);
-                        buf[0] = slice_ptr_ty;
-                        buf
-                    }
-                    _ => &[],
-                };
-
-                // Bind impl-struct generics in type_map (e.g. `impl Foo<T>`'s
-                // T → impl_ty.struct_ref().type_args[0]) so the method body
-                // resolves them when it references types like `&Foo<T>` or
-                // calls associated fns whose param types use T.
-                if impl_ty.tag == IrTyTag::Struct {
-                    let impl_struct_def_opt = self.ctx.struct_defs.get(&impl_ty.struct_ref().id._value);
-                    if impl_struct_def_opt.is_some() {
-                        let impl_struct_def = impl_struct_def_opt.unwrap();
-                        let n = std::cmp::min(impl_struct_def.generic_params.len(), impl_ty.struct_ref().type_args.len());
-                        for gi in 0usize..n {
-                            self.type_map.insert(impl_struct_def.generic_params[gi].id._value, impl_ty.struct_ref().type_args[gi]);
-                        }
-                    }
-                } else if impl_ty.tag == IrTyTag::Slice && slice_lang_struct_id != 0usize {
-                    let slice_struct_def_opt = self.ctx.struct_defs.get(&slice_lang_struct_id);
-                    if slice_struct_def_opt.is_some() {
-                        let slice_struct_def = slice_struct_def_opt.unwrap();
-                        if slice_struct_def.generic_params.len() >= 1 {
-                            self.type_map.insert(slice_struct_def.generic_params[0].id._value, slice_ptr_ty);
-                        }
-                    }
-                }
-
-                let method_type_args: &[&IrTy] = &[];
-                let is_proto_method = self.ctx.proto_method_proto_gp_ids.get(&fn_def.id._value).is_some();
-                if is_proto_method {
-                    // Build proto-generic args = [impl_ty, proto_args[1..]] so
-                    // Self → impl_ty and the protocol's other generics map
-                    // through positionally. Pass any leftover slots (= the
-                    // method's own) as method_type_args.
-                    let proto_arg_buf = self.ctx.arena.alloc_slice::<&IrTy>(std::cmp::max(proto_args.len(), 1usize));
-                    proto_arg_buf[0] = impl_ty;
-                    for i in 1usize..proto_args.len() {
-                        let a = proto_args[i];
-                        proto_arg_buf[i] = if a as &void as usize == 0usize { self.ctx.void_ty } else { a };
-                    }
-                    let _ = self.bind_proto_generics(fn_def, proto_arg_buf);
-                    // Methods with their own generics are not currently
-                    // dispatchable via a vtable entry without inference (the
-                    // entry would have to be specialised per call site, not
-                    // per impl). Leave method_type_args empty for now; the
-                    // method body still mono's correctly when its own
-                    // generics aren't actually used (typical for protocol
-                    // methods like `fmt`, `equals`, `hash`, etc.).
-                } else {
-                    // Plain impl method — its `generic_params` already
-                    // includes impl's placeholders, so pass [impl_args...,
-                    // proto_non_self_args...] padded to its length.
-                    let proto_non_self_count = if proto_args.len() >= 1 { proto_args.len() - 1 } else { 0 };
-                    let combined_total = impl_args.len() + proto_non_self_count;
-                    if fn_def.generic_params.len() == combined_total && combined_total > 0 {
-                        let buf = self.ctx.arena.alloc_slice::<&IrTy>(combined_total);
-                        for i in 0usize..impl_args.len() {
-                            let a = impl_args[i];
-                            buf[i] = if a as &void as usize == 0usize { self.ctx.void_ty } else { a };
-                        }
-                        for i in 0usize..proto_non_self_count {
-                            let a = proto_args[i + 1];
-                            buf[impl_args.len() + i] = if a as &void as usize == 0usize { self.ctx.void_ty } else { a };
-                        }
-                        method_type_args = buf;
-                    } else if proto_non_self_count == fn_def.generic_params.len() && fn_def.generic_params.len() > 0 {
-                        let nargs = proto_non_self_count;
-                        let buf = self.ctx.arena.alloc_slice::<&IrTy>(nargs);
-                        for i in 0usize..nargs {
-                            let a = proto_args[i + 1];
-                            buf[i] = if a as &void as usize == 0usize { self.ctx.void_ty } else { a };
-                        }
-                        method_type_args = buf;
-                    } else if impl_args.len() == fn_def.generic_params.len() && fn_def.generic_params.len() > 0 {
-                        let buf = self.ctx.arena.alloc_slice::<&IrTy>(impl_args.len());
-                        for i in 0usize..impl_args.len() {
-                            let a = impl_args[i];
-                            buf[i] = if a as &void as usize == 0usize { self.ctx.void_ty } else { a };
-                        }
-                        method_type_args = buf;
-                    }
-                }
+                let type_args = matched.unwrap();
+                let own = if fn_def.id._value == proto_method.id._value { 0usize } else { fn_def.generic_params.len() };
+                let method_type_args = type_args[..own];
+                self.bind_proto_generics(fn_def, type_args[own..]);
 
                 // Self may be referenced indirectly by the impl's method body
                 // (e.g. `Self::foo(...)`). The proto-method case binds it via
@@ -6042,35 +5946,27 @@ impl Mono {
         let arr_ty = self.ctx.arena.alloc(IrTy::mk_array(opaque_fn_ty, arr_items.len())) as &IrTy;
         let arr_lit_expr = self.alloc(IrExpr::list(IrTag::ArrayLit, arr_ty, arr_items));
 
-        // Mangle a unique name for this vtable.
-        let base_name: &[u8] = "_dyn_vtable";
-        let mangled = self.ctx.mangle_name(base_name);
-        let global_id = self.ctx.id_gen.next_id();
-
-        self.ctx.ir_globals.push(IrGlobal {
-            id: global_id,
-            name: base_name,
-            mangled_name: mangled,
-            ty: arr_ty,
-            init: Option::some(arr_lit_expr),
-            is_const: true,
-            is_extern: false,
-            attributes: &[],
-            const_failure: Option::none(),
-        });
-
-        // Build IrTag::GlobalRef referring to the just-emitted global, then
-        // take its address. The address of the array (which is also the
-        // address of element 0) is what dyn._vtable should hold; cast to
-        // &fn() so callers can do pointer arithmetic.
-        let global_ref = self.alloc(IrExpr::of_global(arr_ty, IrGlobalRef { id: global_id, mangled_name: mangled }));
-
-        let arr_addr = self.mk_ref(global_ref, true);
+        // The address of the array (which is also the address of element 0)
+        // is what dyn._vtable should hold; cast to &fn() so callers can do
+        // pointer arithmetic.
+        let arr_addr = self.mk_ref(self.mk_const_global("_dyn_vtable", arr_ty, arr_lit_expr), true);
         let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
         let result = self.mk_cast(arr_addr, opaque_fn_ptr_ty);
 
         self.ctx.dyn_vtable_cache.insert(cache_key, result);
         Option::some(result)
+    }
+
+    /// Whether `ty`, what `next` of the iterator returns, is an `Option`
+    /// (whose fields are `_is_some` and `_inner`).
+    fn check_yields_option(self: &mut Mono, iter_ty: &IrTy, ty: &IrTy, span: Span) -> bool {
+        if ty.tag == IrTyTag::Struct && ty.struct_ref().fields.len() == 2 {
+            return true;
+        }
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+            std::fmt::format!("`{}` is not an iterator: its `next` returns `{}`, not an `Option`",
+                self.ir_type_name(iter_ty), self.ir_type_name(ty)).unwrap().as_slice()));
+        false
     }
 
     /// `val` as a value of `expected_ty`, if it coerces to it (as in
@@ -6151,44 +6047,24 @@ impl Mono {
             return Option::some(self.mk_after(val, self.alloc(IrExpr::of_fn(expected_ty, fn_ref))));
         }
 
-        // Coerce &T (or any pointer) to a dyn struct (`&dyn Proto` resolved
-        // to the lang(dyn) struct). Builds a real vtable for T's
-        // implementation of Proto's methods and threads its address into
-        // the dyn fat pointer's `_vtable` slot. If vtable construction fails
-        // (e.g. unknown protocol), falls back to a null vtable so the
-        // coercion still type-checks (matching prior behaviour).
-        if expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Pointer {
-            let dyn_lang_id = self.ctx.get_lang_item("dyn");
-            if dyn_lang_id.is_some() && expected_ty.struct_ref().id._value == dyn_lang_id.unwrap() {
-                // Build dyn fat pointer: { _ptr: val (cast to &void), _vtable: &VTABLE[0] }
-                let void_ty = self.ctx.void_ty;
-                let void_ptr_ty = self.ctx.make_ptr_ty(void_ty, val.ty.is_const());
-                let data_cast = self.mk_cast(val, void_ptr_ty);
-                // _vtable field type: per sysroot, `&fn()` (a fn pointer to
-                // a no-arg function). The make_ptr_ty here pairs with the
-                // const opaque-fn-pointer type built by build_dyn_vtable_ref.
-                let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty);
-                let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
-
-                let impl_ty = val.ty.inner();
-                let protos_tuple = if expected_ty.struct_ref().type_args.len() > 0 {
-                    expected_ty.struct_ref().type_args[0]
-                } else {
-                    self.ctx.void_ty
-                };
-
-                let vtable_expr = self.build_dyn_vtable_ref(impl_ty, protos_tuple);
-                let vtable_cast: &IrExpr = if vtable_expr.is_some() {
-                    self.mk_cast(vtable_expr.unwrap(), opaque_fn_ptr_ty)
-                } else {
-                    self.alloc(IrExpr::of(IrTag::NullLit, opaque_fn_ptr_ty))
-                };
-
-                let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-                items[0] = data_cast;
-                items[1] = vtable_cast;
-                return Option::some(self.alloc(IrExpr::struct_lit(expected_ty, items)));
+        // Coerce a pointer to a `dyn` (the lang(dyn) struct over the protocols
+        // and the data pointer type): the pointer, and the vtable of its type.
+        if expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Pointer
+            && self.ctx.is_lang_item(expected_ty.struct_ref().id._value, "dyn") {
+            let args = expected_ty.type_args();
+            if args.len() != 2 || (val.ty.is_const() && !args[1].is_const()) {
+                return Option::none();
             }
+            // (Without one if the type does not have the protocols, which is
+            // reported.)
+            let vtable_ty = self.ctx.make_ptr_ty(self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty), true);
+            let vtable = self.build_dyn_vtable_ref(val.ty.inner(), args[0])
+                .unwrap_or(self.alloc(IrExpr::of(IrTag::NullLit, vtable_ty)));
+
+            let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+            items[0] = self.mk_cast(val, args[1]);
+            items[1] = vtable;
+            return Option::some(self.alloc(IrExpr::struct_lit(expected_ty, items)));
         }
 
         Option::none()
@@ -6312,7 +6188,9 @@ impl Mono {
                 ta[0] = val.ty;
                 ta as &[&IrTy]
             };
+            let caller_type_map = self.enter_type(val.ty);
             let fn_idx = self.mono_function(def, type_args);
+            self.leave_type(caller_type_map);
             let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
             let args = self.ctx.arena.alloc_slice::<&IrExpr>(1);
             args[0] = self.mk_ref(val, true);
@@ -6476,6 +6354,12 @@ impl Mono {
                 self.unify_type_for_inference(param_ty.inner(), arg_ty.inner().inner(), inferred, found, generic_params);
             }
         } else if param_ty.tag == TyTag::Generic && param_ty.elems().len() > 0 {
+            // (Another generic type says nothing about the arguments.)
+            if arg_ty.tag == IrTyTag::Struct && param_ty.inner().tag == TyTag::Named
+                && param_ty.inner().id()._value != arg_ty.struct_ref().id._value
+                && self.ctx.struct_defs.contains(&param_ty.inner().id()._value) {
+                return;
+            }
             if arg_ty.tag == IrTyTag::Struct && arg_ty.struct_ref().type_args.len() >= param_ty.elems().len() {
                 for i in 0usize..param_ty.elems().len() {
                     self.unify_type_for_inference(param_ty.elems()[i], arg_ty.struct_ref().type_args[i], inferred, found, generic_params);
@@ -6887,48 +6771,57 @@ impl Mono {
     }
 
     fn report_unsatisfied_bound(self: &mut Mono, ty: &IrTy, bound: &Ty, negated: bool, span: Span) {
-        let ty_name = self.ir_type_name(ty);
         let bound_ir = self.resolve_type(bound);
-        let bound_name = self.ir_type_name(bound_ir);
-        // For a user protocol, name the method that is missing (as alumina-boot).
-        let missing = if !negated && bound_ir.tag == IrTyTag::Protocol {
-            self.ctx.protocol_defs.get(&bound_ir.proto_id())
-                .and_then(|&self, =ty, p: &ProtocolDef| -> Option<&[u8]> { self.missing_protocol_method(ty, p) })
-        } else {
-            Option::none()
-        };
-        let callable_mismatch = if !negated && bound_ir.tag == IrTyTag::Protocol
-            && self.ctx.is_lang_item(bound_ir.proto_id(), "proto_callable") {
-            self.callable_mismatch(ty, bound_ir.proto_type_args())
-        } else {
-            Option::none()
-        };
-        let message = if negated {
-            std::fmt::format!("type `{}` matches `{}`, which it must not", ty_name, bound_name)
-        } else if callable_mismatch.is_some() {
-            std::fmt::format!("type `{}` does not match `{}` ({})", ty_name, bound_name, callable_mismatch.unwrap())
-        } else if missing.is_some() {
-            std::fmt::format!("type `{}` does not match `{}` (missing method `{}`)", ty_name, bound_name, missing.unwrap())
-        } else {
-            std::fmt::format!("type `{}` does not match `{}`", ty_name, bound_name)
-        };
+        if !negated && bound_ir.tag == IrTyTag::Protocol {
+            let args = bound_ir.proto_type_args();
+            let proto = self.ctx.protocol_defs.get(&bound_ir.proto_id());
+            let mismatch = if self.ctx.is_lang_item(bound_ir.proto_id(), "proto_callable") {
+                self.callable_mismatch(ty, args).map(|m: &[u8]| -> (&[u8], &[u8], &[u8]) { (m, "", "") })
+            } else if proto.is_some() {
+                // (For a user's protocol, what is wrong with which method.)
+                self.protocol_mismatch(ty, proto.unwrap(), args)
+            } else {
+                Option::none()
+            };
+            if mismatch.is_some() {
+                self.report_protocol_mismatch(ty, bound_ir, mismatch.unwrap(), span);
+                return;
+            }
+        }
+        let message = std::fmt::format!("type `{}` {} `{}`{}", self.ir_type_name(ty),
+            if negated { "matches" } else { "does not match" }, self.ir_type_name(bound_ir),
+            if negated { ", which it must not" } else { "" });
         self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()));
     }
 
-    /// The first method of `proto` that `ty` does not have, if any.
-    fn missing_protocol_method(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef) -> Option<&[u8]> {
-        let scope_idx = self.method_scope(ty);
-        for method in proto.methods.iter_ref() {
-            if scope_idx == 0 || self.ctx.scopes.get(scope_idx).items.get(&method.name).is_none() {
-                return Option::some(method.name);
-            }
+    /// Report that `ty` does not match `proto` (see `protocol_mismatch`).
+    fn report_protocol_mismatch(self: &mut Mono, ty: &IrTy, proto: &IrTy, mismatch: (&[u8], &[u8], &[u8]), span: Span) {
+        let (before, method, after) = mismatch;
+        let quote = if method.is_empty() { "" } else { "`" };
+        let message = std::fmt::format!("type `{}` does not match `{}` ({}{}{}{}{})",
+            self.ir_type_name(ty), self.ir_type_name(proto), before, quote, method, quote, after);
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()),
+            hints::protocol(self, ty, proto));
+    }
+
+    /// The generic parameters of the struct, protocol or type alias `id`.
+    fn type_generic_params(self: &Mono, id: Id) -> Option<&[GenericParam]> {
+        let struct_def = self.ctx.struct_defs.get(&id._value);
+        if struct_def.is_some() {
+            return Option::some(struct_def.unwrap().generic_params);
         }
-        Option::none()
+        let protocol = self.ctx.protocol_defs.get(&id._value);
+        if protocol.is_some() {
+            return Option::some(protocol.unwrap().generic_params);
+        }
+        self.ctx.type_aliases.get(&id._value).map(|a: &TypeAlias| -> &[GenericParam] { a.generic_params })
     }
 
     /// Report explicit generic arguments whose number does not fit the item's
     /// generic parameters (trailing defaulted ones may be omitted).
-    fn check_generic_arity(self: &mut Mono, params: &[GenericParam], given: usize, span: Span) {
+    /// Returns those of `args` that there are parameters for.
+    fn check_generic_arity(self: &mut Mono, params: &[GenericParam], args: &[&IrTy], span: Span) -> &[&IrTy] {
+        let given = args.len();
         let required = params.len();
         while required > 0 && params[required - 1].default_ty.is_some() {
             required -= 1;
@@ -6936,9 +6829,13 @@ impl Mono {
         if given < required || given > params.len() {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
                 span,
-                std::fmt::format!("{} generic parameters expected, {} found", params.len(), given).unwrap().as_slice(),
+                std::fmt::format!(
+                    "{} generic parameter{} expected, {} found",
+                    params.len(), if params.len() == 1 { "" } else { "s" }, given,
+                ).unwrap().as_slice(),
             ));
         }
+        args[..std::cmp::min(given, params.len())]
     }
 
     /// Call the lang-item function `name` (e.g. `slice_index`) with explicit
@@ -6956,7 +6853,87 @@ impl Mono {
             ir_args[i] = self.check_and_coerce(args[i], ir_fn.params[i].ty, span);
         }
         let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
-        Option::some(self.mk_call(fn_ref, ir_args, ir_fn.return_type))
+        Option::some(self.track_call(self.mk_call(fn_ref, ir_args, ir_fn.return_type), span))
+    }
+
+    /// A call at `span` of a `#[track_caller]` function as one that passes
+    /// its location; other calls as they are.
+    fn track_call(self: &mut Mono, call: &IrExpr, span: Span) -> &IrExpr {
+        let target = call.call_target();
+        if target.tag != CallKind::Direct {
+            return call;
+        }
+        let idx = self.ctx.fn_indices.get(&target.fn_ref.mangled_name);
+        if idx.is_none() || self.ctx.ir_functions[idx.unwrap()].tracked == 0 {
+            return call;
+        }
+        let tracked = &self.ctx.ir_functions[self.ctx.ir_functions[idx.unwrap()].tracked - 1];
+        let args = call.items();
+        if args.len() + 1 != tracked.params.len() {
+            return call;
+        }
+        self.mk_tracked_call(tracked, args, self.location(span))
+    }
+
+    fn mk_tracked_call(self: &mut Mono, tracked: &IrFunction, args: &[&IrExpr], location: &IrExpr) -> &IrExpr {
+        let all = self.ctx.arena.alloc_slice::<&IrExpr>(args.len() + 1);
+        args.copy_to_nonoverlapping(&all[0]);
+        all[args.len()] = location;
+        self.mk_call(IrFnRef { id: tracked.id, mangled_name: tracked.mangled_name }, all, tracked.return_type)
+    }
+
+    /// The location of the code at `span`, for a `#[track_caller]` function
+    /// that it calls: a pointer to a file, line and column. In another such
+    /// function, it is the location of the call of that one.
+    fn location(self: &mut Mono, span: Span) -> &IrExpr {
+        if self.caller_location.is_some() {
+            return self.caller_location.unwrap();
+        }
+        let cache_key = (span.file_id, span.start, span.expansion);
+        let cached = self.ctx.locations.get(&cache_key);
+        if cached.is_some() {
+            return cached.unwrap();
+        }
+        let (file, line, column) = self.ctx.diag.location(span);
+        let ty = self.location_type().inner();
+        let name = IrExpr::void_expr(ty.elems()[0]);
+        name.tag = IrTag::StringLit;
+        name._data.lit.str_val = file;
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+        items[0] = self.alloc(name);
+        items[1] = self.mk_int_lit(ty.elems()[1], line as u64);
+        items[2] = self.mk_int_lit(ty.elems()[2], column as u64);
+        let place = self.mk_const_global("_location", ty, self.alloc(IrExpr::list(IrTag::TupleLit, ty, items)));
+        let result = self.mk_ref(place, true);
+        self.ctx.locations.insert(cache_key, result);
+        result
+    }
+
+    /// `&(&[u8], i32, i32)`
+    fn location_type(self: &mut Mono) -> &IrTy {
+        let i32_ty = self.ctx.intern_builtin_ty(BuiltinType::I32);
+        let elems = self.ctx.arena.alloc_slice::<&IrTy>(3);
+        elems[0] = self.ctx.make_slice_ty(self.ctx.intern_builtin_ty(BuiltinType::U8), true);
+        elems[1] = i32_ty;
+        elems[2] = i32_ty;
+        self.ctx.make_ptr_ty(self.ctx.make_tuple_ty(elems), true)
+    }
+
+    /// A new constant of the program, that is not one of the source.
+    fn mk_const_global(self: &mut Mono, name: &[u8], ty: &IrTy, init: &IrExpr) -> &IrExpr {
+        let global = IrGlobal {
+            id: self.ctx.id_gen.next_id(),
+            name: name,
+            mangled_name: self.ctx.mangle_name(name),
+            ty: ty,
+            init: Option::some(init),
+            is_const: true,
+            is_extern: false,
+            attributes: &[],
+            const_failure: Option::none(),
+        };
+        self.ctx.ir_globals.push(global);
+        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
     }
 
     /// Infer `def`'s type arguments by unifying its parameter types with the
@@ -6991,14 +6968,16 @@ impl Mono {
         let def = fn_def?;
 
         let total_args = 1usize + expr.args().len();
+        // (What is missing may be what the type arguments follow from.)
+        let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+        if !tuple_args && !def.params.is_empty() && (total_args < def.params.len() || total_args > def.params.len() && !def.is_variadic) {
+            return Option::some(self.wrong_arg_count(expr.span, def.params.len() - 1, expr.args().len()));
+        }
 
         // Resolve type args from explicit turbofish
         let type_args: &[&IrTy] = &[];
         if expr.type_args().len() > 0 {
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved = self.resolve_types(expr.type_args());
             type_args = resolved;
         }
 
@@ -7010,6 +6989,10 @@ impl Mono {
                 ast_args[1 + i] = expr.args()[i];
             }
             type_args = self.infer_type_args(def, ast_args);
+            if self.has_uninferred_generics(def, type_args, 0) {
+                let hint = hints::receiver(self, expr, ir_obj.ty, def);
+                return Option::some(self.type_hint_required_with(expr.span, hint));
+            }
         }
 
         // Build IR args: use already-lowered ir_obj, lower remaining args
@@ -7053,147 +7036,44 @@ impl Mono {
         let method_name = field_expr.str_val();
 
         // The receiver's type, through any number of pointers (auto-deref).
-        let scope_idx: u32 = 0u32;
-        let method_type_args: &[&IrTy] = &[];
         let resolved_ty = ir_obj.ty;
         while resolved_ty.tag == IrTyTag::Pointer {
             resolved_ty = resolved_ty.inner();
         }
 
-
-        switch resolved_ty.tag {
-            IrTyTag::Struct => {
-                // Detect a `&dyn Proto` value: the resolved struct is the lang(dyn)
-                // struct. Lower to real vtable dispatch — load the fn pointer at
-                // the method's protocol-declared index, cast to the typed fn
-                // pointer (with Self → &void), and call with (dyn._ptr, args...).
-                let dyn_lang_id = self.ctx.get_lang_item("dyn");
-                if dyn_lang_id.is_some() && resolved_ty.struct_ref().id._value == dyn_lang_id.unwrap() {
-                    let dispatch = self.lower_dyn_method_call(expr, ir_obj, resolved_ty, method_name);
-                    if dispatch.is_some() {
-                        return dispatch;
-                    }
-                }
-                // As in alumina-boot, a field takes precedence over a method of
-                // the same name: `s.f(...)` calls the field's value.
-                let (_idx, _ty, is_field) = self.resolve_field(resolved_ty, method_name);
-                if is_field {
-                    return Option::none();
-                }
-                scope_idx = resolved_ty.struct_ref().scope_idx;
-                method_type_args = resolved_ty.struct_ref().type_args;
-            }
-            IrTyTag::Enum => {
-                scope_idx = resolved_ty.enum_ref().scope_idx;
-            }
-            IrTyTag::Slice => {
-                // Look up #[lang(slice)] struct for methods on slice types
-                // slice<Ptr> where Ptr is the pointer-to-element type
-                let lang_id = self.ctx.get_lang_item("slice");
-                if lang_id.is_some() {
-                    let sd = self.ctx.struct_defs.get(&lang_id.unwrap());
-                    if sd.is_some() {
-                        // (Its type arguments follow from the receiver: the
-                        // self parameter `slice<Ptr>` gives Ptr.)
-                        scope_idx = sd.unwrap().scope_idx;
-                    }
-                }
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
+        if resolved_ty.tag == IrTyTag::Struct {
+            // A `&dyn Proto` is the lang(dyn) struct: its methods are called
+            // through its vtable.
+            if self.ctx.is_lang_item(resolved_ty.struct_ref().id._value, "dyn") {
+                let dispatch = self.lower_dyn_method_call(expr, ir_obj, resolved_ty, method_name);
+                if dispatch.is_some() {
+                    return dispatch;
                 }
             }
-            IrTyTag::Array => {
-                scope_idx = self.ctx.get_lang_item("builtin_array")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
-                }
-            }
-            IrTyTag::Tuple => {
-                scope_idx = self.ctx.get_lang_item("builtin_tuple")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
-                }
-            }
-            IrTyTag::Fn, IrTyTag::FnPointer, IrTyTag::Closure => {
-                scope_idx = self.ctx.get_lang_item("builtin_callable")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
-                }
-            }
-            IrTyTag::Builtin => {
-                // Look up #[lang(builtin_X)] struct to find methods on builtin types
-                let lang_name = resolved_ty.builtin().lang_name();
-                if lang_name.len() > 0 {
-                    scope_idx = self.ctx.get_lang_item(lang_name)
-                        .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                        .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                        .unwrap_or(scope_idx);
-                }
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
-                }
-            }
-            IrTyTag::Void => {
-                // The unit type `()` collapses to void_ty in `make_tuple_ty`.
-                // Treat it as a zero-tuple for method-dispatch so e.g. `().len()`
-                // routes to builtin_tuple's impl.
-                scope_idx = self.ctx.get_lang_item("builtin_tuple")
-                    .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
-                    .map(|sd: &StructDef| -> u32 { sd.scope_idx })
-                    .unwrap_or(scope_idx);
-                if scope_idx == 0 {
-                    if field_expr.id2()._value != 0 {
-                        return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                    }
-                    return Option::none();
-                }
-            }
-            _ => {
-                if field_expr.id2()._value != 0 {
-                    return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-                }
+            // As in alumina-boot, a field takes precedence over a method of
+            // the same name: `s.f(...)` calls the field's value.
+            let (_idx, _ty, is_field) = self.resolve_field(resolved_ty, method_name);
+            if is_field {
                 return Option::none();
             }
         }
-        if scope_idx == 0 {
-            if field_expr.id2()._value != 0 {
-                return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-            }
-            return Option::none();
-        }
 
-        // Look up method in type's scope
-        let method_item = self.ctx.scopes.get(scope_idx).items.get(&method_name);
+        // (A slice's type arguments follow from the receiver: the self
+        // parameter `slice<Ptr>` gives Ptr.)
+        let method_type_args = resolved_ty.type_args();
+        let scope_idx = self.method_scope(resolved_ty);
+        let method_item = if scope_idx != 0 {
+            self.ctx.scopes.get(scope_idx).items.get(&method_name)
+        } else {
+            Option::none()
+        };
         if method_item.is_none() {
-            // UFCS fallback: if the FieldAccess has a hint (id2), try calling as free function
-            if field_expr.id2()._value != 0 {
-                return self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize });
-            }
-            return Option::none();
+            // Try a function of that name, if there is one where it is called.
+            return if field_expr.id2()._value != 0 {
+                self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize })
+            } else {
+                Option::none()
+            };
         }
         let item = method_item.unwrap();
 
@@ -7209,6 +7089,8 @@ impl Mono {
         // Look up the FnDef
         let fn_def = self.ctx.fn_defs.get(&fn_id._value);
         let def = fn_def?;
+
+        let caller_types = self.enter_type(resolved_ty);
 
         // The protocol bindings below are for instantiating this method only:
         // they must not leak into the caller's context (e.g. an `IteratorExt`
@@ -7246,17 +7128,13 @@ impl Mono {
             // depends on the same ids being bound. Cheap (4 inserts) and
             // strictly additive.
             let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
-            if impl_gp_ids.is_some() && resolved_ty.tag == IrTyTag::Struct {
+            if impl_gp_ids.is_some() {
                 let ids = impl_gp_ids.unwrap();
-                let n_gp = std::cmp::min(ids.len(), resolved_ty.struct_ref().type_args.len());
-                for gi in 0usize..n_gp {
-                    self.type_map.insert(ids[gi]._value, resolved_ty.struct_ref().type_args[gi]);
+                for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
+                    self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             let consumed = self.bind_proto_generics(def, resolved);
             method_type_args = resolved[consumed..];
         }
@@ -7266,10 +7144,7 @@ impl Mono {
         // The function's generic_params are [K, V], so combined = [i32, String]
         let combined_type_args = method_type_args;
         if expr.type_args().len() > 0 {
-            let resolved_turbofish = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved_turbofish[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved_turbofish = self.resolve_types(expr.type_args());
             if method_type_args.len() > 0 {
                 // Combine: struct type args first, then turbofish type args
                 let total = method_type_args.len() + expr.type_args().len();
@@ -7309,8 +7184,10 @@ impl Mono {
                 inf.unify(self, self_param_ty, resolved_ty);
             }
             let implied = combined_type_args[0..std::cmp::min(method_type_args.len(), combined_type_args.len())];
+            self.caller_type_map = caller_types;
             let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
             mono::infer::infer_call(self, &inf, params, expr.args(), def.return_type, false, implied);
+            self.caller_type_map = Option::none();
 
             // A generic parameter that nothing determines needs a type hint.
             for (i, param) in def.generic_params.iter().enumerate() {
@@ -7338,6 +7215,7 @@ impl Mono {
         let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
         self.type_map.free();
         self.type_map = caller_type_map;
+        self.leave_type(caller_types);
 
         // Build args: &obj as first arg, then the call args
         let total_args = 1usize + expr.args().len();
@@ -7429,6 +7307,7 @@ impl Mono {
             is_zero_sized: is_closure_zst,
             scope_idx: 0,
             type_args: &[],
+            captured: &[],
             is_packed: false,
             attributes: &[],
             namespace: "",
@@ -7500,6 +7379,7 @@ impl Mono {
             type_args: &[],
             namespace: namespace,
             outer: self.current_fn_idx,
+            tracked: 0,
         };
         self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
         self.ctx.ir_functions.push(placeholder);
@@ -7594,18 +7474,14 @@ impl Mono {
         mono::intrinsics::lower_intrinsic(self, name, type_args, ir_type_args, expr)
     }
 
-    // Instantiate a generic const at a turbofish-value site: `NAME::<T1, T2, ...>`.
-    // Binds the const's generic_params to the resolved type args, lowers the init
-    // expression with those bindings, and for consts inlines the const-evaluated
-    // value. Snapshot/restore mirrors mono_function's so nested instantiations
-    // don't leak bindings into the caller.
     /// A reference to a static or const item, instantiating a generic one
     /// with `type_args`. Every distinct instantiation is a single global,
     /// emitted on first use: its address is stable and, for statics, writes
     /// through one reference are seen through all others.
     fn lower_static_ref(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy]) -> &IrExpr {
         let type_args = self.complete_type_args(def.generic_params, type_args);
-        let cache_key = MonoKey::new(def.id, type_args);
+        let captured: &[&IrTy] = if def.is_const { self.current_types(def.captures) } else { &[] };
+        let cache_key = MonoKey::new(def.id, self.concat_types(type_args, captured));
         let cached = self.ctx.static_cache.get(&cache_key);
         let global_idx = if cached.is_some() {
             cached.unwrap()
@@ -7696,6 +7572,14 @@ impl Mono {
         self.ctx.arena.alloc_slice_copy(buf.as_slice())
     }
 
+    /// Another function or static with a body must not have the symbol `name`.
+    fn check_exported_once(self: &mut Mono, name: &[u8], span: Span) {
+        if !self.ctx.exported.insert(name) {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+                std::fmt::format!("`{}` is exported more than once", name).unwrap().as_slice()));
+        }
+    }
+
     /// Emit the global for one instantiation of a static or const item and
     /// return its index in `ir_globals`.
     fn emit_static(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy], cache_key: MonoKey) -> usize {
@@ -7708,7 +7592,7 @@ impl Mono {
         });
 
         // Each instantiation of a generic item is its own global.
-        let id = if def.generic_params.is_empty() { def.id } else { self.ctx.id_gen.next_id() };
+        let id = if cache_key.args.is_empty() { def.id } else { self.ctx.id_gen.next_id() };
         let mangled = if link_name.is_some() {
             link_name.unwrap()
         } else if is_extern || keep_name {
@@ -7716,8 +7600,11 @@ impl Mono {
         } else {
             // (A static in a function body is one for all its instances.)
             let namespace = self.item_namespace(def.id._value, false);
-            self.ctx.mangle_path(namespace, def.name, type_args)
+            self.ctx.mangle_path(namespace, def.name, cache_key.args)
         };
+        if (keep_name || link_name.is_some()) && !is_extern {
+            self.check_exported_once(mangled, def.span);
+        }
 
         // The initializer is lowered like a function body of its own: with
         // the item's generic params bound, and none of the referencing
@@ -7725,9 +7612,7 @@ impl Mono {
         let outer_type_map = self.type_map;
         let saved_fn_state = self.enter_fn(self.ctx.void_ty);
         self.type_map = outer_type_map.clone();
-        for i in 0usize..std::cmp::min(def.generic_params.len(), type_args.len()) {
-            self.type_map.insert(def.generic_params[i].id._value, type_args[i]);
-        }
+        self.bind_type_params(def.generic_params, type_args);
 
         let ty = def.ty.map(|&self, t: &Ty| -> &IrTy { self.resolve_type(t) }).unwrap_or(self.ctx.void_ty);
 
@@ -7928,10 +7813,7 @@ impl Mono {
                 let def = fn_def.unwrap();
                 if def.abi.is_some() && def.abi.unwrap() == "intrinsic" {
                     // Resolve type args for intrinsics
-                    let ir_type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-                    for i in 0usize..expr.type_args().len() {
-                        ir_type_args[i] = self.resolve_type(expr.type_args()[i]);
-                    }
+                    let ir_type_args = self.resolve_types(expr.type_args());
                     return self.lower_intrinsic(def.name, expr.type_args(), ir_type_args, expr);
                 }
             }
@@ -7965,21 +7847,16 @@ impl Mono {
         if expr.tag == ExprTag::TurbofishValue && expr.lhs().tag == ExprTag::StaticRef {
             let sd_opt = self.ctx.static_defs.get(&expr.lhs().id()._value);
             if sd_opt.is_some() && sd_opt.unwrap().generic_params.len() > 0 {
-                let type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-                for i in 0usize..expr.type_args().len() {
-                    type_args[i] = self.resolve_type(expr.type_args()[i]);
-                }
-                return self.lower_static_ref(sd_opt.unwrap(), type_args);
+                let type_args = self.resolve_types(expr.type_args());
+                let params = sd_opt.unwrap().generic_params;
+                return self.lower_static_ref(sd_opt.unwrap(), self.check_generic_arity(params, type_args, expr.span));
             }
         }
 
         // Check for turbofish generic calls: func::<T>(args)
         if expr.type_args().len() > 0 && expr.lhs().tag == ExprTag::FnRef {
             // Resolve type args
-            let resolved_type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved_type_args[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved_type_args = self.resolve_types(expr.type_args());
 
             // Look up the function definition
             let fn_def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
@@ -8020,7 +7897,7 @@ impl Mono {
 
                 // Explicit generic arguments are all or nothing (as in
                 // alumina-boot); only defaulted trailing ones may be left out.
-                self.check_generic_arity(def.generic_params, resolved_type_args.len(), expr.span);
+                resolved_type_args = self.check_generic_arity(def.generic_params, resolved_type_args, expr.span);
 
                 // If fewer explicit type args than generic params, infer the rest
                 let call_ta = resolved_type_args;
@@ -8157,10 +8034,7 @@ impl Mono {
                         let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
                         if mixin_ast_args.is_some() {
                             let ast_args = mixin_ast_args.unwrap();
-                            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                            for i in 0usize..ast_args.len() {
-                                resolved[i] = self.resolve_type(ast_args[i]);
-                            }
+                            let resolved = self.resolve_types(ast_args);
                             let _ = self.bind_proto_generics(def, resolved);
                             did_mixin_self = true;
                         }
@@ -8294,8 +8168,19 @@ impl Mono {
                     recv_ty = recv_ty.inner();
                 }
                 let ty_name = self.ir_type_name(recv_ty);
-                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_method(expr.span, expr.lhs().str_val(), ty_name),
-                    self.method_hint(recv_ty, expr.lhs().str_val()));
+                let name = expr.lhs().str_val();
+                let error = if !hints::in_try(self, expr.span) {
+                    diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
+                } else if name == "is_ok" || name == "is_some" {
+                    diagnostics::CodeDiagnostic::generic_error(expr.span,
+                        std::fmt::format!("`?` cannot be used on `{}` here", ty_name).unwrap().as_slice())
+                } else if self.ctx.diag.has_errors {
+                    // (The first method that `?` calls was reported.)
+                    return self.mk_error();
+                } else {
+                    diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
+                };
+                self.emit_diag_with_hint(error, hints::method(self, expr, recv_ty));
             } else if ir_callee.ty.is_never() {
                 // (Reported, or the call is never made.)
                 return self.mk_never(ir_callee);
@@ -8362,7 +8247,7 @@ impl Mono {
             if i.is_none() {
                 self.lower_expr(fi.value);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_field(
-                    fi.span, fi.name, self.ir_type_name(ir_ty)), self.field_hint(ir_ty, fi.name));
+                    fi.span, fi.name, self.ir_type_name(ir_ty)), hints::field(self, ir_ty, fi.name));
                 continue;
             }
             if initialized[i.unwrap()] {

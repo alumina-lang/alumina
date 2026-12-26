@@ -11,7 +11,7 @@ use ir::*;
 use scope::*;
 use diagnostics::DiagnosticContext;
 use aluminac_common::arena::Arena;
-use aluminac_common::node_kinds::{NodeKind, FieldKind, NODE_KINDS, NodeVisitor};
+use aluminac_common::node_kinds::{NodeKind, FieldKind, FIELD_IDS, NODE_KINDS, NodeVisitor};
 use aluminac_common::common::{child_by, children_by, NodeVisitorExt};
 use tree_sitter::{Node, TSFieldId, TSTreeCursor};
 
@@ -37,12 +37,7 @@ impl Pass2 {
         // The items pass 1 found, with their syntax nodes (macros are
         // collected separately, see collect_macros; mixins before any file's
         // pass 2, see register_mixins).
-        self.process_structs();
-        self.process_enums();
-        self.process_protocols();
-        self.process_functions();
-        self.process_type_aliases();
-        self.process_statics();
+        self.process_items_from(0, 0, 0, self.ctx.pending_mixins.len(), 0, 0, 0);
     }
 
     /// Process pending items added after the given starting indices.
@@ -57,75 +52,65 @@ impl Pass2 {
         type_aliases_start: usize,
         statics_start: usize,
     ) {
-        // Each loop below copies its pending entry by value: any of the
-        // build_* calls can ultimately parse an expression/body that triggers
-        // recursive Pass1, which may push to the same pending vector and
-        // invalidate a borrow. See the comment on `process_functions`.
-        let si = structs_start;
-        loop {
-            if si >= self.ctx.pending_structs.len() { break; }
-            let pending = self.ctx.pending_structs[si];
-            let item_node = pending.node;
-            self.build_struct(item_node, &pending);
-            si = si + 1usize;
+        // (Those in the bodies of these items are added to the same lists, and
+        // are processed with the blocks they are in.)
+        let structs_end = self.ctx.pending_structs.len();
+        let enums_end = self.ctx.pending_enums.len();
+        let protocols_end = self.ctx.pending_protocols.len();
+        let functions_end = self.ctx.pending_functions.len();
+        let type_aliases_end = self.ctx.pending_type_aliases.len();
+        let statics_end = self.ctx.pending_statics.len();
+
+        // Each loop below copies its pending entry by value: building an item
+        // can add to the lists, which may move them.
+        for i in structs_start..structs_end {
+            let pending = self.ctx.pending_structs[i];
+            self.build_struct(pending.node, &pending);
         }
-        let ei = enums_start;
-        loop {
-            if ei >= self.ctx.pending_enums.len() { break; }
-            let pending = self.ctx.pending_enums[ei];
-            let item_node = pending.node;
-            self.build_enum(item_node, &pending);
-            ei = ei + 1usize;
+        for i in enums_start..enums_end {
+            let pending = self.ctx.pending_enums[i];
+            self.build_enum(pending.node, &pending);
         }
-        let pi = protocols_start;
-        loop {
-            if pi >= self.ctx.pending_protocols.len() { break; }
-            let pending = self.ctx.pending_protocols[pi];
-            let item_node = pending.node;
-            self.build_protocol(item_node, &pending);
-            pi = pi + 1usize;
+        for i in protocols_start..protocols_end {
+            let pending = self.ctx.pending_protocols[i];
+            self.build_protocol(pending.node, &pending);
         }
         // Mixins reference protocol items, so they must come after protocols
-        self.process_mixins_from(mixins_start);
+        self.process_mixins(mixins_start);
         // Functions are processed last since they may contain nested blocks.
-        let fi = functions_start;
-        loop {
-            if fi >= self.ctx.pending_functions.len() { break; }
-            let pending = self.ctx.pending_functions[fi];
-            let item_node = pending.node;
-            self.build_function(item_node, &pending);
-            fi = fi + 1usize;
+        for i in functions_start..functions_end {
+            let pending = self.ctx.pending_functions[i];
+            self.build_function(pending.node, &pending);
         }
-        let ti = type_aliases_start;
-        loop {
-            if ti >= self.ctx.pending_type_aliases.len() { break; }
-            let pending = self.ctx.pending_type_aliases[ti];
-            let item_node = pending.node;
-            self.build_type_alias(item_node, &pending);
-            ti = ti + 1usize;
+        for i in type_aliases_start..type_aliases_end {
+            let pending = self.ctx.pending_type_aliases[i];
+            self.build_type_alias(pending.node, &pending);
         }
-        let xi = statics_start;
-        loop {
-            if xi >= self.ctx.pending_statics.len() { break; }
-            let pending = self.ctx.pending_statics[xi];
-            let item_node = pending.node;
-            self.build_static(item_node, &pending);
-            xi = xi + 1usize;
+        for i in statics_start..statics_end {
+            let pending = self.ctx.pending_statics[i];
+            self.build_static(pending.node, &pending);
         }
     }
 
-    fn process_mixins_from(self: &mut Pass2, start: usize) {
+    fn process_mixins(self: &mut Pass2, start: usize) {
         let i = start;
         loop {
             if i >= self.ctx.pending_mixins.len() { break; }
             let pending = self.ctx.pending_mixins[i];
             i = i + 1usize;
-            let mixin_node = pending.node;
-            let proto_node = child_by!(mixin_node, FieldKind::Protocol);
+            let node = pending.node;
+
+            // Get the protocol type from the mixin node
+            let proto_node = child_by!(node, FieldKind::Protocol);
             if proto_node.is_none() {
                 continue;
             }
+
+            // Parse the protocol type reference
             let proto_ty = self.parse_type(proto_node.unwrap(), pending.type_scope_idx);
+
+            // Extract the protocol ID and type args from the type
+            // It could be TyTag::Named (simple) or TyTag::Generic (with type args)
             let proto_id_val: usize = 0usize;
             let has_proto_id = false;
             let mixin_ty_args: &[&Ty] = &[];
@@ -135,36 +120,33 @@ impl Pass2 {
             } else if proto_ty.tag == TyTag::Generic && proto_ty.inner().tag == TyTag::Named {
                 proto_id_val = proto_ty.inner().id()._value;
                 has_proto_id = true;
-                mixin_ty_args = proto_ty.elems();
+                mixin_ty_args = proto_ty.elems();  // e.g. [Counter, i32] from mixin IteratorExt<Counter, i32>
             }
-            if !has_proto_id {
-                continue;
-            }
+
+            // Find the protocol's scope and copy its methods to the impl scope.
+            // Uses the shared scope system so cross-file mixins work.
             let impl_scope_idx = pending.impl_scope_idx;
-            let proto_scope = self.ctx.scopes.find_protocol_scope_by_id(proto_id_val);
+            let proto_scope = if has_proto_id { self.ctx.scopes.find_protocol_scope_by_id(proto_id_val) } else { Option::none() };
+            if proto_scope.is_none() && proto_ty.tag != TyTag::Unresolved {
+                self.ctx.error(proto_node.unwrap(), "type is not a protocol");
+            }
             if proto_scope.is_some() {
                 let proto_scope_idx = proto_scope.unwrap();
                 for pair in self.ctx.scopes.get(proto_scope_idx).items {
                     let item = pair.1;
                     if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
+                        // Only add if not already present (direct methods take priority)
                         let existing = self.ctx.scopes.get(impl_scope_idx).items.get(&item.name);
                         if existing.is_none() {
                             // Register as Method (not Function) so parse_field's
                             // UFCS-hint resolution doesn't promote a mixin'd
                             // protocol method into a free-function candidate.
-                            // Surfaced by sysroot's `SplitIterator::next` →
-                            // `self.data.find(self.sep)`: the parser's
-                            // scopes.resolve walk hit the impl scope's mixin'd
-                            // `IteratorExt::find` BEFORE the local module's
-                            // free fn `string::find`, set the UFCS hint to the
-                            // wrong id, and try_ufcs_call mono'd iter's find
-                            // body with Self unbound. try_lower_method_call's
-                            // fn_id extraction handles both tags via id2() for
-                            // Method, so dispatch on the impl type still works.
                             let fn_id_val = item.kind.id();
-                            // Mirror process_mixins: stash impl_scope_idx so
-                            // static path-calls like `Type::static_method()`
-                            // can bind the protocol's generics.
+                            // Stash impl_scope_idx in the Method's scope_idx
+                            // field. Static path-calls like `f64::nan()` use it
+                            // to bind the protocol's generics from the mixin's
+                            // own type-args at call time — without it, Self
+                            // stays unbound and the body lowers to void.
                             let mk = NamedItemKind::method(fn_id_val, fn_id_val);
                             mk.scope_idx = impl_scope_idx;
                             self.ctx.scopes.add_item(impl_scope_idx, NamedItem {
@@ -172,6 +154,7 @@ impl Pass2 {
                                 kind: mk,
                                 span: Span { file_id: 0u32, start: 0u32, end: 0u32, expansion: 0 },
                             });
+                            // Store mixin type args so mono can substitute protocol generics
                             if mixin_ty_args.len() > 0 {
                                 self.ctx.scopes.set_mixin_info(impl_scope_idx, fn_id_val._value, proto_id_val, mixin_ty_args, pending.impl_generic_param_ids);
                             }
@@ -196,7 +179,7 @@ impl Pass2 {
             if i >= mac_len { break; }
             // Snapshot index so a realloc of `pending_macros` (triggered by
             // macro-body parsing pushing more pending entries) doesn't dangle
-            // our reference. See the comment on `process_functions`.
+            // our reference. See the comment in `process_items_from`.
             let pending = self.ctx.pending_macros[i];
             i = i + 1usize;
             let node = pending.node;
@@ -288,21 +271,6 @@ impl Pass2 {
         }
     }
 
-    fn process_functions(self: &mut Pass2) {
-        // Copy each pending entry by value: body parsing inside `build_function`
-        // can trigger recursive Pass1 (for block-local items), which pushes to
-        // `pending_functions` and may realloc it. A borrow into the Vector
-        // would dangle across that push; the local copy survives.
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_functions.len() { break; }
-            let pending = self.ctx.pending_functions[i];
-            let node = pending.node;
-            self.build_function(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     /// The checks alumina-boot makes on a function's declaration.
     fn check_fn_declaration(self: &mut Pass2, node: Node, is_protocol_fn: bool, has_generic_params: bool) {
         let is_extern = child_by!(node, FieldKind::Extern).is_some();
@@ -327,79 +295,50 @@ impl Pass2 {
         }
     }
 
+    /// The body of a function (with the function's `#[location]`, if any).
+    fn parse_fn_body(self: &mut Pass2, node: Node, attributes: &[Attribute], scope_idx: u32) -> Option<&Expr> {
+        let body = child_by!(node, FieldKind::Body)?;
+        let location = self.ctx.item_location(node);
+        if location.is_some() {
+            self.ctx.diag.locations.push((self.ctx.make_span(node), location.unwrap()));
+        }
+        let outer_tracks_caller = self.ctx.tracks_caller;
+        self.ctx.tracks_caller = attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TrackCaller });
+        defer { self.ctx.tracks_caller = outer_tracks_caller; };
+
+        let expr_parser = ExprParser::new(self.ctx, scope_idx);
+        Option::some(expr_parser.parse_expr(body))
+    }
+
     fn build_function(self: &mut Pass2, node: Node, pending: &PendingFunction) {
-        // For methods inside an `impl Foo<K, V, ...>` block, re-register the
-        // impl's generic params in this function's scope so name lookups bind
-        // to THIS impl's ids. The struct's shared scope only retains whichever
-        // impl was visited last in pass1 (add_item overwrites by name); without
-        // rebinding here, `key: K` in an earlier impl's method would resolve
-        // to a later impl's K id and mono substitution would pick up the wrong
-        // type. Function scope shadows impl/struct scope on lookup, so this
-        // is sufficient.
-        if pending.impl_generic_param_ids.len() > 0
-            && pending.impl_generic_param_ids.len() == pending.impl_generic_param_names.len() {
-            for ig in 0usize..pending.impl_generic_param_ids.len() {
-                let name = pending.impl_generic_param_names[ig];
-                // Only inject the impl's binding if the function's scope
-                // doesn't already have an entry under that name (which would
-                // be a method-own generic param `fn foo<T>(...)` shadowing
-                // the impl's `T`). Without this check we'd overwrite the
-                // method's `T` id with the impl's `T` id, breaking
-                // `impl Foo<T> { fn bar<T>(...) }`-style shadowing.
-                let existing = self.ctx.scopes.get(pending.scope_idx).items.get(&name);
-                if existing.is_none() {
-                    self.ctx.scopes.add_item(pending.scope_idx, NamedItem {
-                        name: name,
-                        kind: NamedItemKind::generic_param(pending.impl_generic_param_ids[ig]),
-                        span: Span { file_id: 0u32, start: 0u32, end: 0u32, expansion: 0 },
-                    });
-                }
+        let outer = self.ctx.enter_item(self.ctx.scopes.get(pending.scope_idx).parent.unwrap());
+        defer self.ctx.leave_item(outer);
+
+        // The generic parameters of the `impl` that a method is in (those of
+        // its own that have the same names shadow them).
+        for (name, id) in pending.impl_generic_params {
+            if !self.ctx.scopes.get(pending.scope_idx).items.contains(&name) {
+                self.ctx.scopes.add_item(pending.scope_idx, NamedItem {
+                    name: name,
+                    kind: NamedItemKind::generic_param(id),
+                    span: Span::empty(),
+                });
             }
         }
 
         // Parse generic parameters
         let fn_generic_params = self.parse_generic_params(node, pending.scope_idx);
 
-        // Prepend impl generic params if this is a method in a generic impl
-        let generic_params = if pending.impl_generic_param_ids.len() > 0 {
-            let impl_count = pending.impl_generic_param_ids.len();
-
-            // Re-parse the enclosing `impl Foo<...>` block's generic params
-            // so the prepended entries carry their *bounds* (e.g.
-            // `Rg: RangeOf<T>`). The ids/names lists on `pending` don't
-            // include bounds; without them, RangeOf-bound type inference for
-            // impl generics (e.g. `Uniform::new(range) -> Uniform<T,Rg>`
-            // deriving T from Rg=Range<i32>) can't fire and T mono's as void.
-            // parse_generic_params resolves placeholder ids via
-            // pending.scope_idx, where the impl generics were just
-            // re-registered above, so the parsed ids match
-            // impl_generic_param_ids and the bound Tys reference the right
-            // placeholders. Falls back to the old empty-bounds entries if the
-            // impl decl range is unavailable or the count doesn't line up.
-            let impl_gps: &[GenericParam] = &[];
-            if pending.impl_decl.is_some() {
-                let impl_node = pending.impl_decl.unwrap();
-                impl_gps = self.parse_generic_params(impl_node, pending.scope_idx);
+        // Those of the `impl` come first (with their bounds).
+        let generic_params = if !pending.impl_generic_params.is_empty() {
+            let impl_params = self.parse_generic_params(pending.impl_decl.unwrap(), pending.scope_idx);
+            let combined: Vector<GenericParam> = Vector::from_slice(impl_params);
+            defer combined.free();
+            for (i, param) in pending.impl_generic_params.iter().enumerate() {
+                combined[i].id = param.1;
             }
-            let use_parsed = impl_gps.len() == impl_count;
-
-            let total = impl_count + fn_generic_params.len();
-            let combined = self.ctx.arena.alloc_slice::<GenericParam>(total);
-            for i in 0usize..impl_count {
-                if use_parsed {
-                    // Keep the per-impl id captured in pass1 (the parsed id
-                    // also resolves to it post-rebind, but the captured one
-                    // is authoritative for the multi-impl rebind machinery).
-                    combined[i] = impl_gps[i];
-                    combined[i].id = pending.impl_generic_param_ids[i];
-                } else {
-                    combined[i] = GenericParam::plain(pending.impl_generic_param_ids[i], "_impl_generic");
-                }
-            }
-            for i in 0usize..fn_generic_params.len() {
-                combined[impl_count + i] = fn_generic_params[i];
-            }
-            combined as &[GenericParam]
+            combined.extend_from_slice(fn_generic_params);
+            self.ctx.arena.alloc_slice_copy::<GenericParam>(combined.as_slice()) as &[GenericParam]
         } else {
             fn_generic_params
         };
@@ -445,20 +384,7 @@ impl Pass2 {
             false
         };
 
-        // Parse body (with the item's `#[location]`, if any)
-        let body_node = child_by!(node, FieldKind::Body);
-        let outer_location = self.ctx.location_override;
-        let location = self.ctx.item_location(node);
-        if location.is_some() {
-            self.ctx.location_override = location;
-        }
-        let body: Option<&Expr> = if !body_node.is_none() {
-            let expr_parser = ExprParser::new(self.ctx, pending.scope_idx);
-            Option::some(expr_parser.parse_expr(body_node.unwrap()))
-        } else {
-            Option::none()
-        };
-        self.ctx.location_override = outer_location;
+        let body = self.parse_fn_body(node, pending.attributes, pending.scope_idx);
         if body.is_none() {
             // (The parameters of functions without bodies are not used.)
             self.ctx.scopes.unchecked_scopes.insert(pending.scope_idx);
@@ -486,10 +412,20 @@ impl Pass2 {
             self.ctx.arena.alloc_slice_copy::<Attribute>(extra.as_slice()) as &[Attribute]
         };
 
+        // (Other functions in functions are instantiated with these: see
+        // `cache_key` in `mono_function`. An exported one is not, if it can.)
+        let captures = if pending.is_method {
+            self.type_captures(parent.unwrap())
+        } else if attributes.iter().any(|a: Attribute| -> bool { a.names_symbol() }) {
+            self.captures_of(&[ItemPart { node: node, scope_idx: pending.scope_idx }], parent)
+        } else {
+            &[]
+        };
         let fn_def = FnDef {
             id: pending.id,
             name: pending.name,
             generic_params: generic_params,
+            captures: captures,
             params: params,
             return_type: return_type,
             body: body,
@@ -557,6 +493,156 @@ impl Pass2 {
             return &[];
         }
         self.ctx.arena.alloc_slice_copy::<GenericParam>(params.as_slice())
+    }
+
+    /// The generic parameters of the functions around an item that it uses
+    /// (see `StructDef::captures`), itself or through others of its function.
+    /// `parts` are what it consists of, and `scope_idx` is where it is
+    /// declared.
+    fn captures_of(self: &mut Pass2, parts: &[ItemPart], scope_idx: Option<u32>) -> &[Id] {
+        let enclosing = self.ctx.scopes.enclosing_generic_params(scope_idx);
+        defer enclosing.free();
+        if enclosing.is_empty() {
+            return &[];
+        }
+        let uses = ItemUses {
+            params: HashSet::new(),
+            items: HashSet::new(),
+            pending: Vector::from_slice(parts),
+            shadowed: Vector::new(),
+        };
+        defer uses.free();
+        while !uses.pending.is_empty() {
+            let part = uses.pending.pop().unwrap();
+            self.collect_uses(part.node, part.scope_idx, &uses);
+        }
+        let captures = enclosing.iter()
+            .filter(|&uses, id: Id| -> bool { uses.params.contains(&id._value) })
+            .to_vector();
+        defer captures.free();
+        self.ctx.arena.alloc_slice_copy::<Id>(captures.as_slice())
+    }
+
+    /// Add the generic parameters and items of functions that the code in
+    /// `node` uses to `uses`. Its names are looked up in `scope_idx`, i.e.
+    /// where the item is that it is a part of.
+    fn collect_uses(self: &mut Pass2, node: Node, scope_idx: u32, uses: &mut ItemUses) {
+        let kind = NODE_KINDS[node.symbol() as usize];
+        let shadowed = uses.shadowed.len();
+        self.add_type_parameter_names(node, &uses.shadowed);
+        let cursor = node.walk();
+        defer cursor.free();
+        let has_child = cursor.goto_first_child();
+        while has_child {
+            let child = cursor.node();
+            switch NODE_KINDS[child.symbol() as usize] {
+                NodeKind::Identifier, NodeKind::TypeIdentifier => {
+                    let field = cursor.field_id().unwrap_or(0);
+                    // (`name` is what a declaration declares, or the end of a
+                    // path, except in a struct literal.)
+                    if field != FIELD_IDS[FieldKind::Name as usize] || kind == NodeKind::StructExpression {
+                        // (In `x.(N)`, it is not the name of a field.)
+                        let is_field = field == FIELD_IDS[FieldKind::Field as usize] && kind != NodeKind::TupleIndexExpression;
+                        self.collect_use(child, is_field, scope_idx, uses);
+                    }
+                }
+                _ => self.collect_uses(child, scope_idx, uses),
+            }
+            has_child = cursor.goto_next_sibling();
+        }
+        uses.shadowed.truncate(shadowed);
+    }
+
+    fn collect_use(self: &mut Pass2, node: Node, is_field: bool, scope_idx: u32, uses: &mut ItemUses) {
+        let name = self.ctx.node_text(node);
+        if uses.shadowed[..].iter().any(|=name, n: &[u8]| -> bool { n == name }) {
+            return;
+        }
+        let item = self.ctx.scopes.resolve_local(scope_idx, name);
+        if item.is_none() {
+            return;
+        }
+        let kind = item.unwrap().kind;
+        // (`x.name` is a field, or a call of a function.)
+        if is_field && kind.tag != scope::NamedItemTag::Function {
+            return;
+        }
+        if kind.tag == scope::NamedItemTag::GenericParam {
+            uses.params.insert(kind.id()._value);
+        } else if uses.items.insert(kind.id()._value) {
+            self.item_parts(kind, &uses.pending);
+        }
+    }
+
+    /// Those of the struct, enum or protocol with the scope `scope_idx`, of
+    /// which its `impl`s are parts.
+    fn type_captures(self: &mut Pass2, scope_idx: u32) -> &[Id] {
+        let known = self.ctx.type_captures.get(&scope_idx);
+        if known.is_some() {
+            return known.unwrap();
+        }
+        let parent = self.ctx.scopes.get(scope_idx).parent;
+        let captures: &[Id] = &[];
+        if self.ctx.scopes.is_in_function(scope_idx) {
+            let parts: Vector<ItemPart> = Vector::new();
+            defer parts.free();
+            self.type_parts(scope_idx, &parts);
+            captures = self.captures_of(parts.as_slice(), parent);
+        }
+        self.ctx.type_captures.insert(scope_idx, captures);
+        captures
+    }
+
+    /// Add the declaration of a type or protocol and its `impl`s to `parts`.
+    fn type_parts(self: &Pass2, scope_idx: u32, parts: &mut Vector<ItemPart>) {
+        macro add($pending) {
+            for pending in $pending {
+                if pending.scope_idx == scope_idx {
+                    parts.push(ItemPart { node: pending.node, scope_idx: scope_idx });
+                }
+            }
+        }
+
+        add!(self.ctx.pending_structs);
+        add!(self.ctx.pending_enums);
+        add!(self.ctx.pending_protocols);
+        add!(self.ctx.pending_impls);
+    }
+
+    /// Add what a local item consists of to `parts`.
+    fn item_parts(self: &Pass2, item: NamedItemKind, parts: &mut Vector<ItemPart>) {
+        let id = item.id()._value;
+        macro add($pending) {
+            for pending in $pending {
+                if pending.id._value == id {
+                    parts.push(ItemPart { node: pending.node, scope_idx: pending.scope_idx });
+                }
+            }
+        }
+
+        switch item.tag {
+            scope::NamedItemTag::Struct, scope::NamedItemTag::Enum, scope::NamedItemTag::Protocol =>
+                self.type_parts(item.scope_idx, parts),
+            scope::NamedItemTag::Function => add!(self.ctx.pending_functions),
+            scope::NamedItemTag::Static, scope::NamedItemTag::Const => add!(self.ctx.pending_statics),
+            scope::NamedItemTag::TypeAlias => add!(self.ctx.pending_type_aliases),
+            _ => {}
+        }
+    }
+
+    /// Add the names of the generic parameters that an item declares.
+    fn add_type_parameter_names(self: &Pass2, node: Node, names: &mut Vector<&[u8]>) {
+        let type_args = child_by!(node, FieldKind::TypeArguments);
+        if type_args.is_some() {
+            let cursor = type_args.unwrap().walk();
+            defer cursor.free();
+            for arg in children_by!(type_args.unwrap(), FieldKind::Argument, &cursor) {
+                let placeholder = child_by!(arg, FieldKind::Placeholder);
+                if placeholder.is_some() {
+                    names.push(self.ctx.node_text(placeholder.unwrap()));
+                }
+            }
+        }
     }
 
     /// The bounds of a generic parameter (`T: A + !B`, or `T: A | B`):
@@ -1085,17 +1171,6 @@ impl Pass2 {
         }
     }
 
-    fn process_structs(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_structs.len() { break; }
-            let pending = self.ctx.pending_structs[i];
-            let node = pending.node;
-            self.build_struct(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     // Evaluate `#[cfg(...)]` attributes attached to a struct field. Returns
     // true if the field should be included, false if any cfg evaluates
     // false (i.e. the field is excluded under the current configuration).
@@ -1133,7 +1208,10 @@ impl Pass2 {
     }
 
     fn build_struct(self: &mut Pass2, node: Node, pending: &PendingStruct) {
-        let generic_params = self.parse_generic_params(node, pending.scope_idx);
+        let outer = self.ctx.enter_item(pending.scope_idx);
+        defer self.ctx.leave_item(outer);
+
+        let generic_params = self.parse_generic_params(node, pending.param_scope);
 
         // Parse fields
         let fields: Vector<StructField> = Vector::new();
@@ -1159,7 +1237,7 @@ impl Pass2 {
                 }
                 let type_node = child_by!(child, FieldKind::Type);
                 let ty = if !type_node.is_none() {
-                    self.parse_type(type_node.unwrap(), pending.scope_idx)
+                    self.parse_type(type_node.unwrap(), pending.param_scope)
                 } else {
                     self.ctx.alloc_ty(Ty::unresolved())
                 };
@@ -1184,6 +1262,7 @@ impl Pass2 {
             id: pending.id,
             name: pending.name,
             generic_params: generic_params,
+            captures: self.type_captures(pending.scope_idx),
             fields: fields_slice,
             attributes: pending.attributes,
             is_union: pending.is_union,
@@ -1193,18 +1272,10 @@ impl Pass2 {
         self.ctx.items.push(item);
     }
 
-    fn process_enums(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_enums.len() { break; }
-            let pending = self.ctx.pending_enums[i];
-            let node = pending.node;
-            self.build_enum(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     fn build_enum(self: &mut Pass2, node: Node, pending: &PendingEnum) {
+        let outer = self.ctx.enter_item(pending.scope_idx);
+        defer self.ctx.leave_item(outer);
+
         let variants: Vector<EnumVariant> = Vector::new();
         defer variants.free();
 
@@ -1253,6 +1324,7 @@ impl Pass2 {
         item._data.enum_def = EnumDef {
             id: pending.id,
             name: pending.name,
+            captures: self.type_captures(pending.scope_idx),
             underlying_type: underlying,
             variants: variants_slice,
             attributes: pending.attributes,
@@ -1261,18 +1333,10 @@ impl Pass2 {
         self.ctx.items.push(item);
     }
 
-    fn process_protocols(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_protocols.len() { break; }
-            let pending = self.ctx.pending_protocols[i];
-            let node = pending.node;
-            self.build_protocol(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     fn build_protocol(self: &mut Pass2, node: Node, pending: &PendingProtocol) {
+        let outer = self.ctx.enter_item(pending.scope_idx);
+        defer self.ctx.leave_item(outer);
+
         let generic_params = self.parse_generic_params(node, pending.scope_idx);
 
         // Protocol methods are accessible via the protocol's scope.
@@ -1301,10 +1365,12 @@ impl Pass2 {
                 // Parameters are registered in the function scope (child of protocol scope),
                 // so we must use it for parsing params and body.
                 let fn_scope_idx = pending.scope_idx;
+                let fn_attributes: &[Attribute] = &[];
                 let pf_found = self.ctx.pending_functions.iter()
                     .find(|=fn_id, pf: PendingFunction| -> bool { pf.id._value == fn_id._value });
                 if pf_found.is_some() {
                     fn_scope_idx = pf_found.unwrap().scope_idx;
+                    fn_attributes = pf_found.unwrap().attributes;
                 }
 
                 let fn_generic_params = self.parse_generic_params(child, fn_scope_idx);
@@ -1312,15 +1378,11 @@ impl Pass2 {
                 let fn_params = self.parse_fn_params(child, fn_scope_idx);
                 let fn_ret = self.parse_return_type(child, fn_scope_idx);
 
-                // Parse optional body (default method implementation)
-                let fn_body_node = child_by!(child, FieldKind::Body);
-                let fn_body: Option<&Expr> = if !fn_body_node.is_none() {
-                    let expr_parser = ExprParser::new(self.ctx, fn_scope_idx);
-                    Option::some(expr_parser.parse_expr(fn_body_node.unwrap()))
-                } else {
+                // The body, of a default implementation.
+                let fn_body = self.parse_fn_body(child, fn_attributes, fn_scope_idx);
+                if fn_body.is_none() {
                     self.ctx.scopes.unchecked_scopes.insert(fn_scope_idx);
-                    Option::none()
-                };
+                }
 
                 // Mirror alumina-boot: a protocol method's generic_params are
                 // *only* the method's own. The protocol's generics (Self + any
@@ -1334,10 +1396,11 @@ impl Pass2 {
                     id: fn_id,
                     name: fn_name,
                     generic_params: fn_generic_params,
+                    captures: self.type_captures(pending.scope_idx),
                     params: fn_params,
                     return_type: fn_ret,
                     body: fn_body,
-                    attributes: &[],
+                    attributes: fn_attributes,
                     is_variadic: false,
                     abi: Option::none(),
                     span: Span { file_id: self.ctx.file_id, start: child.start_byte() as u32, end: child.end_byte() as u32, expansion: 0 },
@@ -1363,92 +1426,10 @@ impl Pass2 {
         self.ctx.items.push(item);
     }
 
-    fn process_mixins(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_mixins.len() { break; }
-            let pending = self.ctx.pending_mixins[i];
-            i = i + 1usize;
-            let node = pending.node;
-
-            // Get the protocol type from the mixin node
-            let proto_node = child_by!(node, FieldKind::Protocol);
-            if proto_node.is_none() {
-                continue;
-            }
-
-            // Parse the protocol type reference
-            let proto_ty = self.parse_type(proto_node.unwrap(), pending.type_scope_idx);
-
-            // Extract the protocol ID and type args from the type
-            // It could be TyTag::Named (simple) or TyTag::Generic (with type args)
-            let proto_id_val: usize = 0usize;
-            let has_proto_id = false;
-            let mixin_ty_args: &[&Ty] = &[];
-            if proto_ty.tag == TyTag::Named {
-                proto_id_val = proto_ty.id()._value;
-                has_proto_id = true;
-            } else if proto_ty.tag == TyTag::Generic && proto_ty.inner().tag == TyTag::Named {
-                proto_id_val = proto_ty.inner().id()._value;
-                has_proto_id = true;
-                mixin_ty_args = proto_ty.elems();  // e.g. [Counter, i32] from mixin IteratorExt<Counter, i32>
-            }
-
-            // Find the protocol's scope and copy its methods to the impl scope.
-            // Uses the shared scope system so cross-file mixins work.
-            let impl_scope_idx = pending.impl_scope_idx;
-            let proto_scope = if has_proto_id { self.ctx.scopes.find_protocol_scope_by_id(proto_id_val) } else { Option::none() };
-            if proto_scope.is_none() && proto_ty.tag != TyTag::Unresolved {
-                self.ctx.error(proto_node.unwrap(), "type is not a protocol");
-            }
-            if proto_scope.is_some() {
-                let proto_scope_idx = proto_scope.unwrap();
-                for pair in self.ctx.scopes.get(proto_scope_idx).items {
-                    let item = pair.1;
-                    if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
-                        // Only add if not already present (direct methods take priority)
-                        let existing = self.ctx.scopes.get(impl_scope_idx).items.get(&item.name);
-                        if existing.is_none() {
-                            // See the same-shape comment on the earlier mirror
-                            // of this loop (process_mixins). Method tag (not
-                            // Function) so parser's UFCS-hint resolution
-                            // doesn't grab mixin'd protocol methods.
-                            let fn_id_val = item.kind.id();
-                            // Stash impl_scope_idx in the Method's scope_idx
-                            // field. Static path-calls like `f64::nan()` use it
-                            // to bind the protocol's generics from the mixin's
-                            // own type-args at call time — without it, Self
-                            // stays unbound and the body lowers to void.
-                            let mk = NamedItemKind::method(fn_id_val, fn_id_val);
-                            mk.scope_idx = impl_scope_idx;
-                            self.ctx.scopes.add_item(impl_scope_idx, NamedItem {
-                                name: item.name,
-                                kind: mk,
-                                span: Span { file_id: 0u32, start: 0u32, end: 0u32, expansion: 0 },
-                            });
-                            // Store mixin type args so mono can substitute protocol generics
-                            if mixin_ty_args.len() > 0 {
-                                self.ctx.scopes.set_mixin_info(impl_scope_idx, fn_id_val._value, proto_id_val, mixin_ty_args, pending.impl_generic_param_ids);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn process_type_aliases(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_type_aliases.len() { break; }
-            let pending = self.ctx.pending_type_aliases[i];
-            let node = pending.node;
-            self.build_type_alias(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     fn build_type_alias(self: &mut Pass2, node: Node, pending: &PendingTypeAlias) {
+        let outer = self.ctx.enter_item(pending.scope_idx);
+        defer self.ctx.leave_item(outer);
+
         let generic_params = self.parse_generic_params(node, pending.scope_idx);
 
         let inner_node = child_by!(node, FieldKind::Inner);
@@ -1477,18 +1458,10 @@ impl Pass2 {
         self.ctx.items.push(item);
     }
 
-    fn process_statics(self: &mut Pass2) {
-        let i = 0usize;
-        loop {
-            if i >= self.ctx.pending_statics.len() { break; }
-            let pending = self.ctx.pending_statics[i];
-            let node = pending.node;
-            self.build_static(node, &pending);
-            i = i + 1usize;
-        }
-    }
-
     fn build_static(self: &mut Pass2, node: Node, pending: &PendingStatic) {
+        let outer = self.ctx.enter_item(pending.scope_idx);
+        defer self.ctx.leave_item(outer);
+
         let generic_params: &[GenericParam] = if pending.has_generic_params {
             self.parse_generic_params(node, pending.scope_idx)
         } else {
@@ -1530,7 +1503,34 @@ impl Pass2 {
             attributes: pending.attributes,
             is_const: pending.is_const,
             generic_params: generic_params,
+            captures: self.captures_of(&[ItemPart { node: node, scope_idx: pending.scope_idx }], Option::some(pending.scope_idx)),
+            span: item.span,
         };
         self.ctx.items.push(item);
+    }
+}
+
+/// (A part of) an item, and the scope its names are looked up in.
+struct ItemPart {
+    node: Node,
+    scope_idx: u32,
+}
+
+/// What an item uses of the functions around it (see `Pass2::captures_of`).
+struct ItemUses {
+    params: HashSet<usize>,
+    items: HashSet<usize>,
+    /// The parts of those items that are yet to be looked at.
+    pending: Vector<ItemPart>,
+    /// The generic parameters declared in the item itself.
+    shadowed: Vector<&[u8]>,
+}
+
+impl ItemUses {
+    fn free(self: &mut ItemUses) {
+        self.params.free();
+        self.items.free();
+        self.pending.free();
+        self.shadowed.free();
     }
 }

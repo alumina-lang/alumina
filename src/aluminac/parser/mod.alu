@@ -25,11 +25,11 @@ const NO_VARIADIC: i32 = -1i32;
 /// The attributes there are (alumina-boot's, and aluminac's own); others
 /// are custom ones (for tools and `has_attribute`), which should be
 /// namespaced (`tool::name`).
-const KNOWN_ATTRIBUTES: [&[u8]; 32] = [
+const KNOWN_ATTRIBUTES: [&[u8]; 33] = [
     "cfg", "cfg_attr", "inline", "cold", "export", "test", "thread_local", "static_ctor", "no_return",
     "transparent", "must_use", "no_mangle", "const_only", "no_const", "const", "tuple_args", "packed",
     "builtin", "returns_twice", "test_main", "align", "link_name", "lang", "allow", "deny", "warn", "docs",
-    "location", "obsolete", "main", "name", "coroutine",
+    "location", "obsolete", "main", "name", "coroutine", "track_caller",
 ];
 
 struct MacroEntry {
@@ -63,6 +63,14 @@ struct ParseContext {
     pending_impls: Vector<PendingImpl>,
     pending_mixins: Vector<PendingMixin>,
     pending_macros: Vector<PendingMacro>,
+    /// Whether the code being parsed is that of a `#[track_caller]` function
+    /// (and not of a closure in it).
+    tracks_caller: bool,
+    /// The scope that the item being parsed is in, whose variables it cannot
+    /// use (see `is_outside_item`).
+    item_scope: Option<u32>,
+    /// See `Pass2::type_captures`.
+    type_captures: HashMap<u32, &[Id]>,
 
     // Macro definitions: item_id -> MacroEntry
     macro_defs: HashMap<usize, MacroEntry>,
@@ -96,9 +104,6 @@ struct ParseContext {
     macro_outer_span: Option<Span>,
     // The macro expansion being expanded (see `Span::expansion`), or 0.
     current_expansion: u32,
-    // `#[location("file", line)]` on the item being parsed: what `file!`,
-    // `line!` and `column!` report in it.
-    location_override: Option<LocationOverride>,
 
     // Items ready for compilation
     items: Vector<Item>,
@@ -111,18 +116,10 @@ struct PendingFunction {
     name: &[u8],
     attributes: &[Attribute],
     is_method: bool,
-    impl_generic_param_ids: &[Id],
-    // Names parallel to impl_generic_param_ids. Captured at pass1 visit time
-    // so pass2's build_function can re-register each impl's K/V/H in the
-    // method's function scope before parsing types. Without this, a later
-    // impl block of the same struct (which overwrites K in the struct's
-    // shared scope) would steer this method's `K` reference to the WRONG id.
-    impl_generic_param_names: &[&[u8]],
-    // The enclosing `impl Foo<...>` block, if any. Lets pass2 re-parse the
-    // impl's generic params *with bounds* — the ids/names lists above don't
-    // carry bounds, so impl-level bounds like `Rg: RangeOf<T>` would
-    // otherwise be lost when the impl generics are prepended to a method's
-    // generic_params.
+    // The generic parameters of the enclosing `impl` block (their names and
+    // ids), which build_function registers in the method's scope.
+    impl_generic_params: &[(&[u8], Id)],
+    // That block, if any, for the bounds of its parameters.
     impl_decl: Option<Node>,
 }
 
@@ -133,6 +130,8 @@ struct PendingStruct {
     name: &[u8],
     attributes: &[Attribute],
     is_union: bool,
+    // The scope of its generic parameters, in its own.
+    param_scope: u32,
 }
 
 struct PendingEnum {
@@ -179,7 +178,6 @@ struct PendingMixin {
 struct PendingImpl {
     node: Node,
     scope_idx: u32,
-    target_type_scope: u32,
 }
 
 struct PendingMacro {
@@ -219,6 +217,9 @@ impl ParseContext {
             pending_impls: Vector::new(),
             pending_mixins: Vector::new(),
             pending_macros: Vector::new(),
+            tracks_caller: false,
+            item_scope: Option::none(),
+            type_captures: HashMap::new(),
             macro_defs: HashMap::new(),
             macro_name_to_id: HashMap::new(),
             macro_args: HashMap::new(),
@@ -233,7 +234,6 @@ impl ParseContext {
             defining_macro: Option::none(),
             expansion_depth: 0,
             current_expansion: 0,
-            location_override: Option::none(),
             items: Vector::new(),
         }
     }
@@ -295,7 +295,7 @@ impl ParseContext {
     /// item has no argument list.
     /// An item's `#[location("file", line)]`: its lines count from `line`
     /// at the start of the item (attributes included), as in alumina-boot.
-    fn item_location(self: &mut ParseContext, item: Node) -> Option<LocationOverride> {
+    fn item_location(self: &mut ParseContext, item: Node) -> Option<diagnostics::LocationOverride> {
         let attrs = child_by!(item, FieldKind::Attributes)?;
         let cursor = attrs.walk();
         defer cursor.free();
@@ -314,7 +314,7 @@ impl ParseContext {
             let path = self.node_text(args[0]);
             let file = &self.diag.files[self.file_id as usize];
             let (from_line, _column) = file.line_col(item.start_byte() as u32);
-            return Option::some(LocationOverride {
+            return Option::some(diagnostics::LocationOverride {
                 file_id: self.file_id,
                 file: unescape_string(path[1..path.len() - 1], self.arena),
                 line: parse_usize(self.node_text(args[1])),
@@ -448,10 +448,38 @@ impl ParseContext {
         });
     }
 
+    /// Parse an item that is declared in `scope_idx`, until `leave_item`.
+    fn enter_item(self: &mut ParseContext, scope_idx: u32) -> Option<u32> {
+        let outer = self.item_scope;
+        self.item_scope = Option::some(scope_idx);
+        outer
+    }
+
+    fn leave_item(self: &mut ParseContext, outer: Option<u32>) {
+        self.item_scope = outer;
+    }
+
+    /// Whether `variable`, called `name`, is one of the function around the
+    /// item being parsed.
+    fn is_outside_item(self: &ParseContext, variable: scope::NamedItem, name: &[u8]) -> bool {
+        if self.item_scope.is_none() {
+            return false;
+        }
+        let outer = self.scopes.resolve_local(self.item_scope.unwrap(), name);
+        outer.is_some() && outer.unwrap().kind.tag == variable.kind.tag
+            && outer.unwrap().kind.id()._value == variable.kind.id()._value
+    }
+
     /// Report a path that resolves to nothing.
     fn unresolved_path(self: &mut ParseContext, span: Span, scope_idx: u32, path: &[u8], wanted: suggest::Wanted) {
         let segments: Vector<&[u8]> = Vector::from_iter(&path.split("::"));
         defer segments.free();
+        // (If it is through an import that does not resolve, that is wrong.)
+        let first: Option<scope::NamedItem> = if segments[0].is_empty() { Option::none() } else { self.scopes.resolve_raw(scope_idx, segments[0]) };
+        if first.is_some() && self.scopes.is_unresolved_alias(first.unwrap()) {
+            self.scopes.report_unresolved_alias(first.unwrap(), self.diag);
+            return;
+        }
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
         // (In a nested function, it may be a variable of the function around
         // it: those declared after the function are not known yet.)
@@ -854,7 +882,7 @@ fn check_syntax_errors(
 /// (`u32::to_be`) may name a mixed-in method.
 fn register_mixins(ctx: &mut ParseContext) {
     let p2 = pass2::Pass2::new(ctx);
-    p2.process_mixins();
+    p2.process_mixins(0);
 }
 
 fn parse_file_pass2(ctx: &mut ParseContext) -> &[Item] {
@@ -882,14 +910,6 @@ fn link_builtin_lang_items(contexts: &[ParseContext], scopes: &mut ScopeArena, r
             }
         }
     }
-}
-
-/// See `ParseContext::location_override`.
-struct LocationOverride {
-    file_id: u32,
-    file: &[u8],
-    line: usize,
-    from_line: usize,
 }
 
 #[cfg(test)]

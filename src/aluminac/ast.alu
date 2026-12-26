@@ -570,6 +570,7 @@ enum ExprTag {
                             // id = generic param id, str_val = method name
     Yield = 50i32,          // `yield value` in a coroutine (opt_expr)
     MacroEtCetera = 51i32,  // `expr$...` in a macro body: `expr` once per `...` argument (lhs)
+    CallerLocation = 52i32, // `file!()`, `line!()` or `column!()` in a #[track_caller] function (index_val: 0, 1, 2)
 }
 
 // Expression sub-structs for union variants
@@ -922,6 +923,7 @@ enum AttrTag {
     TupleArgs = 25i32,     // #[tuple_args]: the single tuple parameter is passed as separate arguments
     Custom = 26i32,        // unrecognized #[name(...)]; str_val = name
     Coroutine = 27i32,     // `fn*`: a coroutine
+    TrackCaller = 28i32,   // #[track_caller]: `file!()`, `line!()` and `column!()` are those of the call
 }
 
 union _AttributeData {
@@ -966,6 +968,12 @@ impl Attribute {
     fn const_only() -> Attribute { Attribute { tag: AttrTag::ConstOnly, _data: Attribute::_no_data() } }
     fn no_const() -> Attribute { Attribute { tag: AttrTag::NoConst, _data: Attribute::_no_data() } }
     fn coroutine() -> Attribute { Attribute { tag: AttrTag::Coroutine, _data: Attribute::_no_data() } }
+    fn track_caller() -> Attribute { Attribute { tag: AttrTag::TrackCaller, _data: Attribute::_no_data() } }
+    /// Whether it gives a function or static the name of its symbol, of which
+    /// there can only be one.
+    fn names_symbol(self: &Attribute) -> bool {
+        self.tag == AttrTag::Export || self.tag == AttrTag::NoMangle || self.tag == AttrTag::LinkName
+    }
     fn tuple_args() -> Attribute { Attribute { tag: AttrTag::TupleArgs, _data: Attribute::_no_data() } }
     fn custom(name: &[u8]) -> Attribute { Attribute { tag: AttrTag::Custom, _data: _AttributeData { str_val: name } } }
 }
@@ -974,6 +982,8 @@ struct FnDef {
     id: Id,
     name: &[u8],
     generic_params: &[GenericParam],
+    /// Those of the type that it is a method of (see `StructDef::captures`).
+    captures: &[Id],
     params: &[FnParam],
     return_type: &Ty,
     body: Option<&Expr>,
@@ -994,6 +1004,9 @@ struct StructDef {
     id: Id,
     name: &[u8],
     generic_params: &[GenericParam],
+    /// The generic parameters of the function around it that it uses, itself
+    /// or in its methods: it is another struct for each instance.
+    captures: &[Id],
     fields: &[StructField],
     attributes: &[Attribute],
     is_union: bool,
@@ -1011,6 +1024,8 @@ struct EnumVariant {
 struct EnumDef {
     id: Id,
     name: &[u8],
+    /// See `StructDef::captures`.
+    captures: &[Id],
     underlying_type: Option<&Ty>,
     variants: &[EnumVariant],
     attributes: &[Attribute],
@@ -1047,6 +1062,10 @@ struct StaticDef {
     attributes: &[Attribute],
     is_const: bool,
     generic_params: &[GenericParam],
+    /// See `StructDef::captures` (but a static is the same one in all
+    /// instances of the function).
+    captures: &[Id],
+    span: Span,
 }
 
 

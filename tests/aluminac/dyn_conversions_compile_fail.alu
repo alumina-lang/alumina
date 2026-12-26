@@ -1,0 +1,36 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_ERROR: type `S` does not match `Named<S>` (missing method `name`)
+// EXPECTED_ERROR: type `WrongReturn` does not match `Counter<WrongReturn>` (`next` has a wrong return type)
+// EXPECTED_ERROR: type `WrongCount` does not match `Counter<WrongCount>` (`next` has wrong number of parameters)
+// EXPECTED_ERROR: type `Of<i64>` does not match `Adder<Of<i64>, i32>` (`add` has parameters of wrong type)
+// EXPECTED_ERROR: expected '&mut dyn Counter<Self>', got '&dyn Counter<Self>'
+// EXPECTED_ERROR_COUNT: 5
+//
+// Only a pointer to a type that has a protocol becomes a `dyn` of it.
+
+protocol Named<Self> { fn name(self: &Self) -> &[u8]; }
+protocol Counter<Self> { fn next(self: &mut Self) -> i32; }
+protocol Adder<Self, T> { fn add(self: &Self, x: T) -> T; }
+
+struct S { x: i32 }
+impl S { fn next(self: &mut S) -> i32 { self.x += 1; self.x } }
+struct WrongReturn { x: i32 }
+impl WrongReturn { fn next(self: &mut WrongReturn) -> i64 { 1 } }
+struct WrongCount { x: i32 }
+impl WrongCount { fn next(self: &mut WrongCount, x: i32) -> i32 { x } }
+struct Of<T> { x: T }
+impl Of<T> { fn add(self: &Of<T>, x: T) -> T { self.x + x } }
+
+fn main() -> i32 {
+    let s = S { x: 1 };
+    let _a: &dyn Named<Self> = &s;
+    let w = WrongReturn { x: 1 };
+    let _b: &mut dyn Counter<Self> = &w;
+    let c = WrongCount { x: 1 };
+    let _c: &mut dyn Counter<Self> = &c;
+    let o = Of { x: 1i64 };
+    let _d: &dyn Adder<Self, i32> = &o;
+    let _e: &dyn Adder<Self, i64> = &o;
+    let e: &dyn Counter<Self> = &s;
+    e.next()
+}

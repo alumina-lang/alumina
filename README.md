@@ -33,6 +33,7 @@ The compiler, `aluminac`, is written in Alumina and compiles to native code with
 
 - [Installation](#installation)
 - [Getting started](./docs/getting_started.md)
+- [Cookbook](./docs/cookbook.md): short answers to "how do I...?"
 - [Language guide](./docs/lang_guide.md)
 - [Library documentation](https://docs.alumina-lang.net)
 - [Online compiler playground](https://play.alumina-lang.net)

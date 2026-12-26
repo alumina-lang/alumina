@@ -366,6 +366,14 @@ impl ScopeArena {
         }
     }
 
+    fn is_in_function(self: &ScopeArena, scope_idx: u32) -> bool {
+        let scope = self.get(scope_idx);
+        while scope.kind != ScopeKind::Function && scope.parent.is_some() {
+            scope = self.get(scope.parent.unwrap());
+        }
+        scope.kind == ScopeKind::Function
+    }
+
     /// Whether a scope is in a function which is in another one.
     fn is_in_nested_function(self: &ScopeArena, scope_idx: u32) -> bool {
         let functions = 0;
@@ -581,6 +589,22 @@ impl ScopeArena {
         target
     }
 
+    /// Whether an item is an import of something that is not there.
+    fn is_unresolved_alias(self: &ScopeArena, item: NamedItem) -> bool {
+        item.kind.tag == NamedItemTag::UseAlias && self.follow_use_alias(item).is_none()
+    }
+
+    fn report_unresolved_alias(self: &ScopeArena, item: NamedItem, diag: &mut diagnostics::DiagnosticContext) {
+        let path = std::string::join("::", &item.kind.path_segments().iter());
+        defer path.free();
+        diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
+            std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
+        let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
+        if hint.is_some() {
+            diag.hint(hint.unwrap());
+        }
+    }
+
     /// Every `use` outside functions must name an item (as in
     /// alumina-boot, which resolves them eagerly; aluminac otherwise
     /// resolves them only when used).
@@ -605,15 +629,7 @@ impl ScopeArena {
                         cycle_reported = true;
                     }
                 } else if target.is_none() {
-                    let segments = item.kind.path_segments().iter();
-                    let path = std::string::join("::", &segments);
-                    diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
-                        std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
-                    let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
-                    if hint.is_some() {
-                        diag.hint(hint.unwrap());
-                    }
-                    path.free();
+                    self.report_unresolved_alias(item, diag);
                 }
             }
         }
@@ -682,6 +698,48 @@ impl ScopeArena {
             cur = scope.parent;
         }
         Option::none()
+    }
+
+    /// What `name` is in the function that `scope_idx` is in, if it is
+    /// declared there.
+    fn resolve_local(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<NamedItem> {
+        loop {
+            let scope = self.get(scope_idx);
+            // (The scopes of types are modules too.)
+            if scope.kind == ScopeKind::Module && !self.is_in_function(scope_idx) {
+                return Option::none();
+            }
+            let found = scope.items.get(&name);
+            if found.is_some() || scope.parent.is_none() {
+                return found;
+            }
+            scope_idx = scope.parent.unwrap();
+        }
+    }
+
+    /// The generic parameters of the functions (and of the `impl`s and
+    /// protocols of these) that `scope_idx` is in, innermost first; none for
+    /// what is not in a function.
+    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<Id> {
+        let result: Vector<Id> = Vector::new();
+        if scope_idx.is_none() || !self.is_in_function(scope_idx.unwrap()) {
+            return result;
+        }
+        while scope_idx.is_some() {
+            let scope = self.get(scope_idx.unwrap());
+            let first = result.len();
+            for (_name, item) in scope.items {
+                if item.kind.tag == NamedItemTag::GenericParam {
+                    result.push(item.kind.id());
+                }
+            }
+            // (The items are not in order.)
+            std::cmp::sort_by(result[first..], |a: &Id, b: &Id| -> std::cmp::Ordering {
+                a._value.compare(&b._value)
+            });
+            scope_idx = scope.parent;
+        }
+        result
     }
 
     /// Recover the source name of `scope_idx` by searching its parent's items

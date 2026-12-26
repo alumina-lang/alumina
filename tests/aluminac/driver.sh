@@ -183,6 +183,47 @@ check const_eval_max_depth 1 "max recursion depth exceeded" "$ALUMINAC" -Z const
 check unknown_z_option 1 "unknown or invalid option \`nope\`" "$ALUMINAC" -Z nope steps.alu
 check invalid_z_option 1 "unknown or invalid option \`const-eval-max-depth=x\`" "$ALUMINAC" -Z const-eval-max-depth=x steps.alu
 
+# Panics in the library name the line of the code that uses it.
+cat > panics.alu <<'ALU'
+use std::collections::{HashMap, Vector};
+fn main(args: &[&[u8]]) {
+    let n = args.len() + 5;
+    let array = [1, 2, 3];
+    let slice: &[i32] = &array;
+    let vector: Vector<i32> = Vector::new();
+    let map: HashMap<i32, i32> = HashMap::new();
+    switch args[1] {
+        "array" => println!("{}", array[n]),
+        "assign" => array[n] = 1,
+        "slice" => println!("{}", slice[n]),
+        "range" => println!("{}", slice[1..n].len()),
+        "vector" => println!("{}", vector[n]),
+        "unwrap" => println!("{}", map.get(&1).unwrap()),
+        "expect" => println!("{}", map.get(&1).expect("no such key")),
+        "result" => println!("{}", i32::parse("x").ok_or("bad").unwrap()),
+        "insert" => vector.insert(n, 1),
+        "remove" => println!("{}", vector.remove(n)),
+        "choice" => println!("{}", std::random::thread_rng().choice(slice[..0])),
+        "function" => println!("{}", Option::none::<i32>().map(|x: i32| -> i32 { x }).unwrap()),
+        _ => { }
+    }
+}
+use std::option::Option;
+ALU
+"$ALUMINAC" --debug panics.alu -o panics
+check panic_array 134 "panics.alu:9:35: index out of bounds: the len is 3 but the index is 7" ./panics array
+check panic_assign 134 "panics.alu:10:21: index out of bounds: the len is 3 but the index is 7" ./panics assign
+check panic_slice 134 "panics.alu:11:35: index out of bounds: the len is 3 but the index is 7" ./panics slice
+check panic_range 134 "panics.alu:12:35: index out of bounds: the len is 3 but the upper bound is 7" ./panics range
+check panic_vector 134 "panics.alu:13:36: index out of bounds: the len is 0 but the index is 7" ./panics vector
+check panic_unwrap 134 "panics.alu:14:36: called \`Option::unwrap()\` on a \`none\` value" ./panics unwrap
+check panic_expect 134 "panics.alu:15:36: no such key" ./panics expect
+check panic_result 134 "panics.alu:16:36: unwrap on an err value: bad" ./panics result
+check panic_insert 134 "panics.alu:17:21: the index is greater than the length" ./panics insert
+check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but the index is 7" ./panics remove
+check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
+check panic_function 134 "panics.alu:20:38: called" ./panics function
+
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"
     exit 1

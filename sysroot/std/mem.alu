@@ -402,6 +402,44 @@ impl slice {
         SliceRefIterator { inner: self }
     }
 
+    /// The first element of the slice, or `Option::none()` if it is empty.
+    ///
+    /// ## Example
+    /// ```
+    /// assert_eq!("abc".first(), Option::some('a'));
+    /// assert_eq!("".first(), Option::none());
+    /// ```
+    fn first<T>(self: &[T]) -> Option<T> {
+        self.get(0)
+    }
+
+    /// The last element of the slice, or `Option::none()` if it is empty.
+    ///
+    /// ## Example
+    /// ```
+    /// assert_eq!("abc".last(), Option::some('c'));
+    /// assert_eq!("".last(), Option::none());
+    /// ```
+    fn last<T>(self: &[T]) -> Option<T> {
+        if self.is_empty() { Option::none() } else { Option::some(self[self.len() - 1]) }
+    }
+
+    /// Reverses the order of the elements in the slice.
+    ///
+    /// To only iterate in reverse, use `slice.iter().rev()`.
+    ///
+    /// ## Example
+    /// ```
+    /// let v = [1, 2, 3];
+    /// v[..].reverse();
+    /// assert_eq!(v, [3, 2, 1]);
+    /// ```
+    fn reverse<T>(self: &mut [T]) {
+        for i in 0usize..self.len() / 2 {
+            std::mem::swap(&self[i], &self[self.len() - 1 - i]);
+        }
+    }
+
     /// Fill slice with a value
     ///
     /// ## Example
@@ -594,12 +632,20 @@ impl SliceRefIterator<Ptr: builtins::Pointer> {
 mod internal {
     use builtins::{Primitive, Pointer, RangeOf};
 
+    #[cfg(any(debug, bounds_checks))]
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn out_of_bounds(first: &[u8], a: usize, second: &[u8], b: usize) -> ! {
+        panic!("index out of bounds: {} {} {} {}", first, a, second, b)
+    }
+
     #[allow(unused_parameter)]
-    macro bounds_check($cond, $msg, $args...) {
+    macro bounds_check($cond, $first, $a, $second, $b) {
         #[cfg(any(debug, bounds_checks))]
         {
             if !$cond {
-                panic!($msg, $args$...);
+                out_of_bounds($first, $a, $second, $b);
             }
         }
     }
@@ -634,12 +680,26 @@ mod internal {
     /// Compiler will convert `slice[i]` to `*slice_index(slice, i)`.
     /// Slice indexing is bounds-checked in debug mode.
     #[lang(slice_index)]
-    #[cfg_attr(any(debug, bounds_checks), inline(always))]
+    #[cfg_attr(any(debug, bounds_checks), inline(always), track_caller)]
     #[cfg_attr(not(any(debug, bounds_checks)), inline(ir))]
     fn slice_index<Ptr: Pointer>(a: slice<Ptr>, idx: usize) -> Ptr {
-        bounds_check!(idx < a.len(), "index out of bounds: the len is {} but the index is {}", a.len(), idx);
+        bounds_check!(idx < a.len(), "the len is", a.len(), "but the index is", idx);
 
         a._ptr + idx
+    }
+
+    /// Bounds check for arrays.
+    ///
+    /// Compiler will convert `array[i]` to `array[array_index(array.len(), i)]`, if this function
+    /// exists.
+    #[cfg(any(debug, bounds_checks))]
+    #[lang(array_index)]
+    #[inline(always)]
+    #[track_caller]
+    fn array_index(len: usize, idx: usize) -> usize {
+        bounds_check!(idx < len, "the len is", len, "but the index is", idx);
+
+        idx
     }
 
     /// Implementation for range indexing for slices.
@@ -647,20 +707,22 @@ mod internal {
     /// Compiler will convert `slice[ran..ge]` to `slice_index(slice, ran..ge)`.
     /// It is generic over all range types (`..`, `ran..`, `..ge` and `ran..ge`)
     #[lang(slice_range_index)]
-    #[cfg_attr(any(debug, bounds_checks), inline(always))]
+    #[cfg_attr(any(debug, bounds_checks), inline(always), track_caller)]
     #[cfg_attr(not(any(debug, bounds_checks)), inline(ir))]
     fn slice_range_index<Ptr: Pointer, T: RangeOf<usize>>(a: slice<Ptr>, range: T) -> slice<Ptr> {
         when range is range::Range<usize> {
             bounds_check!(
                 range.lower <= range.upper,
-                "index out of bounds: lower bound {} is greater than upper bound {}",
+                "lower bound",
                 range.lower,
+                "is greater than upper bound",
                 range.upper
             );
             bounds_check!(
                 range.upper <= a.len(),
-                "index out of bounds: the len is {} but the upper bound is {}",
+                "the len is",
                 a.len(),
+                "but the upper bound is",
                 range.upper
             );
 
@@ -668,14 +730,16 @@ mod internal {
         } else when range is range::RangeInclusive<usize> {
             bounds_check!(
                 range.lower <= range.upper,
-                "index out of bounds: lower bound {} is greater than upper bound {}",
+                "lower bound",
                 range.lower,
+                "is greater than upper bound",
                 range.upper
             );
             bounds_check!(
                 range.upper < a.len(),
-                "index out of bounds: the len is {} but the inclusive upper bound is {}",
+                "the len is",
                 a.len(),
+                "but the inclusive upper bound is",
                 range.upper
             );
 
@@ -683,8 +747,9 @@ mod internal {
         } else when range is range::RangeTo<usize> {
             bounds_check!(
                 range.upper <= a.len(),
-                "index out of bounds: the len is {} but the upper bound is {}",
+                "the len is",
                 a.len(),
+                "but the upper bound is",
                 range.upper
             );
 
@@ -692,8 +757,9 @@ mod internal {
         } else when range is range::RangeToInclusive<usize> {
             bounds_check!(
                 range.upper < a.len(),
-                "index out of bounds: the len is {} but the inclusive upper bound is {}",
+                "the len is",
                 a.len(),
+                "but the inclusive upper bound is",
                 range.upper
             );
 
@@ -701,8 +767,9 @@ mod internal {
         } else when range is range::RangeFrom<usize> {
             bounds_check!(
                 range.lower <= a.len(),
-                "index out of bounds: the len is {} but the lower bound is {}",
+                "the len is",
                 a.len(),
+                "but the lower bound is",
                 range.lower
             );
 
@@ -1283,6 +1350,28 @@ mod tests {
         assert_eq!(align_of::<()>(), 1usize);
         assert_eq!(align_of::<[u8; 0]>(), 1usize);
         assert_eq!(align_of::<((), (), ())>(), 1usize);
+    }
+
+    #[test]
+    fn test_first_last() {
+        let v = [1, 2, 3];
+        assert_eq!(v[..].first(), Option::some(1));
+        assert_eq!(v[..].last(), Option::some(3));
+        assert_eq!(v[..1].last(), Option::some(1));
+        assert_eq!(v[..0].first(), Option::none());
+        assert_eq!(v[..0].last(), Option::none());
+    }
+
+    #[test]
+    fn test_reverse() {
+        let v = [1, 2, 3, 4, 5];
+        v[..].reverse();
+        assert_eq!(v, [5, 4, 3, 2, 1]);
+        v[1..].reverse();
+        assert_eq!(v, [5, 1, 2, 3, 4]);
+        v[..1].reverse();
+        v[..0].reverse();
+        assert_eq!(v, [5, 1, 2, 3, 4]);
     }
 
     #[test]

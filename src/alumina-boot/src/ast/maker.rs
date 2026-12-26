@@ -592,6 +592,16 @@ impl<'ast> AstItemMaker<'ast> {
             return Err(CodeDiagnostic::ExternStaticMustHaveType).with_span_from(&scope, node);
         }
 
+        let mut in_generic = false;
+        let mut parent = scope.parent();
+        while let Some(scope) = parent {
+            in_generic |= scope
+                .inner()
+                .all_items()
+                .any(|(_, item)| matches!(item.kind, NamedItemKind::Placeholder(_)));
+            parent = scope.parent();
+        }
+
         let span = Span::from_node(scope.file_id(), node);
 
         let result = Item::StaticOrConst(StaticOrConst {
@@ -602,7 +612,7 @@ impl<'ast> AstItemMaker<'ast> {
             span: Some(span),
             is_const,
             placeholders,
-            is_local: self.local,
+            in_generic,
             r#extern: is_extern,
         });
 

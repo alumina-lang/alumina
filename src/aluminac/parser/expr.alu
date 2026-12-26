@@ -560,29 +560,34 @@ impl ExprParser {
     }
 
     /// Whether an item is a variable of a function around the closure that
-    /// this is in, which the closure does not bind.
+    /// this is in, which the closure does not bind, or around the item.
     fn is_unbound_variable(self: &ExprParser, item: scope::NamedItem, name: &[u8]) -> bool {
         switch item.kind.tag {
             scope::NamedItemTag::Local, scope::NamedItemTag::Param, scope::NamedItemTag::BoundValue =>
-                self.ctx.scopes.is_outside_closure(self.scope_idx, name),
+                self.ctx.is_outside_item(item, name) || self.ctx.scopes.is_outside_closure(self.scope_idx, name),
             _ => false,
         }
     }
 
     fn report_unbound(self: &ExprParser, node: Node, name: &[u8]) {
         self.ctx.error(node, std::fmt::format!("cannot reference `{}` in a nested function", name).unwrap().as_slice());
-        self.ctx.diag.hint(std::fmt::format!("bind it: `|={0}|` for its value, `|&{0}|` to refer to it", name).unwrap().as_slice());
+        if self.ctx.scopes.is_outside_closure(self.scope_idx, name) {
+            self.ctx.diag.hint(std::fmt::format!("bind it: `|={0}|` for its value, `|&{0}|` to refer to it", name).unwrap().as_slice());
+        }
+    }
+
+    /// Where the generic arguments in the path of a called function (as in
+    /// `Vector::<i32>::new()`) go.
+    fn generic_arguments_hint(self: &ExprParser, function: Node, path: Node) -> &[u8] {
+        let text = self.ctx.node_text(function);
+        let ty = self.ctx.node_text(path);
+        let args = ty[std::string::find_char(ty, '<').unwrap_or(ty.len())..];
+        let name = std::string::trim_suffix(ty[..ty.len() - args.len()], "::");
+        std::fmt::format!("they go after the name of the function: `{}{}::{}(...)`", name, text[ty.len()..], args).unwrap().as_slice()
     }
 
     /// Report a path that resolves to nothing (as alumina-boot words it).
     fn unresolved_path(self: &ExprParser, span: Span, path: &[u8]) -> &Expr {
-        // (Through an import that does not resolve, which is reported.)
-        let first = path[0..std::string::find_char(path, ':').unwrap_or(path.len())];
-        let item = self.ctx.scopes.resolve_raw(self.scope_idx, first);
-        if item.is_some() && item.unwrap().kind.tag == scope::NamedItemTag::UseAlias
-            && self.ctx.scopes.follow_use_alias(item.unwrap()).is_none() {
-            return self.alloc_void(span);
-        }
         self.ctx.unresolved_path(span, self.scope_idx, path, suggest::Wanted::Value);
         self.alloc_void(span)
     }
@@ -958,6 +963,7 @@ impl ExprParser {
                         span,
                         "generic type parameters cannot be used in this context (did you mean to call a function?)",
                     ));
+                    self.ctx.diag.hint(self.generic_arguments_hint(func_node, path_child.unwrap()));
                     return self.alloc_void(span);
                 }
             }
@@ -1647,6 +1653,9 @@ impl ExprParser {
     }
 
     fn parse_lambda(self: &ExprParser, node: Node, span: Span) -> &Expr {
+        let outer_tracks_caller = self.ctx.tracks_caller;
+        self.ctx.tracks_caller = false;
+        defer { self.ctx.tracks_caller = outer_tracks_caller; };
         if self.ctx.in_macro_body {
             self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
                 "anonymous functions are not supported in a macro body (yet)"));
@@ -2005,6 +2014,11 @@ impl ExprParser {
         } else {
             span
         };
+        if self.ctx.tracks_caller && (name == "file" || name == "line" || name == "column") {
+            let e = self.make_expr(ExprTag::CallerLocation, span);
+            e._data.index.index_val = if name == "file" { 0 } else if name == "line" { 1 } else { 2 };
+            return self.ctx.alloc_expr(e);
+        }
         switch name {
         "cfg" => {
             // cfg!("key") -> whether the cfg key is set (with any value)
@@ -2017,47 +2031,15 @@ impl ExprParser {
             }
             self.ctx.alloc_expr(e)
         }
-        "line" => {
-            let line: u64 = 0;
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                let (l, _c) = file.line_col(span.start);
-                line = l as u64;
-                let loc = self.ctx.location_override;
-                if loc.is_some() && loc.unwrap().file_id == span.file_id {
-                    line = (loc.unwrap().line + (l as usize - loc.unwrap().from_line)) as u64;
-                }
-            }
+        "line", "column" => {
+            let (_file, line, column) = self.ctx.diag.location(span);
             let e = self.make_expr(ExprTag::IntLit, span);
-            e._data.lit.int_val = line;
-            self.ctx.alloc_expr(e)
-        }
-        "column" => {
-            let col: u64 = 0;
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                let (_l, c) = file.line_col(span.start);
-                col = c as u64;
-                // (Discarded with an overridden location.)
-                if self.ctx.location_override.is_some() {
-                    col = 0;
-                }
-            }
-            let e = self.make_expr(ExprTag::IntLit, span);
-            e._data.lit.int_val = col;
+            e._data.lit.int_val = (if name == "line" { line } else { column }) as u64;
             self.ctx.alloc_expr(e)
         }
         "file" => {
-            let path: &[u8] = "";
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                path = file.path;
-                if self.ctx.location_override.is_some() {
-                    path = self.ctx.location_override.unwrap().file;
-                }
-            }
             let e = self.make_expr(ExprTag::StringLit, span);
-            e._data.lit.str_val = path;
+            e._data.lit.str_val = self.ctx.diag.location(span).0;
             self.ctx.alloc_expr(e)
         }
         "stringify" => {
@@ -2664,7 +2646,7 @@ impl ExprParser {
         // Leaf expressions that don't need expansion
         if expr.tag == ExprTag::IntLit || expr.tag == ExprTag::FloatLit ||
            expr.tag == ExprTag::BoolLit || expr.tag == ExprTag::StringLit ||
-           expr.tag == ExprTag::NullLit ||
+           expr.tag == ExprTag::NullLit || expr.tag == ExprTag::CallerLocation ||
            expr.tag == ExprTag::Void || expr.tag == ExprTag::Zeroed {
             return self.in_expansion(expr);
         }

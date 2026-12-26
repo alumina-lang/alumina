@@ -26,7 +26,8 @@ enum LintAction {
 
 /// The names `#[allow(...)]` etc. accept (as in alumina-boot, those of all
 /// its diagnostics).
-const LINT_NAMES: [&[u8]; 145] = [
+const LINT_NAMES: [&[u8]; 146] = [
+    "index_out_of_bounds",
     "parse_error", "parse_error_missing", "unexpected", "unresolved_path", "cycle_detected",
     "duplicate_name", "invalid_literal", "invalid_char_literal", "generic_param_count_mismatch",
     "unexpected_generic_params", "et_cetera_expr_in_unsupported", "et_cetera_in_unsupported",
@@ -366,8 +367,18 @@ struct Expansion {
     macro_name: &[u8],
 }
 
+/// The location that an item's `#[location]` gives it.
+struct LocationOverride {
+    file_id: u32,
+    file: &[u8],
+    line: usize,
+    from_line: usize,
+}
+
 struct DiagnosticContext {
     files: std::collections::Vector<SourceFile>,
+    /// The items with a `#[location]`.
+    locations: std::collections::Vector<(Span, LocationOverride)>,
     /// The macro expansions spans refer to (`Span::expansion` - 1).
     expansions: std::collections::Vector<Expansion>,
     /// The lint levels given by attributes (see `apply_lint_overrides`).
@@ -391,6 +402,7 @@ impl DiagnosticContext {
     fn new(default_action: LintAction) -> DiagnosticContext {
         DiagnosticContext {
             files: std::collections::Vector::new(),
+            locations: std::collections::Vector::new(),
             expansions: std::collections::Vector::new(),
             overrides: std::collections::Vector::new(),
             overrides_applied: 0,
@@ -463,10 +475,44 @@ impl DiagnosticContext {
         result
     }
 
+    /// What `file!()`, `line!()` and `column!()` are for the code at `span`.
+    fn location(self: &DiagnosticContext, span: Span) -> (&[u8], usize, usize) {
+        let span = self.written_span(span);
+        if span.file_id as usize >= self.files.len() {
+            return ("", 0, 0);
+        }
+        let file = &self.files[span.file_id as usize];
+        let (line, column) = file.line_col(span.start);
+        for (item, location) in self.locations.iter().rev() {
+            if item.file_id == span.file_id && item.start <= span.start && span.end <= item.end {
+                // (The columns are not known.)
+                return (location.file, location.line + (line as usize - location.from_line), 0);
+            }
+        }
+        (file.path, line as usize, column as usize)
+    }
+
     /// Record a macro expansion, for the spans of the code it produces.
     fn add_expansion(self: &mut DiagnosticContext, call_site: Span, macro_name: &[u8]) -> u32 {
         self.expansions.push(Expansion { call_site: call_site, macro_name: macro_name });
         self.expansions.len() as u32
+    }
+
+    /// Whether the code at `span` comes from a macro, and an error in the same
+    /// expansion of it was given last (which others are likely to follow from).
+    fn is_error_in_macro(self: &DiagnosticContext, span: Span) -> bool {
+        if span.expansion == 0 {
+            return false;
+        }
+        let i = self.errors.len();
+        while i > 0 {
+            i -= 1;
+            let diag = &self.errors[i];
+            if !diag.attached {
+                return diag.level == DiagLevel::Error && diag.span.expansion == span.expansion;
+            }
+        }
+        false
     }
 
     /// Where the innermost of the macros that `span` comes from, except for
@@ -519,12 +565,16 @@ impl DiagnosticContext {
     }
 
     /// What tells diagnostics apart: the level, kind, message and place
-    /// (where the code is written: its macro expansions do not count).
+    /// (where the code is written: its macro expansions do not count, and
+    /// neither do the places in the standard library where an error is found).
     fn diagnostic_key(self: &DiagnosticContext, diag: &CodeDiagnostic) -> u64 {
         let message = StringBuf::new();
         defer message.free();
         let _ = write!(&message, "{}", *diag);
         let span = self.written_span(diag.span);
+        if diag.level == DiagLevel::Error && span.file_id < self.files.len() as u32 && self.files[span.file_id as usize].in_sysroot {
+            span = Span::empty();
+        }
         let key = 1469598103934665603u64;
         for b in message.as_slice() {
             key = (key ^ (b as u64)) * 1099511628211u64;
