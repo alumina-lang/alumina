@@ -177,6 +177,8 @@ struct ScopeArena {
     // Function scopes whose parameters are not checked for use (functions
     // without bodies).
     unchecked_scopes: std::collections::HashSet<u32>,
+    /// The scopes of closures (their parameters and bindings).
+    closure_scopes: std::collections::HashSet<u32>,
     /// The function each function scope is the scope of: its id and name.
     fn_scope_owners: HashMap<u32, (usize, &[u8])>,
 }
@@ -190,6 +192,7 @@ impl ScopeArena {
             mixin_impl_generic_ids: HashMap::new(),
             used: std::collections::HashSet::new(),
             unchecked_scopes: std::collections::HashSet::new(),
+            closure_scopes: std::collections::HashSet::new(),
             fn_scope_owners: HashMap::new(),
         }
     }
@@ -354,6 +357,23 @@ impl ScopeArena {
             return found;
         }
         Option::none()
+    }
+
+    /// Whether a variable is one of a function around the closure that the
+    /// scope is in (and not bound by the closure).
+    fn is_outside_closure(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> bool {
+        let in_closure = false;
+        loop {
+            let scope = self.get(scope_idx);
+            if scope.items.contains(&name) {
+                return in_closure;
+            }
+            in_closure = in_closure || self.closure_scopes.contains(&scope_idx);
+            if scope.parent.is_none() {
+                return false;
+            }
+            scope_idx = scope.parent.unwrap();
+        }
     }
 
     // Resolve without following use aliases
@@ -588,6 +608,10 @@ impl ScopeArena {
                     let path = std::string::join("::", &segments);
                     diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
                         std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
+                    let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
+                    if hint.is_some() {
+                        diag.hint(hint.unwrap());
+                    }
                     path.free();
                 }
             }

@@ -10,6 +10,8 @@ enum DiagLevel {
     Error,
     Warning,
     Note,
+    /// What to do about the diagnostic before it.
+    Hint,
     /// A warning its lint is allowed for.
     Allowed,
 }
@@ -84,6 +86,8 @@ struct LintOverride {
 
 struct SourceFile {
     path: &[u8],
+    /// Whether it is one of the standard library's.
+    in_sysroot: bool,
     contents: &[u8],
     // Line start offsets for line number lookup
     line_starts: &[u32],
@@ -312,6 +316,10 @@ impl CodeDiagnostic {
         CodeDiagnostic::_new_named(DiagLevel::Note, span, CodeDiagKind::GenericError, msg)
     }
 
+    fn hint(msg: &[u8]) -> CodeDiagnostic {
+        CodeDiagnostic::_new_named(DiagLevel::Hint, Span::empty(), CodeDiagKind::GenericError, msg)
+    }
+
     // --- Formattable implementation (deferred formatting) ---
 
     fn fmt<F: std::fmt::Formatter<F>>(self: &CodeDiagnostic, f: &mut F) -> std::fmt::Result {
@@ -401,11 +409,12 @@ impl DiagnosticContext {
         }
     }
 
-    fn add_file(self: &mut DiagnosticContext, path: &[u8], contents: &[u8], arena: &mut aluminac_common::arena::Arena) -> u32 {
+    fn add_file(self: &mut DiagnosticContext, path: &[u8], in_sysroot: bool, contents: &[u8], arena: &mut aluminac_common::arena::Arena) -> u32 {
         let id = self.files.len() as u32;
         let line_starts = compute_line_starts(contents, arena);
         self.files.push(SourceFile {
             path: path,
+            in_sysroot: in_sysroot,
             contents: contents,
             line_starts: line_starts,
         });
@@ -529,6 +538,22 @@ impl DiagnosticContext {
         self.emit(note);
     }
 
+    /// What to do about the diagnostic given last.
+    fn hint(self: &mut DiagnosticContext, message: &[u8]) {
+        self.attach(CodeDiagnostic::hint(message));
+    }
+
+    /// The place to show a diagnostic at: that of the code, or if it is in the
+    /// standard library's macros, of the program's code that uses them.
+    fn shown_span(self: &DiagnosticContext, span: Span) -> Span {
+        let result = span;
+        while result.expansion != 0 && (result.expansion as usize) <= self.expansions.len()
+            && result.file_id < self.files.len() as u32 && self.files[result.file_id as usize].in_sysroot {
+            result = self.expansions[result.expansion as usize - 1].call_site;
+        }
+        if result.is_empty() { span } else { result }
+    }
+
     fn emit_all(self: &DiagnosticContext) {
         let stderr = StdioStream::stderr();
         let f = std::io::BufferedWriter::new(&stderr, 4096);
@@ -544,6 +569,9 @@ impl DiagnosticContext {
         let prev_start: u32 = 0u32;
         let prev_end: u32 = 0u32;
         let allowed = false;
+        // Whether the code around a diagnostic in the standard library is
+        // still to be shown: that of the program which leads to it.
+        let show_use = false;
         for i in 0usize..self.errors.len() {
             let diag = &self.errors[i];
             // (With the notes of an allowed warning.)
@@ -573,32 +601,45 @@ impl DiagnosticContext {
             let level_str: &[u8] = switch diag.level {
                 DiagLevel::Error => "error",
                 DiagLevel::Warning => "warning",
+                DiagLevel::Hint => "  hint",
                 _ => "note",
             };
 
             let _ = write!(&f, "{}: {}", level_str, diag);
 
             // Show location if span has meaningful data (skip empty/sentinel spans)
-            let has_location = diag.span.file_id < self.files.len() as u32
-                && (diag.span.start != 0u32 || diag.span.end != 0u32);
+            let span = self.shown_span(diag.span);
+            let has_location = span.file_id < self.files.len() as u32
+                && (span.start != 0u32 || span.end != 0u32);
             if has_location {
-                let file = &self.files[diag.span.file_id as usize];
-                let (line, col) = file.line_col(diag.span.start);
+                let file = &self.files[span.file_id as usize];
+                let (line, col) = file.line_col(span.start);
                 let _ = write!(&f, "\n  --> {}:{}:{}", file.path, line, col);
                 // Render the source snippet for errors and warnings, but
                 // suppress for Notes (mono instantiation chains can be 5-10
                 // frames deep and rendering each as a full snippet floods).
                 let render_snippet = switch diag.level {
-                    DiagLevel::Error => true,
-                    DiagLevel::Warning => true,
-                    _ => false,
+                    DiagLevel::Error, DiagLevel::Warning => {
+                        show_use = file.in_sysroot;
+                        true
+                    }
+                    _ => show_use && diag.kind == CodeDiagKind::InstantiationNote && !file.in_sysroot,
                 };
+                if render_snippet && !file.in_sysroot {
+                    show_use = false;
+                }
                 if render_snippet {
-                    let _ = self.render_source_snippet(&f, file, diag.span, line, col);
+                    let _ = self.render_source_snippet(&f, file, span, line, col);
                 }
             }
             // The macro invocations the code comes from, innermost first.
-            let expansion = diag.span.expansion;
+            if span.expansion != diag.span.expansion {
+                let file = &self.files[diag.span.file_id as usize];
+                let (line, col) = file.line_col(diag.span.start);
+                let macro_name = self.expansions[diag.span.expansion as usize - 1].macro_name;
+                let _ = write!(&f, "\nnote: in the standard library's macro `{}!`\n  --> {}:{}:{}", macro_name, file.path, line, col);
+            }
+            let expansion = span.expansion;
             let depth = 0;
             while expansion != 0 && (expansion as usize) <= self.expansions.len() && depth < 32 {
                 let exp = self.expansions[expansion as usize - 1];
