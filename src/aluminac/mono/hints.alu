@@ -151,7 +151,9 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
     };
 
     let slice = slice_type(m, ty);
-    if slice.is_some() {
+    // (`std::string::contains` is for strings, not for bytes.)
+    let is_number = call.args().len() == 1 && call.args()[0].tag == ExprTag::IntLit;
+    if slice.is_some() && !(name == "contains" && is_number) {
         let slice = slice.unwrap();
         if m.find_method_in_scope(slice, name).is_some() {
             return Option::some(format!("`{0}` is a method of slices: `{1}[..].{0}{2}`", name, receiver, args).unwrap().as_slice());
@@ -374,6 +376,12 @@ fn operator(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy) -> Option<&[u8]> {
     }
     if op.is_equality() && (is_string(lhs) && rhs.tag == IrTyTag::Builtin || is_string(rhs) && lhs.tag == IrTyTag::Builtin) {
         return Option::some("a string is written with double quotes, a byte of it with single ones: `'a'`");
+    }
+    for (value, other) in [(lhs, rhs), (rhs, lhs)] {
+        let slice = if value.tag == IrTyTag::Pointer { slice_type(m, value.inner()) } else { Option::none() };
+        if op.is_comparison() && slice.is_some() && other.tag == IrTyTag::Slice && slice.unwrap().inner().same_as(other.inner()) {
+            return Option::some("compare a slice of it: `x[..]`");
+        }
     }
     if op.is_equality() && lhs.tag == IrTyTag::Pointer && lhs.inner().same_as(rhs) {
         return Option::some("compare what the pointer points to: `*x`");

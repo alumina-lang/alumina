@@ -3020,11 +3020,16 @@ impl Mono {
         if !lang_name.is_empty() && self.ctx.get_lang_item(lang_name).is_some() {
             // The right operand must coerce to the left's type, except that a
             // `&mut [T]` can be compared with a `&[T]` too.
-            if ir_lhs.ty.tag == IrTyTag::Slice && ir_rhs.ty.tag == IrTyTag::Slice && self.try_coerce(ir_rhs, ir_lhs.ty).is_none() {
-                ir_lhs = self.try_coerce(ir_lhs, ir_rhs.ty).unwrap_or(ir_lhs);
+            let coerced = self.try_coerce(ir_rhs, ir_lhs.ty);
+            if coerced.is_none() && ir_lhs.ty.tag == IrTyTag::Slice && ir_rhs.ty.tag == IrTyTag::Slice {
+                let lhs = self.try_coerce(ir_lhs, ir_rhs.ty);
+                if lhs.is_some() {
+                    ir_lhs = lhs.unwrap();
+                    coerced = Option::some(ir_rhs);
+                }
             }
-            let rhs = if self.try_coerce(ir_rhs, ir_lhs.ty).is_some() {
-                self.check_and_coerce(ir_rhs, ir_lhs.ty, ir_rhs.span)
+            let rhs = if coerced.is_some() {
+                coerced.unwrap()
             } else {
                 self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs))
             };
@@ -8031,9 +8036,11 @@ impl Mono {
                 } else if name == "is_ok" || name == "is_some" {
                     diagnostics::CodeDiagnostic::generic_error(expr.span,
                         std::fmt::format!("`?` cannot be used on `{}` here", ty_name).unwrap().as_slice())
-                } else {
+                } else if self.ctx.diag.has_errors {
                     // (The first method that `?` calls was reported.)
                     return self.mk_error();
+                } else {
+                    diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
                 };
                 self.emit_diag_with_hint(error, hints::method(self, expr, recv_ty));
             } else if ir_callee.ty.is_never() {
