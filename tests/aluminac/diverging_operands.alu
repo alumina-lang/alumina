@@ -1,0 +1,32 @@
+// BOOT_DIVERGES: alumina-boot has no fields and elements of what diverges
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// `return` and `break` as arguments, elements, conditions and indexes.
+
+fn f(a: i32, b: i32) -> i32 { a + b }
+static LOG: i32 = 0;
+fn log(x: i32) -> i32 { LOG += x; x }
+struct P { a: i32, b: i32 }
+fn one() -> i32 { f(log(1), return 10) }
+fn two() -> i32 { let g: fn(i32, i32) -> i32 = f; g(log(2), return 20) }
+fn three() -> i32 { let a = [return 30, return 31]; a[0] }
+fn four() -> i32 { let a: (i32, u8) = (return 40, 2); a.0 }
+fn five() -> i32 { let p = P { a: log(5), b: return 50 }; p.a }
+fn six() -> i32 { let c = |x: i32| -> i32 { x }; c(return 60) }
+fn seven() -> i32 { use std::string::starts_with; let s = "abc"; s.starts_with(return 70); 1 }
+fn eight() -> i32 { for i in 0..5 { f(i, if i == 3 { break; } else { log(i) }); } 80 }
+fn nine() -> i32 { println!("{}", return 90); 1 }
+fn condition() -> i32 { if return 1 { 1 } else { 2 } }
+fn loop_condition() -> i32 { while return 2 {} 1 }
+fn index() -> i32 { let a = [1, 2]; a[return 3] }
+fn returned() -> i32 { return return 4 }
+fn of_tuple() -> i32 { let t = (1, return 5); t.0 }
+
+fn main() -> i32 {
+    // (Not evaluated any further than the argument that diverges.)
+    assert_eq!(one() + two() + three() + four() + five() + six() + seven() + eight() + nine(), 450);
+    assert_eq!(LOG, 1 + 2 + 5 + 0 + 1 + 2);
+    assert_eq!(condition() + loop_condition() + index() + returned() + of_tuple(), 15);
+    0
+}

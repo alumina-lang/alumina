@@ -908,8 +908,7 @@ fn default_sysroot() -> Option<&[u8]> {
     Option::none()
 }
 
-/// Run a command through the shell; whether it succeeded.
-/// Formats as one word of a shell command, whatever is in it.
+/// A path that formats as one word of a shell command, whatever is in it.
 struct ShellWord {
     word: &[u8]
 }
@@ -922,10 +921,10 @@ impl ShellWord {
         let is_plain = |c: u8| -> bool {
             (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "/._-+=:,@".iter().any(|=c, x: u8| -> bool { x == c })
         };
-        if !self.word.is_empty() && self.word.iter().all(is_plain) {
+        if !self.word.is_empty() && self.word[0] != '-' && self.word.iter().all(is_plain) {
             return f.write_str(self.word);
         }
-        f.write_str("'")?;
+        f.write_str(if self.word.starts_with("-") { "'./" } else { "'" })?;
         for (i, part) in self.word.split("'").enumerate() {
             if i > 0 {
                 f.write_str("'\\''")?;
@@ -936,6 +935,7 @@ impl ShellWord {
     }
 }
 
+/// Run a command through the shell; whether it succeeded.
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
         .args(&["-c", cmd])

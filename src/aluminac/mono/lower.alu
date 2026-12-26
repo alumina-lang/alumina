@@ -341,8 +341,39 @@ impl Mono {
         self.mk_error()
     }
 
-    /// An IR node, allocated for as long as the IR lives.
+    /// An IR node, allocated for as long as the IR lives. A call with an
+    /// argument that diverges (`f(a(), return)`), or a literal with such an
+    /// element, is only what is evaluated until then, and so are conditions,
+    /// indexes and returned values that diverge.
     fn alloc(self: &mut Mono, e: IrExpr) -> &IrExpr {
+        switch e.tag {
+            IrTag::Call, IrTag::TupleLit, IrTag::ArrayLit, IrTag::StructLit => {
+                for (i, item) in e.items().iter().enumerate() {
+                    if item.ty.is_never() {
+                        return self.mk_block(e.items()[..i + 1]);
+                    }
+                }
+            },
+            IrTag::If, IrTag::While => {
+                if e._data.if_data.cond.ty.is_never() {
+                    return e._data.if_data.cond;
+                }
+            },
+            IrTag::Index => {
+                if e.rhs().ty.is_never() {
+                    let evaluated = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+                    evaluated[0] = e.lhs();
+                    evaluated[1] = e.rhs();
+                    return self.mk_block(evaluated);
+                }
+            },
+            IrTag::Return => {
+                if e.opt_expr().is_some() && e.opt_expr().unwrap().ty.is_never() {
+                    return e.opt_expr().unwrap();
+                }
+            },
+            _ => {}
+        }
         self.ctx.arena.alloc(e)
     }
 
@@ -351,7 +382,7 @@ impl Mono {
         e.tag = IrTag::IntLit;
         e._data.lit.int_val = val;
         e._data.lit.int_val_hi = 0u64;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     // 128-bit-aware literal: preserves the high word so i128/u128
@@ -361,21 +392,21 @@ impl Mono {
         e.tag = IrTag::IntLit;
         e._data.lit.int_val = val as u64;
         e._data.lit.int_val_hi = (val >> 64) as u64;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_bool_lit(self: &mut Mono, val: bool) -> &IrExpr {
         let e = IrExpr::void_expr(self.ctx.bool_ty);
         e.tag = IrTag::BoolLit;
         e._data.lit.bool_val = val;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_local(self: &mut Mono, id: Id, ty: &IrTy) -> &IrExpr {
         let e = IrExpr::void_expr(ty);
         e.tag = IrTag::Local;
         e._data.var.id = id;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_field(self: &mut Mono, obj: &IrExpr, idx: u32, ty: &IrTy) -> &IrExpr {
@@ -383,7 +414,7 @@ impl Mono {
         e.tag = IrTag::FieldAccess;
         e._data.field.lhs = obj;
         e._data.field.field_idx = idx;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_let(self: &mut Mono, id: Id, ty: &IrTy, init: &IrExpr) -> &IrExpr {
@@ -392,7 +423,7 @@ impl Mono {
         e._data.let_data.id = id;
         e._data.let_data.ir_ty = ty;
         e._data.let_data.opt_expr = Option::some(init);
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     /// A new temporary holding `value`: its `let`, and a use of it.
@@ -407,7 +438,7 @@ impl Mono {
         e.tag = IrTag::Let;
         e._data.let_data.id = id;
         e._data.let_data.ir_ty = ty;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_block(self: &mut Mono, stmts: &[&IrExpr]) -> &IrExpr {
@@ -439,14 +470,14 @@ impl Mono {
         let e = IrExpr::void_expr(ptr_ty);
         e.tag = IrTag::Ref;
         e._data.single.lhs = inner;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_deref(self: &mut Mono, ptr: &IrExpr, ty: &IrTy) -> &IrExpr {
         let e = IrExpr::void_expr(ty);
         e.tag = IrTag::Deref;
         e._data.single.lhs = ptr;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_assign(self: &mut Mono, lhs: &IrExpr, rhs: &IrExpr) -> &IrExpr {
@@ -454,7 +485,7 @@ impl Mono {
         e.tag = IrTag::Assign;
         e._data.assign.lhs = lhs;
         e._data.assign.rhs = rhs;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_binary(self: &mut Mono, op: BinOp, lhs: &IrExpr, rhs: &IrExpr, ty: &IrTy) -> &IrExpr {
@@ -463,7 +494,7 @@ impl Mono {
         e._data.bin.bin_op = op;
         e._data.bin.lhs = lhs;
         e._data.bin.rhs = rhs;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_cast(self: &mut Mono, expr: &IrExpr, ty: &IrTy) -> &IrExpr {
@@ -471,7 +502,7 @@ impl Mono {
         e.tag = IrTag::Cast;
         e._data.cast.lhs = expr;
         e._data.cast.ir_ty = ty;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_call(self: &mut Mono, fn_ref: IrFnRef, args: &[&IrExpr], ret_ty: &IrTy) -> &IrExpr {
@@ -479,7 +510,7 @@ impl Mono {
         e.tag = IrTag::Call;
         e._data.call.call_target = IrCallTarget { tag: CallKind::Direct, fn_ref: fn_ref, callee: null };
         e._data.call.items = args;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_if(self: &mut Mono, cond: &IrExpr, then_br: &IrExpr, else_br: Option<&IrExpr>) -> &IrExpr {
@@ -503,7 +534,7 @@ impl Mono {
         e._data.if_data.cond = cond;
         e._data.if_data.lhs = then_br;
         e._data.if_data.opt_expr = else_br;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     fn mk_index(self: &mut Mono, base: &IrExpr, idx: &IrExpr, ty: &IrTy) -> &IrExpr {
@@ -511,7 +542,7 @@ impl Mono {
         e.tag = IrTag::Index;
         e._data.idx.lhs = base;
         e._data.idx.rhs = idx;
-        self.ctx.arena.alloc(e) as &IrExpr
+        self.alloc(e)
     }
 
     // Resolve an AST type to a concrete IR type
@@ -1659,7 +1690,7 @@ impl Mono {
             lit.tag = IrTag::TupleLit;
             lit._data.block.items = items;
             let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-            stmts[0] = self.mk_let(tuple.id, tuple.ty, self.ctx.arena.alloc(lit));
+            stmts[0] = self.mk_let(tuple.id, tuple.ty, self.alloc(lit));
             stmts[1] = body.unwrap();
             body = Option::some(self.mk_block(stmts));
         }
@@ -1734,7 +1765,7 @@ impl Mono {
         args.tag = IrTag::TupleLit;
         args._data.block.items = items;
         let body_fn_ty = self.ctx.make_fn_ty(IrFnRef { id: body_fn.id, mangled_name: body_fn.mangled_name });
-        let call = self.call_lang_fn("coroutine_new", &[body_fn_ty, args_ty, yield_ty, recv_ty], &[self.ctx.arena.alloc(args) as &IrExpr], def.span);
+        let call = self.call_lang_fn("coroutine_new", &[body_fn_ty, args_ty, yield_ty, recv_ty], &[self.alloc(args)], def.span);
         if call.is_none() {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(def.span, "coroutines need the sysroot's `coroutine_new`"));
             return self.mk_error();
@@ -1780,7 +1811,7 @@ impl Mono {
         }
         let ret = IrExpr::void_expr(self.ctx.never_ty);
         ret.tag = IrTag::Return;
-        let chosen = self.mk_if(cond.unwrap(), self.ctx.arena.alloc(ret), Option::some(self.mk_local(out_id, recv_ty)));
+        let chosen = self.mk_if(cond.unwrap(), self.alloc(ret), Option::some(self.mk_local(out_id, recv_ty)));
         (chosen as &mut IrExpr).ty = recv_ty;
         let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
         stmts[0] = self.mk_let(tmp_id, yield_ty, value);
@@ -2041,13 +2072,13 @@ impl Mono {
                 let result = IrExpr::void_expr(arr_ty);
                 result.tag = IrTag::ArrayLit;
                 result._data.block.items = ir_elems;
-                self.ctx.arena.alloc(result)
+                self.alloc(result)
             }
             ExprTag::Lambda => self.lower_lambda(expr),
             ExprTag::BoundValue => self.lower_bound_value(expr),
             ExprTag::Void => {
                 let result = IrExpr::void_expr(self.ctx.void_ty);
-                self.ctx.arena.alloc(result)
+                self.alloc(result)
             }
             ExprTag::Zeroed => {
                 if expr.ty() as &void as usize == 0usize {
@@ -2102,12 +2133,12 @@ impl Mono {
                     let fallback_id = self.ctx.get_lang_item(if is_inclusive { "range_inclusive" } else { "range" });
                     if fallback_id.is_none() {
                         let r = IrExpr::void_expr(self.ctx.void_ty);
-                        return self.ctx.arena.alloc(r);
+                        return self.alloc(r);
                     }
                     let fallback_sd = self.ctx.struct_defs.get(&fallback_id.unwrap());
                     if fallback_sd.is_none() {
                         let r = IrExpr::void_expr(self.ctx.void_ty);
-                        return self.ctx.arena.alloc(r);
+                        return self.alloc(r);
                     }
                     let ir_lower = if has_lower {
                         self.mk_cast(raw_lower, elem_ty)
@@ -2162,6 +2193,11 @@ impl Mono {
                 self.alloc(IrExpr::struct_lit(range_ty, fields))
             }
             ExprTag::StaticFor => self.lower_static_for(expr),
+            ExprTag::MacroInvocation => {
+                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span, "macros can only be called"),
+                    Option::some(std::fmt::format!("`{0}` is a macro: `{0}!(...)`", expr.str_val()).unwrap().as_slice()));
+                self.mk_error()
+            }
             _ => {
                 self.unexpected(expr.span)
             }
@@ -2273,14 +2309,14 @@ impl Mono {
             result.tag = IrTag::FloatLit;
             result._data.lit.float_val = v32 as f64;
             result.span = expr.span;
-            return self.ctx.arena.alloc(result);
+            return self.alloc(result);
         }
         // For null literals, adopt the expected pointer type
         if expr.tag == ExprTag::NullLit && expected_ty.tag == IrTyTag::Pointer {
             let result = IrExpr::void_expr(expected_ty);
             result.tag = IrTag::NullLit;
             result.span = expr.span;
-            return self.ctx.arena.alloc(result);
+            return self.alloc(result);
         }
         // Set expected_type hint for type inference in function calls.
         // Also clear `inside_arg_inference`: this call site has an
@@ -2373,7 +2409,7 @@ impl Mono {
                 let result = IrExpr::void_expr(ty);
                 result.tag = IrTag::FloatLit;
                 result._data.lit.float_val = expr.float_val();
-                self.ctx.arena.alloc(result)
+                self.alloc(result)
             }
             ExprTag::BoolLit => self.mk_bool_lit(expr.bool_val()),
             ExprTag::StringLit => {
@@ -2502,7 +2538,7 @@ impl Mono {
                     self.lower_static_ref(sd.unwrap(), &[])
                 } else {
                     let r = IrExpr::void_expr(self.ctx.void_ty);
-                    self.ctx.arena.alloc(r)
+                    self.alloc(r)
                 }
             }
             ExprTag::EnumRef => {
@@ -2524,7 +2560,7 @@ impl Mono {
                     self.mk_int_lit(enum_ty, variant_val)
                 } else {
                     let r = IrExpr::void_expr(self.ctx.void_ty);
-                    self.ctx.arena.alloc(r)
+                    self.alloc(r)
                 }
             }
             _ => self.unexpected(expr.span),
@@ -3023,7 +3059,7 @@ impl Mono {
                 not_expr.tag = IrTag::Unary;
                 not_expr._data.un.un_op = UnOp::Not;
                 not_expr._data.un.lhs = eq_result;
-                return Option::some(self.ctx.arena.alloc(not_expr) as &IrExpr);
+                return Option::some(self.alloc(not_expr));
             }
         }
 
@@ -3541,7 +3577,7 @@ impl Mono {
                 result.tag = IrTag::Unary;
                 result._data.un.un_op = expr.un_op();
                 result._data.un.lhs = ir_operand;
-                self.ctx.arena.alloc(result)
+                self.alloc(result)
             }
             ExprTag::Assign => {
                 let ir_lhs = self.lower_expr(expr.lhs());
@@ -3653,7 +3689,7 @@ impl Mono {
         // (Only the branch taken at run time is compiled, if known.)
         let at_run_time: Option<bool> = if self.tentative { Option::none() } else { self.try_bool_at_run_time(ir_cond) };
         result._data.if_data.run_time_cond = if at_run_time.is_none() { 0u8 } else if at_run_time.unwrap() { 2u8 } else { 1u8 };
-        self.ctx.arena.alloc(result)
+        self.alloc(result)
     }
 
     fn lower_while(self: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -3664,7 +3700,7 @@ impl Mono {
         result.tag = IrTag::While;
         result._data.if_data.cond = ir_cond;
         result._data.if_data.lhs = ir_body;
-        self.ctx.arena.alloc(result)
+        self.alloc(result)
     }
 
     fn lower_loop(self: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -3697,7 +3733,7 @@ impl Mono {
         let loop_expr = IrExpr::void_expr(if ctx_popped.has_break { self.ctx.void_ty } else { self.ctx.never_ty });
         loop_expr.tag = IrTag::Loop;
         loop_expr._data.single.lhs = ir_body;
-        let loop_alloc = self.ctx.arena.alloc(loop_expr) as &IrExpr;
+        let loop_alloc = self.alloc(loop_expr);
 
         if !ctx_popped.has_value || ctx_popped.break_value_ty.is_void() {
             loop_alloc
@@ -3721,7 +3757,7 @@ impl Mono {
             let block = IrExpr::void_expr(break_ty);
             block.tag = IrTag::Block;
             block._data.block.items = stmts;
-            self.ctx.arena.alloc(block) as &IrExpr
+            self.alloc(block)
         }
     }
 
@@ -3826,7 +3862,7 @@ impl Mono {
         while_expr.tag = IrTag::While;
         while_expr._data.if_data.cond = ir_cond;
         while_expr._data.if_data.lhs = self.mk_block_void(body_stmts);
-        let ir_while = self.ctx.arena.alloc(while_expr) as &IrExpr;
+        let ir_while = self.alloc(while_expr);
 
         let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
         block_stmts[0] = ir_let_counter;
@@ -3905,7 +3941,7 @@ impl Mono {
         }
         let result = IrExpr::void_expr(self.ctx.never_ty);
         result.tag = IrTag::Continue;
-        self.ctx.arena.alloc(result)
+        self.alloc(result)
     }
 
     fn lower_return(self: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -3919,11 +3955,11 @@ impl Mono {
             let result = IrExpr::void_expr(self.ctx.never_ty);
             result.tag = IrTag::Return;
             result._data.ret.opt_expr = Option::some(ir_val);
-            self.ctx.arena.alloc(result)
+            self.alloc(result)
         } else {
             let result = IrExpr::void_expr(self.ctx.never_ty);
             result.tag = IrTag::Return;
-            self.ctx.arena.alloc(result)
+            self.alloc(result)
         }
     }
 
@@ -4079,20 +4115,20 @@ impl Mono {
             not_expr.tag = IrTag::Unary;
             not_expr._data.un.un_op = UnOp::Not;
             not_expr._data.un.lhs = field0_val;
-            self.ctx.arena.alloc(not_expr) as &IrExpr
+            self.alloc(not_expr)
         };
 
         // break
         let ir_break = IrExpr::void_expr(self.ctx.void_ty);
         ir_break.tag = IrTag::Break;
-        let ir_break_val = self.ctx.arena.alloc(ir_break) as &IrExpr;
+        let ir_break_val = self.alloc(ir_break);
 
         // if _opt.is_none() { break; }
         let if_break = IrExpr::void_expr(self.ctx.void_ty);
         if_break.tag = IrTag::If;
         if_break._data.if_data.cond = ir_is_none;
         if_break._data.if_data.lhs = ir_break_val;
-        let ir_if_break = self.ctx.arena.alloc(if_break) as &IrExpr;
+        let ir_if_break = self.alloc(if_break);
 
         // _opt.unwrap() - get the inner value (field 1 of Option)
         // Since Option<T> = { _is_some: bool, _inner: T }, just access field 1
@@ -4123,7 +4159,7 @@ impl Mono {
         let loop_expr = IrExpr::void_expr(self.ctx.void_ty);
         loop_expr.tag = IrTag::Loop;
         loop_expr._data.single.lhs = ir_loop_body;
-        let ir_loop = self.ctx.arena.alloc(loop_expr) as &IrExpr;
+        let ir_loop = self.alloc(loop_expr);
 
         // Full block: { [let _iterable = ...;] let _iter = ...; loop { ... } }
         if iter_let_stmt.is_some() {
@@ -4203,7 +4239,7 @@ impl Mono {
             let e = IrExpr::void_expr(ir_ty);
             e.tag = IrTag::FloatLit;
             e._data.lit.float_val = val.float_val();
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Bytes && ty.tag == IrTyTag::Pointer {
             // (A pointer to a string's bytes.)
             let text = self.constvalue_to_ir(val, self.ctx.void_ty);
@@ -4216,7 +4252,7 @@ impl Mono {
             let e = IrExpr::void_expr(ir_ty);
             e.tag = IrTag::StringLit;
             e._data.lit.str_val = val.bytes()[val.bytes_offset()..];
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Tuple && ty.tag == IrTyTag::Slice && val.elems().len() == 2
             && val.elems()[0].tag == CValTag::Bytes && val.elems()[1].tag == CValTag::Int {
             // A slice of a string constant: its (pointer, length).
@@ -4225,13 +4261,13 @@ impl Mono {
             let e = IrExpr::void_expr(ty);
             e.tag = IrTag::StringLit;
             e._data.lit.str_val = bytes.bytes()[start..start + (val.elems()[1].int_val() as usize)];
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Pointer {
             let pointer = self.const_pointer(val, ty);
             pointer.unwrap_or_else(|=self, =ty| -> &IrExpr {
                 let e = IrExpr::void_expr(ty);
                 e.tag = IrTag::Zeroed;
-                self.ctx.arena.alloc(e) as &IrExpr
+                self.alloc(e)
             })
         } else if val.tag == CValTag::Tuple && ty.tag == IrTyTag::Slice && val.elems().len() == 2 {
             // A slice: its (pointer, length).
@@ -4241,7 +4277,7 @@ impl Mono {
             let e = IrExpr::void_expr(ty);
             e.tag = IrTag::TupleLit;
             e._data.block.items = items;
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Array {
             let elem_ty = ty.inner();
             let items = self.ctx.arena.alloc_slice::<&IrExpr>(val.elems().len());
@@ -4251,7 +4287,7 @@ impl Mono {
             let e = IrExpr::void_expr(ty);
             e.tag = IrTag::ArrayLit;
             e._data.block.items = items;
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Tuple {
             let field_tys = ty.elems();
             let items = self.ctx.arena.alloc_slice::<&IrExpr>(val.elems().len());
@@ -4261,7 +4297,7 @@ impl Mono {
             let e = IrExpr::void_expr(ty);
             e.tag = IrTag::TupleLit;
             e._data.block.items = items;
-            self.ctx.arena.alloc(e) as &IrExpr
+            self.alloc(e)
         } else if val.tag == CValTag::Struct && const_eval::is_union(ty) {
             // (That of one of its fields.)
             if val.fields().is_empty() {
@@ -4296,7 +4332,7 @@ impl Mono {
                 // Fn type is a ZST — no runtime value needed
                 let e = IrExpr::void_expr(ty);
                 e.tag = IrTag::Zeroed;
-                self.ctx.arena.alloc(e) as &IrExpr
+                self.alloc(e)
             } else {
                 self.alloc(IrExpr::of_fn(ty, val.fn_ref()))
             }
@@ -5252,6 +5288,9 @@ impl Mono {
         while ir_obj.ty.tag == IrTyTag::Pointer {
             ir_obj = self.mk_deref(ir_obj, ir_obj.ty.inner());
         }
+        if ir_obj.ty.is_never() {
+            return ir_obj;
+        }
         // `t.(a..b)` is the tuple of those elements.
         if expr.opt_expr().is_some() && expr.opt_expr().unwrap().tag == ExprTag::Range {
             return self.lower_tuple_slice(ir_obj, expr.opt_expr().unwrap(), expr.span);
@@ -5501,7 +5540,7 @@ impl Mono {
         lit._data.struct_lit.items = items;
         let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
         stmts[0] = self.mk_let(tmp_id, val.ty, val);
-        stmts[1] = self.ctx.arena.alloc(lit);
+        stmts[1] = self.alloc(lit);
         self.mk_block(stmts)
     }
 
@@ -5554,7 +5593,7 @@ impl Mono {
         result._data.block.items = items;
         let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
         stmts[0] = self.mk_let(tmp_id, tuple.ty, tuple);
-        stmts[1] = self.ctx.arena.alloc(result);
+        stmts[1] = self.alloc(result);
         self.mk_block(stmts)
     }
 
@@ -5793,7 +5832,7 @@ impl Mono {
                     // Method missing — push a null pointer so the slot exists.
                     let null_e = IrExpr::void_expr(opaque_fn_ty);
                     null_e.tag = IrTag::NullLit;
-                    entries.push(self.ctx.arena.alloc(null_e) as &IrExpr);
+                    entries.push(self.alloc(null_e));
                     continue;
                 }
                 let item = item_opt.unwrap();
@@ -6929,16 +6968,6 @@ impl Mono {
         // Build IR args: use already-lowered ir_obj, lower remaining args
         let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(total_args);
 
-        // Check if the function expects a reference for the first param.
-        // Only auto-take-ref when the receiver isn't already a pointer —
-        // otherwise (1..5).hash_of() and (&r).hash_of() would produce
-        // different IR (& vs &&) and dispatch via different mono paths.
-        if def.params.len() > 0 && def.params[0].ty.tag == TyTag::Pointer && ir_obj.ty.tag != IrTyTag::Pointer {
-            ir_args[0] = self.mk_ref(ir_obj, self.is_const_place(ir_obj));
-        } else {
-            ir_args[0] = ir_obj;
-        }
-
         // Monomorphize and call. Use `ir_fn.return_type` rather than
         // re-resolving `def.return_type` here: `mono_function`
         // snapshot/restores `type_map` bindings on the def's generic params,
@@ -6951,6 +6980,12 @@ impl Mono {
         // then named the void call's result and the verifier rejected it.
         let fn_idx = self.mono_function(def, type_args);
         let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+        ir_args[0] = if ir_fn.params.is_empty() {
+            ir_obj
+        } else {
+            let self_param_ty = ir_fn.params[0].ty;
+            self.check_and_coerce(self.autoref(ir_obj, self_param_ty), self_param_ty, expr.lhs().lhs().span)
+        };
         // The other arguments are expected to have the parameters' types.
         for i in 0usize..expr.args().len() {
             ir_args[1 + i] = if i + 1 < ir_fn.params.len() {
@@ -7456,7 +7491,7 @@ impl Mono {
         let self_ty_opt = self.local_types.get(&self_param_id._value);
         if self_ty_opt.is_none() {
             let r = IrExpr::void_expr(self.ctx.void_ty);
-            return self.ctx.arena.alloc(r);
+            return self.alloc(r);
         }
         let self_ptr_ty = self_ty_opt.unwrap();
 
@@ -7469,7 +7504,7 @@ impl Mono {
 
         if closure_ty.tag != IrTyTag::Closure {
             let r = IrExpr::void_expr(self.ctx.void_ty);
-            return self.ctx.arena.alloc(r);
+            return self.alloc(r);
         }
 
         // Find the field by name
@@ -7766,6 +7801,10 @@ impl Mono {
     /// A constant that could not be evaluated (as alumina-boot, at the
     /// expression that could not be).
     fn report_const_failure(self: &mut Mono, failure: Option<const_eval::ConstEvalFailure>, fallback: Span) {
+        if failure.is_some() && failure.unwrap().code == const_eval::EvalError::Unreachable && self.ctx.diag.has_errors {
+            // (Where an expression with an error would have been.)
+            return;
+        }
         let (span, reason) = if failure.is_some() && !failure.unwrap().span.is_empty() {
             (failure.unwrap().span, failure.unwrap().code.reason())
         } else {
@@ -7929,7 +7968,7 @@ impl Mono {
                     let result = IrExpr::void_expr(slice_ty);
                     result.tag = IrTag::TupleLit;
                     result._data.block.items = items;
-                    return self.ctx.arena.alloc(result);
+                    return self.alloc(result);
                 }
 
                 // Explicit generic arguments are all or nothing (as in
@@ -8149,7 +8188,7 @@ impl Mono {
             result.tag = IrTag::Call;
             result._data.call.call_target = IrCallTarget { tag: CallKind::Indirect, fn_ref: IrFnRef::empty(), callee: ir_callee };
             result._data.call.items = ir_args;
-            self.ctx.arena.alloc(result)
+            self.alloc(result)
         } else if ir_callee.ty.tag == IrTyTag::Closure {
             // Closure call: take &callee, get fn from closure type, prepend self arg
             let closure_ty = ir_callee.ty;
@@ -8210,9 +8249,9 @@ impl Mono {
                 let ty_name = self.ir_type_name(recv_ty);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_method(expr.span, expr.lhs().str_val(), ty_name),
                     self.method_hint(recv_ty, expr.lhs().str_val()));
-            } else if expr.lhs().tag == ExprTag::MacroInvocation {
-                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::not_callable(expr.span),
-                    Option::some(std::fmt::format!("`{0}` is a macro: `{0}!(...)`", expr.lhs().str_val()).unwrap().as_slice()));
+            } else if ir_callee.ty.is_never() {
+                // (Reported, or the call is never made.)
+                return ir_callee;
             } else {
                 self.emit_diag(diagnostics::CodeDiagnostic::not_callable(expr.span));
             }
@@ -8482,7 +8521,7 @@ impl Mono {
         let result = IrExpr::void_expr(self.ctx.void_ty);
         result.tag = IrTag::Defer;
         result._data.single.lhs = ir_inner;
-        self.ctx.arena.alloc(result)
+        self.alloc(result)
     }
 
     // Returns (field_idx, field_ty, found)
