@@ -4088,7 +4088,14 @@ impl Mono {
             e._data.block.items = items;
             self.ctx.arena.alloc(e) as &IrExpr
         } else if val.tag == CValTag::Struct && const_eval::is_union(ty) {
-            self.const_union(val, ty)
+            // (That of one of its fields.)
+            if val.fields().is_empty() {
+                return self.alloc(IrExpr::of(IrTag::Undef, ty));
+            }
+            let field = val.fields()[0];
+            let items = self.ctx.arena.alloc_slice::<&IrExpr>(1);
+            items[0] = self.constvalue_to_ir(field.value, ty.struct_ref().fields[field.field_idx as usize].ty);
+            self.alloc(IrExpr::union_lit(ty, field.field_idx, items))
         } else if val.tag == CValTag::Struct {
             let sr = ty.struct_ref();
             let items = self.ctx.arena.alloc_slice::<&IrExpr>(sr.fields.len());
@@ -4124,30 +4131,6 @@ impl Mono {
             // Unsupported const value type - produce zeroed
             self.alloc(IrExpr::of(IrTag::Zeroed, ty))
         }
-    }
-
-    /// The value of a union: its bytes (which a constant can have), or for
-    /// one with pointers, that of its field.
-    fn const_union(self: &mut Mono, val: ConstValue, ty: &IrTy) -> &IrExpr {
-        if val.fields().is_empty() {
-            return self.alloc(IrExpr::of(IrTag::Undef, ty));
-        }
-        let items = self.ctx.arena.alloc_slice::<&IrExpr>(1);
-        let bytes = self.ctx.arena.alloc_slice::<u8>(layout::compute_type_size(ty, self.ctx.pointer_size));
-        bytes.fill(0);
-        let evaluator = self.const_evaluator(self.ctx.arena.alloc(HashMap::new::<usize, ConstValue>()));
-        if evaluator.to_bytes(val, ty, bytes) {
-            let elems = self.ctx.arena.alloc_slice::<ConstValue>(bytes.len());
-            for (i, byte) in bytes.iter().enumerate() {
-                elems[i] = ConstValue::make_int(byte as u64, BuiltinType::U8);
-            }
-            let bytes_ty = self.ctx.make_array_ty(self.ctx.intern_builtin_ty(BuiltinType::U8), bytes.len());
-            items[0] = self.constvalue_to_ir(ConstValue::make_array(elems), bytes_ty);
-        } else {
-            let field = val.fields()[0];
-            items[0] = self.constvalue_to_ir(field.value, ty.struct_ref().fields[field.field_idx as usize].ty);
-        }
-        self.alloc(IrExpr::struct_lit(ty, items))
     }
 
     /// A constant pointer into a baked allocation (see `const_place`), or
@@ -7579,8 +7562,7 @@ impl Mono {
                 } else if outcome.value.is_some() {
                     self.ctx.const_values.insert(id._value, outcome.value.unwrap());
                     self.constvalue_to_ir(outcome.value.unwrap(), ty)
-                } else if outcome.failure.is_some() && outcome.failure.unwrap().code == const_eval::EvalError::Unsupported
-                    && !ty.is_zero_sized() {
+                } else if outcome.failure.is_some() && outcome.failure.unwrap().code.may_be_folded() && !ty.is_zero_sized() {
                     // Codegen may still fold it (e.g. addresses of globals);
                     // if not, it reports the failure.
                     self.ctx.ir_globals[idx].const_failure = outcome.failure;

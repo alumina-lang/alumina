@@ -844,6 +844,7 @@ enum CLVTag {
 struct _CLVFieldData {
     inner: &ConstLValue,
     field_idx: u32,
+    in_union: bool,
 }
 
 struct _CLVIndexData {
@@ -866,6 +867,7 @@ impl ConstLValue {
     fn id(self: &ConstLValue) -> Id { self._data.id }
     fn inner(self: &ConstLValue) -> &ConstLValue { self._data.field.inner }
     fn field_idx(self: &ConstLValue) -> u32 { self._data.field.field_idx }
+    fn in_union(self: &ConstLValue) -> bool { self._data.field.in_union }
     fn index(self: &ConstLValue) -> usize { self._data.idx.index }
 
     fn variable(id: Id) -> ConstLValue {
@@ -886,8 +888,10 @@ impl ConstLValue {
             _ => self,
         }
     }
-    fn mk_field(inner: &ConstLValue, field_idx: u32) -> ConstLValue {
-        ConstLValue { tag: CLVTag::Field, _data: _ConstLValueData { field: _CLVFieldData { inner: inner, field_idx: field_idx } } }
+    fn mk_field(inner: &ConstLValue, field_idx: u32, in_union: bool) -> ConstLValue {
+        ConstLValue { tag: CLVTag::Field, _data: _ConstLValueData {
+            field: _CLVFieldData { inner: inner, field_idx: field_idx, in_union: in_union },
+        } }
     }
     fn mk_index(inner: &ConstLValue, index: usize) -> ConstLValue {
         ConstLValue { tag: CLVTag::Index, _data: _ConstLValueData { idx: _CLVIndexData { inner: inner, index: index } } }
@@ -921,6 +925,8 @@ struct _CVBytesData {
 struct _CVPointerData {
     lvalue: &ConstLValue,
     pointee_ty: &IrTy,
+    /// The type of the place, which a cast pointer's own can differ from.
+    place_ty: &IrTy,
 }
 
 union _ConstValueData {
@@ -1012,7 +1018,19 @@ impl ConstValue {
     }
 
     fn make_pointer(lv: &ConstLValue, ty: &IrTy) -> ConstValue {
-        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, pointee_ty: ty } } }
+        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, pointee_ty: ty, place_ty: ty } } }
+    }
+
+    /// The pointer as one to another type, to the same place.
+    fn cast_pointer(self: &ConstValue, ty: &IrTy) -> ConstValue {
+        let result = *self;
+        result._data.ptr_data.pointee_ty = ty;
+        result
+    }
+
+    /// Whether a pointer is to a place of another type than its own.
+    fn is_punned(self: &ConstValue) -> bool {
+        !self._data.ptr_data.pointee_ty.same_as(self._data.ptr_data.place_ty)
     }
 
     fn make_lvalue(lv: &ConstLValue) -> ConstValue {

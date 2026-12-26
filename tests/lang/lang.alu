@@ -1417,6 +1417,57 @@ const STATIC_LIMITS: [i32; 3] = [8, 9, 10];
 const STATIC_LIMIT_POINTER: &i32 = &STATIC_LIMITS[1];
 const STATIC_NUMBER: StaticNumber = StaticNumber { float: 1.5 };
 
+union StaticPointer {
+    byte: u8,
+    pointer: &i32,
+    text: &[u8],
+    run: fn(i32) -> i32,
+}
+
+struct StaticPointers {
+    first: u8,
+    pointer: StaticPointer,
+    last: u8,
+}
+
+const STATIC_POINTERS: [StaticPointers; 3] = [
+    StaticPointers { first: 1, pointer: StaticPointer { pointer: &STATIC_LIMIT }, last: 2 },
+    StaticPointers { first: 3, pointer: StaticPointer { text: "abc" }, last: 4 },
+    StaticPointers { first: 5, pointer: StaticPointer { byte: 7 }, last: 6 },
+];
+static static_union_pointer: StaticPointer = StaticPointer { run: static_command_double };
+static static_union_number: (u8, StaticNumber, u8) = (1, StaticNumber { int: 7 }, 2);
+const STATIC_FIELD_POINTER: &f32 = &STATIC_NUMBER.float;
+
+fn static_union_written_twice() -> StaticNumber {
+    let number = StaticNumber { int: 1 };
+    let float = &number.float;
+    *float = 2.5;
+    number
+}
+const STATIC_WRITTEN_TWICE: StaticNumber = static_union_written_twice();
+
+#[test]
+fn test_constant_unions() {
+    assert_eq!(*STATIC_POINTERS[0].pointer.pointer, 6);
+    assert_eq!(STATIC_POINTERS[1].pointer.text, "abc");
+    assert_eq!(STATIC_POINTERS[2].pointer.byte, 7);
+    let sum = 0u8;
+    for p in STATIC_POINTERS {
+        sum += p.first * 10 + p.last;
+    }
+    assert_eq!(sum, 102);
+    assert_eq!((static_union_pointer.run)(4), 8);
+    assert_eq!(static_union_number.0 + static_union_number.2, 3);
+    assert_eq!(static_union_number.1.int, 7);
+    assert_eq!(*STATIC_FIELD_POINTER, 1.5);
+    assert_eq!(STATIC_WRITTEN_TWICE.float, 2.5);
+
+    static_union_number.1 = StaticNumber { int: 8 };
+    assert_eq!(static_union_number.1.int, 8);
+    assert_eq!(static_union_number.2, 2);
+}
+
 fn static_heap_list() -> &[i32] {
     let v: std::collections::Vector<i32> = std::collections::Vector::new();
     v.push(4);

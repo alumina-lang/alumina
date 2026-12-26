@@ -3,7 +3,8 @@ use crate::ast::format::{format_args, Piece};
 use crate::ast::pretty::PrettyPrinter;
 use crate::ast::{
     AstCtx, Attribute, BuiltinMacro, BuiltinMacroKind, Expr, ExprKind, ExprP, FieldInitializer,
-    FnKind, Id, Item, ItemP, Lit, Macro, MacroCtx, MacroParameter, Span, Statement, StaticForLoopVariable,
+    FnKind, Id, Item, ItemP, Lit, Macro, MacroCtx, MacroParameter, Span, Statement,
+    StaticForLoopVariable,
 };
 use crate::common::{AluminaError, ArenaAllocatable, CodeDiagnostic, HashMap};
 use crate::global_ctx::GlobalCtx;
