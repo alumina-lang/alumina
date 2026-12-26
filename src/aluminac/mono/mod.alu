@@ -156,6 +156,8 @@ struct MonoCtx {
     mono_stack: Vector<MonoFrame>,
     // See `type_size`.
     type_sizes: HashMap<usize, u64>,
+    /// The `type_id`s given to types (by address).
+    type_ids: HashMap<usize, usize>,
 
     // Cached dyn vtable references: hash(impl_ty_ptr, proto_id) -> IrExpr representing
     // `&VTABLE[0]` (the vtable pointer) for that (impl, proto) pair. Reused across
@@ -268,6 +270,7 @@ impl MonoCtx {
             proto_method_proto_gp_ids: HashMap::new(),
             mono_stack: Vector::new(),
             type_sizes: HashMap::new(),
+            type_ids: HashMap::new(),
             dyn_vtable_cache: HashMap::new(),
             locations: HashMap::new(),
             local_fn_ids: HashSet::new(),
@@ -624,6 +627,14 @@ impl MonoCtx {
         true
     }
 
+    /// The number that tells a type apart, which is the same each time that a
+    /// program is compiled.
+    fn type_id(self: &mut MonoCtx, ty: &IrTy) -> usize {
+        // (There is one `IrTy` for each type.)
+        let next = self.type_ids.len() + 1;
+        *self.type_ids.get_or_insert(ty as &void as usize, next)
+    }
+
     /// How many types a type consists of, as it would be written.
     fn type_size(self: &mut MonoCtx, ty: &IrTy) -> u64 {
         let parts: &[&IrTy] = switch ty.tag {
@@ -709,6 +720,7 @@ impl MonoCtx {
         self.ty_cache.free();
         self.mono_stack.free();
         self.type_sizes.free();
+        self.type_ids.free();
         self.dyn_vtable_cache.free();
         self.locations.free();
     }

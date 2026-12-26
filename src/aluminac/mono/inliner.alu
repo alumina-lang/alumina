@@ -12,7 +12,7 @@ use mono::*;
 use mono::lower::Mono;
 use ast::*;
 use ir::*;
-use std::collections::{HashMap, Vector};
+use std::collections::{HashMap, HashSet, Vector};
 use std::option::Option;
 
 /// Why a function body cannot be inlined.
@@ -36,6 +36,8 @@ struct Inliner {
     arena: &mut aluminac_common::arena::Arena,
     /// The expression each parameter (by id) stands for.
     params: &HashMap<usize, &IrExpr>,
+    /// The parameters that the body uses.
+    used: HashSet<usize>,
     refusal: Refusal,
 }
 
@@ -46,7 +48,10 @@ impl Inliner {
         }
         switch e.tag {
             // (Parameters are locals of the function.)
-            IrTag::Param, IrTag::Local => return self.params.get(&e._data.var.id._value).unwrap_or(e),
+            IrTag::Param, IrTag::Local => {
+                self.used.insert(e._data.var.id._value);
+                return self.params.get(&e._data.var.id._value).unwrap_or(e);
+            }
             IrTag::Return => {
                 self.refusal = Refusal::EarlyReturn;
                 return e;
@@ -133,7 +138,7 @@ fn inline_ir_call(m: &mut Mono, call: &IrExpr, f: &IrFunction, span: Span) -> &I
     // unless they are plain values).
     let params: HashMap<usize, &IrExpr> = HashMap::new();
     defer params.free();
-    let stmts: Vector<&IrExpr> = Vector::new();
+    let stmts: Vector<(Id, &IrExpr)> = Vector::new();
     defer stmts.free();
     for (i, arg) in call.items().iter().enumerate() {
         if i >= f.params.len() {
@@ -146,21 +151,31 @@ fn inline_ir_call(m: &mut Mono, call: &IrExpr, f: &IrFunction, span: Span) -> &I
         }
         let temp = m.ctx.id_gen.next_id();
         m.local_defs.push(IrLocalDef { id: temp, ty: param.ty, name: param.name, span: span });
-        stmts.push(m.mk_let(temp, param.ty, arg));
+        stmts.push((param.id, m.mk_let(temp, param.ty, arg)));
         params.insert(param.id._value, m.mk_local(temp, param.ty));
     }
 
-    let inliner = Inliner { arena: m.ctx.arena, params: &params, refusal: Refusal::None };
+    let inliner = Inliner { arena: m.ctx.arena, params: &params, used: HashSet::new(), refusal: Refusal::None };
+    defer inliner.used.free();
     let body = inliner.copy(f.body.unwrap());
     if inliner.refusal != Refusal::None {
         m.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, inliner.refusal.message()));
         return call;
     }
-    if stmts.is_empty() {
+    let items: Vector<&IrExpr> = Vector::new();
+    defer items.free();
+    for (param, stmt) in stmts {
+        // (One that is not used, such as the array in `array.len()`, need not
+        // be known at compile time.)
+        if inliner.used.contains(&param._value) || !stmt.opt_expr().unwrap().is_pure() {
+            items.push(stmt);
+        }
+    }
+    if items.is_empty() {
         return body;
     }
-    stmts.push(body);
-    let block = m.mk_block(m.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()));
+    items.push(body);
+    let block = m.mk_block(m.ctx.arena.alloc_slice_copy::<&IrExpr>(items.as_slice()));
     // (If it diverges, it stays `!`.)
     if !block.diverges() { (block as &mut IrExpr).ty = call.ty; }
     block

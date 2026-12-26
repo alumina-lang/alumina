@@ -627,7 +627,9 @@ mod internal {
 
     struct StackGuard {
         previous: &StackGuard,
-        ptr: &void
+        ptr: &void,
+        // (The first field of a struct has the struct's address.)
+        pointee: typing::TypeId
     }
 
     impl StackGuard {
@@ -636,12 +638,16 @@ mod internal {
             let current = self;
             while current != null {
                 #[allow(unnecessary_cast)]
-                if current.ptr == (ptr as &void) {
+                if current.ptr == (ptr as &void) && current.pointee == StackGuard::type_of_pointee::<Ptr>() {
                     return true;
                 }
                 current = current.previous;
             }
             return false;
+        }
+
+        fn type_of_pointee<Ptr: builtins::Pointer>() -> typing::TypeId {
+            typing::Type::new::<Ptr>().deref().id()
         }
     }
 
@@ -678,7 +684,8 @@ mod internal {
         fn write<F: Formatter<F>>(value: T, f: &mut F, stack_guard: &StackGuard) -> Result {
             let stack_guard = StackGuard {
                 previous: stack_guard,
-                ptr: null
+                ptr: null,
+                pointee: typing::Type::new::<()>().id()
             };
 
             let ty = typing::Type::new::<T>();
@@ -696,6 +703,7 @@ mod internal {
                 } else {
                     #[allow(unnecessary_cast)]
                     stack_guard.ptr = value as &void;
+                    stack_guard.pointee = StackGuard::type_of_pointee::<T>();
                     DebugAdapter::write(*value, f, &stack_guard)?;
                 }
             } else when ty.is_tuple() {
@@ -735,6 +743,7 @@ mod internal {
                         return Result::ok(());
                     }
                     stack_guard.ptr = value.as_ptr() as &void;
+                    stack_guard.pointee = StackGuard::type_of_pointee::<typeof(value.as_ptr())>();
                 }
                 f.write_str("[")?;
                 for i in 0usize..value.len() {
@@ -1138,6 +1147,14 @@ mod tests {
         let text: [u8; 200];
         assert_eq!(format_in!(&text, "{}", debug(&root)).unwrap(),
             "Node { id: 1, parent: null, children: [Node { id: 2, parent: <recursive>, children: [] }] }");
+
+        // (Not recursive: the first field has the address of the struct.)
+        struct PointsToFirst { items: [i32; 2], first: &i32, all: &[i32] }
+        let list = PointsToFirst { items: [1, 2], first: null, all: &[] };
+        list.first = &list.items[0];
+        list.all = list.items[..];
+        assert_eq!(format_in!(&text, "{}", debug(&list)).unwrap(),
+            "PointsToFirst { items: [1, 2], first: 1, all: [1, 2] }");
     }
 }
 

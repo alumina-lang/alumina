@@ -43,6 +43,10 @@ macro hygienic($x) {
     { let v = $x; let f = |=v, x: i32| -> i32 { v * 10 + x }; f(1) }
 }
 
+macro size($x) { (|| -> usize { std::mem::size_of::<typeof($x)>() })() }
+macro outer_size($x) { { let v = $x; (|=v| -> usize { size!(v) })() } }
+macro doubled($x) { { let f = |a: typeof($x)| -> typeof($x) { a + a }; f($x) } }
+
 fn generic<T>(t: T) -> T {
     twice!(t)
 }
@@ -65,5 +69,11 @@ fn main() -> i32 {
 
     let x = 5;
     if hygienic!(x) != 51 { return 9; }
+
+    // The macro is used in an anonymous function, on a variable it captures.
+    let k = 5i64;
+    if (|=k| -> usize { size!(k) })() != 8 || (|&k| -> usize { size!(k) })() != 8 { return 10; }
+    if (|=k| -> i64 { doubled!(k) })() != 10 || (|&k| -> i64 { doubled!(k) })() != 10 { return 11; }
+    if outer_size!(1i64) != 8 { return 12; }
     0
 }

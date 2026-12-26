@@ -217,7 +217,7 @@ fn print() {
 }
 ```
 
-The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1. The following examples are all valid:
+The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1 (and whose value, if it is an integer, is the exit code otherwise). The following examples are all valid:
 
 ```rust
 fn main() {

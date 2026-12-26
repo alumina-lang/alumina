@@ -9,7 +9,7 @@ If you have used `alumina-boot`:
 - `aluminac` makes a program, not C: `aluminac hello.alu -o hello`. Files can be given without their module (`main=hello.alu` still works).
 - The standard library is found without `--sysroot`.
 - `--debug` still means debug mode (`#[cfg(debug)]`). Debug information is `-g`, optimization `-O1` to `-O3`.
-- It accepts more: more types are inferred, constants can point to each other, and items in generic functions can use their parameters.
+- It accepts more: more types are inferred, constants can point to other constants, and items in generic functions can use their parameters.
 
 ### Language
 
@@ -17,8 +17,6 @@ If you have used `alumina-boot`:
 - Array indexes are checked in debug mode, like those of slices.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
-- `#[cfg]` applies to the methods of protocols.
-- A `when` whose condition is not constant is an error. It took the `else` branch.
 - The integer in a `Result` that `main` returns is the exit code.
 
 ### Standard library

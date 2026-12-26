@@ -15,7 +15,8 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - A type is not inferred through an alias that uses its parameter more than once (`type C<T> = A<(T, T)>`)
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
 - On macOS, constant data with pointers in packed structs cannot be linked if they are at odd offsets
-- Using threads without `--cfg threading` gives several errors that do not name the option first
+- Using threads without `--cfg threading` gives several errors, of which only the first names the option
+- Passing or returning arrays of 100,000 elements and more by value takes minutes to compile (copying them does not)
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
 

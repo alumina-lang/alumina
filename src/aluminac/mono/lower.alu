@@ -108,6 +108,8 @@ struct Mono {
     // inference checks it to ignore such an argument's type, as
     // alumina-boot does with arguments that need a type hint.
     inference_incomplete: bool,
+    /// How many type aliases are being resolved, one in the target of another.
+    alias_depth: usize,
 }
 
 /// The lowering state that belongs to the body of one function (or lambda,
@@ -135,6 +137,9 @@ struct FnState {
     enclosing: Option<&FnState>,
     in_typeof: bool,
 }
+
+/// How many type aliases may be in the definition of one another.
+const MAX_ALIAS_DEPTH: usize = 200;
 
 /// The value of a `for const` loop's variable in the current iteration.
 struct StaticForVariable {
@@ -192,6 +197,7 @@ impl Mono {
             tentative_incomplete: false,
             range_bound_hint: Option::none(),
             inference_incomplete: false,
+            alias_depth: 0,
         }
     }
 
@@ -580,10 +586,11 @@ impl Mono {
                 let inner_ty = self.resolve_type(ty.inner());
                 let size: usize = if ty.typeof_expr() as &void as usize != 0 {
                     let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+                    let errors_before = self.ctx.diag.error_count();
                     let ir_size = self.lower_constant(ty.typeof_expr(), Option::some(usize_ty));
                     let outcome = self.evaluate(ir_size, false);
                     let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
-                    if value.is_none() {
+                    if value.is_none() && self.ctx.diag.error_count() == errors_before {
                         self.report_const_outcome(outcome, ty.typeof_expr().span,
                             Option::some("a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time"));
                     }
@@ -1041,7 +1048,16 @@ impl Mono {
             let outer_type_map = self.type_map;
             self.type_map = outer_type_map.clone();
             self.bind_type_params(alias.generic_params, type_args);
-            let result = self.resolve_type(alias.target);
+            // (An alias can be of itself.)
+            self.alias_depth += 1;
+            let result = self.ctx.void_ty;
+            if self.alias_depth <= MAX_ALIAS_DEPTH {
+                result = self.resolve_type(alias.target);
+            } else if !self.ctx.diag.stopped {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(alias.span, "the type alias is defined by itself"));
+                self.ctx.diag.stopped = true;
+            }
+            self.alias_depth -= 1;
             self.type_map.free();
             self.type_map = outer_type_map;
             return result;
@@ -2659,21 +2675,36 @@ impl Mono {
             if variable.is_some() {
                 return Option::some(self.constvalue_to_ir(variable.unwrap().value, variable.unwrap().ty));
             }
-            let ty = outer.local_types.get(&id).or_else(|=outer, =id| -> Option<&IrTy> {
-                outer.local_defs.iter().find(|=id, def: IrLocalDef| -> bool { def.id._value == id }).map(|def: IrLocalDef| -> &IrTy { def.ty })
+            state = outer.enclosing;
+        }
+        let ty = self.enclosing_type(expr.id());
+        if ty.is_some() && !self.in_typeof {
+            return Option::some(self.enclosing_variable_used(expr.span));
+        }
+        ty.map(|&self, &expr, ty: &IrTy| -> &IrExpr { self.mk_local(expr.id(), ty) })
+    }
+
+    /// The type of a variable of a function around this one.
+    fn enclosing_type(self: &Mono, id: Id) -> Option<&IrTy> {
+        let state = self.enclosing;
+        while state.is_some() {
+            let outer = state.unwrap();
+            let ty = outer.local_types.get(&id._value).or_else(|=outer, =id| -> Option<&IrTy> {
+                outer.local_defs.iter().find(|=id, def: IrLocalDef| -> bool { def.id._value == id._value }).map(|def: IrLocalDef| -> &IrTy { def.ty })
             });
             if ty.is_some() {
-                if !self.in_typeof {
-                    self.emit_diag_with_notes(diagnostics::CodeDiagnostic::generic_error(expr.span,
-                        "the anonymous function of a macro cannot use the variables that are in the macro's arguments"),
-                        &[diagnostics::CodeDiagnostic::hint("in the macro, bind the argument's value: `let value = $x;`, then `|=value|`")]);
-                    return Option::some(self.mk_error());
-                }
-                return Option::some(self.mk_local(expr.id(), ty.unwrap()));
+                return ty;
             }
             state = outer.enclosing;
         }
         Option::none()
+    }
+
+    fn enclosing_variable_used(self: &mut Mono, span: Span) -> &IrExpr {
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span,
+            "the anonymous function of a macro cannot use the variables that are in the macro's arguments"),
+            Option::some("in the macro, bind the argument's value: `let value = $x;`, then `|=value|`"));
+        self.mk_error()
     }
 
     // Lower variable references: ExprTag::Local, ExprTag::Param, ExprTag::FnRef
@@ -3392,7 +3423,7 @@ impl Mono {
         // Comparisons of other types go through the operator protocols
         // (`Equatable`, `Comparable`), those of arrays as slices.
         let lhs_tag = ir_lhs.ty.tag;
-        if op.is_comparison() && lhs_tag == IrTyTag::Array && ir_lhs.ty == ir_rhs.ty {
+        if op.is_equality() && lhs_tag == IrTyTag::Array && ir_lhs.ty == ir_rhs.ty {
             let slice_ty = self.ctx.make_slice_ty(ir_lhs.ty.inner(), true);
             let lhs = self.try_coerce(self.mk_ref(ir_lhs, true), slice_ty);
             let rhs = self.try_coerce(self.mk_ref(ir_rhs, true), slice_ty);
@@ -5068,10 +5099,11 @@ impl Mono {
 
     /// The condition of a `when`, which must be known when compiling.
     fn evaluate_condition(self: &mut Mono, cond: &Expr) -> bool {
+        let errors_before = self.ctx.diag.error_count();
         let ir_cond = self.lower_constant(cond, Option::some(self.ctx.intern_builtin_ty(BuiltinType::Bool)));
         let outcome = self.evaluate(ir_cond, false);
         let value = outcome.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
-        if value.is_none() {
+        if value.is_none() && self.ctx.diag.error_count() == errors_before {
             self.report_const_outcome(outcome, cond.span, Option::some("a `when` is decided when compiling; an `if` while the program runs"));
         }
         value.unwrap_or(false)
@@ -6489,6 +6521,10 @@ impl Mono {
                 // dispatch picks the wrong instantiation.
                 self.unify_type_for_inference(param_ty.inner(), arg_ty, inferred, found, generic_params);
             }
+        } else if param_ty.tag == TyTag::Array {
+            if arg_ty.tag == IrTyTag::Array {
+                self.unify_type_for_inference(param_ty.inner(), arg_ty.inner(), inferred, found, generic_params);
+            }
         } else if param_ty.tag == TyTag::Slice {
             if arg_ty.tag == IrTyTag::Tuple && arg_ty.elems().len() == 2 && arg_ty.elems()[0].tag == IrTyTag::Pointer {
                 self.unify_type_for_inference(param_ty.inner(), arg_ty.elems()[0].inner(), inferred, found, generic_params);
@@ -7576,8 +7612,14 @@ impl Mono {
         // Get the self param type (should be &ClosureStruct)
         let self_ty_opt = self.local_types.get(&self_param_id._value);
         if self_ty_opt.is_none() {
-            let r = IrExpr::void_expr(self.ctx.void_ty);
-            return self.alloc(r);
+            // (In the anonymous function of a macro: see `enclosing_variable`.)
+            self_ty_opt = self.enclosing_type(self_param_id);
+            if self_ty_opt.is_none() {
+                return self.unexpected(expr.span);
+            }
+            if !self.in_typeof {
+                return self.enclosing_variable_used(expr.span);
+            }
         }
         let self_ptr_ty = self_ty_opt.unwrap();
 
@@ -7911,6 +7953,10 @@ impl Mono {
                         std::fmt::format!("in this call to `{}`, evaluated at compile time", call.function).unwrap().as_slice()));
                 }
             }
+        }
+        // (The expression can be in a function that was inlined.)
+        if span.file_id != fallback.file_id || span.start < fallback.start || span.end > fallback.end {
+            notes.push(diagnostics::CodeDiagnostic::generic_note(fallback, "in this expression, evaluated at compile time"));
         }
         if hint.is_some() {
             notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));

@@ -33,8 +33,8 @@ fn quoted_code_at(m: &Mono, span: Span, otherwise: &[u8]) -> &[u8] {
 /// body), in one line.
 fn signature(m: &Mono, span: Span) -> &[u8] {
     let code = m.ctx.diag.files[span.file_id as usize].contents[span.start as usize..span.end as usize];
-    while code.starts_with("#[") {
-        let end = code.find("]");
+    while code.starts_with("#[") || code.starts_with("//") {
+        let end = code.find(if code[0] == '#' { "]" } else { "\n" });
         if end.is_none() {
             break;
         }
@@ -42,7 +42,17 @@ fn signature(m: &Mono, span: Span) -> &[u8] {
     }
     let line = StringBuf::new();
     let depth = 0;
-    for c in code {
+    let rest = code;
+    while !rest.is_empty() {
+        // (Without the comments.)
+        let comment_end: &[u8] = if rest.starts_with("//") { "\n" } else if rest.starts_with("/*") { "*/" } else { "" };
+        if !comment_end.is_empty() {
+            let end = rest.find(comment_end);
+            rest = if end.is_some() { rest[end.unwrap() + comment_end.len()..] } else { "" };
+            continue;
+        }
+        let c = rest[0];
+        rest = rest[1..];
         if depth == 0 && (c == '{' || c == ';') {
             break;
         }
@@ -276,7 +286,8 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "contains_key" => "contains",
         "unwrap_or_default" => "unwrap_or",
         "push_back" => "push",
-        "set", "put" => "insert",
+        // (That of a `Vector` does something else.)
+        "set", "put" => if slice.is_none() { "insert" } else { "" },
         "is_ok" => "is_some",
         "is_err" => "is_none",
         "is_some" => "is_ok",
@@ -287,6 +298,10 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         return Option::some(format!("it is `{}({})`", method, if call.args().is_empty() { "" } else { "..." }).unwrap().as_slice());
     }
     let hint = switch name {
+        "set", "put" => {
+            slice?;
+            format!("an element is set with `{}[i] = ...`", receiver).unwrap().as_slice()
+        }
         "to_string" => format!("a value is formatted with `std::fmt::format!(\"{{}}\", {})`", receiver).unwrap().as_slice(),
         "parse" => {
             if !is_string(ty) {

@@ -224,6 +224,31 @@ check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but 
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
 check panic_function 134 "panics.alu:20:38: called" ./panics function
 
+# The same program is compiled to the same code each time.
+cat > type_ids.alu <<'ALU'
+use std::fmt::debug;
+fn main() { println!("{} {}", std::typing::Type::new::<(i32, bool)>().id(), debug(&[1, 2])); }
+ALU
+"$ALUMINAC" --emit-llvm type_ids.alu -o type_ids1.ll
+"$ALUMINAC" --emit-llvm type_ids.alu -o type_ids2.ll
+check reproducible 0 "" cmp type_ids1.ll type_ids2.ll
+
+# What LLVM is told about the alignment of a place in a packed struct (it may
+# use instructions that fail for unaligned addresses).
+cat > packed.alu <<'ALU'
+struct Big { a: u128, b: [u8; 100] }
+#[packed] struct P { c: u8, big: Big, z: u8 }
+#[packed(2)] struct Q { c: u8, a: [u64; 2] }
+#[export] fn copy_big(p: &mut P, big: &Big) { p.big = *big; }
+#[export] fn read_big(p: &P) -> u128 { p.big.a }
+#[export] fn set_word(q: &mut Q) { q.a[1] = 3; }
+fn main() {}
+ALU
+"$ALUMINAC" --emit-llvm packed.alu -o packed.ll
+check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
+check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
+check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
+
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"
     exit 1
