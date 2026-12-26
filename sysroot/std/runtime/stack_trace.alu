@@ -369,9 +369,12 @@ fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void
     // (`SA_RESETHAND` does this, but not in all emulators.)
     libc::signal(signal, libc::SIG_DFL);
 
-    // (Sent by `kill`, rather than caused by an instruction. macOS does not tell for `raise`.)
-    #[cfg(target_os = "macos")]
-    let is_sent = info.si_pid != 0;
+    // (Sent by `kill`, rather than caused by an instruction. macOS does not tell, but the processor
+    // does: the last exception is a system call then.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let is_sent = (*((context as &libc::__darwin_ucontext).uc_mcontext)).__es.__esr >> 26 == 0x15;
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    let is_sent = false;
     #[cfg(not(target_os = "macos"))]
     let is_sent = info.si_code <= 0;
 
