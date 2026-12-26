@@ -1,0 +1,84 @@
+#!/bin/sh
+# Tries install.sh with release archives (made by `make dist`) in a directory,
+# laid out as GitHub's releases are, and the compiler that it installs:
+#
+#   ./tests/install.sh build/dist
+#
+# Installs a C compiler if there is none (in the containers of
+# .github/workflows/release.yml); everything else goes to a temporary directory.
+
+set -eu
+
+archives="$(cd "$1" && pwd)"
+repository="$(cd "$(dirname "$0")/.." && pwd)"
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+export HOME="$dir/home"
+mkdir -p "$HOME"
+unset ALUMINA_SYSROOT ALUMINA_VERSION ALUMINA_HOME ALUMINA_BIN
+
+if ! command -v cc >/dev/null || ! command -v curl >/dev/null; then
+    if command -v apt-get >/dev/null; then
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends gcc libc6-dev curl ca-certificates >/dev/null
+    else
+        dnf install -y -q gcc curl
+    fi
+fi
+
+version="$(ls "$archives" | sed -n 's/^aluminac-\(.*\)-[a-z0-9_]*-[a-z]*\.tar\.gz$/\1/p' | head -n 1)"
+releases="$dir/repository/releases"
+mkdir -p "$releases/latest/download" "$releases/download"
+echo "$version" > "$releases/latest/download/VERSION"
+ln -s "$archives" "$releases/download/v$version"
+export ALUMINA_REPOSITORY="file://$dir/repository"
+
+expect() {
+    if [ "$2" != "$3" ]; then
+        echo "$1: expected \`$3\`, got \`$2\`" >&2
+        exit 1
+    fi
+}
+
+# Twice: the second time over the first. Other files there are left alone.
+mkdir -p "$HOME/.alumina/bin"
+echo "mine" > "$HOME/.alumina/bin/other"
+sh "$repository/install.sh"
+sh "$repository/install.sh"
+expect "another file" "$(cat "$HOME/.alumina/bin/other")" "mine"
+
+PATH="$HOME/.local/bin:$PATH"
+expect "version" "$(aluminac --version | head -n 1)" "aluminac $version"
+
+cd "$dir"
+cat > hello.alu <<'ALU'
+use std::collections::HashMap;
+
+fn main() {
+    let words: HashMap<&[u8], i32> = HashMap::new();
+    defer words.free();
+    words.insert("answer", 42);
+    println!("Hello, world! {}", words.get(&"answer").unwrap());
+}
+ALU
+for options in "" "-O3" "-g --debug" "--cfg threading --link-args -lpthread"; do
+    # shellcheck disable=SC2086
+    aluminac $options hello.alu -o hello
+    expect "program ($options)" "$(./hello)" "Hello, world! 42"
+done
+
+# An archive that is not the one that was released is not installed.
+mkdir "$releases/download/v0.0.0"
+for archive in "$archives"/*.tar.gz; do
+    name="$(basename "$archive" | sed "s/$version/0.0.0/")"
+    echo "something else" > "$releases/download/v0.0.0/$name"
+    sed "s/$version/0.0.0/" "$archive.sha256" > "$releases/download/v0.0.0/$name.sha256"
+done
+if ALUMINA_VERSION=0.0.0 sh "$repository/install.sh" 2> "$dir/errors"; then
+    echo "an archive with a wrong checksum was installed" >&2
+    exit 1
+fi
+grep -q "the checksum does not match" "$dir/errors"
+expect "version" "$(aluminac --version | head -n 1)" "aluminac $version"
+
+echo "The release works."

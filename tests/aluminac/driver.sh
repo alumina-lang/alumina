@@ -111,6 +111,15 @@ check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
 check output_directory_missing 1 "cannot write \`nowhere/hello.o\`" "$ALUMINAC" hello.alu -o nowhere/hello
+compile_and_run_native() {
+    "$ALUMINAC" hello.alu -o native -O2 --target-cpu native && ./native
+}
+check target_cpu_native 0 "Hello, world!" compile_and_run_native
+case "$(uname -m)" in
+    x86_64) other=aarch64-unknown-linux-gnu ;;
+    *) other=x86_64-unknown-linux-gnu ;;
+esac
+check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
 check link_error 1 "linking failed" "$ALUMINAC" hello.alu -o hello --link-args -lno_such_library
 
 if [ "$FAIL" -ne 0 ]; then

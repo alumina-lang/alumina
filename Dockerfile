@@ -1,14 +1,17 @@
-FROM ubuntu:24.04 AS environment
+# The distribution to build on (24.04, or 22.04 for releases).
+ARG UBUNTU=24.04
+
+FROM ubuntu:${UBUNTU} AS environment
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
 RUN apt-get update && apt-get install -y software-properties-common curl wget build-essential git ca-certificates gnupg libclang-dev
 
-# LLVM 22 is not in Ubuntu 24.04 (noble) main repos; pull it from apt.llvm.org.
-RUN mkdir -p /etc/apt/keyrings && \
+# LLVM 22 is not in Ubuntu's repositories; pull it from apt.llvm.org.
+RUN . /etc/os-release && mkdir -p /etc/apt/keyrings && \
     (wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /etc/apt/keyrings/llvm.gpg) && \
-    (echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | tee /etc/apt/sources.list.d/llvm.list) && \
+    (echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-22 main" | tee /etc/apt/sources.list.d/llvm.list) && \
     apt-get update && \
     apt-get install -y llvm-22-dev lldb-22
 
@@ -26,6 +29,20 @@ RUN cargo install tree-sitter-cli
 WORKDIR /alumina/deps
 RUN curl -fsSL https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.5.tar.gz | tar -xz
 RUN cd tree-sitter-* && make -j8 && make install && ldconfig
+
+# A release archive for Linux (see `make dist`), which needs the glibc of the
+# distribution it is built on or a newer one:
+#
+#   docker build --build-arg UBUNTU=22.04 --target dist --output build/dist .
+FROM environment AS dist-builder
+
+RUN apt-get install -y libzstd-dev zlib1g-dev
+WORKDIR /alumina
+ADD . .
+RUN make -j4 dist
+
+FROM scratch AS dist
+COPY --from=dist-builder /alumina/build/dist/*.tar.gz* /
 
 FROM environment AS builder
 
