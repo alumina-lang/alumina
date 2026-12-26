@@ -341,40 +341,57 @@ impl Mono {
         self.mk_error()
     }
 
-    /// An IR node, allocated for as long as the IR lives. A call with an
-    /// argument that diverges (`f(a(), return)`), or a literal with such an
-    /// element, is only what is evaluated until then, and so are conditions,
-    /// indexes and returned values that diverge.
+    /// An IR node, allocated for as long as the IR lives. If one of its
+    /// operands diverges (`f(a(), return)`), it is only what is evaluated
+    /// until then.
     fn alloc(self: &mut Mono, e: IrExpr) -> &IrExpr {
-        switch e.tag {
-            IrTag::Call, IrTag::TupleLit, IrTag::ArrayLit, IrTag::StructLit => {
-                for (i, item) in e.items().iter().enumerate() {
-                    if item.ty.is_never() {
-                        return self.mk_block(e.items()[..i + 1]);
-                    }
-                }
+        // How many of its children are always evaluated.
+        let operands = switch e.tag {
+            IrTag::Block, IrTag::Loop, IrTag::Defer, IrTag::Let => 0usize,
+            IrTag::If, IrTag::While => 1usize,
+            IrTag::Binary => if !e.bin_op().is_logical() {
+                2usize
+            } else if e.rhs().ty.is_never() {
+                // (`a && return` returns if `a`.)
+                return if e.bin_op() == BinOp::And {
+                    self.mk_if(e.lhs(), e.rhs(), Option::some(self.mk_bool_lit(false)))
+                } else {
+                    self.mk_if(e.lhs(), self.mk_bool_lit(true), Option::some(e.rhs()))
+                };
+            } else {
+                1usize
             },
-            IrTag::If, IrTag::While => {
-                if e._data.if_data.cond.ty.is_never() {
-                    return e._data.if_data.cond;
-                }
+            // (The value is evaluated before the place.)
+            IrTag::Assign => return if e.rhs().ty.is_never() {
+                e.rhs()
+            } else if e.lhs().ty.is_never() {
+                self.mk_after(e.rhs(), e.lhs())
+            } else {
+                self.ctx.arena.alloc(e)
             },
-            IrTag::Index => {
-                if e.rhs().ty.is_never() {
-                    let evaluated = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-                    evaluated[0] = e.lhs();
-                    evaluated[1] = e.rhs();
-                    return self.mk_block(evaluated);
+            _ => usize::max_value(),
+        };
+        for (i, operand) in e.children().take(operands).enumerate() {
+            if operand.ty.is_never() {
+                let evaluated = self.ctx.arena.alloc_slice::<&IrExpr>(i + 1);
+                for (j, child) in e.children().take(i + 1).enumerate() {
+                    evaluated[j] = child;
                 }
-            },
-            IrTag::Return => {
-                if e.opt_expr().is_some() && e.opt_expr().unwrap().ty.is_never() {
-                    return e.opt_expr().unwrap();
-                }
-            },
-            _ => {}
+                return self.mk_block(evaluated);
+            }
         }
         self.ctx.arena.alloc(e)
+    }
+
+    /// `value`, after the effects of `before` (if it has any).
+    fn mk_after(self: &mut Mono, before: &IrExpr, value: &IrExpr) -> &IrExpr {
+        if before.is_pure() {
+            return value;
+        }
+        let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        stmts[0] = before;
+        stmts[1] = value;
+        self.mk_block(stmts)
     }
 
     fn mk_int_lit(self: &mut Mono, ty: &IrTy, val: u64) -> &IrExpr {
@@ -451,14 +468,14 @@ impl Mono {
         // this trim, the synthetic Void becomes the block's value and the
         // surrounding if-expression sees `()` instead of `!`, breaking
         // unification with a value-producing then-arm.
-        let n = stmts.len();
-        let effective_stmts = stmts;
-        if n >= 2usize && stmts[n - 1usize].tag == IrTag::Void && stmts[n - 2usize].ty.is_never() {
-            effective_stmts = stmts[..n - 1usize];
+        for (i, stmt) in stmts.iter().enumerate() {
+            if stmt.ty.is_never() {
+                stmts = stmts[..i + 1];
+                break;
+            }
         }
-        let m = effective_stmts.len();
-        let ty = if m == 0usize { self.ctx.void_ty } else { effective_stmts[m - 1usize].ty };
-        self.alloc(IrExpr::list(IrTag::Block, ty, effective_stmts))
+        let ty = if stmts.is_empty() { self.ctx.void_ty } else { stmts[stmts.len() - 1].ty };
+        self.alloc(IrExpr::list(IrTag::Block, ty, stmts))
     }
 
     fn mk_block_void(self: &mut Mono, stmts: &[&IrExpr]) -> &IrExpr {
@@ -2107,6 +2124,12 @@ impl Mono {
                 let has_upper = expr.rhs() as &void as usize != 0;
                 let is_inclusive = expr.flag();
                 let (raw_lower, raw_upper, elem_ty) = self.lower_range_bounds(expr);
+                if has_lower && raw_lower.ty.is_never() {
+                    return raw_lower;
+                }
+                if has_upper && raw_upper.ty.is_never() {
+                    return if has_lower { self.mk_after(raw_lower, raw_upper) } else { raw_upper };
+                }
 
                 let lang_name: &[u8] = if has_lower && has_upper {
                     if is_inclusive { "range_inclusive" } else { "range" }
@@ -3618,7 +3641,12 @@ impl Mono {
                     return self.mk_block(stmts);
                 }
                 // Plain assignment: coerce and typecheck
-                self.mk_assign(ir_lhs, self.lower_expr_coerced(expr.rhs(), ir_lhs.ty))
+                let ir_rhs = if ir_lhs.ty.is_never() {
+                    self.lower_expr(expr.rhs())
+                } else {
+                    self.lower_expr_coerced(expr.rhs(), ir_lhs.ty)
+                };
+                self.mk_assign(ir_lhs, ir_rhs)
             }
             _ => self.unexpected(expr.span),
         }
@@ -6101,7 +6129,7 @@ impl Mono {
                     }
                 }
             }
-            return Option::some(self.alloc(IrExpr::of_fn(expected_ty, fn_ref)));
+            return Option::some(self.mk_after(val, self.alloc(IrExpr::of_fn(expected_ty, fn_ref))));
         }
 
         // Coerce &T (or any pointer) to a dyn struct (`&dyn Proto` resolved
@@ -8180,7 +8208,7 @@ impl Mono {
                     break;
                 }
             }
-            self.mk_call(fn_ref, ir_args, ret_ty)
+            self.mk_after(ir_callee, self.mk_call(fn_ref, ir_args, ret_ty))
         } else if ir_callee.ty.tag == IrTyTag::FnPointer {
             // Indirect call through function pointer
             let ret_ty = ir_callee.ty.ret_ty();
@@ -8336,21 +8364,24 @@ impl Mono {
                 ir_fields[i] = self.alloc(IrExpr::of(IrTag::Undef, f.ty));
             }
         }
-        let lit = self.alloc(IrExpr::struct_lit(ir_ty, ir_fields));
         if in_order || !effects {
-            return lit;
+            return self.alloc(IrExpr::struct_lit(ir_ty, ir_fields));
         }
         // Written out of order: evaluated as written, then put in place.
         let stmts: Vector<&IrExpr> = Vector::new();
         defer stmts.free();
         for i in order {
+            if ir_fields[i].ty.is_never() {
+                stmts.push(ir_fields[i]);
+                break;
+            }
             if !ir_fields[i].is_plain_constant() {
                 let (bind, value) = self.temporary("_field", ir_fields[i]);
                 stmts.push(bind);
                 ir_fields[i] = value;
             }
         }
-        stmts.push(lit);
+        stmts.push(self.alloc(IrExpr::struct_lit(ir_ty, ir_fields)));
         self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()))
     }
 
