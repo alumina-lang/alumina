@@ -14,11 +14,13 @@
 #   make check           everything CI checks
 #   make docs            the standard library's documentation (build/<profile>/html)
 #   make install         aluminac and the sysroot, into PREFIX
+#   make dist            a release archive for this platform (build/dist)
 #   make boot            alumina-boot only (lint-boot, test-boot: its Rust lints and tests)
 #
 # Profiles: debug (default), RELEASE=1 (-O3), PROFILING=1 (optimized, with
-# debug info). Requirements: cargo, a C compiler, tree-sitter (the library and
-# the CLI), LLVM 22 (or LLVM_CONFIG=<path to llvm-config>), python3 (tests).
+# debug info), DIST=1 (as released, see `dist` below). Requirements: cargo, a C
+# compiler, tree-sitter (the library and the CLI), LLVM 22 (or
+# LLVM_CONFIG=<path to llvm-config>), python3 (tests).
 
 PREFIX ?= /usr/local
 LLVM_CONFIG ?= llvm-config-22
@@ -28,7 +30,12 @@ LLDB ?= $(shell command -v lldb-22 || command -v lldb)
 BUILD_ROOT = build
 SYSROOT = sysroot
 
-ifdef RELEASE
+ifdef DIST
+	PROFILE = static
+	CFLAGS += -O2
+	ALUMINAC_FLAGS += -O3
+	LLVM_STATIC = 1
+else ifdef RELEASE
 	PROFILE = release
 	CFLAGS += -O2
 	ALUMINAC_FLAGS += -O3
@@ -61,9 +68,24 @@ TREE_SITTER_SOURCES := $(shell find libraries/tree_sitter -type f -name '*.alu')
 ALUMINAC_COMMON_SOURCES := $(shell find libraries/aluminac-common -type f -name '*.alu')
 ALUMINAC_SOURCES := $(shell find src/aluminac -type f -name '*.alu')
 
-# LLVM, linked dynamically (its shared library, as distributions have it).
+# LLVM, linked dynamically (its shared library, as distributions have it), or
+# with LLVM_STATIC=1 statically, only the parts aluminac uses, and with it all
+# else that is not part of the system.
 # (Evaluated only where used, so that targets not needing LLVM do not either.)
-LLVM_LIBS = $(shell $(LLVM_CONFIG) --link-shared --ldflags --libs --system-libs)
+HOST_OS := $(shell uname -s)
+ifdef LLVM_STATIC
+	LLVM_COMPONENTS = core passes bitwriter aarch64 x86
+	LLVM_LIBS = $(shell $(LLVM_CONFIG) --link-static --ldflags --libs $(LLVM_COMPONENTS)) $(LLVM_SYSTEM_LIBS)
+	TREE_SITTER_LIBS ?= /usr/local/lib/libtree-sitter.a
+ifeq ($(HOST_OS),Darwin)
+	ZSTD_LIB ?= $(shell brew --prefix zstd)/lib/libzstd.a
+	LLVM_SYSTEM_LIBS = $(ZSTD_LIB) -lz -lc++ -Wl,-dead_strip
+else
+	LLVM_SYSTEM_LIBS = -l:libzstd.a -l:libz.a -l:libstdc++.a -static-libgcc -lm -ldl -Wl,--gc-sections
+endif
+else
+	LLVM_LIBS = $(shell $(LLVM_CONFIG) --link-shared --ldflags --libs --system-libs)
+endif
 # tree-sitter: e.g. TREE_SITTER_LIBS=/usr/local/lib/libtree-sitter.a to link it
 # statically (the Docker image does).
 TREE_SITTER_LIBS ?= -ltree-sitter
@@ -125,9 +147,12 @@ $(STAGE1).c: $(BOOT) $(ALUMINAC_DEPS) | check-llvm
 	$(BOOT) --sysroot $(SYSROOT) --debug --cfg threading --cfg boot --output $@ $(ALUMINAC_MODULES)
 
 # (Uninitialized locals filled with a pattern: the compiler reading one is
-# then a bug that shows, not one that depends on what the stack held.)
+# then a bug that shows, not one that depends on what the stack held. GCC has it
+# since version 12.)
+INIT_LOCALS = $(shell $(CC) -ftrivial-auto-var-init=pattern -E -xc /dev/null >/dev/null 2>&1 && echo -ftrivial-auto-var-init=pattern)
+
 $(STAGE1): $(STAGE1).c $(PARSER)
-	$(CC) -g -w -ftrivial-auto-var-init=pattern -o $@ $(STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
+	$(CC) -g -w $(INIT_LOCALS) -o $@ $(STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
@@ -216,7 +241,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-diag test-debuginfo test-docs cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -233,6 +258,10 @@ test-unit: $(TESTS_DIR)/aluminac
 test-features: $(ALUMINAC) $(MINICORO)
 	./tests/aluminac/run_tests.sh $(ALUMINAC) $(TEST_FILTER)
 
+# aluminac's command line (how it finds the standard library, its errors).
+test-driver: $(ALUMINAC)
+	./tests/aluminac/driver.sh $(ALUMINAC)
+
 # The diagnostics tests (tests/diag): the errors and warnings on the lines
 # the annotations give.
 test-diag: $(ALUMINAC)
@@ -247,7 +276,7 @@ test-debuginfo: $(ALUMINAC)
 test-docs: $(BUILD_DIR)/doctest
 	$< $(TEST_FLAGS)
 
-test: test-unit test-features test-std test-lang test-libraries test-diag test-debuginfo test-docs
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
@@ -304,8 +333,8 @@ check: lint-boot test-boot bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 
-# aluminac finds the sysroot through ALUMINA_SYSROOT (or --sysroot); set it to
-# $(PREFIX)/share/alumina. (Build with RELEASE=1 for an optimized compiler.)
+# aluminac finds the sysroot in ../share/alumina, relative to itself. (Build
+# with RELEASE=1 for an optimized compiler.)
 # alumina-lldb is lldb with the formatters for Alumina's types.
 .PHONY: install install-boot
 install: $(ALUMINAC)
@@ -322,6 +351,36 @@ install-boot: $(BOOT)
 	cp $(BOOT) $(DESTDIR)$(PREFIX)/bin/alumina-boot
 	rm -rf $(DESTDIR)$(PREFIX)/share/alumina/*
 	cp -R $(SYSROOT)/. $(DESTDIR)$(PREFIX)/share/alumina/
+
+## -------------------------------- Releases --------------------------------
+
+# A release: aluminac with all that it needs but a C compiler (to link with),
+# for `install.sh` or to unpack anywhere, and its checksum. The version is the
+# one in src/aluminac/main.alu, which a release's tag must match (v<version>).
+#
+# Releases are made by .github/workflows/release.yml: for Linux in the `dist`
+# stage of the Dockerfile, on an old distribution, as they need its glibc or a
+# newer one.
+VERSION := $(shell sed -n 's/^const VERSION: .* = "\(.*\)";/\1/p' src/aluminac/main.alu)
+DIST_PLATFORM := $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))
+DIST_NAME = aluminac-$(VERSION)-$(DIST_PLATFORM)
+DIST_DIR = $(BUILD_ROOT)/dist
+
+.PHONY: dist dist-archive version
+version:
+	@echo $(VERSION)
+
+dist:
+	$(MAKE) DIST=1 dist-archive
+
+dist-archive: $(ALUMINAC)
+	rm -rf $(DIST_DIR)/$(DIST_NAME) $(DIST_DIR)/$(DIST_NAME).tar.gz*
+	$(MAKE) DIST=1 PREFIX=/$(DIST_NAME) DESTDIR=$(DIST_DIR) install
+	strip $(DIST_DIR)/$(DIST_NAME)/bin/aluminac
+	cp LICENSE.md THIRD-PARTY.md $(DIST_DIR)/$(DIST_NAME)/share/aluminac/
+	./tests/aluminac/driver.sh $(DIST_DIR)/$(DIST_NAME)/bin/aluminac
+	tar -czf $(DIST_DIR)/$(DIST_NAME).tar.gz -C $(DIST_DIR) $(DIST_NAME)
+	cd $(DIST_DIR) && (sha256sum $(DIST_NAME).tar.gz 2>/dev/null || shasum -a 256 $(DIST_NAME).tar.gz) > $(DIST_NAME).tar.gz.sha256
 
 ## -------------------------------- Various ---------------------------------
 

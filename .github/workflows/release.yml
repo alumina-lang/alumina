@@ -1,0 +1,163 @@
+# Builds the releases of aluminac (`make dist`) and tries them on a few systems.
+# A tag v<version>, for the version in src/aluminac/main.alu, publishes them as
+# a GitHub release, which install.sh installs. (Run by hand, or for a change of
+# what is involved, it only builds and tries them.)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, Dockerfile, Makefile, install.sh, tests/install.sh, THIRD-PARTY.md, "tools/lldb/**"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: read
+
+# A push to a pull request replaces the run for the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version's
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(make -s version)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::the tag is $TAG, but aluminac's version is $version (src/aluminac/main.alu)"
+            exit 1
+          fi
+      - name: The commit passed the checks of master
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&branch=master&event=push&status=success" --jq .total_count)"
+          if [ "$runs" = 0 ]; then
+            echo "::error::build.yml has not succeeded for $GITHUB_SHA on master (yet); rerun this workflow once it has"
+            exit 1
+          fi
+
+  linux:
+    name: Build (Linux ${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        timeout-minutes: 60
+        run: docker build --build-arg UBUNTU=22.04 --target dist --output build/dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aluminac-${{ matrix.arch }}-linux
+          path: build/dist/*.tar.gz*
+          if-no-files-found: error
+
+  macos:
+    name: Build (macOS arm64)
+    needs: version
+    # The oldest macOS that the release runs on (as LLVM's libraries are for the
+    # version of macOS that they are installed on).
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
+      - name: Install LLVM
+        run: |
+          brew install llvm@22 zstd
+          echo "LLVM_CONFIG=$(brew --prefix llvm@22)/bin/llvm-config" >> $GITHUB_ENV
+      - name: Install Tree-sitter
+        run: |
+          npm install -g tree-sitter-cli
+          curl -fsSL https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.5.tar.gz | tar -xz
+          make -C tree-sitter-0.26.5 -j4
+          sudo make -C tree-sitter-0.26.5 install
+          rm -r tree-sitter-0.26.5
+      - name: Build
+        timeout-minutes: 30
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: make -j4 dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aluminac-aarch64-macos
+          path: build/dist/*.tar.gz*
+          if-no-files-found: error
+
+  # The installer and the compiler on systems with nothing but a C compiler.
+  try-linux:
+    name: Try (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: linux
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ["ubuntu:22.04", "debian:12", "fedora:latest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: aluminac-${{ matrix.arch }}-linux
+          path: release
+      - name: Install and compile a program
+        run: docker run --rm -v "$PWD:/alumina:ro" ${{ matrix.image }} /alumina/tests/install.sh /alumina/release
+
+  try-macos:
+    name: Try (${{ matrix.os }})
+    needs: macos
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: aluminac-aarch64-macos
+          path: release
+      - name: Install and compile a program
+        run: ./tests/install.sh "$PWD/release"
+
+  publish:
+    name: Publish
+    needs: [try-linux, try-macos]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          echo "${TAG#v}" > release/VERSION
+          gh release create "$TAG" release/* --verify-tag --generate-notes --title "Alumina ${TAG#v}"

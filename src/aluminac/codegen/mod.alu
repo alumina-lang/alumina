@@ -101,6 +101,7 @@ impl CodegenCtx {
         diag: &mut DiagnosticContext,
         module_name: &[u8],
         target: &Target,
+        target_cpu: Option<&[u8]>,
         debug_enabled: bool,
         opt_level: main::OptLevel,
     ) -> CodegenCtx {
@@ -127,12 +128,20 @@ impl CodegenCtx {
             ));
         }
 
-        // Tune for the host CPU only when compiling for the host; a cross
-        // target gets the architecture's generic baseline.
-        let cpu = if target.is_host { LLVMGetHostCPUName() } else { CString::from_slice("generic").ptr as &mut libc::c_char };
-        let features = if target.is_host { LLVMGetHostCPUFeatures() } else { CString::from_slice("").ptr as &mut libc::c_char };
-        defer LLVMDisposeMessage(cpu);
-        defer LLVMDisposeMessage(features);
+        // By default, programs run on any machine of the target's kind.
+        let cpu = CString::from_slice(target.baseline_cpu());
+        let features = CString::from_slice("");
+        if target_cpu == Option::some("native") {
+            cpu.free();
+            features.free();
+            cpu = CString::from_raw(LLVMGetHostCPUName());
+            features = CString::from_raw(LLVMGetHostCPUFeatures());
+        } else if target_cpu.is_some() {
+            cpu.free();
+            cpu = CString::from_slice(target_cpu.unwrap());
+        }
+        defer cpu.free();
+        defer features.free();
 
         let codegen_opt = switch opt_level {
             main::OptLevel::O0 => LLVMCodeGenOptLevel::None,
@@ -146,8 +155,8 @@ impl CodegenCtx {
         let target_machine = LLVMCreateTargetMachine(
             llvm_target,
             target.triple.ptr,
-            cpu,
-            features,
+            cpu.ptr,
+            features.ptr,
             codegen_opt,
             LLVMRelocMode::PIC,
             LLVMCodeModel::Default,
@@ -1465,12 +1474,12 @@ fn generate(
     unit: &CompilationUnit,
     module_name: &[u8],
     target: &Target,
+    target_cpu: Option<&[u8]>,
     test_mode: bool,
     debug_enabled: bool,
     opt_level: main::OptLevel,
 ) -> CodegenCtx {
-    let ctx = CodegenCtx::new(arena, diag, module_name, target, debug_enabled, opt_level);
-
+    let ctx = CodegenCtx::new(arena, diag, module_name, target, target_cpu, debug_enabled, opt_level);
 
     // Phase 1: Declare all struct types (forward declarations)
     for struct_ref in unit.structs.iter_ref() {
@@ -1637,7 +1646,8 @@ fn generate(
     } else {
         // Normal mode: generate C-compatible main wrapper
         for fn_def in unit.functions.iter_ref() {
-            if fn_def.name == "main" && fn_def.body.is_some() {
+            let is_main = fn_def.attributes.iter().any(|attr: Attribute| -> bool { attr.tag == AttrTag::Main });
+            if is_main && fn_def.body.is_some() {
                 ctx.emit_main_wrapper(fn_def);
             }
         }
