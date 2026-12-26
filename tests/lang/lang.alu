@@ -1234,6 +1234,10 @@ fn test_untyped_constant_operands() {
     assert!(5 > n);
     assert!(-1 < 5i64);
 
+    let e = -(1.0 / 2.0) * x;
+    assert!(e is f32);
+    assert_eq!(e, -0.125f32);
+
     // The defaults still apply to literals alone, and the context's type first.
     assert!((1 + 2) is i32);
     assert!((1.0 + 2.0) is f64);
@@ -1242,6 +1246,75 @@ fn test_untyped_constant_operands() {
 
     // A shift's amount says nothing about what is shifted.
     assert!((1 << n) is i32);
+}
+
+#[test]
+fn test_null_constants() {
+    const NOWHERE: &i32 = null;
+    const PAIR: (&i32, i32) = (null, 1);
+
+    assert!(NOWHERE == null);
+    assert!(PAIR.0 == null);
+    assert_eq!(PAIR.1, 1);
+}
+
+#[test]
+fn test_defer_in_const_evaluation() {
+    // The value is evaluated before the deferred expressions run.
+    fn before(x: i32) -> i32 {
+        let y = x;
+        defer { y = 0; };
+        y + 1
+    }
+
+    // Last first, only those that were reached.
+    fn order(out: &mut [i32; 4], early: bool) {
+        let n = 0usize;
+        defer { out[n] = 1; n += 1; };
+        if early {
+            return;
+        }
+        defer { out[n] = 2; n += 1; };
+        for i in 0..3 {
+            #[allow(defer_in_a_loop)]
+            defer { out[n] = 10 + i; n += 1; };
+        }
+    }
+
+    fn ordered(early: bool) -> [i32; 4] {
+        let out = [0, 0, 0, 0];
+        order(&out, early);
+        out
+    }
+
+    fn sum(x: i32) -> i32 {
+        let v = std::collections::Vector::from_slice(&[x, 2, 3]);
+        defer v.free();
+        v.iter().sum()
+    }
+
+    const BEFORE: i32 = before(4);
+    const EARLY: [i32; 4] = ordered(true);
+    const ALL: [i32; 4] = ordered(false);
+    const SUM: i32 = sum(1);
+
+    assert_eq!(BEFORE, 5);
+    assert_eq!(BEFORE, before(4));
+    assert_eq!(EARLY, [1, 0, 0, 0]);
+    assert_eq!(EARLY, ordered(true));
+    assert_eq!(ALL, ordered(false));
+    assert_eq!(SUM, 6);
+}
+
+#[test]
+fn test_static_for_diverges() {
+    fn first() -> i32 {
+        for const i in 5..8 {
+            return i;
+        }
+    }
+
+    assert_eq!(first(), 5);
 }
 
 #[test]

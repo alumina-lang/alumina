@@ -8,7 +8,7 @@ use ast::*;
 use ir::*;
 use layout::{compute_type_size, compute_type_align, layout_of, AggregateLayout};
 use aluminac_common::arena::Arena;
-use std::collections::HashMap;
+use std::collections::{HashMap, Vector};
 use std::option::Option;
 use std::result::try;
 use std::fmt::write;
@@ -129,6 +129,8 @@ struct ConstEvaluator {
     // Return slot for function calls
     return_slot: ConstValue,
     has_return: bool,
+    // The function's `defer`s that have been reached.
+    defers: Vector<&IrExpr>,
     // Limits
     remaining_depth: usize,
     steps_remaining: usize,
@@ -174,6 +176,7 @@ impl ConstEvaluator {
             const_values: const_values,
             return_slot: ConstValue::make_void(),
             has_return: false,
+            defers: Vector::new(),
             remaining_depth: MAX_RECURSION_DEPTH,
             steps_remaining: MAX_ITERATIONS,
             pointer_size: pointer_size,
@@ -482,6 +485,10 @@ impl ConstEvaluator {
             }
             self.has_return = true;
             Result::err(EvalError::Return)
+        }
+        IrTag::Defer => {
+            if !self.reached(expr) { self.defers.push(expr); }
+            Result::ok(ConstValue::make_void())
         }
         IrTag::Call => self.eval_call(expr),
         IrTag::FieldAccess => self.eval_field_access(expr),
@@ -1337,6 +1344,7 @@ impl ConstEvaluator {
             const_values: self.const_values,
             return_slot: ConstValue::make_void(),
             has_return: false,
+            defers: Vector::new(),
             remaining_depth: self.remaining_depth - 1,
             steps_remaining: self.steps_remaining,
             pointer_size: self.pointer_size,
@@ -1351,7 +1359,8 @@ impl ConstEvaluator {
         };
 
         // Evaluate function body
-        let result = child.eval(f.body.unwrap());
+        let result = child.eval_body(f.body.unwrap());
+        child.defers.free();
         if self.failure.is_none() && child.failure.is_some() {
             // (In this call.)
             let failure = child.failure.unwrap();
@@ -1376,17 +1385,42 @@ impl ConstEvaluator {
             self.note_msg = child.note_msg;
         }
 
-        if result.is_ok() {
-            return result;
-        }
-
-        // Handle return
-        if result.unwrap_err() == EvalError::Return && child.has_return {
-            return Result::ok(child.return_slot);
-        }
-
-        // Propagate other errors
         result
+    }
+
+    /// Evaluate a function's body: its value or the returned one, after which
+    /// the deferred expressions that were reached run.
+    fn eval_body(self: &mut ConstEvaluator, body: &IrExpr) -> Result<ConstValue, EvalError> {
+        let result = self.eval(body);
+        if result.is_err() {
+            if result.unwrap_err() != EvalError::Return || !self.has_return {
+                return result;
+            }
+            result = Result::ok(self.return_slot);
+        }
+        if !self.defers.is_empty() {
+            self.run_defers(body)?;
+        }
+        result
+    }
+
+    /// Whether a `defer` has been reached.
+    fn reached(self: &ConstEvaluator, deferred: &IrExpr) -> bool {
+        self.defers.iter().any(|=deferred, d: &IrExpr| -> bool { d as &void == deferred as &void })
+    }
+
+    /// Run the deferred expressions in `expr` that were reached, last first
+    /// (in the order they are in the function, as in the generated code).
+    fn run_defers(self: &mut ConstEvaluator, expr: &IrExpr) -> Result<(), EvalError> {
+        let children: Vector<&IrExpr> = Vector::from_iter(&expr.children());
+        defer children.free();
+        for child in children.iter().rev() {
+            self.run_defers(child)?;
+        }
+        if expr.tag == IrTag::Defer && self.reached(expr) {
+            self.eval(expr.lhs())?;
+        }
+        Result::ok(())
     }
 
     // ========== Transmute ==========
