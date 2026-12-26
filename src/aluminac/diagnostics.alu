@@ -382,6 +382,8 @@ struct DiagnosticContext {
     overrides: std::collections::Vector<LintOverride>,
     /// How many diagnostics `apply_lint_overrides` has seen.
     overrides_applied: usize,
+    /// What to do with warnings that no attribute is about.
+    default_action: LintAction,
     /// The lint warnings given (see `emit`).
     lints_seen: std::collections::HashSet<u64>,
     /// The diagnostics given (see `emit`).
@@ -394,12 +396,13 @@ struct DiagnosticContext {
 }
 
 impl DiagnosticContext {
-    fn new() -> DiagnosticContext {
+    fn new(default_action: LintAction) -> DiagnosticContext {
         DiagnosticContext {
             files: std::collections::Vector::new(),
             expansions: std::collections::Vector::new(),
             overrides: std::collections::Vector::new(),
             overrides_applied: 0,
+            default_action: default_action,
             lints_seen: std::collections::HashSet::new(),
             seen: std::collections::HashSet::new(),
             dropped: false,
@@ -432,13 +435,13 @@ impl DiagnosticContext {
     fn apply_lint_overrides(self: &mut DiagnosticContext) {
         for i in self.overrides_applied..self.errors.len() {
             let diag = &self.errors[i];
-            if diag.level != DiagLevel::Warning || diag.lint.is_empty() {
+            if diag.level != DiagLevel::Warning {
                 continue;
             }
-            let action = LintAction::Warn;
+            let action = self.default_action;
             let innermost: u32 = 0xffffffffu32;
             for o in self.overrides.iter_ref() {
-                let applies = (o.lint.is_empty() || o.lint == diag.lint)
+                let applies = !diag.lint.is_empty() && (o.lint.is_empty() || o.lint == diag.lint)
                     && o.span.file_id == diag.span.file_id
                     && o.span.start <= diag.span.start && diag.span.end <= o.span.end;
                 if applies && o.span.end - o.span.start < innermost {
@@ -744,7 +747,7 @@ mod tests {
 
     #[test]
     fn test_innermost_lint_level_wins() {
-        let diag = DiagnosticContext::new();
+        let diag = DiagnosticContext::new(LintAction::Warn);
         defer diag.free();
         diag.add_override(LintOverride { span: span(0, 100), lint: "", action: LintAction::Deny });
         diag.add_override(LintOverride { span: span(10, 50), lint: "unused_variable", action: LintAction::Allow });
@@ -762,7 +765,7 @@ mod tests {
 
     #[test]
     fn test_lint_given_once_per_place() {
-        let diag = DiagnosticContext::new();
+        let diag = DiagnosticContext::new(LintAction::Warn);
         defer diag.free();
         diag.emit(lint_at(1, 2));
         diag.attach(CodeDiagnostic::generic_note(span(3, 4), "in instantiation of ..."));

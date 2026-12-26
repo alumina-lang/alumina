@@ -376,6 +376,25 @@ impl ScopeArena {
         }
     }
 
+    /// Whether a name is that of a variable or parameter of a function around
+    /// the one that the scope is in.
+    fn is_outside_function(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> bool {
+        let outside = false;
+        loop {
+            let scope = self.get(scope_idx);
+            let item = scope.items.get(&name);
+            if item.is_some() {
+                let tag = item.unwrap().kind.tag;
+                return outside && (tag == NamedItemTag::Local || tag == NamedItemTag::Param);
+            }
+            outside = outside || scope.kind == ScopeKind::Function;
+            if scope.parent.is_none() {
+                return false;
+            }
+            scope_idx = scope.parent.unwrap();
+        }
+    }
+
     // Resolve without following use aliases
     fn resolve_raw(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<NamedItem> {
         let scope = self.get(scope_idx);

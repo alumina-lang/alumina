@@ -18,7 +18,7 @@ use std::rc::Rc;
 use thiserror::Error;
 
 const MAX_RECURSION_DEPTH: usize = 100;
-const MAX_ITERATIONS: usize = 1000000;
+const MAX_ITERATIONS: usize = 10000000;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Value<'ir> {

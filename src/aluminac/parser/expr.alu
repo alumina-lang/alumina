@@ -575,15 +575,7 @@ impl ExprParser {
         }
         // (In a nested function, it may be a variable of the function around
         // it, which it cannot use.)
-        let functions = 0usize;
-        let scope = Option::some(self.scope_idx);
-        while scope.is_some() {
-            if self.ctx.scopes.get(scope.unwrap()).kind == scope::ScopeKind::Function {
-                functions += 1;
-            }
-            scope = self.ctx.scopes.get(scope.unwrap()).parent;
-        }
-        if functions > 1 && std::string::find_char(path, ':').is_none() {
+        if self.ctx.scopes.is_outside_function(self.scope_idx, path) {
             self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
                 std::fmt::format!("could not resolve the path `{}` (a nested function cannot use the variables of the one around it)", path).unwrap().as_slice()));
         } else {
@@ -2387,10 +2379,8 @@ impl ExprParser {
             return self.do_expand_macro(entry, args_slice, span);
         }
 
-        let e = self.make_expr(ExprTag::MacroInvocation, span);
-        e._data.macro_expr.str_val = name;
-        e._data.macro_expr.args = args_slice;
-        self.ctx.alloc_expr(e)
+        self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+        self.alloc_void(span)
     }
 
     fn parse_static_for(self: &ExprParser, node: Node, span: Span) -> &Expr {
@@ -2893,7 +2883,13 @@ impl ExprParser {
                     e._data.range.rhs = self.expand_macro_expr(e._data.range.rhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 }
             }
-            ExprTag::Defer, ExprTag::EtCetera, ExprTag::MacroEtCetera => {
+            ExprTag::MacroEtCetera => {
+                // (Where it is, a list of expressions is not allowed.)
+                self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(expr.span, "`$...` expansion is not allowed in this position"));
+                self.ctx.diag.hint("it can be an argument, an element of an array or of a tuple (`($a$...,)`, with a comma), or a statement");
+                return self.alloc_void(expr.span);
+            }
+            ExprTag::Defer, ExprTag::EtCetera => {
                 e._data.defer.lhs = self.expand_macro_expr(e._data.defer.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
             }
             _ => {}
