@@ -297,6 +297,8 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "entry", "setdefault" => "get_or_insert",
         "max_by" => "max_by_key",
         "min_by" => "min_by_key",
+        "fold" => "reduce",
+        "resume" => "send",
         "trim_left" => "trim_start",
         "trim_right" => "trim_end",
         // (That of a `Vector` does something else.)
@@ -313,6 +315,11 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
     if !method.is_empty() && is_string(ty) && m.ctx.scopes.resolve_path(0, &["std", "string", method]).is_some() {
         return Option::some(format!("it is `{0}({1})`, with `use std::string::{0};`", method, if call.args().is_empty() { "" } else { "..." })
             .unwrap().as_slice());
+    }
+    let is_wrapped = is_std_type(ty, "Option") || is_std_type(ty, "Result");
+    if is_wrapped && m.find_method_in_scope(ty.struct_ref().type_args[0], name).is_some() {
+        return Option::some(format!("take the value out of it first, e.g. with `?` or `.unwrap()`: `{}.unwrap().{}({})`",
+            receiver, name, if call.args().is_empty() { "" } else { "..." }).unwrap().as_slice());
     }
     let hint = switch name {
         "set", "put" => {
@@ -497,6 +504,17 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
             return Option::some(if is_literal { "write `true` or `false`" } else { "compare it with a number, e.g. `x != 0`" });
         }
     }
+    if is_string(ty) && expected.tag == IrTyTag::Pointer && expected.inner().tag == IrTyTag::Builtin
+        && (expected.inner().builtin() == BuiltinType::I8 || expected.inner().builtin() == BuiltinType::U8) {
+        return Option::some(if expr.tag == ExprTag::StringLit {
+            format!("a string for C ends with a zero byte: `std::ffi::c_str!({})`", code_at(m, expr.span, "\"...\"")).unwrap().as_slice()
+        } else {
+            "a string for C ends with a zero byte: `std::ffi::CString::from_slice(x)` makes a copy with one, and has a field `ptr`"
+        });
+    }
+    if expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::USize && ty.tag == IrTyTag::Fn {
+        return Option::some(format!("a function is converted to its address with `as usize`: `{} as usize`", code_at(m, expr.span, "f")).unwrap().as_slice());
+    }
     if expr.tag == ExprTag::Assign && expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::Bool {
         return Option::some("`=` assigns, `==` compares");
     }
@@ -523,6 +541,10 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
     }
     if ty.tag == IrTyTag::Pointer && ty.inner().same_as(expected) {
         return Option::some("dereference it with `*`");
+    }
+    if ty.tag == IrTyTag::Pointer && expected.tag == IrTyTag::Pointer && expected.inner().is_void() {
+        return Option::some(format!("convert the pointer: `{} as {}`", code_at(m, span, "p"), if expected.is_const() { "&void" } else { "&mut void" })
+            .unwrap().as_slice());
     }
     // (The pointers to a collection do not matter for what is done with it.)
     let pointee = ty;
@@ -603,6 +625,9 @@ fn operator(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy) -> Option<&[u8]> {
         return Option::some(format!("numbers of different types are converted with `as`, e.g. `x as {}`", m.type_name(lhs)).unwrap().as_slice());
     }
     let is_text = |ty: &IrTy| -> bool { is_string(ty) || is_std_type(ty, "StringBuf") };
+    if numbers && op == BinOp::Rem {
+        return Option::some("the remainder of floating point numbers is `libc::fmod(a, b)`");
+    }
     if op == BinOp::Add && (is_text(lhs) || is_text(rhs)) {
         return Option::some("strings are joined with e.g. `std::fmt::format!(\"{}{}\", a, b)`");
     }
@@ -667,12 +692,17 @@ fn protocol(m: &mut Mono, ty: &IrTy, proto: &IrTy) -> Option<&[u8]> {
         return Option::none();
     }
     let def = m.ctx.protocol_defs.get(&proto.proto_id())?;
-    let mixed_in = switch def.name {
+    // (`<` is that by `Comparable`, or by `equals` and `compare`.)
+    let is_ordered = std::string::contains(" operator_lt operator_lte operator_gt operator_gte ", format!(" {} ", m.current_fn_name).unwrap().as_slice());
+    let mixed_in = switch if is_ordered { "Comparable" } else { def.name } {
         "Equatable" => format!("mixin std::cmp::DefaultEquatable<{}>", m.type_name(ty)),
         "Hashable" => format!("mixin<H: std::hash::Hasher<H>> std::hash::DefaultHashable<{}, H>", m.type_name(ty)),
-        "Comparable" => return Option::some(format!(
+        "Comparable" => return Option::some(if ty.tag == IrTyTag::Struct || ty.tag == IrTyTag::Enum {
+            format!("to order its values by all of its fields, add `mixin std::cmp::LexicographicComparable<{0}>;` to an `impl` of the type (instead of `DefaultEquatable`); otherwise, a `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;`",
+                m.type_name(ty))
+        } else { format!(
             "to order its values, add `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;` to an `impl` of the type",
-            m.type_name(ty)).unwrap().as_slice()),
+            m.type_name(ty)) }.unwrap().as_slice()),
         _ => return Option::none(),
     };
     Option::some(format!("if that is by all of its fields, add `{};` to an `impl` of the type", mixed_in.unwrap()).unwrap().as_slice())
