@@ -131,6 +131,9 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         let path = std::string::join("::", &segments[..last].iter());
         return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
     }
+    if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fs" && name == "write" {
+        return Option::some("it is `std::fs::File::write_string(path, contents)`");
+    }
     if module.is_some() && name == "env" && segments[last] == "args" {
         return Option::some("the arguments of the program are those of `fn main(args: &[&[u8]])`");
     }
@@ -537,6 +540,12 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         } else {
             "outside functions, declare a `const X: T = ...;` or `static x: T = ...;`"
         });
+    }
+    if before == "let" {
+        let keyword = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end }.word_before();
+        if keyword == "if" || keyword == "while" {
+            return Option::some("there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`");
+        }
     }
     if (before == "mut" || before == "const") && place.start > before.len() {
         let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };

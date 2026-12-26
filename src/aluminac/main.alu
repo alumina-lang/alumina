@@ -242,7 +242,9 @@ impl Compiler {
             if !is_directory && !is_source || in_sysroot && prefix.is_empty() && name == "test.alu" && !self.options.test_mode {
                 continue;
             }
-            let stem = if is_source { name[..name.len() - ".alu".len()] } else { name };
+            // (A `-` cannot be in the name of a module.)
+            let stem = self.intern_formatted(
+                std::string::replace(if is_source { name[..name.len() - ".alu".len()] } else { name }, "-", "_"));
             let module = if is_source && stem == "mod" {
                 prefix
             } else if prefix.is_empty() {
@@ -437,11 +439,6 @@ impl Compiler {
             return false;
         }
 
-        if self.options.output_format == OutputFormat::Check {
-            self.diag.emit_all();
-            return true;
-        }
-
         // Code generation
         let ctx = aluminac::codegen::generate(
             &self.arena,
@@ -453,6 +450,7 @@ impl Compiler {
             self.options.test_mode,
             self.options.debug_info,
             self.options.optimize,
+            self.options.output_format == OutputFormat::Check,
         );
         self.diag.apply_lint_overrides();
         if self.diag.has_errors {
@@ -465,6 +463,10 @@ impl Compiler {
         // should still surface (notably #[must_use] dropped-result warnings).
         if self.diag.has_warnings {
             self.diag.emit_all();
+        }
+        if self.options.output_format == OutputFormat::Check {
+            ctx.free();
+            return true;
         }
 
         if self.options.dump_ir {
@@ -821,7 +823,8 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
                     usage_error("unknown option", arg);
                 }
                 let eq_pos = arg.iter().find_index(|e: u8| -> bool { e == '=' });
-                files.push(if eq_pos.is_some() {
+                // (Otherwise, it is in the name of a directory.)
+                files.push(if eq_pos.is_some() && !std::string::contains(arg[..eq_pos.unwrap()], "/") {
                     let idx = eq_pos.unwrap();
                     SourceArg { module_path: Option::some(arg[..idx]), path: arg[idx + 1..] }
                 } else {

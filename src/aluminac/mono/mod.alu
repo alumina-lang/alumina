@@ -154,6 +154,8 @@ struct MonoCtx {
 
     // Monomorphization call stack for diagnostic notes
     mono_stack: Vector<MonoFrame>,
+    /// The bounds that were reported not to hold, with their types.
+    unmet_bounds: HashSet<(usize, usize)>,
     // See `type_size`.
     type_sizes: HashMap<usize, u64>,
     /// The `type_id`s given to types (by address).
@@ -269,6 +271,7 @@ impl MonoCtx {
             proto_method_self_id: HashMap::new(),
             proto_method_proto_gp_ids: HashMap::new(),
             mono_stack: Vector::new(),
+            unmet_bounds: HashSet::new(),
             type_sizes: HashMap::new(),
             type_ids: HashMap::new(),
             dyn_vtable_cache: HashMap::new(),
@@ -670,6 +673,19 @@ impl MonoCtx {
     }
 
     // Emit "note: in instantiation of 'X'" for each frame in the mono stack
+    /// Where the program uses what is at `span`, if that is in the standard
+    /// library.
+    fn use_in_program(self: &MonoCtx, span: Span) -> Span {
+        if self.is_in_sysroot(span) {
+            for frame in self.mono_stack.iter().rev() {
+                if !frame.span.is_empty() && !self.is_in_sysroot(frame.span) {
+                    return frame.span;
+                }
+            }
+        }
+        span
+    }
+
     fn emit_mono_stack_notes(self: &mut MonoCtx) {
         // Walk in reverse, limit to 10 frames to avoid flooding
         let count = self.mono_stack.len();
@@ -719,6 +735,7 @@ impl MonoCtx {
         self.enum_cache.free();
         self.ty_cache.free();
         self.mono_stack.free();
+        self.unmet_bounds.free();
         self.type_sizes.free();
         self.type_ids.free();
         self.dyn_vtable_cache.free();
@@ -753,6 +770,54 @@ impl MonoCtx {
     }
 }
 
+impl MonoCtx {
+    /// Lower a function or static that is compiled for its own sake.
+    ///
+    /// Not if it is generic: it takes concrete type arguments to make sense of
+    /// it. For example, the sysroot's `entrypoint<UserMain>` is `#[export]` but
+    /// only meaningful for the program's main function (by the entrypoint_glue
+    /// lang item). One that uses the parameters of the generic function around
+    /// it is compiled with that function.
+    fn lower_item(self: &mut MonoCtx, item: &Item) {
+        let mono = Mono::new(self);
+        defer mono.free();
+        if item.tag == ItemTag::Function {
+            let def = item.fn_def();
+            if def.generic_params.is_empty() && def.captures.is_empty() {
+                mono.mono_function(def, &[]);
+            }
+        } else if item.tag == ItemTag::Static {
+            let def = item.static_def();
+            if def.generic_params.is_empty() && def.captures.is_empty() {
+                mono.lower_static_ref(def, &[]);
+            }
+        }
+    }
+
+    /// Whether `--check` looks at an item even if the program does not use it.
+    fn is_checked_alone(self: &MonoCtx, item: &Item) -> bool {
+        if item.tag == ItemTag::Static {
+            return !self.is_in_sysroot(item.static_def().span);
+        }
+        if item.tag != ItemTag::Function || item.fn_def().body.is_none() || self.is_in_sysroot(item.fn_def().span) {
+            return false;
+        }
+        // (What `Self` is in a protocol's methods, and in the functions in
+        // them, depends on the type.)
+        let id = item.fn_def().id._value;
+        loop {
+            if self.proto_method_proto_gp_ids.contains(&id) {
+                return false;
+            }
+            let parent = self.local_parents.get(&id);
+            if parent.is_none() {
+                return true;
+            }
+            id = parent.unwrap().0;
+        }
+    }
+}
+
 // ============================================================
 // Top-level monomorphization entry point
 // ============================================================
@@ -773,44 +838,17 @@ fn monomorphize(
 
     // Find all root items (exported functions, main, statics)
     // In test mode, also include #[test] functions
-    for ii in 0usize..items.len() {
-        let item = &items[ii];
-        if item.tag == ItemTag::Function {
-            let fn_def = item.fn_def();
-            // (What `Self` is in a protocol's methods depends on the type.)
-            let is_root = check_all && fn_def.body.is_some() && !ctx.is_in_sysroot(fn_def.span)
-                && !ctx.proto_method_proto_gp_ids.contains(&fn_def.id._value);
-            for attr in fn_def.attributes {
-                if attr.tag == AttrTag::Export {
-                    is_root = true;
-                } else if attr.tag == AttrTag::Main && !test_mode {
-                    is_root = true;
-                } else if attr.tag == AttrTag::Test && test_mode {
-                    is_root = true;
-                } else if attr.tag == AttrTag::TestMain && test_mode {
-                    is_root = true;
-                }
+    for item in items.iter_ref() {
+        let is_root = item.attributes().iter().any(|=test_mode, a: Attribute| -> bool {
+            switch a.tag {
+                AttrTag::Export => true,
+                AttrTag::Main => !test_mode,
+                AttrTag::Test, AttrTag::TestMain => test_mode,
+                _ => false,
             }
-            // Skip generic functions: mono needs concrete type args to make
-            // sense of the body. For example, sysroot's `entrypoint<UserMain>`
-            // is `#[export]` but only meaningful once UserMain is the user's
-            // main function (handled via the entrypoint_glue lang item, not
-            // the generic export root). One that uses the parameters of the
-            // generic function around it is compiled with the function.
-            if is_root && fn_def.generic_params.is_empty() && fn_def.captures.is_empty() {
-                let mono = Mono::new(&ctx);
-                mono.mono_function(fn_def, &[]);
-                mono.free();
-            }
-        } else if item.tag == ItemTag::Static {
-            let def = item.static_def();
-            // (As for functions.)
-            let is_root = check_all && !ctx.is_in_sysroot(def.span) || def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export });
-            if is_root && def.generic_params.is_empty() && def.captures.is_empty() {
-                let mono = Mono::new(&ctx);
-                mono.lower_static_ref(def, &[]);
-                mono.free();
-            }
+        });
+        if is_root {
+            ctx.lower_item(item);
         }
     }
 
@@ -838,6 +876,15 @@ fn monomorphize(
             mono.mono_function(glue_def.unwrap(), &[main_ty]);
             mono.free();
             break;
+        }
+    }
+
+    // (After what the program uses, so that this is the same as without.)
+    if check_all {
+        for item in items.iter_ref() {
+            if ctx.is_checked_alone(item) {
+                ctx.lower_item(item);
+            }
         }
     }
 

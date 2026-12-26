@@ -3,7 +3,7 @@
 const { execFile } = require("child_process");
 const path = require("path");
 const vscode = require("vscode");
-const { sourceArguments, parseOutput } = require("./check");
+const { compilerPath, sourceArguments, parseOutput } = require("./check");
 
 const SEVERITIES = {
   error: vscode.DiagnosticSeverity.Error,
@@ -14,7 +14,8 @@ const SEVERITIES = {
 
 let collection;
 let output;
-let missingCompiler;
+// What was last reported about a compiler that does not work.
+let reported;
 // By what is checked (a directory, or a folder with `alumina.check.files`): the
 // running compiler, and the files that have diagnostics from it.
 const running = new Map();
@@ -49,17 +50,20 @@ function show(key, diagnostics) {
   shown.set(key, [...byFile.keys()]);
 }
 
-async function reportMissing(compiler) {
+// The compiler gave no diagnostics but an error: it is missing, too old for
+// `--check`, or crashed.
+async function reportFailure(compiler, error) {
+  const message =
+    error.code === "ENOENT"
+      ? `Cannot run \`${compiler}\` to check Alumina files. Install aluminac, or set where it is.`
+      : `\`${compiler}\` cannot check Alumina files (${error.signal || error.code}). See the output "Alumina".`;
   // (Once, not each time that a file is saved.)
-  if (missingCompiler === compiler) {
+  if (reported === message) {
     return;
   }
-  missingCompiler = compiler;
+  reported = message;
   const settings = "Open Settings";
-  const choice = await vscode.window.showWarningMessage(
-    `Cannot run \`${compiler}\` to check Alumina files. Install aluminac, or set where it is.`,
-    settings,
-  );
+  const choice = await vscode.window.showWarningMessage(message, settings);
   if (choice === settings) {
     vscode.commands.executeCommand("workbench.action.openSettings", "alumina.compiler");
   }
@@ -89,7 +93,7 @@ function check(document) {
   if (running.has(cwd)) {
     running.get(cwd).kill();
   }
-  const compiler = config.get("compiler");
+  const compiler = compilerPath(config.get("compiler"), workspaceFolder && workspaceFolder.uri.fsPath);
   const args = ["--check", "--diagnostics", "json", ...config.get("check.options"), ...sources];
   const child = execFile(compiler, args, { cwd, maxBuffer: 1 << 26 }, (error, _stdout, stderr) => {
     if (running.get(cwd) !== child) {
@@ -97,18 +101,34 @@ function check(document) {
       return;
     }
     running.delete(cwd);
-    if (error && error.code === "ENOENT") {
-      reportMissing(compiler);
-      return;
-    }
     const result = parseOutput(stderr, cwd);
-    if (result.other.length > 0) {
+    const failed = error && result.diagnostics.length === 0;
+    if (failed || result.other.length > 0) {
       output.appendLine([compiler, ...args].join(" "));
-      output.appendLine(result.other.join("\n"));
+      output.appendLine([...result.other, ...(failed ? [`${error.signal || error.code}`] : [])].join("\n"));
+    }
+    if (failed) {
+      reportFailure(compiler, error);
+    } else {
+      reported = undefined;
     }
     show(cwd, result.diagnostics.map((d) => toDiagnostic(d, file)));
   });
   running.set(cwd, child);
+}
+
+// With other settings, everything is checked anew.
+function reset() {
+  for (const child of running.values()) {
+    child.kill();
+  }
+  running.clear();
+  shown.clear();
+  collection.clear();
+  reported = undefined;
+  if (vscode.window.activeTextEditor) {
+    check(vscode.window.activeTextEditor.document);
+  }
 }
 
 function activate(context) {
@@ -119,6 +139,11 @@ function activate(context) {
     output,
     vscode.workspace.onDidOpenTextDocument(check),
     vscode.workspace.onDidSaveTextDocument(check),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("alumina")) {
+        reset();
+      }
+    }),
   );
   if (vscode.window.activeTextEditor) {
     check(vscode.window.activeTextEditor.document);

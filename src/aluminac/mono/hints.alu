@@ -127,6 +127,10 @@ fn is_std_type(ty: &IrTy, name: &[u8]) -> bool {
     ty.tag == IrTyTag::Struct && ty.struct_ref().name == name && ty.struct_ref().namespace.starts_with("std")
 }
 
+fn is_number(ty: &IrTy) -> bool {
+    ty.tag == IrTyTag::Builtin && (ty.builtin().is_integer() || ty.builtin().is_float())
+}
+
 fn is_string(ty: &IrTy) -> bool {
     ty.tag == IrTyTag::Slice && ty.inner().tag == IrTyTag::Builtin && ty.inner().builtin() == BuiltinType::U8
 }
@@ -285,7 +289,16 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "as_str" => "as_slice",
         "contains_key" => "contains",
         "unwrap_or_default" => "unwrap_or",
-        "push_back" => "push",
+        "push_back", "add" => if slice.is_some() { "push" } else { "insert" },
+        "pop_back" => "pop",
+        "collect" => "to_vector",
+        "to_uppercase" => "to_upper",
+        "to_lowercase" => "to_lower",
+        "entry", "setdefault" => "get_or_insert",
+        "max_by" => "max_by_key",
+        "min_by" => "min_by_key",
+        "trim_left" => "trim_start",
+        "trim_right" => "trim_end",
         // (That of a `Vector` does something else.)
         "set", "put" => if slice.is_none() { "insert" } else { "" },
         "is_ok" => "is_some",
@@ -321,6 +334,12 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
             } else {
                 format!("search it with `{}.iter().any(|=y, x: {}| -> bool {{ x == y }})`", receiver, elem).unwrap().as_slice()
             }
+        }
+        "push", "push_back", "append" => {
+            if ty.tag != IrTyTag::Array && ty.tag != IrTyTag::Slice {
+                return Option::none();
+            }
+            "its length is fixed; a `std::collections::Vector` can grow, and `Vector::from_slice(...)` makes one of a copy"
         }
         "swap" => {
             slice?;
@@ -501,6 +520,9 @@ fn protocol(m: &mut Mono, ty: &IrTy, proto: &IrTy) -> Option<&[u8]> {
     let mixed_in = switch def.name {
         "Equatable" => format!("mixin std::cmp::DefaultEquatable<{}>", m.type_name(ty)),
         "Hashable" => format!("mixin<H: std::hash::Hasher<H>> std::hash::DefaultHashable<{}, H>", m.type_name(ty)),
+        "Comparable" => return Option::some(format!(
+            "to order its values, add `fn compare(self: &{0}, other: &{0}) -> std::cmp::Ordering {{ ... }}` and `mixin std::cmp::Comparable<{0}>;` to an `impl` of the type",
+            m.type_name(ty)).unwrap().as_slice()),
         _ => return Option::none(),
     };
     Option::some(format!("if that is by all of its fields, add `{};` to an `impl` of the type", mixed_in.unwrap()).unwrap().as_slice())

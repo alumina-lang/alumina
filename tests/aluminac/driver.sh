@@ -204,6 +204,8 @@ fn main(args: &[&[u8]]) {
         "insert" => vector.insert(n, 1),
         "remove" => println!("{}", vector.remove(n)),
         "choice" => println!("{}", std::random::thread_rng().choice(slice[..0])),
+        "divide" => println!("{}", 10 / (n - 7)),
+        "remainder" => { let x = 10u8; x %= (n - 7) as u8; }
         "function" => println!("{}", Option::none::<i32>().map(|x: i32| -> i32 { x }).unwrap()),
         _ => { }
     }
@@ -222,7 +224,9 @@ check panic_result 134 "panics.alu:16:36: unwrap on an err value: bad" ./panics 
 check panic_insert 134 "panics.alu:17:21: the index is greater than the length" ./panics insert
 check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but the index is 7" ./panics remove
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
-check panic_function 134 "panics.alu:20:38: called" ./panics function
+check panic_divide 134 "panics.alu:20:36: division by zero" ./panics divide
+check panic_remainder 134 "panics.alu:21:40: division by zero" ./panics remainder
+check panic_function 134 "panics.alu:22:38: called" ./panics function
 
 # Directories: the files in them are modules named after their path.
 mkdir -p tree/net/tls tree/.hidden tree/none empty
@@ -258,17 +262,42 @@ check check_no_errors 0 "" "$ALUMINAC" --check hello.alu
 check check_no_main 0 "" "$ALUMINAC" --check no_main.alu
 check check_no_output 1 "" test -e a.out
 
+# Programs without errors have none with it either.
+cat > checked.alu <<'ALU'
+protocol Shape<Self> {
+    fn area(self: &Self) -> f64;
+    fn twice(self: &Self) -> f64 { fn helper(s: &Self) -> f64 { s.area() * 2.0 } helper(self) }
+}
+struct Square { a: f64 }
+impl Square { mixin Shape<Square>; fn area(self: &Square) -> f64 { self.a * self.a } }
+fn size(n: usize) -> usize { if n > 10 { fill() } else { n } }
+fn fill() -> usize { let buf: [u8; size(4)]; buf.len() }
+#[export] fn exported() -> i32 { 3 }
+mod other { extern "C" fn exported() -> i32; }
+fn declared() -> i32 { other::exported() + 1 }
+const EVALUATED: i32 = exported() + 1;
+fn main() { println!("{} {} {} {}", Square { a: 3.0 }.twice(), fill(), declared(), EVALUATED); }
+ALU
+check check_valid 0 "" "$ALUMINAC" --check checked.alu
+check compile_valid 0 "18.0 4 4 4" sh -c '"$0" checked.alu -o checked && ./checked' "$ALUMINAC"
+echo 'const PID: i32 = libc::getpid(); fn main() { println!("{}", PID); }' > constant.alu
+check check_constant 1 "error: this expression is not evaluable at compile time" "$ALUMINAC" --check constant.alu
+
 # --diagnostics json: each error and warning on a line.
 printf 'fn main() {\n    let a = "\\t\\"\";\n    f(\"ü\", missing);\n}\nfn f(_a: &[u8], _b: i32) {}\n' > json.alu
 json_diagnostics() {
     "$ALUMINAC" --check --diagnostics json "$@" 2>&1 | python3 -c '
-import json, sys
+import json, sys; sys.stdin.reconfigure(errors="strict")
 for line in sys.stdin:
     d = json.loads(line)
     print(d["level"], d["message"], *(d.get(k) for k in ("file", "line", "column", "end_line", "end_column", "lint")), len(d["related"]))'
 }
 check json_error 0 "error could not resolve the path \`missing\` json.alu 3 13 3 20 None" json_diagnostics json.alu
 check json_no_place 0 "error cannot read \`missing.alu\`" json_diagnostics missing.alu
+{ printf 'fn main() { let x = 1 a'; for _ in 1 2 3 4 5; do printf 'ééééééééé\351'; done; echo '; }'; } > invalid.alu
+check json_invalid_text 0 "error syntax error" json_diagnostics invalid.alu
+echo 'macro bad() { let _x: i32 = "a"; } fn main() { bad!(); }' > in_macro.alu
+check json_macro 1 "in this expansion of \`bad!\`" "$ALUMINAC" --check --diagnostics json in_macro.alu
 check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
 
 # The same program is compiled to the same code each time.

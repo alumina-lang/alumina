@@ -32,11 +32,13 @@ function fakeVscode(settings) {
       createDiagnosticCollection: () => ({
         set: (uri, list) => { vscode.shown.set(uri.fsPath, list); vscode.changed(); },
         delete: (uri) => { vscode.shown.delete(uri.fsPath); vscode.changed(); },
+        clear: () => { vscode.shown.clear(); vscode.changed(); },
       }),
     },
     workspace: {
       onDidOpenTextDocument() {},
       onDidSaveTextDocument: (listener) => { vscode.save = listener; },
+      onDidChangeConfiguration: (listener) => { vscode.configure = () => listener({ affectsConfiguration: () => true }); },
       getConfiguration: () => ({ get: (key) => settings[key] }),
       getWorkspaceFolder: () => settings.folder && { uri: vscode.Uri.file(settings.folder) },
     },
@@ -103,4 +105,37 @@ test("a missing compiler is reported once", async () => {
   vscode.save(document);
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(vscode.warnings.length, 1);
+});
+
+test("a compiler that fails is reported, settings can be changed", { skip: process.platform === "win32" }, async () => {
+  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alumina-")));
+  try {
+    const fake = path.join(folder, "fake");
+    const main = path.join(folder, "main.alu");
+    const error = { level: "error", message: "m", file: main, line: 1, column: 1, end_line: 1, end_column: 2, related: [] };
+    fs.writeFileSync(main, "x\n");
+    fs.writeFileSync(fake, `#!/bin/sh\necho '${JSON.stringify(error)}' >&2\nexit 1\n`, { mode: 0o755 });
+    const settings = { compiler: "./fake", "check.enabled": true, "check.files": [], "check.options": [], folder };
+    const vscode = fakeVscode(settings);
+    load(vscode);
+    const document = { languageId: "alumina", uri: vscode.Uri.file(main) };
+    vscode.save(document);
+    await until(() => vscode.shown.size > 0);
+
+    // It is killed by a signal.
+    fs.writeFileSync(fake, "#!/bin/sh\nkill -SEGV $$\n");
+    vscode.save(document);
+    await until(() => vscode.warnings.length > 0);
+    assert.match(vscode.warnings[0], /SIGSEGV/);
+    assert.equal(vscode.shown.size, 0);
+
+    fs.writeFileSync(fake, `#!/bin/sh\necho '${JSON.stringify(error)}' >&2\nexit 1\n`);
+    vscode.save(document);
+    await until(() => vscode.shown.size > 0);
+    settings["check.enabled"] = false;
+    vscode.configure();
+    assert.equal(vscode.shown.size, 0);
+  } finally {
+    fs.rmSync(folder, { recursive: true });
+  }
 });

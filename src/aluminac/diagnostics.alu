@@ -672,7 +672,8 @@ impl DiagnosticContext {
     /// `level` is `error`, `warning`, `note` or `hint`; in `related` are the
     /// notes and hints on it. The first line and column are 1, and columns are
     /// counted in bytes. Without a place, there is no `file` or what follows
-    /// from it, and `lint` is only there for the warnings which have one.
+    /// from it, and `lint` is only there for warnings (and for errors that are denied
+    /// warnings).
     fn emit_json<F: std::fmt::Formatter<F>>(self: &DiagnosticContext, f: &mut F) -> std::fmt::Result {
         let shown = self.shown();
         defer shown.free();
@@ -681,7 +682,8 @@ impl DiagnosticContext {
         let has_related = false;
         for i in shown {
             let diag = &self.errors[i];
-            if !diag.attached {
+            let is_related = diag.attached || is_open && diag.level == DiagLevel::Note;
+            if !is_related {
                 if is_open {
                     f.write_str("]}\n")?;
                 }
@@ -699,17 +701,11 @@ impl DiagnosticContext {
             defer message.free();
             write!(f, "{{\"level\":\"{}\",\"message\":{}", level, JsonString { value: message.as_slice() })?;
             let span = self.shown_span(diag.span);
-            if span.file_id < self.files.len() as u32 && !span.is_empty() {
-                let file = &self.files[span.file_id as usize];
-                let (line, column) = file.line_col(span.start);
-                let (end_line, end_column) = file.line_col(span.end);
-                write!(f, ",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}",
-                    JsonString { value: file.path }, line, column, end_line, end_column)?;
-            }
+            self.emit_json_place(f, span)?;
             if !diag.lint.is_empty() {
                 write!(f, ",\"lint\":\"{}\"", diag.lint)?;
             }
-            if diag.attached {
+            if is_related {
                 f.write_str("}")?;
                 has_related = true;
             } else {
@@ -717,11 +713,46 @@ impl DiagnosticContext {
                 is_open = true;
                 has_related = false;
             }
+            // The macro invocations the code comes from.
+            if span.expansion != diag.span.expansion {
+                self.emit_json_note(f, "in the standard library's macro",
+                    self.expansions[diag.span.expansion as usize - 1].macro_name, diag.span, &has_related)?;
+            }
+            let expansion = span.expansion;
+            let depth = 0;
+            while expansion != 0 && (expansion as usize) <= self.expansions.len() && depth < 32 {
+                let exp = self.expansions[expansion as usize - 1];
+                self.emit_json_note(f, "in this expansion of", exp.macro_name, exp.call_site, &has_related)?;
+                expansion = exp.call_site.expansion;
+                depth += 1;
+            }
         }
         if is_open {
             f.write_str("]}\n")?;
         }
         std::fmt::Result::ok(())
+    }
+
+    fn emit_json_place<F: std::fmt::Formatter<F>>(self: &DiagnosticContext, f: &mut F, span: Span) -> std::fmt::Result {
+        if span.file_id >= self.files.len() as u32 || span.is_empty() {
+            return std::fmt::Result::ok(());
+        }
+        let file = &self.files[span.file_id as usize];
+        let (line, column) = file.line_col(span.start);
+        let (end_line, end_column) = file.line_col(span.end);
+        write!(f, ",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}",
+            JsonString { value: file.path }, line, column, end_line, end_column)
+    }
+
+    /// A note in `related` about the macro `name`.
+    fn emit_json_note<F: std::fmt::Formatter<F>>(self: &DiagnosticContext, f: &mut F, what: &[u8], name: &[u8], span: Span, has_related: &mut bool) -> std::fmt::Result {
+        if span.is_empty() {
+            return std::fmt::Result::ok(());
+        }
+        write!(f, "{}{{\"level\":\"note\",\"message\":\"{} `{}!`\"", if *has_related { "," } else { "" }, what, name)?;
+        self.emit_json_place(f, span)?;
+        *has_related = true;
+        f.write_str("}")
     }
 
     fn emit_all(self: &DiagnosticContext) {
@@ -874,7 +905,18 @@ impl JsonString {
         use std::fmt::hex;
 
         f.write_str("\"")?;
-        for c in self.value {
+        let rest = self.value;
+        while !rest.is_empty() {
+            let c = rest[0];
+            if c >= 0x80 {
+                // (What is not UTF-8 cannot be in JSON.)
+                let char = std::string::unicode::decode_utf8(rest);
+                let len = if char.is_ok() { char.unwrap().1 } else { 1 };
+                f.write_str(if char.is_ok() { rest[..len] } else { "\\ufffd" })?;
+                rest = rest[len..];
+                continue;
+            }
+            rest = rest[1..];
             switch c {
                 '"' => f.write_str("\\\"")?,
                 '\\' => f.write_str("\\\\")?,

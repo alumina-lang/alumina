@@ -871,7 +871,12 @@ fn check_syntax_errors(
         }
         if node.is_error() && !(is_lost && has_nested_error(node)) {
             let text = node.text(source);
-            let show = if text.len() > 40usize { text[0usize..40usize] } else { text };
+            let show_len = std::cmp::min(text.len(), 40);
+            // (Not a part of a character.)
+            while show_len < text.len() && show_len > 0 && text[show_len] & 0xc0 == 0x80 {
+                show_len -= 1;
+            }
+            let show = text[..show_len];
             let span = Span { file_id: file_id, start: node.start_byte() as u32, end: node.end_byte() as u32, expansion: 0 };
             diag.emit(diagnostics::CodeDiagnostic::syntax_error(span, show));
             let hint = suggest::syntax_hint(source, node.start_byte(), node.end_byte());

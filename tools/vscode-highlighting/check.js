@@ -20,7 +20,9 @@ function sourceArguments(files, file) {
 // The compiler counts columns in bytes, VS Code in UTF-16 units.
 function toPosition(lines, line, column) {
   const bytes = Buffer.from(lines[line - 1] || "", "utf8");
-  return { line: line - 1, character: bytes.subarray(0, column - 1).toString("utf8").length };
+  const before = bytes.subarray(0, column - 1).toString("utf8");
+  // (VS Code leaves out a byte order mark.)
+  return { line: line - 1, character: before.replace(/^\uFEFF/, "").length };
 }
 
 function place(diagnostic, folder, linesOf) {
@@ -54,6 +56,9 @@ function parseOutput(output, folder, linesOf = readLines) {
     try {
       parsed = JSON.parse(line);
     } catch {
+      // (Not from the compiler.)
+    }
+    if (!parsed || !parsed.related) {
       other.push(line);
       continue;
     }
@@ -77,4 +82,9 @@ function parseOutput(output, folder, linesOf = readLines) {
   return { diagnostics, other };
 }
 
-module.exports = { sourceArguments, parseOutput };
+// The path of the compiler: a relative one is in `folder`, a name is in `PATH`.
+function compilerPath(compiler, folder) {
+  return folder && /[\\/]/.test(compiler) ? path.resolve(folder, compiler) : compiler;
+}
+
+module.exports = { compilerPath, sourceArguments, parseOutput };

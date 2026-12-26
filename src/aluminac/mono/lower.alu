@@ -1838,7 +1838,11 @@ impl Mono {
             placeholder.mangled_name = self.ctx.mangle_path(placeholder.namespace, "{untracked}", &[]);
             placeholder.tracked = body_idx + 1;
         }
-        self.ctx.fn_indices.insert(placeholder.mangled_name, idx);
+        // (A declaration of a C function does not hide that the program
+        // defines it.)
+        if body_expr.is_some() || !self.ctx.fn_indices.contains(&placeholder.mangled_name) {
+            self.ctx.fn_indices.insert(placeholder.mangled_name, idx);
+        }
         self.ctx.ir_functions.push(placeholder);
         if body_idx != idx {
             let location = IrParam { id: self.ctx.id_gen.next_id(), ty: self.location_type(), name: "caller" };
@@ -2086,14 +2090,20 @@ impl Mono {
                 }
                 return hint;
             }
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            let are_numbers = hints::is_number(result_ty) && hints::is_number(branch.ty);
+            let float = if are_numbers && result_ty.builtin().is_float() { result_ty } else { branch.ty };
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
                 span,
                 std::fmt::format!(
                     "branches have incompatible types: `{}` and `{}`",
                     self.type_name(result_ty),
                     self.type_name(branch.ty),
                 ).unwrap().as_slice(),
-            ));
+            ), if are_numbers {
+                Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(float)).unwrap().as_slice())
+            } else {
+                Option::none()
+            });
             if !unit_note.is_empty() && (result_ty.is_void() || branch.ty.is_void()) {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_note(span, unit_note));
             }
@@ -5648,6 +5658,14 @@ impl Mono {
 
     fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
         let ir_base = self.lower_expr(expr.lhs());
+        let rhs = expr.rhs();
+        let negated = if rhs.tag == ExprTag::Unary && rhs.un_op() == UnOp::Neg { rhs.lhs() } else { rhs };
+        if negated.tag == ExprTag::IntLit && (negated != rhs || rhs.is_negative()) && negated.int_val_u128() != 0 {
+            let value = hints::code_at(self, expr.lhs().span, "v");
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(rhs.span, "an index cannot be negative"),
+                Option::some(std::fmt::format!("the last element is `{0}[{0}.len() - 1]`", value).unwrap().as_slice()));
+            return self.mk_error();
+        }
 
         // Auto-deref through pointer layers to find the underlying type.
         // Pointers cannot be directly indexed in Alumina (use *(ptr + i) instead).
@@ -7025,6 +7043,9 @@ impl Mono {
 
     fn report_unsatisfied_bound(self: &mut Mono, ty: &IrTy, bound: &Ty, negated: bool, span: Span) {
         let bound_ir = self.resolve_type(bound);
+        if self.is_known_unmet(ty, bound_ir, span) {
+            return;
+        }
         if !negated && bound_ir.tag == IrTyTag::Protocol {
             let args = bound_ir.proto_type_args();
             let proto = self.ctx.protocol_defs.get(&bound_ir.proto_id());
@@ -7044,8 +7065,32 @@ impl Mono {
         let message = std::fmt::format!("type `{}` {} `{}`{}", self.ir_type_name(ty),
             if negated { "matches" } else { "does not match" }, self.ir_type_name(bound_ir),
             if negated { ", which it must not" } else { "" });
-        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()),
-            if negated { Option::none() } else { hints::bound(self, ty, span) });
+        self.emit_unmet_bound(span, message.unwrap().as_slice(), if negated { Option::none() } else { hints::bound(self, ty, span) });
+    }
+
+    /// Whether this need not be said (again) about a use of `bound` in the
+    /// standard library.
+    fn is_known_unmet(self: &mut Mono, ty: &IrTy, bound: &IrTy, span: Span) -> bool {
+        if self.tentative {
+            return true;
+        }
+        let is_new = self.ctx.unmet_bounds.insert((ty as usize, bound as usize));
+        !is_new && self.ctx.is_in_sysroot(span)
+    }
+
+    /// Report a bound that does not hold, for something at `span`. For a
+    /// function of the standard library, that is where the program calls it.
+    fn emit_unmet_bound(self: &mut Mono, span: Span, message: &[u8], hint: Option<&[u8]>) {
+        let place = self.ctx.use_in_program(span);
+        let notes: Vector<diagnostics::CodeDiagnostic> = Vector::new();
+        defer notes.free();
+        if hint.is_some() {
+            notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));
+        }
+        if place != span {
+            notes.push(diagnostics::CodeDiagnostic::generic_note(span, "required here in the standard library"));
+        }
+        self.emit_diag_with_notes(diagnostics::CodeDiagnostic::generic_error(place, message), notes.as_slice());
     }
 
     /// Report that `ty` does not match `proto` (see `protocol_mismatch`).
@@ -7054,8 +7099,7 @@ impl Mono {
         let quote = if method.is_empty() { "" } else { "`" };
         let message = std::fmt::format!("type `{}` does not match `{}` ({}{}{}{}{})",
             self.ir_type_name(ty), self.ir_type_name(proto), before, quote, method, quote, after);
-        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()),
-            hints::protocol(self, ty, proto));
+        self.emit_unmet_bound(span, message.unwrap().as_slice(), hints::protocol(self, ty, proto));
     }
 
     /// The generic parameters of the struct, protocol or type alias `id`.

@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { sourceArguments, parseOutput } = require("../check");
+const { compilerPath, sourceArguments, parseOutput } = require("../check");
 
 test("a program is the files of a directory, or those that are set", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "alumina-"));
@@ -28,8 +28,8 @@ test("places are converted, notes without one are part of the message", () => {
     ],
   };
   const lines = ["", "ü😀 x"];
-  const { diagnostics, other } = parseOutput(`${JSON.stringify(error)}\nld: warning\n`, "/dir", () => lines);
-  assert.deepEqual(other, ["ld: warning"]);
+  const { diagnostics, other } = parseOutput(`${JSON.stringify(error)}\nld: warning\nnull\n`, "/dir", () => lines);
+  assert.deepEqual(other, ["ld: warning", "null"]);
   assert.deepEqual(diagnostics, [{
     level: "error", message: "m\nhint: h", lint: undefined, file: "/dir/a.alu",
     // (`ü` is two bytes and one unit, the emoji four and two.)
@@ -42,4 +42,16 @@ test("an error may have no place", () => {
   const { diagnostics } = parseOutput('{"level":"error","message":"cannot read","related":[]}\n', "/dir");
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].file, undefined);
+});
+
+test("a relative path of the compiler is in the workspace folder", () => {
+  assert.equal(compilerPath("aluminac", "/work"), "aluminac");
+  assert.equal(compilerPath("./bin/aluminac", "/work"), path.resolve("/work", "bin/aluminac"));
+  assert.equal(compilerPath("./bin/aluminac", undefined), "./bin/aluminac");
+});
+
+test("a byte order mark is not a column", () => {
+  const error = { level: "error", message: "m", file: "a.alu", line: 1, column: 5, end_line: 1, end_column: 6, related: [] };
+  const { diagnostics } = parseOutput(JSON.stringify(error), "/dir", () => ["\uFEFFab"]);
+  assert.deepEqual([diagnostics[0].start.character, diagnostics[0].end.character], [1, 2]);
 });

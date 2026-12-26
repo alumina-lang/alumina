@@ -348,6 +348,21 @@ impl File {
         Result::ok(string.move())
     }
 
+    /// Write a file with the given contents, replacing it if it exists.
+    ///
+    /// ## Example
+    /// ```no_run
+    /// use std::fs::{File, Path};
+    ///
+    /// File::write_string(Path::new("greeting.txt"), "Hello!\n").unwrap();
+    /// ```
+    fn write_string(path: Path, contents: &[u8]) -> Result<()> {
+        let file = File::create(path)?;
+        defer file.close();
+
+        file.write_all(contents)
+    }
+
     /// @ io::Seekable::seek
     fn seek(self: &mut File, whence: SeekFrom, offset: i64) -> Result<u64> {
         #[cfg(any(target_os = "macos", target_env = "musl"))]
@@ -668,6 +683,12 @@ mod tests {
         defer read_back.free();
 
         assert_eq!(read_back[..] as &[u8], "Hello, world!");
+
+        File::write_string(filename.as_path(), "something longer").unwrap();
+        File::write_string(filename.as_path(), "again").unwrap();
+        let again = File::read_to_string(filename.as_path()).unwrap();
+        defer again.free();
+        assert_eq!(again[..] as &[u8], "again");
     }
 
 
