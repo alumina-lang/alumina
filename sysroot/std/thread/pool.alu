@@ -20,7 +20,7 @@ impl TaskHandle<T> {
     /// This method will not block the current thread. If the task has not completed yet,
     /// this method will return [sync::channel::ChannelError::WouldBlock].
     fn try_wait(self: &TaskHandle<T>) -> Result<T, sync::channel::ChannelError> {
-        let ret = self._chan.try_recv()?;
+        let ret = self.inner.ret.try_recv()?;
         self.inner.free();
         Result::ok(ret)
     }
@@ -286,6 +286,29 @@ mod tests {
 
         let ret = task.unwrap().wait();
         assert_eq!(ret, 499500);
+
+        pool.join();
+    }
+
+    #[test]
+    fn test_try_wait() {
+        let pool = ThreadPool::bounded(1, 10);
+        let is_allowed: sync::Oneshot<()> = sync::Oneshot::new();
+        let task = pool.spawn(|&is_allowed| -> i32 {
+            is_allowed.recv();
+            42
+        }).unwrap();
+
+        assert_eq!(task.try_wait().unwrap_err(), sync::channel::ChannelError::WouldBlock);
+        is_allowed.send(());
+        loop {
+            let ret = task.try_wait();
+            if ret.is_ok() {
+                assert_eq!(ret.unwrap(), 42);
+                break;
+            }
+            thread::yield_thread();
+        }
 
         pool.join();
     }

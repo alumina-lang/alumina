@@ -2306,7 +2306,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
             };
             let mut fields = fields.to_vec();
             // TODO: This is a hack, we rely on the fact that the fields ids are set in order of definition
-            fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+            fields.sort_by_key(|(a, _)| *a);
             fields
         };
 
@@ -3024,6 +3024,9 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         // but do not rethrow the error as the resolution might still succeed.
 
         let mut infer_pairs: Vec<(ast::TyP<'ast>, ir::TyP<'ir>)> = Vec::new();
+        // Untyped literals (`5`, `2.5`), whose types are only defaults: anything else is better
+        // evidence.
+        let mut literal_pairs: Vec<(ast::TyP<'ast>, ir::TyP<'ir>)> = Vec::new();
 
         let mut tentative_errors = Vec::new();
         let self_count = self_expr.iter().count();
@@ -3110,19 +3113,21 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                     );
                 }
                 self_slot = self_expr.map(|e| (fun.args[0].ty, e.ty));
-                infer_pairs.extend(
-                    fun.args
-                        .iter()
-                        .skip(self_count)
-                        .zip(arg_types)
-                        .filter_map(|(p, e)| Some(p.ty).zip(e)),
-                );
+                for (i, (p, e)) in fun.args.iter().skip(self_count).zip(arg_types).enumerate() {
+                    let Some(e) = e else { continue };
+                    if tentative_args.is_some_and(|args| args[i].is_untyped_constant()) {
+                        literal_pairs.push((p.ty, e));
+                    } else {
+                        infer_pairs.push((p.ty, e));
+                    }
+                }
             }
         }
 
         if let Some(return_type_hint) = return_type_hint {
             infer_pairs.push((fun.return_type, return_type_hint));
         }
+        infer_pairs.extend(literal_pairs);
 
         let mut type_inferer = TypeInferer::new(
             self.ctx.ast,
@@ -3851,6 +3856,41 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         self.call_lang_item(Lang::Operator(op), [ty], [lhs, rhs], ast_span)
     }
 
+    /// The type hint for the left operand of `op`: `hint`, unless the operand is an untyped
+    /// constant that it says nothing about. The type of one is only a default (`i32`, `f64`),
+    /// so it takes the type of the right one: `1.0 - x` is an `f32` if `x` is.
+    fn literal_operand_hint(
+        &mut self,
+        op: ast::BinOp,
+        lhs: ast::ExprP<'ast>,
+        rhs: ast::ExprP<'ast>,
+        hint: Option<ir::TyP<'ir>>,
+    ) -> Option<ir::TyP<'ir>> {
+        use ast::BinOp::*;
+
+        if matches!(op, And | Or | LShift | RShift)
+            || !lhs.is_untyped_constant()
+            || rhs.is_untyped_constant()
+        {
+            return hint;
+        }
+
+        let is_float = lhs.is_float_constant();
+        let fits = |ty: ir::TyP<'ir>| match ty {
+            ir::Ty::Builtin(kind) if is_float => kind.is_float(),
+            ir::Ty::Builtin(kind) => kind.is_integer(),
+            _ => false,
+        };
+        if hint.is_some_and(fits) {
+            return hint;
+        }
+
+        match self.fork(true).lower_expr(rhs, None) {
+            Ok(rhs) if fits(rhs.ty) => Some(rhs.ty),
+            _ => hint,
+        }
+    }
+
     fn lower_binary(
         &mut self,
         op: ast::BinOp,
@@ -3862,14 +3902,13 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         use ast::BinOp::*;
         use ir::Ty::*;
 
-        let lhs = self.lower_expr(
-            lhs,
-            match op {
-                Eq | Neq | GEq | LEq | Lt | Gt => None,
-                And | Or => Some(self.types.builtin(BuiltinType::Bool)),
-                _ => type_hint,
-            },
-        )?;
+        let lhs_hint = match op {
+            Eq | Neq | GEq | LEq | Lt | Gt => None,
+            And | Or => Some(self.types.builtin(BuiltinType::Bool)),
+            _ => type_hint,
+        };
+        let lhs_hint = self.literal_operand_hint(op, lhs, rhs, lhs_hint);
+        let lhs = self.lower_expr(lhs, lhs_hint)?;
 
         let rhs = self.lower_expr(
             rhs,
@@ -4254,11 +4293,11 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                 }
             }
 
-            let (body, local_defs) = {
+            let (body, local_defs, defer_context) = {
                 let mut child = self.fork(false);
                 let body = child.lower_expr(body, type_hint)?;
 
-                (body, child.local_defs)
+                (body, child.local_defs, child.defer_context)
             };
 
             let label_replacements: HashMap<_, _> = IdUsageCounter::count_labels(body)?
@@ -4286,24 +4325,46 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                 })
                 .collect();
 
-            let body = Folder::fold(
-                body,
-                self.ctx.ir,
-                |expr| match expr.kind {
-                    ir::ExprKind::Local(id) => Ok(local_replacements
-                        .get(&id)
-                        .copied()
-                        .map(|id| self.exprs.local(id, expr.ty, expr.span))),
-                    _ => Ok(None),
-                },
-                |stmt| match stmt {
-                    ir::Statement::Label(id) => Ok(label_replacements
-                        .get(id)
-                        .copied()
-                        .map(ir::Statement::Label)),
-                    _ => Ok(None),
-                },
-            )?;
+            let ir = self.ctx.ir;
+            let exprs = ExpressionBuilder::new(ir);
+            let rename = |expr| {
+                Folder::fold(
+                    expr,
+                    ir,
+                    |expr| match expr.kind {
+                        ir::ExprKind::Local(id) => Ok(local_replacements
+                            .get(&id)
+                            .copied()
+                            .map(|id| exprs.local(id, expr.ty, expr.span))),
+                        ir::ExprKind::Goto(id) => Ok(label_replacements
+                            .get(&id)
+                            .copied()
+                            .map(|id| exprs.goto(id, expr.span))),
+                        _ => Ok(None),
+                    },
+                    |stmt| match stmt {
+                        ir::Statement::Label(id) => Ok(label_replacements
+                            .get(id)
+                            .copied()
+                            .map(ir::Statement::Label)),
+                        _ => Ok(None),
+                    },
+                )
+            };
+            let body = rename(body)?;
+
+            // What the iteration defers is run at the end of the function,
+            // like everything else.
+            if let Some(mut ctx) = defer_context {
+                let renamed = |id: ir::Id| local_replacements.get(&id).copied().unwrap_or(id);
+                let known = self.defer_context.as_ref().map_or(0, |c| c.defered.len());
+                ctx.return_local = renamed(ctx.return_local);
+                for (flag, inner) in ctx.defered.iter_mut().skip(known) {
+                    *flag = renamed(*flag);
+                    *inner = rename(inner)?;
+                }
+                self.defer_context = Some(ctx);
+            }
 
             stmts.push(body);
 
@@ -4703,10 +4764,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                             .get()
                             .ok_or_else(|| self.diag.err(CodeDiagnostic::UnpopulatedItem))?
                             .expr,
-                        func.args
-                            .iter()
-                            .zip(args.into_iter())
-                            .map(|(a, b)| (a.id, b)),
+                        func.args.iter().zip(args).map(|(a, b)| (a.id, b)),
                     )?;
 
                     self.local_defs.append(&mut additional_defs);

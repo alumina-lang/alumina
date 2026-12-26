@@ -137,6 +137,22 @@ impl StringBuf {
         self._inner.insert(index, value);
     }
 
+    /// Remove and return the byte at the given index, moving those after it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::string::StringBuf;
+    ///
+    /// let s = StringBuf::from_slice("Hello");
+    /// defer s.free();
+    ///
+    /// assert_eq!(s.remove(0), 'H');
+    /// assert_eq!(s.as_slice(), "ello");
+    /// ```
+    fn remove(self: &mut StringBuf, index: usize) -> u8 {
+        self._inner.remove(index)
+    }
+
     /// Get the byte at the given index.
     ///
     /// If the index is out of bounds, it returns `Option::none()`.
@@ -442,6 +458,15 @@ fn find(self: &[u8], needle: &[u8]) -> Option<usize> {
         return Option::none();
     }
 
+    if runtime::in_const_context() {
+        for i in 0usize..self.len() {
+            if self[i..].starts_with(needle) {
+                return Option::some(i);
+            }
+        }
+        return Option::none();
+    }
+
     let ret = libc::memmem(
         &self[0] as &void,
         self.len(),
@@ -470,6 +495,15 @@ fn find_char(self: &[u8], needle: u8) -> Option<usize> {
         return Option::none();
     }
 
+    if runtime::in_const_context() {
+        for i in 0usize..self.len() {
+            if self[i] == needle {
+                return Option::some(i);
+            }
+        }
+        return Option::none();
+    }
+
     let p = libc::memchr(
         &self[0] as &void,
         needle as libc::c_int,
@@ -481,6 +515,26 @@ fn find_char(self: &[u8], needle: u8) -> Option<usize> {
     } else {
         Option::some(p as usize - (&self[0] as usize))
     }
+}
+
+/// Finds the index of the last occurrence of a character in a string.
+///
+/// ## Example
+/// ```
+/// use std::string::rfind_char;
+///
+/// assert_eq!("hello world".rfind_char('o'), Option::some(7usize));
+/// assert_eq!("hello world".rfind_char('x'), Option::none());
+/// ```
+fn rfind_char(self: &[u8], needle: u8) -> Option<usize> {
+    let i = self.len();
+    while i > 0 {
+        i -= 1;
+        if self[i] == needle {
+            return Option::some(i);
+        }
+    }
+    Option::none()
 }
 
 /// Returns `true` if `needle` is a substring of self, `false` otherwise.
@@ -776,25 +830,26 @@ fn parse_integer<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<T> {
 ///
 /// See also [f64::parse] and [f32::parse] associated methods
 fn parse_float<T: builtins::FloatingPoint>(s: &[u8]) -> Option<T> {
+    // Correctly-rounded, arbitrary-length decimal -> binary conversion.
+    // (The Ryu s2d/s2f port only accepts <=17 mantissa digits; dec2flt has no
+    // such limit, so this handles every well-formed literal.)
     let res = when typing::matches::<T, f64>() {
-        fmt::ryu::parse64(s)
+        fmt::dec2flt::parse_f64(s)
     } else {
-        fmt::ryu::parse32(s)
+        fmt::dec2flt::parse_f32(s)
     };
 
-    if res.is_ok() {
-        return Option::some(res.unwrap());
+    if res.is_some() {
+        return res;
     }
 
-    if res.unwrap_err() == fmt::ryu::Error::MalformedInput {
-        // Some special cases on the slow path
-        if s == "inf" || s == "Inf" || s == "INF" {
-            return Option::some(T::infinity());
-        } else if s == "-inf" || s == "-Inf" || s == "-INF" {
-            return Option::some(T::neg_infinity());
-        } else if s == "nan" || s == "NaN" || s == "NAN" {
-            return Option::some(T::nan());
-        }
+    // Non-numeric forms handled separately.
+    if s == "inf" || s == "Inf" || s == "INF" {
+        return Option::some(T::infinity());
+    } else if s == "-inf" || s == "-Inf" || s == "-INF" {
+        return Option::some(T::neg_infinity());
+    } else if s == "nan" || s == "NaN" || s == "NAN" {
+        return Option::some(T::nan());
     }
 
     Option::none()
@@ -817,6 +872,18 @@ mod tests {
         assert!(!"".starts_with("world"));
         assert!(!"hello world".starts_with("world"));
         assert!(!"hello world".starts_with("hello world hello world"));
+    }
+
+    #[test]
+    fn find_in_constants() {
+        const FOUND = "hello world".find("wor");
+        const NOT_FOUND = "hello world".find("worlds");
+        const CHAR = "hello world".find_char('o');
+        const PARTS: usize = "a, b, c".split(", ").count();
+        assert_eq!(FOUND, Option::some(6usize));
+        assert_eq!(NOT_FOUND, Option::none());
+        assert_eq!(CHAR, Option::some(4usize));
+        assert_eq!(PARTS, 3);
     }
 
     #[test]

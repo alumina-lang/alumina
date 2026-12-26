@@ -298,6 +298,7 @@ impl usize {
 struct i8 {}
 impl i8 {
     mixin internal::WithOverflow<i8>;
+    mixin internal::WithAbs<i8>;
     mixin internal::BuiltinComparable<i8>;
     mixin<H: Hasher<H>> internal::IntegerHashable<i8, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<i8, F>;
@@ -322,6 +323,7 @@ impl i8 {
 struct i16 {}
 impl i16 {
     mixin internal::WithOverflow<i16>;
+    mixin internal::WithAbs<i16>;
     mixin internal::BuiltinComparable<i16>;
     mixin<H: Hasher<H>> internal::IntegerHashable<i16, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<i16, F>;
@@ -346,6 +348,7 @@ impl i16 {
 struct i32 {}
 impl i32 {
     mixin internal::WithOverflow<i32>;
+    mixin internal::WithAbs<i32>;
     mixin internal::BuiltinComparable<i32>;
     mixin<H: Hasher<H>> internal::IntegerHashable<i32, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<i32, F>;
@@ -370,6 +373,7 @@ impl i32 {
 struct i64 {}
 impl i64 {
     mixin internal::WithOverflow<i64>;
+    mixin internal::WithAbs<i64>;
     mixin internal::BuiltinComparable<i64>;
     mixin<H: Hasher<H>> internal::IntegerHashable<i64, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<i64, F>;
@@ -394,6 +398,7 @@ impl i64 {
 struct i128 {}
 impl i128 {
     mixin internal::WithOverflow<i128>;
+    mixin internal::WithAbs<i128>;
     mixin internal::BuiltinComparable<i128>;
     mixin<H: Hasher<H>> internal::IntegerHashable<i128, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<i128, F>;
@@ -418,6 +423,7 @@ impl i128 {
 struct isize {}
 impl isize {
     mixin internal::WithOverflow<isize>;
+    mixin internal::WithAbs<isize>;
     mixin internal::BuiltinComparable<isize>;
     mixin<H: Hasher<H>> internal::IntegerHashable<isize, H>;
     mixin<F: Formatter<F>> internal::IntegerFormattable<isize, F>;
@@ -457,6 +463,7 @@ struct f32 {}
 impl f32 {
     mixin internal::BuiltinComparable<f32>;
     // Not hashable
+    mixin internal::WithAbs<f32>;
     mixin<F: Formatter<F>> internal::FloatFormattable<f32, F>;
     mixin internal::FloatOps<f32>;
 
@@ -718,6 +725,18 @@ impl f32 {
         (out, val)
     }
 
+    /// The remainder of the division, with the sign of `self`
+    ///
+    /// ## Example
+    /// ```
+    /// assert_eq!(5.5f32.fmod(2.0), 1.5);
+    /// assert_eq!((-5.5f32).fmod(2.0), -1.5);
+    /// ```
+    #[inline(always)]
+    fn fmod(self: f32, other: f32) -> f32 {
+        libc::fmodf(self, other)
+    }
+
     /// Power function
     #[inline(always)]
     fn pow(self: f32, other: f32) -> f32 {
@@ -776,6 +795,7 @@ struct f64 {}
 impl f64 {
     mixin internal::BuiltinComparable<f64>;
     // Not hashable
+    mixin internal::WithAbs<f64>;
     mixin<F: Formatter<F>> internal::FloatFormattable<f64, F>;
     mixin internal::FloatOps<f64>;
 
@@ -1691,41 +1711,78 @@ mod internal {
         }
     }
 
+    /// Mixin for the absolute value.
+    protocol WithAbs<Self> {
+        /// The absolute value of `self`
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!((-5).abs(), 5);
+        /// assert_eq!((-2.5f32).abs(), 2.5);
+        /// ```
+        #[inline]
+        fn abs(self: Self) -> Self {
+            math::abs(self)
+        }
+    }
+
     /// Mixin for wrapping and checked arithmetic operations.
     protocol WithOverflow<Self> {
         /// Adds two numbers, wrapping around at the boundary of the type.
         #[inline]
         fn wrapping_add(lhs: Self, rhs: Self) -> Self {
-            if runtime::in_const_context() {
+            #[cfg(boot)]
+            {
+                if runtime::in_const_context() {
+                    ((lhs as unsigned_of<Self>) + (rhs as unsigned_of<Self>)) as Self
+                } else {
+                    let ret: Self;
+                    intrinsics::codegen_func::<bool>("__builtin_add_overflow", lhs, rhs, &ret);
+                    ret
+                }
+            }
+            #[cfg(not(boot))]
+            {
+                // LLVM `add` (no nsw/nuw) wraps for both signed and unsigned operands.
                 ((lhs as unsigned_of<Self>) + (rhs as unsigned_of<Self>)) as Self
-            } else {
-                let ret: Self;
-                intrinsics::codegen_func::<bool>("__builtin_add_overflow", lhs, rhs, &ret);
-                ret
             }
         }
 
         /// Subtracts two numbers, wrapping around at the boundary of the type.
         #[inline]
         fn wrapping_sub(lhs: Self, rhs: Self) -> Self {
-            if runtime::in_const_context() {
+            #[cfg(boot)]
+            {
+                if runtime::in_const_context() {
+                    ((lhs as unsigned_of<Self>) - (rhs as unsigned_of<Self>)) as Self
+                } else {
+                    let ret: Self;
+                    intrinsics::codegen_func::<bool>("__builtin_sub_overflow", lhs, rhs, &ret);
+                    ret
+                }
+            }
+            #[cfg(not(boot))]
+            {
                 ((lhs as unsigned_of<Self>) - (rhs as unsigned_of<Self>)) as Self
-            } else {
-                let ret: Self;
-                intrinsics::codegen_func::<bool>("__builtin_sub_overflow", lhs, rhs, &ret);
-                ret
             }
         }
 
         /// Multiplies two numbers, wrapping around at the boundary of the type.
         #[inline]
         fn wrapping_mul(lhs: Self, rhs: Self) -> Self {
-            if runtime::in_const_context() {
+            #[cfg(boot)]
+            {
+                if runtime::in_const_context() {
+                    ((lhs as unsigned_of<Self>) * (rhs as unsigned_of<Self>)) as Self
+                } else {
+                    let ret: Self;
+                    intrinsics::codegen_func::<bool>("__builtin_mul_overflow", lhs, rhs, &ret);
+                    ret
+                }
+            }
+            #[cfg(not(boot))]
+            {
                 ((lhs as unsigned_of<Self>) * (rhs as unsigned_of<Self>)) as Self
-            } else {
-                let ret: Self;
-                intrinsics::codegen_func::<bool>("__builtin_mul_overflow", lhs, rhs, &ret);
-                ret
             }
         }
 
@@ -1750,33 +1807,92 @@ mod internal {
         /// Tries to add two numbers, returning `Option::none()` if overflow occurrs.
         #[inline]
         fn checked_add(lhs: Self, rhs: Self) -> Option<Self> {
-            let ret: Self;
-            if intrinsics::codegen_func::<bool>("__builtin_add_overflow", lhs, rhs, &ret) {
-                Option::none()
-            } else {
-                Option::some(ret)
+            #[cfg(boot)]
+            {
+                let ret: Self;
+                if intrinsics::codegen_func::<bool>("__builtin_add_overflow", lhs, rhs, &ret) {
+                    Option::none()
+                } else {
+                    Option::some(ret)
+                }
+            }
+            #[cfg(not(boot))]
+            {
+                when lhs is Unsigned {
+                    let r = ((lhs as unsigned_of<Self>) + (rhs as unsigned_of<Self>)) as Self;
+                    if r < lhs { Option::none() } else { Option::some(r) }
+                } else {
+                    let r = ((lhs as unsigned_of<Self>) + (rhs as unsigned_of<Self>)) as Self;
+                    // Signed-add overflow iff (lhs ^ r) & (rhs ^ r) is negative — sign of result
+                    // differs from sign of both operands (which only happens when both operands
+                    // share the same sign).
+                    if ((lhs ^ r) & (rhs ^ r)) < 0 { Option::none() } else { Option::some(r) }
+                }
             }
         }
 
         /// Tries to subtract two numbers, returning `Option::none()` if overflow occurrs.
         #[inline]
         fn checked_sub(lhs: Self, rhs: Self) -> Option<Self> {
-            let ret: Self;
-            if intrinsics::codegen_func::<bool>("__builtin_sub_overflow", lhs, rhs, &ret) {
-                Option::none()
-            } else {
-                Option::some(ret)
+            #[cfg(boot)]
+            {
+                let ret: Self;
+                if intrinsics::codegen_func::<bool>("__builtin_sub_overflow", lhs, rhs, &ret) {
+                    Option::none()
+                } else {
+                    Option::some(ret)
+                }
+            }
+            #[cfg(not(boot))]
+            {
+                when lhs is Unsigned {
+                    if rhs > lhs {
+                        Option::none()
+                    } else {
+                        Option::some(lhs - rhs)
+                    }
+                } else {
+                    let r = ((lhs as unsigned_of<Self>) - (rhs as unsigned_of<Self>)) as Self;
+                    // Signed-sub overflow iff (lhs ^ rhs) & (lhs ^ r) is negative — operands
+                    // have different signs and sign of result differs from lhs.
+                    if ((lhs ^ rhs) & (lhs ^ r)) < 0 { Option::none() } else { Option::some(r) }
+                }
             }
         }
 
         /// Tries to multiply two numbers, returning `Option::none()` if overflow occurrs.
         #[inline]
         fn checked_mul(lhs: Self, rhs: Self) -> Option<Self> {
-            let ret: Self;
-            if intrinsics::codegen_func::<bool>("__builtin_mul_overflow", lhs, rhs, &ret) {
-                Option::none()
-            } else {
-                Option::some(ret)
+            #[cfg(boot)]
+            {
+                let ret: Self;
+                if intrinsics::codegen_func::<bool>("__builtin_mul_overflow", lhs, rhs, &ret) {
+                    Option::none()
+                } else {
+                    Option::some(ret)
+                }
+            }
+            #[cfg(not(boot))]
+            {
+                when lhs is Unsigned {
+                    if lhs == 0 {
+                        Option::some(0 as Self)
+                    } else {
+                        let r = ((lhs as unsigned_of<Self>) * (rhs as unsigned_of<Self>)) as Self;
+                        if r / lhs != rhs { Option::none() } else { Option::some(r) }
+                    }
+                } else {
+                    if lhs == 0 || rhs == 0 {
+                        Option::some(0 as Self)
+                    } else if (lhs == Self::min_value() && rhs == -1)
+                        || (rhs == Self::min_value() && lhs == -1)
+                    {
+                        Option::none()
+                    } else {
+                        let r = ((lhs as unsigned_of<Self>) * (rhs as unsigned_of<Self>)) as Self;
+                        if r / lhs != rhs { Option::none() } else { Option::some(r) }
+                    }
+                }
             }
         }
 
@@ -1956,8 +2072,6 @@ mod internal {
         /// ```
         #[inline]
         fn count_ones(self: Self) -> u32 {
-            use libc::{c_int, c_ulong, c_ulonglong, c_uint};
-
             when self is usize {
                 #[cfg(target_pointer_width = "64")]
                 {
@@ -1968,17 +2082,25 @@ mod internal {
                     (self as u32).count_ones()
                 }
             } else {
-                let ret = when self is u128 {
-                    return ((self >> 64) as u64).count_ones() + (self as u64).count_ones();
-                } else when self is c_ulonglong {
-                    intrinsics::codegen_func::<c_int>("__builtin_popcountll", self)
-                } else when self is c_ulong {
-                    intrinsics::codegen_func::<c_int>("__builtin_popcountl", self)
-                } else {
-                    intrinsics::codegen_func::<c_int>("__builtin_popcount", self as c_uint)
-                };
+                #[cfg(boot)]
+                {
+                    use libc::{c_int, c_ulong, c_ulonglong, c_uint};
+                    let ret = when self is u128 {
+                        return ((self >> 64) as u64).count_ones() + (self as u64).count_ones();
+                    } else when self is c_ulonglong {
+                        intrinsics::codegen_func::<c_int>("__builtin_popcountll", self)
+                    } else when self is c_ulong {
+                        intrinsics::codegen_func::<c_int>("__builtin_popcountl", self)
+                    } else {
+                        intrinsics::codegen_func::<c_int>("__builtin_popcount", self as c_uint)
+                    };
 
-                ret as u32
+                    ret as u32
+                }
+                #[cfg(not(boot))]
+                {
+                    intrinsics::llvm::<Self>("llvm.ctpop", self) as u32
+                }
             }
         }
 
@@ -1999,7 +2121,6 @@ mod internal {
         /// ```
         #[inline]
         fn leading_zeros(self: Self) -> u32 {
-            use libc::{c_int, c_ulong, c_uint, c_ulonglong};
             use mem::size_of;
 
             if runtime::in_const_context() {
@@ -2033,32 +2154,40 @@ mod internal {
                     (self as u32).leading_zeros()
                 }
             } else {
-                if self == 0 {
-                    return (size_of::<Self>() * 8) as u32;
-                }
-
-                let ret = when self is u128 {
-                    let head = (self >> 64) as u64;
-                    if head == 0 {
-                        return (self as u64).leading_zeros() + 64;
-                    } else {
-                        return head.leading_zeros();
+                #[cfg(boot)]
+                {
+                    use libc::{c_int, c_ulong, c_uint, c_ulonglong};
+                    if self == 0 {
+                        return (size_of::<Self>() * 8) as u32;
                     }
-                } else when self is c_ulonglong {
-                    intrinsics::codegen_func::<c_int>("__builtin_clzll", self)
-                } else when self is c_ulong {
-                    intrinsics::codegen_func::<c_int>("__builtin_clzl", self)
-                } else when self is c_uint {
-                    intrinsics::codegen_func::<c_int>("__builtin_clz", self)
-                } else {
-                    let val =
-                        ((self as c_uint) << (8 * (size_of::<c_uint>() - size_of::<Self>()))) |
-                        (c_uint::max_value() >> (8 * size_of::<Self>()));
 
-                    intrinsics::codegen_func::<c_int>("__builtin_clz", val)
-                };
+                    let ret = when self is u128 {
+                        let head = (self >> 64) as u64;
+                        if head == 0 {
+                            return (self as u64).leading_zeros() + 64;
+                        } else {
+                            return head.leading_zeros();
+                        }
+                    } else when self is c_ulonglong {
+                        intrinsics::codegen_func::<c_int>("__builtin_clzll", self)
+                    } else when self is c_ulong {
+                        intrinsics::codegen_func::<c_int>("__builtin_clzl", self)
+                    } else when self is c_uint {
+                        intrinsics::codegen_func::<c_int>("__builtin_clz", self)
+                    } else {
+                        let val =
+                            ((self as c_uint) << (8 * (size_of::<c_uint>() - size_of::<Self>()))) |
+                            (c_uint::max_value() >> (8 * size_of::<Self>()));
 
-                ret as u32
+                        intrinsics::codegen_func::<c_int>("__builtin_clz", val)
+                    };
+
+                    ret as u32
+                }
+                #[cfg(not(boot))]
+                {
+                    intrinsics::llvm::<Self>("llvm.ctlz", self, false) as u32
+                }
             }
         }
 
@@ -2069,7 +2198,6 @@ mod internal {
         /// ```
         #[inline]
         fn trailing_zeros(self: Self) -> u32 {
-            use libc::{c_int, c_ulong, c_uint, c_ulonglong};
             use mem::size_of;
 
             if runtime::in_const_context() {
@@ -2103,31 +2231,39 @@ mod internal {
                     (self as u32).trailing_zeros()
                 }
             } else {
-                if self == 0 {
-                    return (size_of::<Self>() * 8) as u32;
-                }
-
-                let ret = when self is u128 {
-                    let tail = self as u64;
-                    if tail == 0 {
-                        return ((self >> 64) as u64).trailing_zeros() + 64;
-                    } else {
-                        return tail.trailing_zeros();
+                #[cfg(boot)]
+                {
+                    use libc::{c_int, c_ulong, c_uint, c_ulonglong};
+                    if self == 0 {
+                        return (size_of::<Self>() * 8) as u32;
                     }
-                } else when self is c_ulonglong {
-                    intrinsics::codegen_func::<c_int>("__builtin_ctzll", self)
-                } else when self is c_ulong {
-                    intrinsics::codegen_func::<c_int>("__builtin_ctzl", self)
-                } else when self is c_uint {
-                    intrinsics::codegen_func::<c_int>("__builtin_ctz", self)
-                } else {
-                    let val =
-                        (c_uint::max_value() << (8 * size_of::<Self>())) | (self as c_uint);
 
-                    intrinsics::codegen_func::<c_int>("__builtin_ctz", val)
-                };
+                    let ret = when self is u128 {
+                        let tail = self as u64;
+                        if tail == 0 {
+                            return ((self >> 64) as u64).trailing_zeros() + 64;
+                        } else {
+                            return tail.trailing_zeros();
+                        }
+                    } else when self is c_ulonglong {
+                        intrinsics::codegen_func::<c_int>("__builtin_ctzll", self)
+                    } else when self is c_ulong {
+                        intrinsics::codegen_func::<c_int>("__builtin_ctzl", self)
+                    } else when self is c_uint {
+                        intrinsics::codegen_func::<c_int>("__builtin_ctz", self)
+                    } else {
+                        let val =
+                            (c_uint::max_value() << (8 * size_of::<Self>())) | (self as c_uint);
 
-                ret as u32
+                        intrinsics::codegen_func::<c_int>("__builtin_ctz", val)
+                    };
+
+                    ret as u32
+                }
+                #[cfg(not(boot))]
+                {
+                    intrinsics::llvm::<Self>("llvm.cttz", self, false) as u32
+                }
             }
         }
 
@@ -2198,6 +2334,28 @@ mod internal {
         #[inline(ir)]
         fn neg_infinity() -> Self {
             (-1.0 as Self) / (0.0 as Self)
+        }
+
+        /// Converts degrees to radians.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(180.0.to_radians(), std::math::PI);
+        /// ```
+        #[inline]
+        fn to_radians(self: Self) -> Self {
+            self * ((math::PI / 180.0) as Self)
+        }
+
+        /// Converts radians to degrees.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(std::math::PI.to_degrees(), 180.0);
+        /// ```
+        #[inline]
+        fn to_degrees(self: Self) -> Self {
+            self * ((180.0 / math::PI) as Self)
         }
 
         /// Returns `true` if the number is NaN, `false` otherwise.
