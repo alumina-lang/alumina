@@ -15,6 +15,9 @@ const MAX_LINES: usize = 24;
 /// The end of the stack of the main thread. (Its size is what `ulimit -s` says.)
 static MAIN_STACK_END: usize;
 
+/// The stack of this thread, if it is one that was started with `std::thread`.
+#[thread_local] static THREAD_STACK: StackBounds;
+
 /// Where signals are handled, as there is no place on a stack that overflowed.
 static SIGNAL_STACK: [u8; 65536];
 
@@ -45,7 +48,8 @@ impl StackBounds {
         }
     }
 
-    /// Those of this thread, whichever it is.
+    /// Those of this thread, whichever it is. (Not to be called when a signal arrived: on Linux, this
+    /// allocates memory, which is what the program may have been doing.)
     #[cfg(target_os = "macos")]
     fn current() -> StackBounds {
         let thread = libc::pthread_self();
@@ -74,10 +78,13 @@ impl StackBounds {
     /// have stacks of their own.)
     fn of(address: usize) -> StackBounds {
         let bounds = StackBounds::main();
-        if !bounds.contains(address) {
-            bounds = StackBounds::current();
+        if bounds.contains(address) {
+            bounds
+        } else if THREAD_STACK.contains(address) {
+            THREAD_STACK
+        } else {
+            StackBounds { start: 0, end: 0 }
         }
-        if bounds.contains(address) { bounds } else { StackBounds { start: 0, end: 0 } }
     }
 
     fn contains(self: &StackBounds, address: usize) -> bool {
@@ -363,8 +370,7 @@ fn registers(context: &void) -> (usize, &Frame, usize) {
     }
 }
 
-/// Says why the program ends. It does so when this returns, by the same signal: the instruction
-/// runs again, and the signal has its default effect by then.
+/// Says why the program ends, and ends it by the same signal, which has its default effect by then.
 fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
     // (`SA_RESETHAND` does this, but not in all emulators.)
     libc::signal(signal, libc::SIG_DFL);
@@ -378,13 +384,22 @@ fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void
     #[cfg(not(target_os = "macos"))]
     let is_sent = info.si_code <= 0;
 
-    if is_sent {
-        libc::raise(signal);
-        return;
+    if !is_sent {
+        let formatter = PanicFormatter::new();
+        let _ = print_invalid_access(&formatter, info, context);
     }
 
-    let formatter = PanicFormatter::new();
-    let _ = print_invalid_access(&formatter, info, context);
+    // (It is not caused again if it was sent, nor in some emulators. Not on macOS otherwise, so that its
+    // crash report is about the instruction.)
+    #[cfg(target_os = "macos")]
+    if !is_sent {
+        return;
+    }
+    let signals: libc::sigset_t;
+    libc::sigemptyset(&signals);
+    libc::sigaddset(&signals, signal);
+    libc::sigprocmask(libc::SIG_UNBLOCK, &signals, null);
+    libc::raise(signal);
 }
 
 fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, context: &void) -> fmt::Result {
@@ -419,6 +434,11 @@ fn init() {
     let end = 0usize;
     MAIN_STACK_END = &end as usize;
     install_handler();
+}
+
+/// To be called at the start of each other thread.
+fn init_thread() {
+    THREAD_STACK = StackBounds::current();
 }
 
 #[inline(never)]

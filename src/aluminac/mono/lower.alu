@@ -3551,8 +3551,13 @@ impl Mono {
                     return ir_rhs;
                 }
                 if !self.tentative {
+                    let is_negative = ir_rhs.ty.builtin().is_signed() && ir_rhs.signed_literal() < 0;
                     self.emit_diag(diagnostics::CodeDiagnostic::lint(self.ctx.diag.written_span(span), "shift_overflow",
-                        std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()));
+                        if is_negative {
+                            std::fmt::format!("a shift by {}, which is negative", ir_rhs.signed_literal()).unwrap().as_slice()
+                        } else {
+                            std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()
+                        }));
                 }
             }
             return self.call_lang_fn("shift_amount", &[lhs_ty, ir_rhs.ty], &[ir_rhs], span).unwrap_or(ir_rhs);
@@ -4837,7 +4842,7 @@ impl Mono {
         switch lv.tag {
             CLVTag::ConstItem => {
                 let global = self.ctx.ir_globals.iter_ref().find(|=lv, g: &IrGlobal| -> bool { g.id._value == lv.id()._value })?;
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
             }
             CLVTag::Alloc => {
                 let idx = self.ctx.baked_globals.get(&lv.id()._value);
@@ -4864,7 +4869,7 @@ impl Mono {
                     self.ctx.ir_globals[idx.unwrap()].init = Option::some(init);
                 }
                 let global = self.ctx.ir_globals[idx.unwrap()];
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
             }
             CLVTag::Index => {
                 let base = self.const_place(lv.inner())?;
@@ -7441,7 +7446,7 @@ impl Mono {
             is_not_linkable: false,
         };
         self.ctx.ir_globals.push(global);
-        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
+        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false }))
     }
 
     /// Infer `def`'s type arguments by unifying its parameter types with the
@@ -8015,7 +8020,8 @@ impl Mono {
         }
         let global = self.ctx.ir_globals[global_idx];
 
-        self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
+        let global_ref = IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: global.is_thread_local() };
+        self.alloc(IrExpr::of_global(global.ty, global_ref))
     }
 
     /// The instance of the function that the local function `id` is declared
@@ -8215,7 +8221,7 @@ impl Mono {
                 init_ir
             } else {
                 // (Each thread's is initialized with a constant.)
-                let is_thread_local = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal });
+                let is_thread_local = self.ctx.ir_globals[idx].is_thread_local();
                 let is_plain = init_ir.is_plain_constant();
                 let result = if is_plain || is_thread_local { self.arithmetic_result(init_ir) } else { Option::none() };
                 let value = if result.is_some() {

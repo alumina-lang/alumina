@@ -836,7 +836,7 @@ impl IrExpr {
                     offset += place.rhs().signed_literal() * layout::compute_type_size(place.ty, 8) as i128;
                     place = place.lhs();
                 }
-                if place.tag == IrTag::GlobalRef { Option::some(offset) } else { Option::none() }
+                if place.tag == IrTag::GlobalRef && !place._data.global_ref.is_thread_local { Option::some(offset) } else { Option::none() }
             }
             IrTag::Cast => {
                 let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
@@ -867,7 +867,7 @@ impl IrExpr {
         switch self.tag {
             IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
             IrTag::Void, IrTag::Zeroed, IrTag::Undef, IrTag::FnRef => true,
-            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef,
+            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef && !self.lhs()._data.global_ref.is_thread_local,
             IrTag::Cast, IrTag::Unary, IrTag::Binary, IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit =>
                 self.children().all(IrExpr::is_plain_constant),
             _ => false,
@@ -906,11 +906,13 @@ impl IrFnRef {
 struct IrGlobalRef {
     id: Id,
     mangled_name: &[u8],
+    /// Each thread has its own, so its address is not known to the linker.
+    is_thread_local: bool,
 }
 
 impl IrGlobalRef {
     fn empty() -> IrGlobalRef {
-        IrGlobalRef { id: Id { _value: 0 }, mangled_name: "" }
+        IrGlobalRef { id: Id { _value: 0 }, mangled_name: "", is_thread_local: false }
     }
 }
 
@@ -969,6 +971,12 @@ struct IrGlobal {
     /// Whether its initial value is calculated at startup because the linker
     /// cannot store it (so the optimizer must not do it before, either).
     is_not_linkable: bool,
+}
+
+impl IrGlobal {
+    fn is_thread_local(self: &IrGlobal) -> bool {
+        self.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal })
+    }
 }
 
 // === Const evaluation value types ===

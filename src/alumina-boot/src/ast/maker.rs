@@ -763,6 +763,12 @@ impl<'ast> AstItemMaker<'ast> {
                 node.child_by_field(FieldKind::Body),
                 attributes,
             )?,
+            // Constants without a name (`const _`), of which there can be any number.
+            [NI { kind: Const(_), .. }, _, ..] => {
+                for item in item_group {
+                    self.make_item_group(scope.clone(), name, std::slice::from_ref(item))?;
+                }
+            }
             _ => {}
         }
 
