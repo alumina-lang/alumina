@@ -42,8 +42,28 @@ main() {
         fail "the releases for Linux need glibc, not musl; $build_it"
     fi
 
-    tmp="$(mktemp -d)"
+    mkdir -p "$HOME_DIR" "$BIN_DIR"
+    HOME_DIR="$(cd "$HOME_DIR" && pwd)"
+    BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+    # (Whether there are links to make, from one directory to the other.)
+    links=yes
+    if [ "$(cd "$BIN_DIR" && pwd -P)" = "$(cd "$HOME_DIR" && pwd -P)/bin" ]; then
+        links=no
+    fi
+    for program in aluminac alumina-lldb; do
+        # (Links are replaced, and what is in the directory of the installation.)
+        if [ $links = yes ] && [ -e "$BIN_DIR/$program" ] && [ ! -L "$BIN_DIR/$program" ]; then
+            fail "there is another $BIN_DIR/$program; remove it, or set ALUMINA_BIN to another directory"
+        elif [ -d "$HOME_DIR/bin/$program" ]; then
+            fail "$HOME_DIR/bin/$program is a directory; set ALUMINA_HOME to another directory"
+        fi
+    done
+
+    # (In the same file system, so that replacing an installation cannot fail
+    # halfway for lack of space.)
+    tmp="$(mktemp -d "$HOME_DIR/.install.XXXXXX")"
     trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
 
     # A release has a file with its version, so that the latest can be found.
     if [ -n "${ALUMINA_VERSION:-}" ]; then
@@ -71,13 +91,18 @@ main() {
 
     # (Only what is aluminac's is replaced: the directories may have other
     # things in them, e.g. with ALUMINA_HOME=/usr/local.)
-    mkdir -p "$HOME_DIR/bin" "$HOME_DIR/share" "$BIN_DIR"
-    rm -rf "$HOME_DIR/share/alumina" "$HOME_DIR/share/aluminac"
-    mv "$tmp/$name/share/alumina" "$tmp/$name/share/aluminac" "$HOME_DIR/share/"
+    mkdir -p "$HOME_DIR/bin" "$HOME_DIR/share" "$tmp/old"
+    for directory in alumina aluminac; do
+        if [ -e "$HOME_DIR/share/$directory" ]; then
+            mv "$HOME_DIR/share/$directory" "$tmp/old/"
+        fi
+        mv "$tmp/$name/share/$directory" "$HOME_DIR/share/"
+    done
     for program in aluminac alumina-lldb; do
         mv -f "$tmp/$name/bin/$program" "$HOME_DIR/bin/$program"
-        if [ "$(cd "$BIN_DIR" && pwd -P)" != "$(cd "$HOME_DIR/bin" && pwd -P)" ]; then
-            ln -sf "$HOME_DIR/bin/$program" "$BIN_DIR/$program"
+        if [ $links = yes ]; then
+            rm -f "$BIN_DIR/$program"
+            ln -s "$HOME_DIR/bin/$program" "$BIN_DIR/$program"
         fi
     done
 

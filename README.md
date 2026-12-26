@@ -155,7 +155,7 @@ On Linux (x86_64 and aarch64, with glibc 2.35 or newer) and macOS 15 or newer (a
 curl -fsSL https://raw.githubusercontent.com/alumina-lang/alumina/master/install.sh | sh
 ```
 
-downloads the [latest release](https://github.com/alumina-lang/alumina/releases) of `aluminac` into `~/.alumina` and links it in `~/.local/bin`. There is nothing else to install but a C compiler (GCC or Clang; `xcode-select --install` on macOS), which links the programs. The archives can also be unpacked anywhere by hand.
+downloads the [latest release](https://github.com/alumina-lang/alumina/releases) of `aluminac` into `~/.alumina` and links it in `~/.local/bin`. There is nothing else to install but a C compiler (GCC or Clang; `xcode-select --install` on macOS), which links the programs. The archives can also be unpacked anywhere by hand (on macOS, download them with `curl`: programs that a browser downloaded only run after `xattr -d com.apple.quarantine <file>`).
 
 Then:
 

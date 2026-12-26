@@ -67,6 +67,20 @@ for options in "" "-O3" "-g --debug" "--cfg threading --link-args -lpthread"; do
     expect "program ($options)" "$(./hello)" "Hello, world! 42"
 done
 
+# Relative directories, with links to absolute paths.
+ALUMINA_HOME=relative ALUMINA_BIN=relative/links sh "$repository/install.sh"
+(cd / && expect "relative directories" "$("$dir/relative/links/aluminac" --version | head -n 1)" "aluminac $version")
+
+# Another program of the name is not replaced.
+mkdir "$dir/bin"
+echo "mine" > "$dir/bin/aluminac"
+if ALUMINA_BIN="$dir/bin" sh "$repository/install.sh" 2> "$dir/errors"; then
+    echo "another program was replaced" >&2
+    exit 1
+fi
+grep -q "there is another" "$dir/errors"
+expect "another program" "$(cat "$dir/bin/aluminac")" "mine"
+
 # An archive that is not the one that was released is not installed.
 mkdir "$releases/download/v0.0.0"
 for archive in "$archives"/*.tar.gz; do
@@ -80,5 +94,6 @@ if ALUMINA_VERSION=0.0.0 sh "$repository/install.sh" 2> "$dir/errors"; then
 fi
 grep -q "the checksum does not match" "$dir/errors"
 expect "version" "$(aluminac --version | head -n 1)" "aluminac $version"
+expect "temporary files" "$(ls -A "$HOME/.alumina")" "$(printf 'bin\nshare')"
 
 echo "The release works."

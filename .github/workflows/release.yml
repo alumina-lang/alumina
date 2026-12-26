@@ -8,11 +8,17 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, Dockerfile, install.sh, THIRD-PARTY.md]
+    paths: [.github/workflows/release.yml, Dockerfile, Makefile, install.sh, tests/install.sh, THIRD-PARTY.md, "tools/lldb/**"]
   workflow_dispatch: {}
 
 permissions:
   contents: read
+  actions: read
+
+# A push to a pull request replaces the run for the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   version:
@@ -28,6 +34,16 @@ jobs:
           version="$(make -s version)"
           if [ "$TAG" != "v$version" ]; then
             echo "::error::the tag is $TAG, but aluminac's version is $version (src/aluminac/main.alu)"
+            exit 1
+          fi
+      - name: The commit passed the checks of master
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&branch=master&status=success" --jq .total_count)"
+          if [ "$runs" = 0 ]; then
+            echo "::error::build.yml has not succeeded for $GITHUB_SHA on master (yet); rerun this workflow once it has"
             exit 1
           fi
 
