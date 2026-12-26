@@ -363,7 +363,7 @@ fn main(args: &[&[u8]]) {
         "null" => value(null),
         "deep" => deep(0),
         "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
-        "sent" => libc::raise(libc::SIGSEGV),
+        "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
     });
 }
