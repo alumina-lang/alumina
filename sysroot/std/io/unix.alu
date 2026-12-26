@@ -91,19 +91,13 @@ impl Error {
             ErrorKind::Os => {
                 let buf: [u8; 128];
 
-                if libc::strerror_r(self.inner.errno, &buf[0] as &mut libc::c_char, 128) < 0 {
-                    panic!("strerror_r failed");
-                }
-
-                let len = 0usize;
-                while len < 128 && buf[len] != 0 {
-                    len += 1;
+                // (It fails for an unknown error.)
+                if libc::strerror_r(self.inner.errno, &buf[0] as &mut libc::c_char, buf.len()) != 0 {
+                    return fmt::write!(f, "os error: {}", self.inner.errno);
                 }
 
                 f.write_str("os error: ")?;
-                f.write_str(buf[0..len])?;
-
-                Result::ok(())
+                f.write_str(ffi::CString::from_raw(&buf[0] as &libc::c_char)[..])
             }
             _ => {
                 libc::_exit(self.kind as libc::c_int);

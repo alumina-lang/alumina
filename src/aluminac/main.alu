@@ -9,7 +9,7 @@
 use aluminac_common::arena::Arena;
 use aluminac::ast::*;
 use aluminac::scope::*;
-use aluminac::diagnostics::DiagnosticContext;
+use aluminac::diagnostics::{DiagnosticContext, CodeDiagnostic};
 use aluminac::cfg::CfgSet;
 use aluminac::target::Target;
 use tree_sitter::Tree;
@@ -44,10 +44,14 @@ struct CompilerOptions {
     verify_ir: bool,
     test_mode: bool,
     debug_info: bool,
-    sysroot: &[u8],
+    /// The standard library's directory: `--sysroot`, `ALUMINA_SYSROOT` or the
+    /// one that came with the compiler. Empty for none (`--no-sysroot`).
+    sysroot: Option<&[u8]>,
     cfg: CfgSet,
     /// Target triple given with `--target`; the host when absent.
     target_triple: Option<&[u8]>,
+    /// CPU given with `--target-cpu` (`native` for the host's).
+    target_cpu: Option<&[u8]>,
     extra_link_args: &[u8],
 }
 
@@ -61,9 +65,10 @@ impl CompilerOptions {
             verify_ir: true,
             test_mode: false,
             debug_info: false,
-            sysroot: "",
+            sysroot: Option::none(),
             cfg: CfgSet::new(),
             target_triple: Option::none(),
+            target_cpu: Option::none(),
             extra_link_args: "",
         }
     }
@@ -118,7 +123,7 @@ impl Compiler {
     fn add_source_file(self: &mut Compiler, path: &[u8], module_path: &[u8]) -> bool {
         let result = std::fs::File::read_to_string(Path::new(path));
         if result.is_err() {
-            eprintln!("error: cannot open file");
+            eprintln!("error: cannot read `{}`: {}", path, result.unwrap_err());
             return false;
         }
         let source = result.unwrap();
@@ -139,7 +144,11 @@ impl Compiler {
     /// Each file gets a module path derived from its relative path within sysroot.
     /// e.g. sysroot/std/mem.alu -> "std::mem", sysroot/std/mod.alu -> "std"
     fn load_sysroot(self: &mut Compiler) -> bool {
-        let sysroot = self.options.sysroot;
+        if self.options.sysroot.is_none() {
+            eprintln!("error: cannot find the standard library: set `ALUMINA_SYSROOT` or pass `--sysroot <dir>`");
+            return false;
+        }
+        let sysroot = self.options.sysroot.unwrap();
         if sysroot.is_empty() {
             return true;
         }
@@ -161,7 +170,7 @@ impl Compiler {
 
             let dir_iter_result = read_directory(dir_path.as_path());
             if dir_iter_result.is_err() {
-                eprintln!("error: cannot open sysroot directory");
+                eprintln!("error: cannot read the standard library in `{}`: {}", dir_path, dir_iter_result.unwrap_err());
                 dir_path.free();
                 mod_prefix.free();
                 return false;
@@ -246,7 +255,7 @@ impl Compiler {
                     let file_path_slice = file_path.inner.as_slice();
                     let read_result = std::fs::File::read_to_string(file_path.as_path());
                     if read_result.is_err() {
-                        eprintln!("error: cannot read sysroot file");
+                        eprintln!("error: cannot read `{}`: {}", file_path, read_result.unwrap_err());
                         file_path.free();
                         module_path.free();
                         continue;
@@ -299,11 +308,6 @@ impl Compiler {
     }
 
     fn compile(self: &mut Compiler) -> bool {
-        if self.source_files.is_empty() {
-            eprintln!("error: no source files");
-            return false;
-        }
-
         // Create root scope
         let root_scope = self.scopes.create_scope(ScopeKind::Root, Option::none());
 
@@ -402,6 +406,8 @@ impl Compiler {
 
         self.scopes.check_use_aliases(&self.diag);
         self.scopes.check_unused_items(&self.diag);
+        // (The tests of a program are run instead of its `main`.)
+        let has_main = self.options.test_mode || self.check_main_function();
 
         // Cleanup
         for i in 0usize..trees.len() {
@@ -413,6 +419,16 @@ impl Compiler {
         self.diag.apply_lint_overrides();
         if self.diag.has_errors {
             self.diag.emit_all();
+            return false;
+        }
+
+        // (With other things to link, `main` may be among them.)
+        if self.options.output_format == OutputFormat::Executable
+            && !has_main
+            && self.options.extra_link_args.is_empty()
+        {
+            self.diag.emit_all();
+            eprintln!("error: the program has no `main` function");
             return false;
         }
 
@@ -444,6 +460,7 @@ impl Compiler {
             &unit,
             if self.main_file.is_empty() { "alumina_module" } else { self.main_file },
             &self.target,
+            self.options.target_cpu,
             self.options.test_mode,
             self.options.debug_info,
             self.options.optimize,
@@ -506,7 +523,7 @@ impl Compiler {
                 obj_name.extend_from_slice(".o");
                 let obj_file = obj_name.as_slice();
                 if !ctx.emit_to_object(obj_file) {
-                    eprintln!("error: failed to emit object file");
+                    eprintln!("error: cannot write `{}`", obj_file);
                     ctx.free();
                     return false;
                 }
@@ -517,11 +534,44 @@ impl Compiler {
         };
 
         if !success {
-            eprintln!("error: failed to write output file");
+            eprintln!("error: cannot write `{}`", self.options.output_file);
         }
 
         ctx.free();
         success
+    }
+
+    /// Whether there is a `main` function; it is an error if there are several.
+    fn check_main_function(self: &mut Compiler) -> bool {
+        let link_name = if self.target.os.is_apple() { "_main" } else { "main" };
+        let found = false;
+        let found_exported = false;
+        for item in self.all_items.iter() {
+            if item.tag != ItemTag::Function {
+                continue;
+            }
+            let fn_def = item.fn_def();
+            if !fn_def.generic_params.is_empty() {
+                // (Such as the standard library's entry point, a C `main` for
+                // the program's.)
+                continue;
+            }
+            for attr in fn_def.attributes {
+                switch attr.tag {
+                    AttrTag::Main => {
+                        if found {
+                            self.diag.emit(CodeDiagnostic::generic_error(fn_def.span, "multiple `main` functions found"));
+                        }
+                        found = true;
+                    },
+                    // (A C `main`, without the standard library's glue.)
+                    AttrTag::Export => found_exported = found_exported || fn_def.name == "main",
+                    AttrTag::LinkName => found_exported = found_exported || attr.str_val() == link_name,
+                    _ => {},
+                }
+            }
+        }
+        found || found_exported
     }
 
     fn link(self: &mut Compiler, obj_file: &[u8], output: &[u8]) -> bool {
@@ -544,6 +594,9 @@ impl Compiler {
         }
 
         let link_ok = run_shell(cmd.as_slice());
+        if !link_ok {
+            eprintln!("error: linking failed (with the C compiler, `cc`): `{}`", cmd);
+        }
 
         // On macOS, debug information stays in the object files (the
         // executable points to them): gather it into `<output>.dSYM` (as
@@ -696,8 +749,10 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "--dump-ir" => options.dump_ir = true,
             "--no-verify" => options.verify_ir = false,
             "--link-args" => options.extra_link_args = value!(arg),
-            "--sysroot" => options.sysroot = value!(arg),
+            "--sysroot" => options.sysroot = Option::some(value!(arg)),
+            "--no-sysroot" => options.sysroot = Option::some(""),
             "--target" => options.target_triple = Option::some(value!(arg)),
+            "--target-cpu" => options.target_cpu = Option::some(value!(arg)),
             "--cfg" => options.cfg.add_spec(value!(arg)),
             "--test" => {
                 // `--test` implies `--cfg test`, as in alumina-boot.
@@ -705,7 +760,11 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
                 options.cfg.add_flag("test");
             },
             "-h", "--help" => {
-                print_usage();
+                print!("{}", USAGE);
+                exit(0i32);
+            },
+            "-V", "--version" => {
+                print_version();
                 exit(0i32);
             },
             _ => {
@@ -725,15 +784,52 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
         }
         i += 1;
     }
-    // (As alumina-boot, the sysroot can be given in the environment.)
-    if options.sysroot.is_empty() {
-        let from_env = libc::getenv(&"ALUMINA_SYSROOT\0"[0] as &libc::c_char);
-        if from_env != null {
-            options.sysroot = std::ffi::CString::from_raw(from_env)[..];
-        }
+    if options.sysroot.is_none() {
+        options.sysroot = default_sysroot();
     }
 
     (options, files)
+}
+
+/// The standard library when `--sysroot` is not given: `ALUMINA_SYSROOT` (as for
+/// alumina-boot), or the one that came with the compiler, which is
+/// `<prefix>/share/alumina` for `<prefix>/bin/aluminac` and `sysroot` in the
+/// repository for `build/<profile>/aluminac`.
+fn default_sysroot() -> Option<&[u8]> {
+    let from_env = std::process::env().get("ALUMINA_SYSROOT");
+    if from_env.is_some() && !from_env.unwrap().is_empty() {
+        return from_env;
+    }
+
+    let exe = std::process::current_exe();
+    if exe.is_err() {
+        return Option::none();
+    }
+    let dir = exe.unwrap();
+    defer dir.free();
+    dir.pop();
+
+    for candidate in ["share/alumina", "sysroot"] {
+        // (In the directory above the compiler's, then the one above that.)
+        dir.pop();
+        let sysroot = PathBuf::from_path(dir.as_path());
+        sysroot.push(Path::new(candidate));
+
+        // (Not just any directory with that name.)
+        let std_module = PathBuf::from_path(sysroot.as_path());
+        #[allow(defer_in_a_loop)]
+        defer std_module.free();
+        std_module.push(Path::new("std/mod.alu"));
+
+        let file = std::fs::File::open(std_module.as_path());
+        if file.is_ok() {
+            let _ = file.unwrap().close();
+            return Option::some(sysroot.as_slice());
+        }
+        sysroot.free();
+    }
+
+    Option::none()
 }
 
 /// Run a command through the shell; whether it succeeded.
@@ -745,32 +841,59 @@ fn run_shell(cmd: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn print_usage() {
-    eprint!("{}", std::concat!(
-        "Usage: aluminac [options] <[module::path=]file.alu...>\n",
-        "Options:\n",
-        "  -o <file>           Output file (default: a.out)\n",
-        "  -c                  Emit an object file\n",
-        "  -S                  Emit assembly\n",
-        "  --emit-llvm         Emit LLVM IR\n",
-        "  --emit-bc           Emit LLVM bitcode\n",
-        "  -O/-O1/-O2/-O3/-Os  Optimization level (default: -O0)\n",
-        "  -g                  Emit DWARF debug info\n",
-        "  -d, --debug         Debug mode (enables cfg(debug), e.g. bounds checks)\n",
-        "  --sysroot <dir>     Path to the standard library (default: $ALUMINA_SYSROOT)\n",
-        "  --target <triple>   Target triple (default: the host)\n",
-        "  --cfg <key[=value]> Set a conditional compilation key\n",
-        "  --test              Build the unit test runner\n",
-        "  --link-args <args>  Extra arguments for the linker\n",
-        "  --dump-ir           Dump LLVM IR to stderr\n",
-        "  --no-verify         Skip IR verification (aluminac's and LLVM's)\n",
-        "  -h, --help          Show this help\n",
-    ));
+const USAGE: &[u8] = std::concat!(
+    "Usage: aluminac [options] <[module::path=]file.alu...>\n",
+    "Options:\n",
+    "  -o <file>           Output file (default: a.out)\n",
+    "  -c                  Emit an object file\n",
+    "  -S                  Emit assembly\n",
+    "  --emit-llvm         Emit LLVM IR\n",
+    "  --emit-bc           Emit LLVM bitcode\n",
+    "  -O/-O1/-O2/-O3/-Os  Optimization level (default: -O0)\n",
+    "  -g                  Emit DWARF debug info\n",
+    "  -d, --debug         Debug mode (enables cfg(debug), e.g. bounds checks)\n",
+    "  --sysroot <dir>     Path to the standard library (default: $ALUMINA_SYSROOT,\n",
+    "                      or the one installed with aluminac)\n",
+    "  --no-sysroot        Compile without the standard library\n",
+    "  --target <triple>   Target triple (default: the host)\n",
+    "  --target-cpu <cpu>  CPU to compile for, `native` for the host's (default:\n",
+    "                      programs run on any CPU of the architecture)\n",
+    "  --cfg <key[=value]> Set a conditional compilation key\n",
+    "  --test              Build the unit test runner\n",
+    "  --link-args <args>  Extra arguments for the linker\n",
+    "  --dump-ir           Dump LLVM IR to stderr\n",
+    "  --no-verify         Skip IR verification (aluminac's and LLVM's)\n",
+    "  -h, --help          Show this help\n",
+    "  -V, --version       Show the versions of aluminac and LLVM\n",
+);
+
+/// The version of aluminac.
+const VERSION: &[u8] = "0.1.0";
+
+fn print_version() {
+    let major: libc::c_uint;
+    let minor: libc::c_uint;
+    let patch: libc::c_uint;
+    aluminac::llvm::LLVMGetVersion(&major, &minor, &patch);
+
+    println!("aluminac {}", VERSION);
+    println!("LLVM {}.{}.{}", major, minor, patch);
+
+    let target = Target::host();
+    if target.is_ok() {
+        println!("host: {}", target.unwrap());
+    }
 }
 
 fn main(args: &[&[u8]]) -> i32 {
     let (options, files) = parse_args(args);
     defer files.free();
+
+    // (With `--test`, the standard library's own tests may be all there is.)
+    if files.is_empty() && !options.test_mode {
+        eprintln!("error: no source files (see --help)");
+        return 1i32;
+    }
 
     let target_result = if options.target_triple.is_some() {
         Target::parse(options.target_triple.unwrap())
@@ -782,6 +905,10 @@ fn main(args: &[&[u8]]) -> i32 {
         return 1i32;
     }
     let target = target_result.unwrap();
+    if options.target_cpu == Option::some("native") && !target.is_host {
+        eprintln!("error: `--target-cpu native` is for the host, not `{}`", target);
+        return 1i32;
+    }
 
     // Compiler-provided cfg keys, as in alumina-boot. Keys given with
     // `--cfg` take precedence.

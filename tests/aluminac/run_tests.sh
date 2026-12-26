@@ -65,6 +65,10 @@ for src in "$TESTDIR"/*.alu; do
         # (Objects that make builds are next to the compiler, in its profile.)
         extra_flags="${extra_flags//build\/debug\//$(dirname "$ALUMINAC")/}"
     fi
+    # Tests are freestanding unless they ask for the standard library.
+    if [[ "$extra_flags" != *"--sysroot "* ]]; then
+        extra_flags="--no-sysroot $extra_flags"
+    fi
 
     # A C helper (c/<name>.c), compiled and linked in.
     if [ -f "$TESTDIR/c/$name.c" ]; then

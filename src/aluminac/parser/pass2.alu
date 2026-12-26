@@ -468,7 +468,13 @@ impl Pass2 {
         // AttrTag::Coroutine.
         let extra: std::collections::Vector<Attribute> = std::collections::Vector::from_slice(pending.attributes);
         defer extra.free();
-        if pending.name == "main" && body.is_some() {
+        // (The program's `main` is at the top level of a file, not a method or a
+        // function in another one. An exported one is a C `main` of its own.)
+        if pending.name == "main"
+            && body.is_some()
+            && parent == Option::some(self.ctx.module_scope)
+            && !pending.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export || a.tag == AttrTag::LinkName })
+        {
             extra.push(Attribute::main_attr());
         }
         if child_by!(node, FieldKind::Coroutine).is_some() {
