@@ -230,7 +230,7 @@ test-unit: $(TESTS_DIR)/aluminac
 	$< $(TEST_FLAGS)
 
 # The compiler's feature tests (tests/aluminac/*.alu; TEST_FILTER=<name part>).
-test-features: $(ALUMINAC)
+test-features: $(ALUMINAC) $(MINICORO)
 	./tests/aluminac/run_tests.sh $(ALUMINAC) $(TEST_FILTER)
 
 # The diagnostics tests (tests/diag): the errors and warnings on the lines
