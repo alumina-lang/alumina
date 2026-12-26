@@ -4,9 +4,10 @@
 Usage: guide_check.py <aluminac> <file.md>...
 
 Every ```rust block is a program: one of items without a `main` gets one, and
-one with statements is the body of `main`. The functions and constants in it
-are used, as the compiler does not check what is not (except for generic
-functions, which the example must call to have them checked). What follows `rust,` in the
+one with statements is the body of `main`. The functions, constants and statics
+in it are used, as the compiler does not check what is not (except for generic
+functions, macros and protocols' methods, which the example must use to have
+them checked). What follows `rust,` in the
 fence says what else to expect:
 
     no_run        only compile it
@@ -24,7 +25,7 @@ import concurrent.futures, os, re, subprocess, sys, tempfile
 
 FENCE = re.compile(r"^( *)```rust(?:,(\S+))?\n(.*?)^\1```$", re.M | re.S)
 ITEM = re.compile(r"(fn|struct|enum|union|protocol|impl|type|const|static|macro|mod|use|extern|#\[|//|\}|\s|$)")
-USED = re.compile(r"^(fn|const) (\w+)(?:\(|:| =)|^impl (\w+) \{$|^    (fn) (\w+)\(|^\}", re.M)
+USED = re.compile(r"^(fn|const|static) (\w+)(?:\(|:| =)|^(?:impl|mod) (\w+) \{$|^    (fn|const|static) (\w+)(?:\(|:| =)|^\}", re.M)
 TAG = re.compile(r"no_run|compile_fail|panics|ignore|exit=\d+|file=\w+\.alu")
 PRINTED = re.compile(r"println!\(.*\);\s*// (?:prints )?\"?(.*?)\"?$")
 
@@ -50,7 +51,7 @@ def uses(code):
         elif m.group(1):
             # (There may be another one for other platforms.)
             before = code[:m.start()].splitlines()
-            if m.group(2) not in ("main", "_") and not (before and before[-1].startswith("#[")):
+            if m.group(2) not in ("main", "_") and not (before and before[-1].startswith("#[cfg")):
                 names.append(m.group(2))
         else:
             impl = None
@@ -60,7 +61,7 @@ def uses(code):
 def program(code, line):
     # (Lines keep their numbers in the document.)
     use = uses(code)
-    if re.search(r"^(#\[.*\]\s*)?fn main\b", code, re.M):
+    if "#[test]" in code or re.search(r"^(#\[.*\]\s*)?fn main\b", code, re.M):
         return "\n" * line + code + f"\n#[export] fn used_by_guide_check() {{ {use} }}\n"
     if all(ITEM.match(l) for l in code.splitlines()):
         return "\n" * line + code + f"\nfn main() {{ {use} }}\n"
@@ -86,7 +87,9 @@ def check(aluminac, path, line, tags, code):
         if "compile_fail" in tags:
             if r.returncode != 1 or "error:" not in output:
                 return "it compiles\n"
-            missing = [e for e in re.findall(r"// (error: .*)", code) if e not in output]
+            # (Not where the line, with its comment, is shown.)
+            errors = "\n".join(re.findall(r"^error: .*", output, re.M))
+            missing = [e for e in re.findall(r"// (error: .*)", code) if e not in errors]
             return f"there is no `{missing[0]}`, but\n{output}" if missing else None
         if r.returncode != 0:
             return output
@@ -133,17 +136,21 @@ def main():
     aluminac, *paths = sys.argv[1:]
     aluminac = os.path.abspath(aluminac)
     jobs = [(aluminac, p, *e) for p in paths for e in examples(p)]
-    failed = 0
+    malformed = 0
     for path in paths:
         fences = re.findall(r"^\s*```\s*(rust\b.*)$", open(path, encoding="utf-8").read(), re.M)
         if len(fences) != sum(j[1] == path for j in jobs):
-            failed += 1
+            malformed += 1
             print(f"{path}: FAIL: a block that is not closed, or has more than `rust,<tags>` in the fence")
     for job in jobs:
         for tag in job[3]:
             if tag and not TAG.fullmatch(tag):
-                failed += 1
+                malformed += 1
                 print(f"{job[1]}:{job[2]}: FAIL: unknown tag `{tag}`")
+    if malformed:
+        sys.exit(1)
+
+    failed = 0
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for job, message in zip(jobs, pool.map(lambda j: check(*j), jobs)):
             if message is not None:
