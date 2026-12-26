@@ -667,6 +667,22 @@ impl IrExpr {
         }
     }
 
+    /// Whether evaluating it never completes. (A value can be of type `!`
+    /// without that in an instance of a generic item, e.g. the missing one of
+    /// an `Option<!>`.)
+    fn diverges(self: &IrExpr) -> bool {
+        self.ty.is_never() && switch self.tag {
+            IrTag::Undef, IrTag::Zeroed, IrTag::Transmute, IrTag::Local, IrTag::Param, IrTag::GlobalRef,
+            IrTag::FieldAccess, IrTag::Index, IrTag::Deref => false,
+            IrTag::Block => {
+                let stmts = self.items();
+                !stmts.is_empty() && stmts[stmts.len() - 1].diverges()
+            }
+            IrTag::If => self.lhs().diverges() && self.opt_expr().map(IrExpr::diverges).unwrap_or(false),
+            _ => true,
+        }
+    }
+
     /// Whether it may be constant (it reads no variables).
     fn may_be_constant(self: &IrExpr) -> bool {
         switch self.tag {

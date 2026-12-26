@@ -351,7 +351,7 @@ impl Mono {
             IrTag::If, IrTag::While => 1usize,
             IrTag::Binary => if !e.bin_op().is_logical() {
                 2usize
-            } else if e.rhs().ty.is_never() {
+            } else if e.rhs().diverges() {
                 // (`a && return` returns if `a`.)
                 return if e.bin_op() == BinOp::And {
                     self.mk_if(e.lhs(), e.rhs(), Option::some(self.mk_bool_lit(false)))
@@ -362,9 +362,9 @@ impl Mono {
                 1usize
             },
             // (The value is evaluated before the place.)
-            IrTag::Assign => return if e.rhs().ty.is_never() {
+            IrTag::Assign => return if e.rhs().diverges() {
                 e.rhs()
-            } else if e.lhs().ty.is_never() {
+            } else if e.lhs().diverges() {
                 self.mk_after(e.rhs(), e.lhs())
             } else {
                 self.ctx.arena.alloc(e)
@@ -372,7 +372,7 @@ impl Mono {
             _ => usize::max_value(),
         };
         for (i, operand) in e.children().take(operands).enumerate() {
-            if operand.ty.is_never() {
+            if operand.diverges() {
                 let evaluated = self.ctx.arena.alloc_slice::<&IrExpr>(i + 1);
                 for (j, child) in e.children().take(i + 1).enumerate() {
                     evaluated[j] = child;
@@ -391,6 +391,19 @@ impl Mono {
         let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
         stmts[0] = before;
         stmts[1] = value;
+        self.mk_block(stmts)
+    }
+
+    /// `value`, of which something is needed that a value of type `!` does not
+    /// have (e.g. a field): it cannot be there, even if it does not diverge.
+    /// (Other values are left alone.)
+    fn mk_never(self: &mut Mono, value: &IrExpr) -> &IrExpr {
+        if !value.ty.is_never() || value.diverges() {
+            return value;
+        }
+        let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        stmts[0] = value;
+        stmts[1] = self.alloc(IrExpr::of(IrTag::Trap, self.ctx.never_ty));
         self.mk_block(stmts)
     }
 
@@ -469,7 +482,7 @@ impl Mono {
         // surrounding if-expression sees `()` instead of `!`, breaking
         // unification with a value-producing then-arm.
         for (i, stmt) in stmts.iter().enumerate() {
-            if stmt.ty.is_never() {
+            if stmt.diverges() {
                 stmts = stmts[..i + 1];
                 break;
             }
@@ -2125,9 +2138,10 @@ impl Mono {
                 let is_inclusive = expr.flag();
                 let (raw_lower, raw_upper, elem_ty) = self.lower_range_bounds(expr);
                 if has_lower && raw_lower.ty.is_never() {
-                    return raw_lower;
+                    return self.mk_never(raw_lower);
                 }
                 if has_upper && raw_upper.ty.is_never() {
+                    raw_upper = self.mk_never(raw_upper);
                     return if has_lower { self.mk_after(raw_lower, raw_upper) } else { raw_upper };
                 }
 
@@ -3203,7 +3217,7 @@ impl Mono {
     fn lower_binary_op(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
         let fallback_ty = if op.is_comparison() || op.is_logical() { self.ctx.bool_ty } else { ir_lhs.ty };
         if ir_lhs.ty.is_never() || ir_rhs.ty.is_never() {
-            return self.mk_binary(op, ir_lhs, ir_rhs, fallback_ty);
+            return self.mk_binary(op, self.mk_never(ir_lhs), self.mk_never(ir_rhs), fallback_ty);
         }
 
         let result_ty = self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, span);
@@ -3939,7 +3953,7 @@ impl Mono {
         } else {
             self.lower_expr(value)
         };
-        if ir_val.ty.is_never() {
+        if ir_val.diverges() {
             return ir_val;
         }
         if !allows_value {
@@ -4004,7 +4018,7 @@ impl Mono {
         let iterable_ty = iterable_ir.ty;
 
         if iterable_ty.is_never() {
-            return iterable_ir;
+            return self.mk_never(iterable_ir);
         }
 
         // Try calling .iter() on the iterable to get an iterator.
@@ -4902,7 +4916,7 @@ impl Mono {
         let iterable_ty = iterable_ir.ty;
 
         if iterable_ty.is_never() {
-            return iterable_ir;
+            return self.mk_never(iterable_ir);
         }
         if iterable_ty.is_void() {
             // (It may be one because of an error.)
@@ -5059,7 +5073,7 @@ impl Mono {
             stmts.push(body_ir);
 
             // (Nothing after an iteration that does not complete runs.)
-            if body_ir.ty.is_never() {
+            if body_ir.diverges() {
                 diverges = true;
                 break;
             }
@@ -5273,7 +5287,7 @@ impl Mono {
     fn lower_deref(self: &mut Mono, expr: &Expr) -> &IrExpr {
         let ir_inner = self.lower_expr(expr.lhs());
         if ir_inner.ty.is_never() {
-            return ir_inner;
+            return self.mk_never(ir_inner);
         }
         if ir_inner.ty.tag != IrTyTag::Pointer {
             self.emit_diag(diagnostics::CodeDiagnostic::invalid_deref(expr.span));
@@ -5294,7 +5308,7 @@ impl Mono {
         }
         // (A field of what does not evaluate, e.g. an error, is not looked for.)
         if actual_obj.ty.is_never() {
-            return actual_obj;
+            return self.mk_never(actual_obj);
         }
         // Find field index on the dereferenced struct type
         let (field_idx, field_ty, field_found) = self.resolve_field(actual_obj.ty, expr.str_val());
@@ -5317,7 +5331,7 @@ impl Mono {
             ir_obj = self.mk_deref(ir_obj, ir_obj.ty.inner());
         }
         if ir_obj.ty.is_never() {
-            return ir_obj;
+            return self.mk_never(ir_obj);
         }
         // `t.(a..b)` is the tuple of those elements.
         if expr.opt_expr().is_some() && expr.opt_expr().unwrap().tag == ExprTag::Range {
@@ -5368,7 +5382,7 @@ impl Mono {
             derefed = self.mk_deref(derefed, derefed.ty.inner());
         }
         if derefed.ty.is_never() {
-            return derefed;
+            return self.mk_never(derefed);
         }
         // (Other than slices and arrays, only collections, which are
         // indexed as slices, are indexable.)
@@ -8267,8 +8281,8 @@ impl Mono {
                 let recv = self.lower_expr(expr.lhs().lhs());
                 self.suppress_field_error = prev_suppress;
                 if recv.ty.is_never() {
-                    // (The receiver diverges, so the call is never made.)
-                    return recv;
+                    // (There is no receiver, so the call is never made.)
+                    return self.mk_never(recv);
                 }
                 let recv_ty = recv.ty;
                 while recv_ty.tag == IrTyTag::Pointer {
@@ -8279,7 +8293,7 @@ impl Mono {
                     self.method_hint(recv_ty, expr.lhs().str_val()));
             } else if ir_callee.ty.is_never() {
                 // (Reported, or the call is never made.)
-                return ir_callee;
+                return self.mk_never(ir_callee);
             } else {
                 self.emit_diag(diagnostics::CodeDiagnostic::not_callable(expr.span));
             }
@@ -8371,7 +8385,7 @@ impl Mono {
         let stmts: Vector<&IrExpr> = Vector::new();
         defer stmts.free();
         for i in order {
-            if ir_fields[i].ty.is_never() {
+            if ir_fields[i].diverges() {
                 stmts.push(ir_fields[i]);
                 break;
             }
@@ -8483,7 +8497,7 @@ impl Mono {
             };
             if i + 1 < n {
                 self.check_statement(ir_stmts[i], expr.args()[i].span, diverged);
-                diverged = diverged || ir_stmts[i].ty.is_never();
+                diverged = diverged || ir_stmts[i].diverges();
             }
         }
         self.mk_block(ir_stmts)
