@@ -1,0 +1,612 @@
+// What a name that resolves to nothing may have been meant to be: a similar
+// one, or one that is not imported.
+
+use ast::*;
+use scope::{NamedItem, NamedItemTag, ScopeArena, ScopeKind};
+use std::collections::Vector;
+use std::fmt::{format, write};
+use std::option::{Option, try};
+use std::string::{StringBuf, starts_with, is_digit, is_whitespace};
+
+/// The kind of item a name is to be.
+enum Wanted {
+    Value,
+    Type,
+    Macro,
+    Function,
+}
+
+/// The most similar of the names considered, if one is similar enough to be a
+/// likely misspelling.
+struct BestMatch {
+    name: &[u8],
+    best: Option<&[u8]>,
+    distance: usize,
+}
+
+impl BestMatch {
+    fn new(name: &[u8]) -> BestMatch {
+        BestMatch { name: name, best: Option::none(), distance: usize::max_value() }
+    }
+
+    fn consider(self: &mut BestMatch, candidate: &[u8]) {
+        let len = std::cmp::max(self.name.len(), candidate.len());
+        let distance = edit_distance(self.name, candidate);
+        // (Of names of one or two letters, others are not misspellings,
+        // unless only by case.)
+        if candidate.is_empty() || distance > 0 && (len < 3 || distance > std::cmp::max(len / 3, 1)) {
+            return;
+        }
+        let better = distance < self.distance
+            || distance == self.distance && candidate.compare(&self.best.unwrap()) == std::cmp::Ordering::Less;
+        if better {
+            self.best = Option::some(candidate);
+            self.distance = distance;
+        }
+    }
+}
+
+/// How many letters have to be changed, inserted, removed or swapped with the
+/// next one to get from one name to the other, regardless of case.
+fn edit_distance(a: &[u8], b: &[u8]) -> usize {
+    use std::string::to_lower;
+
+    // Row `i` (mod 3) has the distances of `a[..i]` to each `b[..j]`.
+    let width = b.len() + 1;
+    let rows = Vector::with_capacity::<usize>(3 * width);
+    defer rows.free();
+    for j in 0usize..3 * width {
+        rows.push(j);
+    }
+    for i in 1usize..=a.len() {
+        let row = i % 3 * width;
+        let above = (i - 1) % 3 * width;
+        rows[row] = i;
+        for j in 1usize..=b.len() {
+            let x = to_lower(a[i - 1]);
+            let y = to_lower(b[j - 1]);
+            let distance = std::cmp::min(rows[above + j], rows[row + j - 1]) + 1;
+            distance = std::cmp::min(distance, rows[above + j - 1] + (x != y) as usize);
+            if i > 1 && j > 1 && x == to_lower(b[j - 2]) && to_lower(a[i - 2]) == y {
+                distance = std::cmp::min(distance, rows[(i - 2) % 3 * width + j - 2] + 1);
+            }
+            rows[row + j] = distance;
+        }
+    }
+    rows[a.len() % 3 * width + b.len()]
+}
+
+/// A hint for a path that does not resolve in a scope.
+fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wanted) -> Option<&[u8]> {
+    if segments.is_empty() {
+        return Option::none();
+    }
+    let last = segments.len() - 1;
+
+    // The first segment that does not resolve, in the module (or type) that
+    // those before it lead to.
+    let module: Option<u32> = Option::none();
+    let failing = 0usize;
+    if segments[0].is_empty() {
+        module = Option::some(0u32);
+        failing = 1;
+    } else if last > 0 {
+        let first = scopes.resolve_scoped(scope_idx, segments[0]);
+        if first.is_some() {
+            module = Option::some(first.unwrap().kind.scope_idx);
+            failing = 1;
+        }
+    }
+    while module.is_some() && failing < last {
+        let item = scopes.resolve_in_module(module.unwrap(), segments[failing..failing + 1]);
+        if item.is_none() || !ScopeArena::is_scope_bearing(item.unwrap()) {
+            break;
+        }
+        module = Option::some(item.unwrap().kind.scope_idx);
+        failing += 1;
+    }
+    if failing > last {
+        return Option::none();
+    }
+    let name = segments[failing];
+
+    if module.is_none() && last == 0 {
+        let hint = switch wanted {
+            Wanted::Type => foreign_type_hint(name),
+            Wanted::Macro => foreign_macro_hint(name),
+            _ => foreign_value_hint(name),
+        };
+        if hint.is_some() {
+            return hint;
+        }
+    }
+
+    let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
+    if elsewhere.is_some() {
+        return elsewhere;
+    }
+
+    // A similar one there.
+    let best = BestMatch::new(name);
+    if module.is_some() {
+        consider_scope(scopes, module.unwrap(), wanted, failing < last, &best);
+    } else {
+        let scope = Option::some(scope_idx);
+        while scope.is_some() {
+            consider_scope(scopes, scope.unwrap(), wanted, last > 0, &best);
+            scope = scopes.get(scope.unwrap()).parent;
+        }
+    }
+    let similar = best.best?;
+    let path = StringBuf::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if i > 0 {
+            path.extend_from_slice("::");
+        }
+        path.extend_from_slice(if i == failing { similar } else { segment });
+    }
+    if wanted == Wanted::Macro {
+        path.push('!');
+    }
+    Option::some(format!("did you mean `{}`?", path).unwrap().as_slice())
+}
+
+/// A hint for a name that is one of items elsewhere: to import one, or only
+/// where they are. `accepts` tells which of them may be meant.
+fn import_hint<F: Fn(NamedItem) -> bool>(
+    scopes: &ScopeArena, name: &[u8], wanted: Wanted, import: bool, accepts: F
+) -> Option<&[u8]> {
+    let paths = item_paths(scopes, name, wanted, !import, accepts);
+    defer paths.free();
+    if paths.is_empty() || paths.len() > 4 {
+        return Option::none();
+    }
+    if paths.len() == 1 {
+        return Option::some(if import {
+            format!("add `use {};`", paths[0]).unwrap().as_slice()
+        } else {
+            format!("there is a `{}`", paths[0]).unwrap().as_slice()
+        });
+    }
+    let hint = StringBuf::from_slice(if import { "add a `use` of " } else { "there are " });
+    let conjunction = if import { " or " } else { " and " };
+    for (i, path) in paths.iter().enumerate() {
+        let separator = if i == 0 { "" } else if i + 1 < paths.len() { ", " } else { conjunction };
+        write!(&hint, "{}`{}`", separator, path).unwrap();
+    }
+    Option::some(hint.as_slice())
+}
+
+/// Consider the names in a scope and those it imports, all or only those that
+/// a path can go through.
+fn consider_scope(scopes: &ScopeArena, scope_idx: u32, wanted: Wanted, scope_bearing: bool, best: &mut BestMatch) {
+    let scope = scopes.get(scope_idx);
+    for i in 0usize..=scope.star_imports.len() {
+        let source = if i == 0 { scope } else { scopes.get(scope.star_imports[i - 1]) };
+        for (name, item) in source.items {
+            let fits = if scope_bearing { ScopeArena::is_scope_bearing(item) } else { is_wanted(scopes, item, wanted) };
+            if fits && name != best.name {
+                best.consider(name);
+            }
+        }
+    }
+}
+
+fn is_wanted(scopes: &ScopeArena, item: NamedItem, wanted: Wanted) -> bool {
+    let target = scopes.follow_use_alias(item);
+    if target.is_none() {
+        return false;
+    }
+    switch target.unwrap().kind.tag {
+        NamedItemTag::Macro => wanted == Wanted::Macro,
+        NamedItemTag::Function => wanted == Wanted::Function || wanted == Wanted::Value,
+        NamedItemTag::Struct, NamedItemTag::Enum, NamedItemTag::Protocol, NamedItemTag::TypeAlias,
+        NamedItemTag::GenericParam, NamedItemTag::BuiltinType => wanted == Wanted::Type || wanted == Wanted::Value,
+        _ => wanted == Wanted::Value,
+    }
+}
+
+/// The paths of the items of a name in modules, or also those in types,
+/// sorted.
+fn item_paths<F: Fn(NamedItem) -> bool>(
+    scopes: &ScopeArena, name: &[u8], wanted: Wanted, of_types: bool, accepts: F
+) -> Vector<&[u8]> {
+    let paths: Vector<&[u8]> = Vector::new();
+    for (idx, scope) in scopes.scopes.iter_ref().enumerate() {
+        if scope.kind != ScopeKind::Module && scope.kind != ScopeKind::Root {
+            continue;
+        }
+        let item = scope.items.get(&name);
+        if item.is_none() || item.unwrap().kind.tag == NamedItemTag::UseAlias
+            || item.unwrap().kind.tag == NamedItemTag::BuiltinType || !is_wanted(scopes, item.unwrap(), wanted)
+            || !of_types && scope_type(scopes, idx as u32).is_some() || !accepts(item.unwrap()) {
+            continue;
+        }
+        let path = item_path(scopes, idx as u32, item.unwrap());
+        if path.is_some() && !paths.iter().any(|=path, p: &[u8]| -> bool { p == path.unwrap() }) {
+            paths.push(path.unwrap());
+        }
+    }
+    // (The standard library's functions rather than those of C they are for.)
+    let is_libc = |path: &[u8]| -> bool { path.starts_with("libc::") };
+    if paths.iter().any(|path: &[u8]| -> bool { !path.starts_with("libc::") }) {
+        let kept: Vector<&[u8]> = Vector::new();
+        for path in paths {
+            if !is_libc(path) {
+                kept.push(path);
+            }
+        }
+        paths.free();
+        paths = kept;
+    }
+    std::cmp::sort(paths.as_slice_mut());
+    paths
+}
+
+/// The type whose scope this is, and the module it is in, if it is a type's.
+fn scope_type(scopes: &ScopeArena, scope_idx: u32) -> Option<(u32, NamedItem)> {
+    let parent = scopes.get(scope_idx).parent?;
+    for (_name, item) in scopes.get(parent).items {
+        if item.kind.scope_idx == scope_idx {
+            return switch item.kind.tag {
+                NamedItemTag::Struct, NamedItemTag::Enum, NamedItemTag::Protocol => Option::some((parent, item)),
+                _ => Option::none(),
+            };
+        }
+    }
+    Option::none()
+}
+
+/// The path to import an item of a module by: that in the outermost module
+/// around it which has it too (as `std::collections` has
+/// `std::collections::vector::Vector`). None if it is in one for internal use.
+fn item_path(scopes: &ScopeArena, module: u32, item: NamedItem) -> Option<&[u8]> {
+    let owner = scope_type(scopes, module);
+    if owner.is_some() {
+        let path = item_path(scopes, owner.unwrap().0, owner.unwrap().1)?;
+        return Option::some(format!("{}::{}", path, item.name).unwrap().as_slice());
+    }
+
+    let module_names: Vector<&[u8]> = Vector::new();
+    defer module_names.free();
+    // How many of them are not needed.
+    let skipped = 0usize;
+    let cur = Option::some(module);
+    while cur.is_some() {
+        let found = scopes.resolve_in_module(cur.unwrap(), &[item.name]);
+        if found.is_some() && ScopeArena::span_key(found.unwrap().span) == ScopeArena::span_key(item.span) {
+            skipped = module_names.len();
+        }
+        let name = scopes.scope_name(cur.unwrap());
+        if name == "tests" || name == "internal" {
+            return Option::none();
+        }
+        if !name.is_empty() {
+            module_names.push(name);
+        }
+        cur = scopes.get(cur.unwrap()).parent;
+    }
+    let path = StringBuf::new();
+    for i in 0usize..module_names.len() - skipped {
+        path.extend_from_slice(module_names[module_names.len() - 1 - i]);
+        path.extend_from_slice("::");
+    }
+    path.extend_from_slice(item.name);
+    Option::some(path.as_slice())
+}
+
+/// For the names of other languages' types.
+fn foreign_type_hint(name: &[u8]) -> Option<&[u8]> {
+    let hint = switch name {
+        "unsafe" => "there are no `unsafe` blocks: any code can use pointers",
+        "str" => "a string is a slice of bytes: `&[u8]`",
+        "String", "string" => "a string is a slice of bytes, `&[u8]`; `std::string::StringBuf` is one that can grow",
+        "Vec" => "add `use std::collections::Vector;` and use `Vector`",
+        "int" => "an `int` is an `i32`",
+        "long" => "a `long` is an `i64`",
+        "float" => "a `float` is an `f32`",
+        "double" => "a `double` is an `f64`",
+        "char", "byte" => "a byte is a `u8`",
+        "void" => "that is `()`, or `&void` for an untyped pointer",
+        _ => return Option::none(),
+    };
+    Option::some(hint)
+}
+
+/// For what other languages call values.
+fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
+    let hint = switch name {
+        "Some" => "it is `Option::some`",
+        "None" => "it is `Option::none()`",
+        "Ok" => "it is `Result::ok`",
+        "Err" => "it is `Result::err`",
+        "NULL", "nullptr", "nil" => "it is `null`",
+        "print", "printf" => "print with the macro `println!`, e.g. `println!(\"{}\", x)`",
+        _ => return Option::none(),
+    };
+    Option::some(hint)
+}
+
+/// For what other languages (Rust) have macros for.
+fn foreign_macro_hint(name: &[u8]) -> Option<&[u8]> {
+    let hint = switch name {
+        "vec" => "there is `Vector::from_slice(&[1, 2, 3])`",
+        "matches" => "there is no pattern matching: compare values, or use e.g. `x.is_some()`",
+        _ => return Option::none(),
+    };
+    Option::some(hint)
+}
+
+/// The source code around a syntax error.
+struct SyntaxErrorPlace {
+    source: &[u8],
+    start: usize,
+    end: usize,
+}
+
+impl SyntaxErrorPlace {
+    fn is_word(byte: u8) -> bool {
+        byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte.is_digit() || byte == '_'
+    }
+
+    /// The word at a position, "" if there is none.
+    fn word_at(self: &SyntaxErrorPlace, start: usize) -> &[u8] {
+        let end = start;
+        while end < self.source.len() && SyntaxErrorPlace::is_word(self.source[end]) {
+            end += 1;
+        }
+        self.source[start..end]
+    }
+
+    /// The position of the last character that is no space before the error.
+    fn before(self: &SyntaxErrorPlace) -> Option<usize> {
+        let i = self.start;
+        while i > 0 {
+            i -= 1;
+            if !self.source[i].is_whitespace() {
+                return Option::some(i);
+            }
+        }
+        Option::none()
+    }
+
+    fn char_before(self: &SyntaxErrorPlace) -> u8 {
+        self.before().map(|=self, i: usize| -> u8 { self.source[i] }).unwrap_or(0)
+    }
+
+    /// The word before the error.
+    fn word_before(self: &SyntaxErrorPlace) -> &[u8] {
+        let last = self.before();
+        if last.is_none() {
+            return "";
+        }
+        let start = last.unwrap() + 1;
+        while start > 0 && SyntaxErrorPlace::is_word(self.source[start - 1]) {
+            start -= 1;
+        }
+        self.source[start..last.unwrap() + 1]
+    }
+
+    /// The first position after the error that is no space.
+    fn after(self: &SyntaxErrorPlace) -> usize {
+        let i = self.end;
+        while i < self.source.len() && self.source[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    /// The keyword of the item (`struct`, `enum`, `fn`, ...) whose braces the
+    /// error is directly in, or "" if it is in none.
+    fn enclosing_item(self: &SyntaxErrorPlace) -> &[u8] {
+        let depth = 0;
+        let i = self.start;
+        loop {
+            if i == 0 {
+                return "";
+            }
+            i -= 1;
+            switch self.source[i] {
+                '}' => depth += 1,
+                '{' => {
+                    if depth == 0 { break; }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        SyntaxErrorPlace { source: self.source, start: i, end: i }.statement_word()
+    }
+
+    /// The first word of the item or statement the error is in.
+    fn statement_word(self: &SyntaxErrorPlace) -> &[u8] {
+        let i = self.start;
+        while i > 0 && !std::string::contains(";{}]", self.source[i - 1..i]) {
+            i -= 1;
+        }
+        self.word_at(SyntaxErrorPlace { source: self.source, start: i, end: i }.after())
+    }
+
+    fn char_after(self: &SyntaxErrorPlace) -> u8 {
+        let i = self.after();
+        if i < self.source.len() { self.source[i] } else { 0 }
+    }
+}
+
+/// A hint for a syntax error (at `start..end`): for what is written
+/// differently in other languages, mostly.
+fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
+    let place = SyntaxErrorPlace { source: source, start: start, end: end };
+    let text = source[start..end];
+    if text.is_empty() {
+        return Option::none();
+    }
+    let word = place.word_at(start);
+    let before = place.word_before();
+    let char_before = place.char_before();
+    let char_after = place.char_after();
+
+    if word == "let" {
+        return Option::some(if before == "if" || before == "while" {
+            "there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`"
+        } else {
+            "outside functions, declare a `const X: T = ...;` or `static x: T = ...;`"
+        });
+    }
+    if (before == "mut" || before == "const") && place.start > before.len() {
+        let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };
+        if pointer.char_before() == '*' {
+            return Option::some("pointers are `&T` and `&mut T`");
+        }
+    }
+    let item = place.enclosing_item();
+    if item == "enum" && text[0] == '(' {
+        return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
+    }
+    if (word == "struct" || word == "union") && std::string::contains(text, "(") {
+        return Option::some("the fields of a `struct` have names: `struct S { x: i32 }`");
+    }
+    if (item == "struct" || item == "union") && std::string::contains(text, ";") {
+        return Option::some("fields are separated by `,`");
+    }
+    if char_before == '[' && text[text.len() - 1] == ';' {
+        return Option::some("there is no `[x; n]`: declare `let a: [T; n];`, then `a[..].fill(x)`");
+    }
+    if text[0].is_digit() && end < source.len() && SyntaxErrorPlace::is_word(source[end]) {
+        return Option::some(if source[end] == '_' {
+            "numbers are written without separators"
+        } else {
+            "a number can end in its type: `1u8`, `1i64`, `1usize`, `1.5f32`"
+        });
+    }
+    for name in [word, before] {
+        let hint = foreign_syntax_hint(name);
+        if hint.is_some() {
+            return hint;
+        }
+    }
+
+    if text.starts_with("++") || text.starts_with("--") {
+        return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
+    }
+    if text[0] == '|' {
+        return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
+    }
+    if text[0] == '"' {
+        return Option::some(if text.len() > 1 && std::string::contains(text[1..], "\"") {
+            "there may be a `,` or an operator missing before the string"
+        } else {
+            "the string is not closed"
+        });
+    }
+    if text[0] == '\'' {
+        return Option::some("there are no lifetimes");
+    }
+    if word == "self" || text.starts_with("&self") || text.starts_with("&mut self") {
+        return Option::some("`self` has a type like other parameters: `self: &T` (`T` being the type of the `impl`)");
+    }
+    if word == "else" || word == "if" {
+        return Option::some("the branches of an `if` are blocks: `if x { ... } else { ... }`");
+    }
+    if word == "for" {
+        return Option::some(if text.starts_with("for (") {
+            "a `for` loop is over an iterable: `for i in 0..10 { ... }`"
+        } else if place.statement_word() == "impl" {
+            "methods are in the `impl` of the type itself, those of protocols too"
+        } else {
+            "the body of a loop is a block: `for x in xs { ... }`"
+        });
+    }
+    if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
+        return Option::some("there is no `?:`: `if x { a } else { b }`");
+    }
+    if std::string::contains(text, "=>") && char_before == '{' && text[text.len() - 1] == ';' || word == "_" && char_before == ';' {
+        return Option::some("the cases of a `switch` are separated by `,`");
+    }
+    if text.len() > word.len() && !word.is_empty() && !word[0].is_digit() && !std::string::contains(text, "=>") && source[SyntaxErrorPlace { source: source, start: start, end: start + word.len() }.after()] == '='
+        && (char_before == '{' || char_before == ',') {
+        return Option::some(format!("a field is initialized with `{}: ...`", word).unwrap().as_slice());
+    }
+    // (`name` where there should be `name: ...`)
+    let only_word = word.len() == text.len();
+    if only_word && !word[0].is_digit() {
+        if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {
+            return Option::some(if place.statement_word() == "macro" {
+                format!("the parameters of a macro start with `$`: `${}`", word).unwrap().as_slice()
+            } else {
+                format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice()
+            });
+        }
+        if (char_before == '{' || char_before == ',') && (char_after == '}' || char_after == ',') {
+            return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+        }
+    }
+    // (A complete operand, and then another one.)
+    let statement = place.statement_word();
+    let in_header = statement == "for" || statement == "while" || statement == "if";
+    if only_word && !in_header && word != "fn" && place.after() > end && (SyntaxErrorPlace::is_word(char_after) || char_after == '"') {
+        return Option::some(format!("there may be a `;` or an operator missing after `{}`", word).unwrap().as_slice());
+    }
+    Option::none()
+}
+
+/// For the keywords of other languages, before or in a syntax error.
+fn foreign_syntax_hint(keyword: &[u8]) -> Option<&[u8]> {
+    let hint = switch keyword {
+        "mut" => "variables can be changed as they are: `let x = 1;`",
+        "pub" => "all items are public, there is no `pub`",
+        "var" => "variables are declared with `let`",
+        "match" => "it is called `switch`: `switch x { 1, 2 => ..., _ => ... }`",
+        "trait", "interface" => "it is called `protocol`",
+        "import", "include" => "items are imported with `use`, e.g. `use std::collections::Vector;`",
+        "mod" => "each file is a module, which is not declared: give all the files to aluminac",
+        "func", "function", "def" => "functions are declared with `fn`",
+        "class" => "there are no classes: declare a `struct`, and its methods in an `impl` block",
+        "and" => "it is written `&&`",
+        "or" => "it is written `||`",
+        "not" => "it is written `!`",
+        "use" => "there may be a `;` missing",
+        _ => return Option::none(),
+    };
+    Option::some(hint)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_syntax_hint() {
+        let source: &[u8] = "fn main() { let mut x = 1 foo(); }";
+        let mut_at = std::string::find(source, "x =").unwrap();
+        assert!(syntax_hint(source, mut_at, mut_at + 1).unwrap().starts_with("variables can be changed"));
+        let one_at = mut_at + 4;
+        assert!(syntax_hint(source, one_at, one_at + 1).unwrap().starts_with("there may be a `;`"));
+        assert!(syntax_hint(source, 0, 2).is_none());
+        assert!(syntax_hint("", 0, 0).is_none());
+    }
+
+    #[test]
+    fn test_edit_distance() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("prinln", "println"), 1);
+        assert_eq!(edit_distance("lenght", "length"), 1);
+        assert_eq!(edit_distance("Vector", "vector"), 0);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn test_best_match() {
+        let best = BestMatch::new("lenght");
+        for name in ["len", "is_empty", "length", "width"] {
+            best.consider(name);
+        }
+        assert_eq!(best.best.unwrap(), "length");
+
+        let none = BestMatch::new("x");
+        none.consider("y");
+        assert!(none.best.is_none());
+        none.consider("X");
+        assert_eq!(none.best.unwrap(), "X");
+    }
+}

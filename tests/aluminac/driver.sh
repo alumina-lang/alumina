@@ -122,6 +122,31 @@ esac
 check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
 check link_error 1 "linking failed" "$ALUMINAC" hello.alu -o hello --link-args -lno_such_library
 
+echo 'fn main() { let unused = 1; }' > warning.alu
+cat > steps.alu <<'ALU'
+fn count(n: i32) -> i32 { let i = 0; while i < n { i += 1; } i }
+fn depth(n: i32) -> i32 { if n == 0 { 0 } else { 1 + depth(n - 1) } }
+const COUNT: i32 = count(1000);
+const DEPTH: i32 = depth(50);
+fn main() { println!("{} {}", COUNT, DEPTH); }
+ALU
+compile_and_run_steps() {
+    "$@" steps.alu -o steps && ./steps
+}
+check warning 0 "warning: unused variable" "$ALUMINAC" warning.alu -o warning
+check allow_warnings 0 "" "$ALUMINAC" -Z allow-warnings warning.alu -o warning
+if "$ALUMINAC" -Zallow-warnings warning.alu -o warning 2>&1 | grep -q warning; then
+    echo "test allowed_warnings_not_shown ... FAIL"
+    FAIL=$((FAIL + 1))
+fi
+check deny_warnings 1 "error: unused variable" "$ALUMINAC" -Z deny-warnings warning.alu
+check environment_options 1 "error: unused variable" env ALUMINA_OPTIONS="deny-warnings" "$ALUMINAC" warning.alu
+check const_eval_limits 0 "1000 50" compile_and_run_steps "$ALUMINAC"
+check const_eval_max_iterations 1 "max iterations exceeded" "$ALUMINAC" -Z const-eval-max-iterations=100 steps.alu
+check const_eval_max_depth 1 "max recursion depth exceeded" "$ALUMINAC" -Z const-eval-max-depth=10 steps.alu
+check unknown_z_option 1 "unknown or invalid option \`nope\`" "$ALUMINAC" -Z nope steps.alu
+check invalid_z_option 1 "unknown or invalid option \`const-eval-max-depth=x\`" "$ALUMINAC" -Z const-eval-max-depth=x steps.alu
+
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"
     exit 1

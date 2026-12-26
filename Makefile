@@ -266,6 +266,7 @@ test-driver: $(ALUMINAC)
 # the annotations give.
 test-diag: $(ALUMINAC)
 	python3 tests/aluminac/diag_check.py $(ALUMINAC) $(TEST_FILTER)
+	python3 tests/aluminac/hint_check.py $(ALUMINAC)
 
 # The debug information tests (tests/debuginfo): programs run in lldb.
 test-debuginfo: $(ALUMINAC)

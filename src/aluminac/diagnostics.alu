@@ -10,6 +10,8 @@ enum DiagLevel {
     Error,
     Warning,
     Note,
+    /// What to do about the diagnostic before it.
+    Hint,
     /// A warning its lint is allowed for.
     Allowed,
 }
@@ -84,6 +86,8 @@ struct LintOverride {
 
 struct SourceFile {
     path: &[u8],
+    /// Whether it is one of the standard library's.
+    in_sysroot: bool,
     contents: &[u8],
     // Line start offsets for line number lookup
     line_starts: &[u32],
@@ -312,6 +316,10 @@ impl CodeDiagnostic {
         CodeDiagnostic::_new_named(DiagLevel::Note, span, CodeDiagKind::GenericError, msg)
     }
 
+    fn hint(msg: &[u8]) -> CodeDiagnostic {
+        CodeDiagnostic::_new_named(DiagLevel::Hint, Span::empty(), CodeDiagKind::GenericError, msg)
+    }
+
     // --- Formattable implementation (deferred formatting) ---
 
     fn fmt<F: std::fmt::Formatter<F>>(self: &CodeDiagnostic, f: &mut F) -> std::fmt::Result {
@@ -374,6 +382,8 @@ struct DiagnosticContext {
     overrides: std::collections::Vector<LintOverride>,
     /// How many diagnostics `apply_lint_overrides` has seen.
     overrides_applied: usize,
+    /// What to do with warnings that no attribute is about.
+    default_action: LintAction,
     /// The lint warnings given (see `emit`).
     lints_seen: std::collections::HashSet<u64>,
     /// The diagnostics given (see `emit`).
@@ -386,12 +396,13 @@ struct DiagnosticContext {
 }
 
 impl DiagnosticContext {
-    fn new() -> DiagnosticContext {
+    fn new(default_action: LintAction) -> DiagnosticContext {
         DiagnosticContext {
             files: std::collections::Vector::new(),
             expansions: std::collections::Vector::new(),
             overrides: std::collections::Vector::new(),
             overrides_applied: 0,
+            default_action: default_action,
             lints_seen: std::collections::HashSet::new(),
             seen: std::collections::HashSet::new(),
             dropped: false,
@@ -401,11 +412,12 @@ impl DiagnosticContext {
         }
     }
 
-    fn add_file(self: &mut DiagnosticContext, path: &[u8], contents: &[u8], arena: &mut aluminac_common::arena::Arena) -> u32 {
+    fn add_file(self: &mut DiagnosticContext, path: &[u8], in_sysroot: bool, contents: &[u8], arena: &mut aluminac_common::arena::Arena) -> u32 {
         let id = self.files.len() as u32;
         let line_starts = compute_line_starts(contents, arena);
         self.files.push(SourceFile {
             path: path,
+            in_sysroot: in_sysroot,
             contents: contents,
             line_starts: line_starts,
         });
@@ -423,13 +435,13 @@ impl DiagnosticContext {
     fn apply_lint_overrides(self: &mut DiagnosticContext) {
         for i in self.overrides_applied..self.errors.len() {
             let diag = &self.errors[i];
-            if diag.level != DiagLevel::Warning || diag.lint.is_empty() {
+            if diag.level != DiagLevel::Warning {
                 continue;
             }
-            let action = LintAction::Warn;
+            let action = self.default_action;
             let innermost: u32 = 0xffffffffu32;
             for o in self.overrides.iter_ref() {
-                let applies = (o.lint.is_empty() || o.lint == diag.lint)
+                let applies = !diag.lint.is_empty() && (o.lint.is_empty() || o.lint == diag.lint)
                     && o.span.file_id == diag.span.file_id
                     && o.span.start <= diag.span.start && diag.span.end <= o.span.end;
                 if applies && o.span.end - o.span.start < innermost {
@@ -529,6 +541,22 @@ impl DiagnosticContext {
         self.emit(note);
     }
 
+    /// What to do about the diagnostic given last.
+    fn hint(self: &mut DiagnosticContext, message: &[u8]) {
+        self.attach(CodeDiagnostic::hint(message));
+    }
+
+    /// The place to show a diagnostic at: that of the code, or if it is in the
+    /// standard library's macros, of the program's code that uses them.
+    fn shown_span(self: &DiagnosticContext, span: Span) -> Span {
+        let result = span;
+        while result.expansion != 0 && (result.expansion as usize) <= self.expansions.len()
+            && result.file_id < self.files.len() as u32 && self.files[result.file_id as usize].in_sysroot {
+            result = self.expansions[result.expansion as usize - 1].call_site;
+        }
+        if result.is_empty() { span } else { result }
+    }
+
     fn emit_all(self: &DiagnosticContext) {
         let stderr = StdioStream::stderr();
         let f = std::io::BufferedWriter::new(&stderr, 4096);
@@ -536,69 +564,75 @@ impl DiagnosticContext {
             let _ = f.flush();
             f.free();
         };
-        // Dedup adjacent identical diagnostics by (kind, span). The mono
-        // pass can re-emit the same error if a generic instantiates twice
-        // with the same shape — only show it once.
-        let prev_kind: i32 = -1i32;
-        let prev_file: u32 = 0u32;
-        let prev_start: u32 = 0u32;
-        let prev_end: u32 = 0u32;
-        let allowed = false;
+        // Of adjacent diagnostics of the same kind at the same place, only
+        // the first one is shown (generic code gives them for each instance).
+        let prev_kind: Option<CodeDiagKind> = Option::none();
+        let prev_span = Span::empty();
+        // Whether the last diagnostic is not shown (nor are its notes).
+        let skipped = false;
+        // Whether the code around a diagnostic in the standard library is
+        // still to be shown: that of the program which leads to it.
+        let show_use = false;
         for i in 0usize..self.errors.len() {
             let diag = &self.errors[i];
-            // (With the notes of an allowed warning.)
-            if diag.attached {
-                if allowed {
-                    continue;
-                }
-            } else {
-                allowed = diag.level == DiagLevel::Allowed;
-            }
-            // Compare against the previous unsuppressed diagnostic.
-            let cur_kind = diag.kind as i32;
-            if i > 0usize
-                && cur_kind == prev_kind
-                && diag.span.file_id == prev_file
-                && diag.span.start == prev_start
-                && diag.span.end == prev_end {
+            if diag.attached && skipped {
                 continue;
             }
-            prev_kind = cur_kind;
-            prev_file = diag.span.file_id;
-            prev_start = diag.span.start;
-            prev_end = diag.span.end;
+            // (Each expansion of a macro is a place of its own.)
+            let same = prev_kind.is_some() && prev_kind.unwrap() == diag.kind && prev_span == diag.span;
+            if !diag.attached {
+                skipped = same || diag.level == DiagLevel::Allowed;
+            }
+            if same {
+                continue;
+            }
+            prev_kind = Option::some(diag.kind);
+            prev_span = diag.span;
             if diag.level == DiagLevel::Allowed {
                 continue;
             }
             let level_str: &[u8] = switch diag.level {
                 DiagLevel::Error => "error",
                 DiagLevel::Warning => "warning",
+                DiagLevel::Hint => "  hint",
                 _ => "note",
             };
 
             let _ = write!(&f, "{}: {}", level_str, diag);
 
             // Show location if span has meaningful data (skip empty/sentinel spans)
-            let has_location = diag.span.file_id < self.files.len() as u32
-                && (diag.span.start != 0u32 || diag.span.end != 0u32);
+            let span = self.shown_span(diag.span);
+            let has_location = span.file_id < self.files.len() as u32
+                && (span.start != 0u32 || span.end != 0u32);
             if has_location {
-                let file = &self.files[diag.span.file_id as usize];
-                let (line, col) = file.line_col(diag.span.start);
+                let file = &self.files[span.file_id as usize];
+                let (line, col) = file.line_col(span.start);
                 let _ = write!(&f, "\n  --> {}:{}:{}", file.path, line, col);
                 // Render the source snippet for errors and warnings, but
                 // suppress for Notes (mono instantiation chains can be 5-10
                 // frames deep and rendering each as a full snippet floods).
                 let render_snippet = switch diag.level {
-                    DiagLevel::Error => true,
-                    DiagLevel::Warning => true,
-                    _ => false,
+                    DiagLevel::Error, DiagLevel::Warning => {
+                        show_use = file.in_sysroot;
+                        true
+                    }
+                    _ => show_use && diag.kind == CodeDiagKind::InstantiationNote && !file.in_sysroot,
                 };
+                if render_snippet && !file.in_sysroot {
+                    show_use = false;
+                }
                 if render_snippet {
-                    let _ = self.render_source_snippet(&f, file, diag.span, line, col);
+                    let _ = self.render_source_snippet(&f, file, span, line, col);
                 }
             }
             // The macro invocations the code comes from, innermost first.
-            let expansion = diag.span.expansion;
+            if span.expansion != diag.span.expansion {
+                let file = &self.files[diag.span.file_id as usize];
+                let (line, col) = file.line_col(diag.span.start);
+                let macro_name = self.expansions[diag.span.expansion as usize - 1].macro_name;
+                let _ = write!(&f, "\nnote: in the standard library's macro `{}!`\n  --> {}:{}:{}", macro_name, file.path, line, col);
+            }
+            let expansion = span.expansion;
             let depth = 0;
             while expansion != 0 && (expansion as usize) <= self.expansions.len() && depth < 32 {
                 let exp = self.expansions[expansion as usize - 1];
@@ -703,7 +737,7 @@ mod tests {
 
     #[test]
     fn test_innermost_lint_level_wins() {
-        let diag = DiagnosticContext::new();
+        let diag = DiagnosticContext::new(LintAction::Warn);
         defer diag.free();
         diag.add_override(LintOverride { span: span(0, 100), lint: "", action: LintAction::Deny });
         diag.add_override(LintOverride { span: span(10, 50), lint: "unused_variable", action: LintAction::Allow });
@@ -721,7 +755,7 @@ mod tests {
 
     #[test]
     fn test_lint_given_once_per_place() {
-        let diag = DiagnosticContext::new();
+        let diag = DiagnosticContext::new(LintAction::Warn);
         defer diag.free();
         diag.emit(lint_at(1, 2));
         diag.attach(CodeDiagnostic::generic_note(span(3, 4), "in instantiation of ..."));
