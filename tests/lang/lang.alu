@@ -1363,6 +1363,38 @@ fn test_infer_from_unit_call() {
     assert_eq!(size_of_argument(unit_result().unwrap()), 0);
 }
 
+fn static_for_tuple_sum() -> i32 {
+    for const (a, b, c) in [(1, 2, 3), (4, 5, 6)] {
+        return a + b + c;
+    }
+}
+
+#[test]
+fn test_static_for_tuple() {
+    assert_eq!(static_for_tuple_sum(), 6);
+
+    let log = std::string::StringBuf::new();
+    defer log.free();
+    for const (name, n) in [("a", 1u8), ("bc", 2)] {
+        std::fmt::write!(&log, "{}{} ", name, n).unwrap();
+        for const (i, m) in [n, n + 1].iter().enumerate() {
+            let sum = i as u8 + m;
+            std::fmt::write!(&log, "{} ", sum).unwrap();
+        }
+    }
+    assert_eq!(log.as_slice(), "a1 1 3 bc2 2 4 ");
+
+    // The whole tuple, other compound values.
+    let sum = 0;
+    for const t in [(1, 2), (3, 4)] {
+        sum += t.0 * t.1;
+    }
+    for const o in [Option::some(100), Option::none()] {
+        sum += o.unwrap_or(1000);
+    }
+    assert_eq!(sum, 1114);
+}
+
 fn defer_in_static_for(log: &mut std::string::StringBuf, stop: i32) -> bool {
     for const i in 0..3 {
         let name = '0' + i as u8;

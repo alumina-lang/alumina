@@ -41,7 +41,7 @@ struct Mono {
     suppress_field_error: bool,
     // Compile-time constant replacements for static for loop variables.
     // When a local ID is in this map, lower_variable produces a literal instead of a Local ref.
-    const_replacements: HashMap<usize, ConstValue>,
+    const_replacements: HashMap<usize, StaticForVariable>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -113,10 +113,16 @@ struct FnState {
     yield_type: Option<&IrTy>,
     recv_type: &IrTy,
     loop_contexts: Vector<LoopContext>,
-    const_replacements: HashMap<usize, ConstValue>,
+    const_replacements: HashMap<usize, StaticForVariable>,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
+}
+
+/// The value of a `for const` loop's variable in the current iteration.
+struct StaticForVariable {
+    value: ConstValue,
+    ty: &IrTy,
 }
 
 struct LoopContext {
@@ -2227,9 +2233,9 @@ impl Mono {
         switch expr.tag {
             ExprTag::Local => {
                 // Check for compile-time constant replacement (static for loop variables)
-                let const_val = self.const_replacements.get(&expr.id()._value);
-                if const_val.is_some() {
-                    return self.constvalue_to_ir(const_val.unwrap(), self.ctx.void_ty);
+                let variable = self.const_replacements.get(&expr.id()._value);
+                if variable.is_some() {
+                    return self.constvalue_to_ir(variable.unwrap().value, variable.unwrap().ty);
                 }
                 let ty = self.local_types.get(&expr.id()._value);
                 let local_ty = if ty.is_some() { ty.unwrap() } else {
@@ -4653,6 +4659,9 @@ impl Mono {
         if iterable_ty.is_void() {
             return self.mk_void();
         }
+        if iterable_ty.is_never() {
+            return iterable_ir;
+        }
 
         // 2. Store iterable in a local, call .iter() — same as lower_for_iterator
         let iterable_var_id = self.ctx.id_gen.next_id();
@@ -4710,45 +4719,62 @@ impl Mono {
         // ir_functions / ir_globals, which the evaluator holds slices of.
         let sf_vars: HashMap<usize, ConstValue> = HashMap::new();
         defer sf_vars.free();
-        let init_result = self.const_evaluator(&sf_vars).eval(init_block);
-        if init_result.is_err() {
+        let init = self.const_evaluator(&sf_vars).outcome(init_block);
+        if init.value.is_none() {
+            self.report_const_outcome(init, expr.lhs().span);
             return self.mk_void();
+        }
+
+        // `next` returns an Option<T>: its fields are `_is_some` and `_inner`.
+        let elem_ty = if ir_next_call.ty.tag == IrTyTag::Struct && ir_next_call.ty.struct_ref().fields.len() == 2 {
+            ir_next_call.ty.struct_ref().fields[1].ty
+        } else {
+            self.ctx.void_ty
+        };
+        let names = expr.args();
+        if !names.is_empty() {
+            let message = if elem_ty.tag != IrTyTag::Tuple {
+                std::fmt::format!("type mismatch: expected 'tuple', got '{}'", self.type_name(elem_ty)).unwrap().as_slice()
+            } else if names.len() > elem_ty.elems().len() {
+                std::fmt::format!("too many loop variables (iterator yields `{}`)", self.type_name(elem_ty)).unwrap().as_slice()
+            } else {
+                ""
+            };
+            if !message.is_empty() {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, message));
+                return self.mk_void();
+            }
         }
 
         // 6. Drive iteration: const-eval .next() repeatedly, lower body per value
         let stmts: Vector<&IrExpr> = Vector::new();
-        let loop_var_id = expr.id()._value;
         let diverges = false;
 
         loop {
-            let next_result = self.const_evaluator(&sf_vars).eval(ir_next_call);
-            if next_result.is_err() { break; }
+            let next = self.const_evaluator(&sf_vars).outcome(ir_next_call);
+            if next.value.is_none() || next.value.unwrap().tag != CValTag::Struct {
+                self.report_const_outcome(next, expr.lhs().span);
+                break;
+            }
 
-            // Result is Option<T> struct: { _is_some: bool, _inner: T }
-            let opt_val = next_result.unwrap();
-            if opt_val.tag != CValTag::Struct { break; }
-
-            // Check _is_some (field index 0)
             let is_some = false;
-            for field in opt_val.fields().iter() {
-                if field.field_idx == 0u32 {
-                    is_some = field.value.int_val() != 0;
-                    break;
+            let value = ConstValue::make_void();
+            for field in next.value.unwrap().fields() {
+                switch field.field_idx {
+                    0 => is_some = field.value.int_val() != 0,
+                    1 => value = field.value,
+                    _ => {},
                 }
             }
             if !is_some { break; }
 
-            // Extract _inner (field index 1)
-            let inner_val = ConstValue::make_void();
-            for field in opt_val.fields().iter() {
-                if field.field_idx == 1u32 {
-                    inner_val = field.value;
-                    break;
-                }
+            if names.is_empty() {
+                self.const_replacements.insert(expr.id()._value, StaticForVariable { value: value, ty: elem_ty });
             }
-
-            // Set the loop variable as a compile-time constant
-            self.const_replacements.insert(loop_var_id, inner_val);
+            for i in 0usize..names.len() {
+                let elem = if value.tag == CValTag::Tuple { value.elems()[i] } else { ConstValue::make_uninitialized() };
+                self.const_replacements.insert(names[i].id()._value, StaticForVariable { value: elem, ty: elem_ty.elems()[i] });
+            }
             // Lambdas in the body can differ per iteration.
             self.lambda_cache.clear();
 
@@ -4782,8 +4808,10 @@ impl Mono {
             }
         }
 
-        // Clean up const replacement
-        self.const_replacements.remove(&loop_var_id);
+        self.const_replacements.remove(&expr.id()._value);
+        for name in names {
+            self.const_replacements.remove(&name.id()._value);
+        }
 
         if stmts.len() == 0 {
             return self.mk_void();
@@ -7552,6 +7580,15 @@ impl Mono {
             self.ctx.static_inits.push(StaticInit { global: idx, init: runtime_init.unwrap(), locals: locals });
         }
         idx
+    }
+
+    /// An evaluation without a value: the panic or what could not be evaluated.
+    fn report_const_outcome(self: &mut Mono, outcome: const_eval::ConstEvalOutcome, span: Span) {
+        if outcome.panic_msg.is_empty() {
+            self.report_const_failure(outcome.failure, span);
+        } else {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, outcome.panic_msg));
+        }
     }
 
     /// A constant that could not be evaluated (as alumina-boot, at the

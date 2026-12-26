@@ -1399,7 +1399,14 @@ impl ConstEvaluator {
             result = Result::ok(self.return_slot);
         }
         if !self.defers.is_empty() {
-            self.run_defers(body)?;
+            let deferred = self.run_defers(body);
+            if deferred.is_err() {
+                if deferred.unwrap_err() != EvalError::Return || !self.has_return {
+                    return Result::err(deferred.unwrap_err());
+                }
+                // (A `return` in one of them: its value, and no others run.)
+                result = Result::ok(self.return_slot);
+            }
         }
         result
     }
