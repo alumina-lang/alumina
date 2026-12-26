@@ -103,7 +103,7 @@ fn lower_const_eval(m: &mut Mono, _ir_type_args: &[&IrTy], expr: &Expr) -> &IrEx
         return if m.tentative { ir_expr } else { m.mk_error() };
     }
     let result = IrExpr::void_expr(m.ctx.void_ty);
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_is_const_evaluable(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -140,7 +140,7 @@ fn lower_codegen_type_func(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) ->
     let result = IrExpr::void_expr(ir_type_args[1]);
     result.tag = IrTag::TypeLayout;
     result._data.type_layout = _IrTypeLayoutData { query: query, of: ir_type_args[0] };
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_size_of(m: &mut Mono, ir_type_args: &[&IrTy], _expr: &Expr) -> &IrExpr {
@@ -167,13 +167,13 @@ fn lower_align_of(m: &mut Mono, ir_type_args: &[&IrTy], _expr: &Expr) -> &IrExpr
 fn lower_unreachable(m: &mut Mono) -> &IrExpr {
     let result = IrExpr::void_expr(m.ctx.never_ty);
     result.tag = IrTag::Unreachable;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_trap(m: &mut Mono) -> &IrExpr {
     let result = IrExpr::void_expr(m.ctx.never_ty);
     result.tag = IrTag::Trap;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_uninitialized(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
@@ -185,7 +185,7 @@ fn lower_uninitialized(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
     };
     let result = IrExpr::void_expr(ret_ty);
     result.tag = IrTag::Undef;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_zeroed(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
@@ -196,7 +196,7 @@ fn lower_zeroed(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
     };
     let result = IrExpr::void_expr(ret_ty);
     result.tag = IrTag::Zeroed;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_dangling(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
@@ -236,7 +236,7 @@ fn lower_transmute(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr
     result._data.cast.lhs = ir_val;
     // (The target type; the const evaluator reads it.)
     result._data.cast.ir_ty = ret_ty;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_stack_alloc(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
@@ -257,7 +257,7 @@ fn lower_stack_alloc(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrEx
     if !expr.args().is_empty() {
         result._data.single.lhs = m.lower_expr(expr.args()[0]);
     }
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_llvm(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
@@ -282,7 +282,7 @@ fn lower_llvm(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
     result.tag = IrTag::LlvmIntrinsic;
     result._data.codegen.str_val = intrinsic_name;
     result._data.codegen.items = ir_args;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_atomic(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr, op: &[u8]) -> &IrExpr {
@@ -310,7 +310,7 @@ fn lower_atomic(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr, op: &[u8]) ->
     result.tag = IrTag::AtomicOp;
     result._data.codegen.str_val = op;
     result._data.codegen.items = ir_args;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_const_panic(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -340,7 +340,7 @@ fn lower_const_diag_tag(m: &mut Mono, expr: &Expr, tag: IrTag, ty: &IrTy) -> &Ir
     result.tag = tag;
     result._data.codegen.str_val = msg;
     result._data.codegen.items = items;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 /// const_alloc::<T>(len) -> &mut T, const_free::<T>(ptr), const_bake::<T>(value) -> T:
@@ -371,7 +371,7 @@ fn lower_const_heap(m: &mut Mono, ir_type_args: &[&IrTy], name: &[u8], expr: &Ex
     let result = IrExpr::void_expr(result_ty);
     result.tag = tag;
     result._data.codegen.items = items;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_compile_diag(m: &mut Mono, name: &[u8], expr: &Expr) -> &IrExpr {
@@ -397,13 +397,13 @@ fn lower_compile_diag(m: &mut Mono, name: &[u8], expr: &Expr) -> &IrExpr {
         m.emit_diag(diagnostics::CodeDiagnostic::generic_warning(span, msg));
         let result = IrExpr::void_expr(m.ctx.void_ty);
         result.tag = IrTag::Void;
-        m.ctx.arena.alloc(result)
+        m.alloc(result)
     } else {
         // compile_note
         m.emit_diag(diagnostics::CodeDiagnostic::generic_note(span, msg));
         let result = IrExpr::void_expr(m.ctx.void_ty);
         result.tag = IrTag::Void;
-        m.ctx.arena.alloc(result)
+        m.alloc(result)
     }
 }
 
@@ -414,7 +414,7 @@ fn lower_volatile(m: &mut Mono, _ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr
     }
     let result = IrExpr::void_expr(m.ctx.void_ty);
     result.tag = IrTag::Undef;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_type_id(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
@@ -454,7 +454,7 @@ fn lower_type_name(m: &mut Mono, ir_type_args: &[&IrTy], named_only: bool) -> &I
         if type_str.is_empty() {
             let result = IrExpr::void_expr(m.ctx.void_ty);
             result.tag = IrTag::Void;
-            return m.ctx.arena.alloc(result);
+            return m.alloc(result);
         }
     } else {
         // type_name: return the full type name
@@ -463,7 +463,7 @@ fn lower_type_name(m: &mut Mono, ir_type_args: &[&IrTy], named_only: bool) -> &I
     let result = IrExpr::void_expr(slice_ty);
     result.tag = IrTag::StringLit;
     result._data.lit.str_val = type_str;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_module_path(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
@@ -515,7 +515,7 @@ fn lower_module_path(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
     let result = IrExpr::void_expr(slice_ty);
     result.tag = IrTag::StringLit;
     result._data.lit.str_val = path;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_has_attribute(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
@@ -570,11 +570,11 @@ fn lower_asm(m: &mut Mono, expr: &Expr) -> &IrExpr {
         result.tag = IrTag::InlineAsm;
         result._data.codegen.str_val = expr.args()[0].str_val();
         result._data.codegen.items = &[];
-        return m.ctx.arena.alloc(result);
+        return m.alloc(result);
     }
     let result = IrExpr::void_expr(m.ctx.void_ty);
     result.tag = IrTag::Void;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_tag(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -584,7 +584,7 @@ fn lower_tag(m: &mut Mono, expr: &Expr) -> &IrExpr {
     }
     let result = IrExpr::void_expr(m.ctx.void_ty);
     result.tag = IrTag::Void;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_expect(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -607,7 +607,7 @@ fn lower_expect(m: &mut Mono, expr: &Expr) -> &IrExpr {
     result.tag = IrTag::LlvmIntrinsic;
     result._data.codegen.str_val = "llvm.expect.i1";
     result._data.codegen.items = ir_args;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_tuple_invoke(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -677,7 +677,7 @@ fn lower_tuple_invoke(m: &mut Mono, expr: &Expr) -> &IrExpr {
                 callee: ir_callee,
             };
             result._data.call.items = split_args;
-            return m.ctx.arena.alloc(result);
+            return m.alloc(result);
         }
         IrTyTag::Closure => {
             let closure_ty = ir_callee.ty;
@@ -712,7 +712,7 @@ fn lower_stop_iteration(m: &mut Mono) -> &IrExpr {
     // bails the static-for loop. At runtime (shouldn't be reached) we trap.
     let result = IrExpr::void_expr(m.ctx.never_ty);
     result.tag = IrTag::Unreachable;
-    m.ctx.arena.alloc(result)
+    m.alloc(result)
 }
 
 fn lower_with_span_of(m: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -963,7 +963,7 @@ fn lower_value_of(m: &mut Mono, ir_type_args: &[&IrTy], _expr: &Expr) -> &IrExpr
     if ir_type_args.len() < 1 || ir_type_args[0].tag != IrTyTag::ItemRef {
         let result = IrExpr::void_expr(m.ctx.void_ty);
         result.tag = IrTag::Void;
-        return m.ctx.arena.alloc(result);
+        return m.alloc(result);
     }
     let item_id = ir_type_args[0].item_ref_id();
     let sd_opt = m.ctx.static_defs.get(&item_id);

@@ -588,3 +588,9 @@ freely, subject to the following restrictions:
 Jean-loup Gailly        Mark Adler
 jloup@gzip.org          madler@alumni.caltech.edu
 ```
+
+## minicoro
+
+https://github.com/edubart/minicoro
+
+Comes with the standard library (`std/runtime/minicoro.h`) and is linked into programs compiled with `--cfg coroutines`. Copyright (c) 2021-2023 Eduardo Bart; public domain (Unlicense) or MIT No Attribution. The licences are at the end of the file.
