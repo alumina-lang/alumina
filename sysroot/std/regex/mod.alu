@@ -81,7 +81,27 @@
 use internal::{
     RegexParser, thompson_construct, Nfa, Dfa
 };
+use cmp::{DefaultEquatable, Equatable};
 use collections::Vector;
+use fmt::Formatter;
+
+/// Why a pattern is not a regular expression.
+struct Error {
+    /// Where in the pattern, in bytes.
+    position: usize,
+    /// What is wrong with it.
+    message: &[u8],
+}
+
+impl Error {
+    /// @ fmt::Formattable::fmt
+    fn fmt<F: Formatter<F>>(self: &Error, f: &mut F) -> fmt::Result {
+        fmt::write!(f, "{} at position {}", self.message, self.position)
+    }
+
+    mixin DefaultEquatable<Error>;
+    mixin Equatable<Error>;
+}
 
 /// A compiled regular expression.
 ///
@@ -116,13 +136,17 @@ impl Regex {
     /// let re = Regex::compile("foo.*bar").unwrap();
     /// defer re.free();
     /// assert!(re.is_match("foobar"));
+    ///
+    /// let error = Regex::compile("(foo").unwrap_err();
+    /// assert_eq!(error.message, "expected `)`");
+    /// assert_eq!(error.position, 4);
     /// ```
-    fn compile(pattern: &[u8]) -> Result<Regex, ()> {
+    fn compile(pattern: &[u8]) -> Result<Regex, Error> {
         // Parse the pattern
         let parser = RegexParser::new(pattern);
         let ast = parser.parse();
         if ast.is_err() {
-            return Result::err(());
+            return Result::err(ast.unwrap_err());
         }
         let ast = ast.unwrap();
         defer ast.free();
@@ -1722,5 +1746,27 @@ mod tests {
         assert_eq!(caps2.get(0).unwrap(), "abbbc");
         assert_eq!(caps2.get(1).unwrap(), "bbb");
     }
-}
 
+    #[test]
+    fn test_errors() {
+        let check = |pattern: &[u8], position: usize, message: &[u8]| {
+            let error = Regex::compile(pattern).unwrap_err();
+            assert_eq!(error.message, message);
+            assert_eq!(error.position, position);
+        };
+        check("a)", 1, "there is no group that this `)` closes");
+        check("(a", 2, "expected `)`");
+        check("(a|b", 4, "expected `)`");
+        check("a[b-", 4, "expected `]`");
+        check("[z-a]", 4, "the range ends before it starts");
+        check("a{x}", 2, "expected a number");
+        check("a{2", 3, "expected `}`");
+        check("a{3,2}", 5, "the maximum is less than the minimum");
+        check("a{99999999999999999999999}", 2, "too many repetitions");
+        check("a\\", 2, "expected a character after `\\`");
+        check("\\xg0", 2, "expected a hexadecimal digit");
+        check("[\\u00", 5, "expected a hexadecimal digit");
+        check("(?=a)", 2, "expected `:`, as `(?:` starts a group that is not captured");
+        check("a\xff", 1, "invalid UTF-8");
+    }
+}

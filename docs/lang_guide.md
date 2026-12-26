@@ -797,7 +797,7 @@ const TOO_LARGE: u8 = 300.5 as u8;
 assert_eq!(TOO_LARGE, 255);
 ```
 
-Arithmetic wraps around when the result does not fit, also with signed integers. Methods such as [`wrapping_add` and `checked_add`](https://docs.alumina-lang.net/std/builtins/i32.html) say what is meant. (With `alumina-boot`, overflow of signed integers and floating point numbers that do not fit are undefined at run time, as they are in C.)
+Arithmetic wraps around when the result does not fit, also with signed integers. Methods such as [`wrapping_add`, `checked_add` and `saturating_add`](https://docs.alumina-lang.net/std/builtins/i32.html) say what is meant. (With `alumina-boot`, overflow of signed integers and floating point numbers that do not fit are undefined at run time, as they are in C.)
 
 Dividing by zero and shifting by at least the number of bits panic in debug mode. In constants they are errors, and so is overflow of signed integers.
 

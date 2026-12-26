@@ -59,9 +59,12 @@ impl Finder {
         }
         switch e.tag {
             ExprTag::Let => {
+                // (First, as its type may be that of a variable in it.)
+                self.visit(e.opt_expr().unwrap_or(null));
                 if e.opt_ty().is_none() && e.opt_expr().is_some() {
                     self.add_variable(e.id()._value, e.opt_expr().unwrap());
                 }
+                return;
             }
             ExprTag::For => {
                 if e.lhs().tag == ExprTag::Range {
@@ -175,7 +178,15 @@ impl Finder {
                 let items = e.args();
                 !items.is_empty() && self.is_untyped(items[items.len() - 1])
             }
-            _ => is_arithmetic(e) && self.is_untyped(e.lhs()) && self.is_untyped(e.rhs()),
+            ExprTag::Switch => !e.switch_arms().is_empty() && e.switch_arms().iter().all(|=self, arm: SwitchArm| -> bool {
+                self.is_untyped(arm.body)
+            }) && (e.opt_expr().is_none() || self.is_untyped(e.opt_expr().unwrap())),
+            ExprTag::Binary => if e.bin_op().is_shift() {
+                self.is_untyped(e.lhs())
+            } else {
+                is_arithmetic(e) && self.is_untyped(e.lhs()) && self.is_untyped(e.rhs())
+            },
+            _ => false,
         }
     }
 
@@ -206,9 +217,38 @@ impl Finder {
             }
             self.found.insert(id);
             self.must_be_index(variable.unwrap().value, region);
-        } else if e.tag == ExprTag::Range || is_arithmetic(e) {
-            self.must_be_index(e.lhs(), region);
-            self.must_be_index(e.rhs(), region);
+            return;
+        }
+        switch e.tag {
+            ExprTag::Range => {
+                self.must_be_index(e.lhs(), region);
+                self.must_be_index(e.rhs(), region);
+            }
+            ExprTag::Binary => {
+                if is_arithmetic(e) {
+                    self.must_be_index(e.lhs(), region);
+                    self.must_be_index(e.rhs(), region);
+                } else if e.bin_op().is_shift() {
+                    self.must_be_index(e.lhs(), region);
+                }
+            }
+            ExprTag::If => {
+                self.must_be_index(e.lhs(), region);
+                self.must_be_index(e.opt_expr().unwrap_or(null), region);
+            }
+            ExprTag::Block => {
+                let items = e.args();
+                if !items.is_empty() {
+                    self.must_be_index(items[items.len() - 1], region);
+                }
+            }
+            ExprTag::Switch => {
+                for arm in e.switch_arms() {
+                    self.must_be_index(arm.body, region);
+                }
+                self.must_be_index(e.opt_expr().unwrap_or(null), region);
+            }
+            _ => {}
         }
     }
 

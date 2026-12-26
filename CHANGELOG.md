@@ -26,7 +26,8 @@ If you have used `alumina-boot`:
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of integers; `HashSet::is_subset` and `is_disjoint`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- `Regex::compile` says what is wrong with a pattern, and where. It accepted some that are not valid, such as `a)`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
@@ -40,7 +41,7 @@ If you have used `alumina-boot`:
 
 ### Tools
 
-- Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
+- Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables, or reads a variable that has no value yet.
 - The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.

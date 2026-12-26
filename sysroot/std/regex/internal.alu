@@ -10,6 +10,7 @@
 use collections::{Vector, HashSet};
 use string::{StringBuf, unicode};
 use cmp::{sort_by_key, sort, max};
+use regex::Error;
 
 /// Pseudo-characters for anchors (beyond valid Unicode range)
 const START_OF_STRING: u32 = 0x110000;
@@ -792,6 +793,11 @@ fn thompson_construct(node: &RegexNode, nfa: &mut Nfa) -> NfaFragment {
     }
 }
 
+/// The most repetitions that `{n}` can ask for, as each of them is a part of
+/// the automaton.
+const MAX_REPETITIONS: usize = 10000;
+const INVALID_UTF8: &[u8] = "invalid UTF-8";
+
 /// Simple regex parser
 /// Parses a subset of regex syntax: literals, ., *, +, ?, |, (), []
 struct RegexParser {
@@ -850,13 +856,23 @@ impl RegexParser {
         }
     }
 
+    /// The error that something is wrong at the current position.
+    fn error<T>(self: &RegexParser, message: &[u8]) -> Result<T, Error> {
+        Result::err(Error { position: self.pos, message: message })
+    }
+
     /// Parse full regex
-    fn parse(self: &mut RegexParser) -> Result<RegexNode, ()> {
-        self.parse_alternation()
+    fn parse(self: &mut RegexParser) -> Result<RegexNode, Error> {
+        let node = self.parse_alternation()?;
+        if self.pos < self.input.len() {
+            node.free();
+            return self.error("there is no group that this `)` closes");
+        }
+        Result::ok(node)
     }
 
     /// Parse alternation (lowest precedence): a|b|c
-    fn parse_alternation(self: &mut RegexParser) -> Result<RegexNode, ()> {
+    fn parse_alternation(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let left = self.parse_concatenation();
         if left.is_err() {
             return left;
@@ -878,7 +894,7 @@ impl RegexParser {
     }
 
     /// Parse concatenation: abc
-    fn parse_concatenation(self: &mut RegexParser) -> Result<RegexNode, ()> {
+    fn parse_concatenation(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let nodes: Vector<RegexNode> = Vector::new();
 
         loop {
@@ -909,7 +925,7 @@ impl RegexParser {
     }
 
     /// Parse postfix operators: *, +, ?
-    fn parse_postfix(self: &mut RegexParser) -> Result<RegexNode, ()> {
+    fn parse_postfix(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let base = self.parse_atom();
         if base.is_err() {
             return base;
@@ -938,14 +954,14 @@ impl RegexParser {
             let min_result = self.parse_number();
             if min_result.is_err() {
                 base.free();
-                return Result::err(());
+                return Result::err(min_result.unwrap_err());
             }
             let min = min_result.unwrap();
 
             let ch2 = self.peek();
             if ch2.is_none() {
                 base.free();
-                return Result::err(());
+                return self.error("expected `}`");
             }
 
             if ch2.unwrap() == '}' {
@@ -957,7 +973,7 @@ impl RegexParser {
                 let ch3 = self.peek();
                 if ch3.is_none() {
                     base.free();
-                    return Result::err(());
+                    return self.error("expected `}`");
                 }
 
                 if ch3.unwrap() == '}' {
@@ -969,13 +985,17 @@ impl RegexParser {
                     let max_result = self.parse_number();
                     if max_result.is_err() {
                         base.free();
-                        return Result::err(());
+                        return Result::err(max_result.unwrap_err());
                     }
                     let max = max_result.unwrap();
+                    if max < min {
+                        base.free();
+                        return self.error("the maximum is less than the minimum");
+                    }
 
                     if self.peek().is_none() || self.peek().unwrap() != '}' {
                         base.free();
-                        return Result::err(());
+                        return self.error("expected `}`");
                     }
                     self.advance();
 
@@ -983,7 +1003,7 @@ impl RegexParser {
                 }
             } else {
                 base.free();
-                Result::err(())
+                self.error("expected `}`")
             }
         } else {
             Result::ok(base)
@@ -991,7 +1011,7 @@ impl RegexParser {
     }
 
     /// Parse a decimal number from the input
-    fn parse_number(self: &mut RegexParser) -> Result<usize, ()> {
+    fn parse_number(self: &mut RegexParser) -> Result<usize, Error> {
         let start_pos = self.pos;
 
         while self.pos < self.input.len() {
@@ -1004,7 +1024,7 @@ impl RegexParser {
         }
 
         if self.pos == start_pos {
-            return Result::err(());  // No digits found
+            return self.error("expected a number");
         }
 
         // Convert to number
@@ -1012,25 +1032,25 @@ impl RegexParser {
         for i in start_pos..self.pos {
             let digit = (self.input[i] - '0') as usize;
             result = result * 10usize + digit;
+            if result > MAX_REPETITIONS {
+                self.pos = start_pos;
+                return self.error("too many repetitions");
+            }
         }
 
         Result::ok(result)
     }
 
     /// Parse hex escape sequence: \xHH or \uHHHH
-    fn parse_hex_escape(self: &mut RegexParser, num_digits: usize) -> Result<RegexNode, ()> {
-        let value_result = self.parse_hex_value(num_digits);
-        if value_result.is_err() {
-            return Result::err(());
-        }
-        Result::ok(RegexNode::literal(value_result.unwrap()))
+    fn parse_hex_escape(self: &mut RegexParser, num_digits: usize) -> Result<RegexNode, Error> {
+        Result::ok(RegexNode::literal(self.parse_hex_value(num_digits)?))
     }
 
     /// Parse atomic expression: literal, ., [], ()
-    fn parse_atom(self: &mut RegexParser) -> Result<RegexNode, ()> {
+    fn parse_atom(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let ch = self.peek();
         if ch.is_none() {
-            return Result::err(());
+            return self.error("unexpected end");
         }
 
         if ch.unwrap() == '(' {
@@ -1045,8 +1065,7 @@ impl RegexParser {
                     self.advance();
                     is_non_capturing = true;
                 } else {
-                    // Invalid syntax after (?
-                    return Result::err(());
+                    return self.error("expected `:`, as `(?:` starts a group that is not captured");
                 }
             }
 
@@ -1066,7 +1085,7 @@ impl RegexParser {
             let closing = self.peek();
             if closing.is_none() || closing.unwrap() != ')' {
                 inner.unwrap().free();
-                return Result::err(());
+                return self.error("expected `)`");
             }
             self.advance();
 
@@ -1096,7 +1115,7 @@ impl RegexParser {
             self.advance();
             let escaped = self.consume_char();
             if escaped.is_none() {
-                return Result::err(());
+                return self.error(if self.pos < self.input.len() { INVALID_UTF8 } else { "expected a character after `\\`" });
             }
             let esc = escaped.unwrap();
 
@@ -1141,23 +1160,23 @@ impl RegexParser {
             // Literal character
             let literal = self.consume_char();
             if literal.is_none() {
-                return Result::err(());
+                return self.error(INVALID_UTF8);
             }
             Result::ok(RegexNode::literal(literal.unwrap()))
         }
     }
 
     /// Parse a single character in a character class (handles escapes)
-    fn parse_class_char(self: &mut RegexParser) -> Result<u32, ()> {
+    fn parse_class_char(self: &mut RegexParser) -> Result<u32, Error> {
         if self.peek().is_none() {
-            return Result::err(());
+            return self.error("expected `]`");
         }
 
         if self.peek().unwrap() == '\\' {
             self.advance();
             let esc = self.consume_char();
             if esc.is_none() {
-                return Result::err(());
+                return self.error(if self.pos < self.input.len() { INVALID_UTF8 } else { "expected a character after `\\`" });
             }
             let esc_ch = esc.unwrap();
 
@@ -1170,18 +1189,10 @@ impl RegexParser {
                 Result::ok('\r' as u32)
             } else if esc_ch == 'x' as u32 {
                 // Hex escape
-                let value_result = self.parse_hex_value(2);
-                if value_result.is_err() {
-                    return Result::err(());
-                }
-                Result::ok(value_result.unwrap())
+                self.parse_hex_value(2)
             } else if esc_ch == 'u' as u32 {
                 // Unicode escape
-                let value_result = self.parse_hex_value(4);
-                if value_result.is_err() {
-                    return Result::err(());
-                }
-                Result::ok(value_result.unwrap())
+                self.parse_hex_value(4)
             } else {
                 // Literal escaped character (e.g., \], \-, \\)
                 Result::ok(esc_ch)
@@ -1191,18 +1202,18 @@ impl RegexParser {
             if ch.is_some() {
                 Result::ok(ch.unwrap())
             } else {
-                Result::err(())
+                self.error(INVALID_UTF8)
             }
         }
     }
 
     /// Parse hex value (helper for parse_hex_escape and parse_class_char)
-    fn parse_hex_value(self: &mut RegexParser, num_digits: usize) -> Result<u32, ()> {
+    fn parse_hex_value(self: &mut RegexParser, num_digits: usize) -> Result<u32, Error> {
         let value = 0u32;
 
         for _ in 0usize..num_digits {
             if self.pos >= self.input.len() {
-                return Result::err(());
+                return self.error("expected a hexadecimal digit");
             }
 
             let ch = self.input[self.pos];
@@ -1215,7 +1226,7 @@ impl RegexParser {
             } else if ch >= 'A' && ch <= 'F' {
                 digit = (ch - 'A') as u32 + 10u32;
             } else {
-                return Result::err(());
+                return self.error("expected a hexadecimal digit");
             }
 
             value = value * 16u32 + digit;
@@ -1224,16 +1235,16 @@ impl RegexParser {
 
         // Validate Unicode codepoint range
         if value > 0x10FFFF {
-            return Result::err(());
+            return self.error("there is no such Unicode character");
         }
 
         Result::ok(value)
     }
 
     /// Parse character class: [abc], [a-z], [^abc]
-    fn parse_char_class(self: &mut RegexParser) -> Result<RegexNode, ()> {
+    fn parse_char_class(self: &mut RegexParser) -> Result<RegexNode, Error> {
         if self.peek().is_none() || self.peek().unwrap() != '[' {
-            return Result::err(());
+            return self.error("expected `[`");
         }
         self.advance();
 
@@ -1249,7 +1260,7 @@ impl RegexParser {
             let ch = self.peek();
             if ch.is_none() {
                 class.free();
-                return Result::err(());
+                return self.error("expected `]`");
             }
             if ch.unwrap() == ']' {
                 self.advance();
@@ -1259,7 +1270,7 @@ impl RegexParser {
             let start_result = self.parse_class_char();
             if start_result.is_err() {
                 class.free();
-                return Result::err(());
+                return Result::err(start_result.unwrap_err());
             }
             let start = start_result.unwrap();
 
@@ -1275,7 +1286,11 @@ impl RegexParser {
                     let end_result = self.parse_class_char();
                     if end_result.is_err() {
                         class.free();
-                        return Result::err(());
+                        return Result::err(end_result.unwrap_err());
+                    }
+                    if end_result.unwrap() < start {
+                        class.free();
+                        return self.error("the range ends before it starts");
                     }
                     class.add_interval(start, end_result.unwrap());
                 }
