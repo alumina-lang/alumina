@@ -573,33 +573,21 @@ impl Mono {
             }
             TyTag::Named => {
                 let item_ref = ItemRef { id: ty.id() };
+                let params = self.type_generic_params(ty.id());
+                if params.is_some() {
+                    self.check_generic_arity(params.unwrap(), &[], self.type_span);
+                }
                 self.resolve_named_type(item_ref, &[])
             }
             TyTag::Generic => {
-                let resolved_args = self.ctx.arena.alloc_slice::<&IrTy>(ty.elems().len());
-                for i in 0usize..ty.elems().len() {
-                    resolved_args[i] = self.resolve_type(ty.elems()[i]);
-                }
+                let resolved_args = self.resolve_types(ty.elems());
                 if ty.inner().tag == TyTag::Named {
                     let item_ref = ItemRef { id: ty.inner().id() };
                     // (As many arguments as the item has parameters, or
                     // fewer for defaulted ones.)
-                    let id = item_ref.id._value;
-                    let params: Option<&[GenericParam]> = if self.ctx.struct_defs.get(&id).is_some() {
-                        Option::some(self.ctx.struct_defs.get(&id).unwrap().generic_params)
-                    } else if self.ctx.protocol_defs.get(&id).is_some() {
-                        Option::some(self.ctx.protocol_defs.get(&id).unwrap().generic_params)
-                    } else if self.ctx.type_aliases.get(&id).is_some() {
-                        Option::some(self.ctx.type_aliases.get(&id).unwrap().generic_params)
-                    } else {
-                        Option::none()
-                    };
+                    let params = self.type_generic_params(item_ref.id);
                     if params.is_some() {
-                        self.check_generic_arity(params.unwrap(), resolved_args.len(), self.type_span);
-                        // (Extra ones were reported.)
-                        if resolved_args.len() > params.unwrap().len() {
-                            resolved_args = resolved_args[0..params.unwrap().len()];
-                        }
+                        resolved_args = self.check_generic_arity(params.unwrap(), resolved_args, self.type_span);
                     }
                     self.resolve_named_type(item_ref, resolved_args)
                 } else {
@@ -1111,7 +1099,8 @@ impl Mono {
     }
 
     fn complete_type_args(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) -> &[&IrTy] {
-        if type_args.len() == 0 || type_args.len() >= params.len() {
+        if type_args.len() >= params.len()
+            || (type_args.len() == 0 && params.iter().any(|p: GenericParam| -> bool { p.default_ty.is_none() })) {
             return type_args;
         }
         let full = self.ctx.arena.alloc_slice::<&IrTy>(params.len());
@@ -2451,10 +2440,7 @@ impl Mono {
                         let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
                         if mixin_ast_args.is_some() {
                             let ast_args = mixin_ast_args.unwrap();
-                            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                            for i in 0usize..ast_args.len() {
-                                resolved[i] = self.resolve_type(ast_args[i]);
-                            }
+                            let resolved = self.resolve_types(ast_args);
                             let _ = self.bind_proto_generics(def, resolved);
                         }
                     }
@@ -2743,10 +2729,7 @@ impl Mono {
                     self.type_map.insert(ids[0]._value, ty);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             // Bind protocol generics (Self + others) via type_map; the
             // remaining slots after that are the method's own generics that
             // mono_function will assign positionally to def.generic_params.
@@ -2814,7 +2797,12 @@ impl Mono {
                 // are not applied (so with `type Result<T> = Result<T, Error>`,
                 // `Result::ok(())` can still be a `Result<(), fmt::Error>`).
                 let target = if alias.target.tag == TyTag::Generic { alias.target.inner() } else { alias.target };
-                concrete_ty = self.resolve_type(target);
+                // (`Vector::new()`: its arguments are inferred.)
+                concrete_ty = if target.tag == TyTag::Named {
+                    self.resolve_named_type(ItemRef { id: target.id() }, &[])
+                } else {
+                    self.resolve_type(target)
+                };
                 // Restore saved type_map entries
                 for gi in 0usize..alias.generic_params.len() {
                     if had_params[gi] {
@@ -2949,10 +2937,7 @@ impl Mono {
                     if ast_args.len() > 0 {
                         self.bind_placeholders_from_ast_vs_ir(ast_args[0], concrete_ty);
                     }
-                    let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                    for i in 0usize..ast_args.len() {
-                        resolved[i] = self.resolve_type(ast_args[i]);
-                    }
+                    let resolved = self.resolve_types(ast_args);
                     let _ = self.bind_proto_generics(def, resolved);
                 }
             }
@@ -3455,6 +3440,14 @@ impl Mono {
         for i in 0usize..after {
             self.unify_type_for_inference(param_tys[at + 1 + i], arg_tys[spread_end + i], inferred, found, generic_params);
         }
+    }
+
+    fn resolve_types(self: &mut Mono, tys: &[&Ty]) -> &[&IrTy] {
+        let resolved = self.ctx.arena.alloc_slice::<&IrTy>(tys.len());
+        for (i, ty) in tys.iter().enumerate() {
+            resolved[i] = self.resolve_type(ty);
+        }
+        resolved
     }
 
     /// Resolve the types of a tuple or parameter list, splicing in the
@@ -5128,10 +5121,7 @@ impl Mono {
                     self.type_map.insert(ids[gi]._value, resolved_ty.struct_ref().type_args[gi]);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             // Bind protocol generics (Self + others) from the mixin's args via
             // type_map; what remains is the method's own.
             let consumed = self.bind_proto_generics(def, resolved);
@@ -6411,6 +6401,21 @@ impl Mono {
                     self.unify_type_for_inference(param_ty.elems()[0], ptr_ty, inferred, found, generic_params);
                 }
             }
+        } else if param_ty.tag == TyTag::Named {
+            // `W` declared in a function with a parameter `T` is a type for
+            // each `T` (see Pass2::with_enclosing_generic_params).
+            if arg_ty.tag == IrTyTag::Struct && arg_ty.struct_ref().id._value == param_ty.id()._value {
+                let def = self.ctx.struct_defs.get(&param_ty.id()._value);
+                if def.is_some() {
+                    let args = arg_ty.struct_ref().type_args;
+                    for i in 0usize..std::cmp::min(args.len(), def.unwrap().generic_params.len()) {
+                        let default_ty = def.unwrap().generic_params[i].default_ty;
+                        if default_ty.is_some() {
+                            self.unify_type_for_inference(default_ty.unwrap(), args[i], inferred, found, generic_params);
+                        }
+                    }
+                }
+            }
         } else if param_ty.tag == TyTag::Tuple && param_ty.elems().len() > 0 {
             // `()` collapses to void.
             if arg_ty.tag == IrTyTag::Tuple {
@@ -6840,9 +6845,27 @@ impl Mono {
         Option::none()
     }
 
+    /// The generic parameters of the struct, protocol or type alias `id`.
+    fn type_generic_params(self: &Mono, id: Id) -> Option<&[GenericParam]> {
+        let struct_def = self.ctx.struct_defs.get(&id._value);
+        if struct_def.is_some() {
+            return Option::some(struct_def.unwrap().generic_params);
+        }
+        let protocol = self.ctx.protocol_defs.get(&id._value);
+        if protocol.is_some() {
+            return Option::some(protocol.unwrap().generic_params);
+        }
+        self.ctx.type_aliases.get(&id._value).map(|a: &TypeAlias| -> &[GenericParam] { a.generic_params })
+    }
+
     /// Report explicit generic arguments whose number does not fit the item's
     /// generic parameters (trailing defaulted ones may be omitted).
-    fn check_generic_arity(self: &mut Mono, params: &[GenericParam], given: usize, span: Span) {
+    /// Returns those of `args` that there are parameters for.
+    fn check_generic_arity(self: &mut Mono, params: &[GenericParam], args: &[&IrTy], span: Span) -> &[&IrTy] {
+        let given = args.len();
+        while !params.is_empty() && params[params.len() - 1].is_outer {
+            params = params[..params.len() - 1];
+        }
         let required = params.len();
         while required > 0 && params[required - 1].default_ty.is_some() {
             required -= 1;
@@ -6850,9 +6873,13 @@ impl Mono {
         if given < required || given > params.len() {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
                 span,
-                std::fmt::format!("{} generic parameters expected, {} found", params.len(), given).unwrap().as_slice(),
+                std::fmt::format!(
+                    "{} generic parameter{} expected, {} found",
+                    params.len(), if params.len() == 1 { "" } else { "s" }, given,
+                ).unwrap().as_slice(),
             ));
         }
+        args[..std::cmp::min(given, params.len())]
     }
 
     /// Call the lang-item function `name` (e.g. `slice_index`) with explicit
@@ -6909,10 +6936,7 @@ impl Mono {
         // Resolve type args from explicit turbofish
         let type_args: &[&IrTy] = &[];
         if expr.type_args().len() > 0 {
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved = self.resolve_types(expr.type_args());
             type_args = resolved;
         }
 
@@ -7171,10 +7195,7 @@ impl Mono {
                     self.type_map.insert(ids[gi]._value, resolved_ty.struct_ref().type_args[gi]);
                 }
             }
-            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-            for i in 0usize..ast_args.len() {
-                resolved[i] = self.resolve_type(ast_args[i]);
-            }
+            let resolved = self.resolve_types(ast_args);
             let consumed = self.bind_proto_generics(def, resolved);
             method_type_args = resolved[consumed..];
         }
@@ -7184,10 +7205,7 @@ impl Mono {
         // The function's generic_params are [K, V], so combined = [i32, String]
         let combined_type_args = method_type_args;
         if expr.type_args().len() > 0 {
-            let resolved_turbofish = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved_turbofish[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved_turbofish = self.resolve_types(expr.type_args());
             if method_type_args.len() > 0 {
                 // Combine: struct type args first, then turbofish type args
                 let total = method_type_args.len() + expr.type_args().len();
@@ -7842,10 +7860,7 @@ impl Mono {
                 let def = fn_def.unwrap();
                 if def.abi.is_some() && def.abi.unwrap() == "intrinsic" {
                     // Resolve type args for intrinsics
-                    let ir_type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-                    for i in 0usize..expr.type_args().len() {
-                        ir_type_args[i] = self.resolve_type(expr.type_args()[i]);
-                    }
+                    let ir_type_args = self.resolve_types(expr.type_args());
                     return self.lower_intrinsic(def.name, expr.type_args(), ir_type_args, expr);
                 }
             }
@@ -7879,21 +7894,16 @@ impl Mono {
         if expr.tag == ExprTag::TurbofishValue && expr.lhs().tag == ExprTag::StaticRef {
             let sd_opt = self.ctx.static_defs.get(&expr.lhs().id()._value);
             if sd_opt.is_some() && sd_opt.unwrap().generic_params.len() > 0 {
-                let type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-                for i in 0usize..expr.type_args().len() {
-                    type_args[i] = self.resolve_type(expr.type_args()[i]);
-                }
-                return self.lower_static_ref(sd_opt.unwrap(), type_args);
+                let type_args = self.resolve_types(expr.type_args());
+                let params = sd_opt.unwrap().generic_params;
+                return self.lower_static_ref(sd_opt.unwrap(), self.check_generic_arity(params, type_args, expr.span));
             }
         }
 
         // Check for turbofish generic calls: func::<T>(args)
         if expr.type_args().len() > 0 && expr.lhs().tag == ExprTag::FnRef {
             // Resolve type args
-            let resolved_type_args = self.ctx.arena.alloc_slice::<&IrTy>(expr.type_args().len());
-            for i in 0usize..expr.type_args().len() {
-                resolved_type_args[i] = self.resolve_type(expr.type_args()[i]);
-            }
+            let resolved_type_args = self.resolve_types(expr.type_args());
 
             // Look up the function definition
             let fn_def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
@@ -7934,7 +7944,7 @@ impl Mono {
 
                 // Explicit generic arguments are all or nothing (as in
                 // alumina-boot); only defaulted trailing ones may be left out.
-                self.check_generic_arity(def.generic_params, resolved_type_args.len(), expr.span);
+                resolved_type_args = self.check_generic_arity(def.generic_params, resolved_type_args, expr.span);
 
                 // If fewer explicit type args than generic params, infer the rest
                 let call_ta = resolved_type_args;
@@ -8071,10 +8081,7 @@ impl Mono {
                         let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
                         if mixin_ast_args.is_some() {
                             let ast_args = mixin_ast_args.unwrap();
-                            let resolved = self.ctx.arena.alloc_slice::<&IrTy>(ast_args.len());
-                            for i in 0usize..ast_args.len() {
-                                resolved[i] = self.resolve_type(ast_args[i]);
-                            }
+                            let resolved = self.resolve_types(ast_args);
                             let _ = self.bind_proto_generics(def, resolved);
                             did_mixin_self = true;
                         }

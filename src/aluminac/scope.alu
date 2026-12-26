@@ -684,6 +684,37 @@ impl ScopeArena {
         Option::none()
     }
 
+    /// The generic parameters of the functions (and of the `impl`s and
+    /// protocols of these) that `scope_idx` is in, innermost first; none for
+    /// what is not in a function. Those that are shadowed are left out.
+    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<GenericParam> {
+        let result: Vector<GenericParam> = Vector::new();
+        let in_function = false;
+        while scope_idx.is_some() {
+            let scope = self.get(scope_idx.unwrap());
+            if scope.kind == ScopeKind::Module {
+                break;
+            }
+            in_function = in_function || scope.kind == ScopeKind::Function;
+            let first = result.len();
+            for (name, item) in scope.items {
+                if item.kind.tag == NamedItemTag::GenericParam
+                    && !result.iter().any(|=name, p: GenericParam| -> bool { p.name == name }) {
+                    result.push(GenericParam::plain(item.kind.id(), name));
+                }
+            }
+            // (The items are not in order.)
+            std::cmp::sort_by(result[first..], |a: &GenericParam, b: &GenericParam| -> std::cmp::Ordering {
+                a.id._value.compare(&b.id._value)
+            });
+            scope_idx = scope.parent;
+        }
+        if !in_function {
+            result.clear();
+        }
+        result
+    }
+
     /// Recover the source name of `scope_idx` by searching its parent's items
     /// for a NamedItem that points back to it. Returns "" if not found (e.g.
     /// the root scope or anonymous scopes like blocks).

@@ -726,6 +726,23 @@ impl Pass1 {
             self.impl_generic_param_names = &[];
             self.impl_decl = Option::none();
         }
+        if resolved.is_some() && resolved.unwrap().kind.tag == scope::NamedItemTag::Struct {
+            // (See Pass2::with_enclosing_generic_params.)
+            let enclosing = self.ctx.scopes.enclosing_generic_params(self.ctx.scopes.get(child_scope).parent);
+            defer enclosing.free();
+            if !enclosing.is_empty() {
+                let ids: Vector<Id> = Vector::from_slice(self.impl_generic_param_ids);
+                let names: Vector<&[u8]> = Vector::from_slice(self.impl_generic_param_names);
+                defer ids.free();
+                defer names.free();
+                for param in enclosing {
+                    ids.push(param.id);
+                    names.push(param.name);
+                }
+                self.impl_generic_param_ids = self.ctx.arena.alloc_slice_copy::<Id>(ids.as_slice());
+                self.impl_generic_param_names = self.ctx.arena.alloc_slice_copy::<&[u8]>(names.as_slice());
+            }
+        }
         self.visit_children_by_field(node, FieldKind::Body);
 
         self.current_scope = prev;

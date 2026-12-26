@@ -381,12 +381,13 @@ impl Pass2 {
                 let impl_node = pending.impl_decl.unwrap();
                 impl_gps = self.parse_generic_params(impl_node, pending.scope_idx);
             }
-            let use_parsed = impl_gps.len() == impl_count;
+            // (For an impl of a local struct, those of the function follow.)
+            let use_parsed = impl_gps.len() <= impl_count;
 
             let total = impl_count + fn_generic_params.len();
             let combined = self.ctx.arena.alloc_slice::<GenericParam>(total);
             for i in 0usize..impl_count {
-                if use_parsed {
+                if use_parsed && i < impl_gps.len() {
                     // Keep the per-impl id captured in pass1 (the parsed id
                     // also resolves to it post-rebind, but the captured one
                     // is authoritative for the multi-impl rebind machinery).
@@ -548,6 +549,7 @@ impl Pass2 {
                         negative_bounds: negative_bounds,
                         any_bounds: any_bounds,
                         default_ty: default_ty,
+                        is_outer: false,
                     });
                 }
             }
@@ -555,6 +557,29 @@ impl Pass2 {
 
         if params.len() == 0 {
             return &[];
+        }
+        self.ctx.arena.alloc_slice_copy::<GenericParam>(params.as_slice())
+    }
+
+    /// `own` and the generic parameters of the functions that the item with
+    /// them, declared in `scope_idx`, is in. A local struct (or const) can use
+    /// them, and is then another one for each instance of the function: they
+    /// are parameters of its own that nobody has to give, as they default to
+    /// what they are where it is used.
+    fn with_enclosing_generic_params(self: &mut Pass2, own: &[GenericParam], scope_idx: Option<u32>) -> &[GenericParam] {
+        let enclosing = self.ctx.scopes.enclosing_generic_params(scope_idx);
+        defer enclosing.free();
+        if enclosing.is_empty() {
+            return own;
+        }
+        let params: Vector<GenericParam> = Vector::from_slice(own);
+        defer params.free();
+        for param in enclosing {
+            if !own.iter().any(|=param, p: GenericParam| -> bool { p.id._value == param.id._value }) {
+                param.default_ty = Option::some(self.ctx.alloc_ty(Ty::placeholder(param.id)));
+                param.is_outer = true;
+                params.push(param);
+            }
         }
         self.ctx.arena.alloc_slice_copy::<GenericParam>(params.as_slice())
     }
@@ -1133,7 +1158,8 @@ impl Pass2 {
     }
 
     fn build_struct(self: &mut Pass2, node: Node, pending: &PendingStruct) {
-        let generic_params = self.parse_generic_params(node, pending.scope_idx);
+        let generic_params = self.with_enclosing_generic_params(
+            self.parse_generic_params(node, pending.scope_idx), self.ctx.scopes.get(pending.scope_idx).parent);
 
         // Parse fields
         let fields: Vector<StructField> = Vector::new();
@@ -1529,7 +1555,12 @@ impl Pass2 {
             init: init,
             attributes: pending.attributes,
             is_const: pending.is_const,
-            generic_params: generic_params,
+            // (A static is the same one in all instances of the function.)
+            generic_params: if pending.is_const {
+                self.with_enclosing_generic_params(generic_params, Option::some(pending.scope_idx))
+            } else {
+                generic_params
+            },
         };
         self.ctx.items.push(item);
     }
