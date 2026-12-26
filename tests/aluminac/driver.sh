@@ -120,7 +120,68 @@ case "$(uname -m)" in
     *) other=x86_64-unknown-linux-gnu ;;
 esac
 check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
+# (Paths are quoted for the shell, and the runtime support of coroutines is
+# linked.)
+cat > coroutine.alu <<'ALU'
+fn* numbers() -> Coroutine<i32> { yield 1; yield 2; }
+
+fn main() {
+    let numbers = numbers();
+    defer numbers.close();
+    for i in numbers { println!("number {}", i); }
+}
+ALU
+compile_and_run_in_directory() {
+    mkdir -p "it's \$here" && "$ALUMINAC" "$@" -o "it's \$here/a b" && "./it's \$here/a b" && ls "it's \$here"
+}
+check quoted_paths 0 "Hello, world!
+a b" compile_and_run_in_directory hello.alu
+check coroutines 0 "number 1
+number 2
+a b" compile_and_run_in_directory --cfg coroutines coroutine.alu
+check coroutines_not_enabled 1 "coroutines are not enabled (use --cfg coroutines)" "$ALUMINAC" coroutine.alu
+# (An exported static is there even if nothing uses it.)
+cat > lib.alu <<'ALU'
+#[export] static ONE: i32 = 1;
+#[export] static ZEROS: [i32; 4];
+#[export] static AT_START: i32 = libc::getpid();
+ALU
+cat > lib.c <<'C'
+#include <stdio.h>
+#include <unistd.h>
+extern int ONE, ZEROS[4], AT_START;
+int main() { printf("%d %d %d\n", ONE, ZEROS[3], AT_START == getpid()); }
+C
+compile_library() {
+    "$ALUMINAC" lib.alu -O2 -c -o lib.o && cc lib.c lib.o -o lib && ./lib
+}
+check exported_statics 0 "1 0 1" compile_library
 check link_error 1 "linking failed" "$ALUMINAC" hello.alu -o hello --link-args -lno_such_library
+
+echo 'fn main() { let unused = 1; }' > warning.alu
+cat > steps.alu <<'ALU'
+fn count(n: i32) -> i32 { let i = 0; while i < n { i += 1; } i }
+fn depth(n: i32) -> i32 { if n == 0 { 0 } else { 1 + depth(n - 1) } }
+const COUNT: i32 = count(1000);
+const DEPTH: i32 = depth(50);
+fn main() { println!("{} {}", COUNT, DEPTH); }
+ALU
+compile_and_run_steps() {
+    "$@" steps.alu -o steps && ./steps
+}
+check warning 0 "warning: unused variable" "$ALUMINAC" warning.alu -o warning
+check allow_warnings 0 "" "$ALUMINAC" -Z allow-warnings warning.alu -o warning
+if "$ALUMINAC" -Zallow-warnings warning.alu -o warning 2>&1 | grep -q warning; then
+    echo "test allowed_warnings_not_shown ... FAIL"
+    FAIL=$((FAIL + 1))
+fi
+check deny_warnings 1 "error: unused variable" "$ALUMINAC" -Z deny-warnings warning.alu
+check environment_options 1 "error: unused variable" env ALUMINA_OPTIONS="deny-warnings" "$ALUMINAC" warning.alu
+check const_eval_limits 0 "1000 50" compile_and_run_steps "$ALUMINAC"
+check const_eval_max_iterations 1 "max iterations exceeded" "$ALUMINAC" -Z const-eval-max-iterations=100 steps.alu
+check const_eval_max_depth 1 "max recursion depth exceeded" "$ALUMINAC" -Z const-eval-max-depth=10 steps.alu
+check unknown_z_option 1 "unknown or invalid option \`nope\`" "$ALUMINAC" -Z nope steps.alu
+check invalid_z_option 1 "unknown or invalid option \`const-eval-max-depth=x\`" "$ALUMINAC" -Z const-eval-max-depth=x steps.alu
 
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"

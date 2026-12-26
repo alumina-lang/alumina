@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 ALUMINAC = sys.argv[1] if len(sys.argv) > 1 else "build/debug/aluminac"
 FILTER = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -57,50 +58,52 @@ def aluminac_diagnostics(output, path):
     return [(d["level"], d["message"], *d["places"][0]) for d in diags if d["places"]]
 
 
+def check(name):
+    """What is wrong with the diagnostics of a test."""
+    path = os.path.join(DIAG_DIR, name)
+    with open(path) as f:
+        contents = f.read()
+    directives = dict(re.findall(r"^//!\s*([a-zA-Z0-9_]+):\s*(.*)$", contents, flags=re.MULTILINE))
+    extra = [a for a in json.loads(directives.get("extra_args", "[]")) if not a.startswith("-Z")]
+    expected = expected_diagnostics(contents)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [ALUMINAC, "--sysroot", "sysroot", "-o", os.path.join(tmp, "out"), *extra, f"main={path}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+        )
+    got = aluminac_diagnostics(proc.stderr, path)
+
+    problems = []
+    # (Each diagnostic is given once, as alumina-boot's.)
+    for diag in sorted(set(got)):
+        if got.count(diag) > 1:
+            problems.append(f"  line {diag[2]}: {diag[0]} given {got.count(diag)} times: {diag[1]}")
+    got = [(level, message, line) for level, message, line, _ in got]
+    for line, diags in sorted(expected.items()):
+        for level, kind, message in diags:
+            if not any(g[0] == level and g[2] == line for g in got):
+                problems.append(f"  line {line}: missing {level}({kind}): {message}")
+    for level, message, line in got:
+        if level == "error" and not any(e[0] == "error" for e in expected.get(line, [])):
+            problems.append(f"  line {line}: unexpected error: {message}")
+    expects_failure = int(directives.get("exit_code", "0")) != 0
+    if expects_failure != (proc.returncode != 0) and not problems:
+        problems.append(f"  exit code {proc.returncode} (alumina-boot: {directives.get('exit_code', '0')})")
+    return problems
+
+
 def main():
-    passed, failed = 0, []
-    for name in sorted(os.listdir(DIAG_DIR)):
-        if not name.endswith(".alu") or FILTER not in name:
-            continue
-        path = os.path.join(DIAG_DIR, name)
-        with open(path) as f:
-            contents = f.read()
-        directives = dict(re.findall(r"^//!\s*([a-zA-Z0-9_]+):\s*(.*)$", contents, flags=re.MULTILINE))
-        extra = [a for a in json.loads(directives.get("extra_args", "[]")) if not a.startswith("-Z")]
-        expected = expected_diagnostics(contents)
+    names = [n for n in sorted(os.listdir(DIAG_DIR)) if n.endswith(".alu") and FILTER in n]
+    failed = 0
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for name, problems in zip(names, pool.map(check, names)):
+            if problems:
+                failed += 1
+                print(f"{name}: FAIL")
+                print("\n".join(problems))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [ALUMINAC, "--sysroot", "sysroot", "-o", os.path.join(tmp, "out"), *extra, f"main={path}"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
-            )
-        got = aluminac_diagnostics(proc.stderr, path)
-
-        problems = []
-        # (Each diagnostic is given once, as alumina-boot's.)
-        for diag in sorted(set(got)):
-            if got.count(diag) > 1:
-                problems.append(f"  line {diag[2]}: {diag[0]} given {got.count(diag)} times: {diag[1]}")
-        got = [(level, message, line) for level, message, line, _ in got]
-        for line, diags in sorted(expected.items()):
-            for level, kind, message in diags:
-                if not any(g[0] == level and g[2] == line for g in got):
-                    problems.append(f"  line {line}: missing {level}({kind}): {message}")
-        for level, message, line in got:
-            if level == "error" and not any(e[0] == "error" for e in expected.get(line, [])):
-                problems.append(f"  line {line}: unexpected error: {message}")
-        expects_failure = int(directives.get("exit_code", "0")) != 0
-        if expects_failure != (proc.returncode != 0) and not problems:
-            problems.append(f"  exit code {proc.returncode} (alumina-boot: {directives.get('exit_code', '0')})")
-
-        if problems:
-            failed.append(name)
-            print(f"{name}: FAIL")
-            print("\n".join(problems))
-        else:
-            passed += 1
-
-    print(f"\ndiag check: {passed} match alumina-boot; {len(failed)} differ")
+    print(f"\ndiag check: {len(names) - failed} match alumina-boot; {failed} differ")
     sys.exit(1 if failed else 0)
 
 

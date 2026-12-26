@@ -121,7 +121,9 @@ impl IrTy {
     // Accessors
     fn builtin(self: &IrTy) -> BuiltinType { self._data.builtin }
     fn inner(self: &IrTy) -> &IrTy {
-        if self.tag == IrTyTag::Slice { self._data.slice.inner }
+        // (What diverges can be used as anything.)
+        if self.is_never() { self }
+        else if self.tag == IrTyTag::Slice { self._data.slice.inner }
         else if self.tag == IrTyTag::Array { self._data.array.inner }
         else { self._data.pointer.inner }
     }
@@ -249,10 +251,6 @@ impl IrTy {
     }
     fn mk_slice(elem: &IrTy, is_const: bool) -> IrTy {
         IrTy { tag: IrTyTag::Slice, _data: _IrTyData { slice: _IrTySliceData { inner: elem, is_const: is_const, elems: &[] } } }
-    }
-
-    fn mk_protocol(proto_id: usize) -> IrTy {
-        IrTy { tag: IrTyTag::Protocol, _data: _IrTyData { proto: _IrTyProtocolData { proto_id: proto_id, type_args: &[] } } }
     }
 
     fn mk_protocol_with_args(proto_id: usize, type_args: &[&IrTy]) -> IrTy {
@@ -432,7 +430,7 @@ struct _IrIfData {
 struct _IrRetData { opt_expr: Option<&IrExpr> }
 struct _IrBlockData { items: &[&IrExpr] }
 struct _IrLetData { id: Id, ir_ty: &IrTy, opt_expr: Option<&IrExpr> }
-struct _IrStructLitData { items: &[&IrExpr], ir_ty: &IrTy }
+struct _IrStructLitData { items: &[&IrExpr], ir_ty: &IrTy, union_field: u32 }
 struct _IrTypeOpData { ir_ty: &IrTy }
 struct _IrCodegenData { str_val: &[u8], items: &[&IrExpr] }
 struct _IrTypeLayoutData { query: &[u8], of: &IrTy }
@@ -486,7 +484,14 @@ impl IrExpr {
     /// A struct literal of `items` (a value for each field, in order).
     fn struct_lit(ty: &IrTy, items: &[&IrExpr]) -> IrExpr {
         let e = IrExpr::of(IrTag::StructLit, ty);
-        e._data.struct_lit = _IrStructLitData { items: items, ir_ty: ty };
+        e._data.struct_lit = _IrStructLitData { items: items, ir_ty: ty, union_field: 0 };
+        e
+    }
+
+    /// A union, with the value (the only item) of one of its fields.
+    fn union_lit(ty: &IrTy, field_idx: u32, items: &[&IrExpr]) -> IrExpr {
+        let e = IrExpr::struct_lit(ty, items);
+        e._data.struct_lit.union_field = field_idx;
         e
     }
 
@@ -662,6 +667,22 @@ impl IrExpr {
         }
     }
 
+    /// Whether evaluating it never completes. (A value can be of type `!`
+    /// without that in an instance of a generic item, e.g. the missing one of
+    /// an `Option<!>`.)
+    fn diverges(self: &IrExpr) -> bool {
+        self.ty.is_never() && switch self.tag {
+            IrTag::Undef, IrTag::Zeroed, IrTag::Transmute, IrTag::Local, IrTag::Param, IrTag::GlobalRef,
+            IrTag::FieldAccess, IrTag::Index, IrTag::Deref => false,
+            IrTag::Block => {
+                let stmts = self.items();
+                !stmts.is_empty() && stmts[stmts.len() - 1].diverges()
+            }
+            IrTag::If => self.lhs().diverges() && self.opt_expr().map(IrExpr::diverges).unwrap_or(false),
+            _ => true,
+        }
+    }
+
     /// Whether it may be constant (it reads no variables).
     fn may_be_constant(self: &IrExpr) -> bool {
         switch self.tag {
@@ -784,6 +805,9 @@ struct IrFunction {
     /// The module (or type, for a method) the function is in, `a::b::T`
     /// (empty for the root module), for debug information.
     namespace: &[u8],
+    /// For a function declared in another one: the instance of that one which
+    /// it belongs to (its index in `ir_functions` plus one, 0 if none).
+    outer: usize,
 }
 
 struct IrParam {
@@ -837,6 +861,7 @@ enum CLVTag {
 struct _CLVFieldData {
     inner: &ConstLValue,
     field_idx: u32,
+    in_union: bool,
 }
 
 struct _CLVIndexData {
@@ -859,6 +884,7 @@ impl ConstLValue {
     fn id(self: &ConstLValue) -> Id { self._data.id }
     fn inner(self: &ConstLValue) -> &ConstLValue { self._data.field.inner }
     fn field_idx(self: &ConstLValue) -> u32 { self._data.field.field_idx }
+    fn in_union(self: &ConstLValue) -> bool { self._data.field.in_union }
     fn index(self: &ConstLValue) -> usize { self._data.idx.index }
 
     fn variable(id: Id) -> ConstLValue {
@@ -868,21 +894,24 @@ impl ConstLValue {
     fn alloc(id: Id) -> ConstLValue {
         ConstLValue { tag: CLVTag::Alloc, _data: _ConstLValueData { id: id } }
     }
-    /// The variable or allocation the place is in.
+    /// A constant.
+    fn constant(id: Id) -> ConstLValue {
+        ConstLValue { tag: CLVTag::ConstItem, _data: _ConstLValueData { id: id } }
+    }
+    /// The variable, allocation or constant the place is in.
     fn root(self: &ConstLValue) -> &ConstLValue {
         switch self.tag {
             CLVTag::Field, CLVTag::Index, CLVTag::TupleIndex => self.inner().root(),
             _ => self,
         }
     }
-    fn mk_field(inner: &ConstLValue, field_idx: u32) -> ConstLValue {
-        ConstLValue { tag: CLVTag::Field, _data: _ConstLValueData { field: _CLVFieldData { inner: inner, field_idx: field_idx } } }
+    fn mk_field(inner: &ConstLValue, field_idx: u32, in_union: bool) -> ConstLValue {
+        ConstLValue { tag: CLVTag::Field, _data: _ConstLValueData {
+            field: _CLVFieldData { inner: inner, field_idx: field_idx, in_union: in_union },
+        } }
     }
     fn mk_index(inner: &ConstLValue, index: usize) -> ConstLValue {
         ConstLValue { tag: CLVTag::Index, _data: _ConstLValueData { idx: _CLVIndexData { inner: inner, index: index } } }
-    }
-    fn mk_tuple_index(inner: &ConstLValue, index: usize) -> ConstLValue {
-        ConstLValue { tag: CLVTag::TupleIndex, _data: _ConstLValueData { idx: _CLVIndexData { inner: inner, index: index } } }
     }
 }
 
@@ -909,7 +938,8 @@ struct _CVBytesData {
 
 struct _CVPointerData {
     lvalue: &ConstLValue,
-    pointee_ty: &IrTy,
+    /// The type of the place, whatever the type of the pointer.
+    place_ty: &IrTy,
 }
 
 union _ConstValueData {
@@ -952,7 +982,7 @@ impl ConstValue {
     fn fields(self: &ConstValue) -> &[ConstField] { self._data.fields }
     fn fn_ref(self: &ConstValue) -> IrFnRef { self._data.fn_ref }
     fn lvalue(self: &ConstValue) -> &ConstLValue { self._data.lvalue }
-    fn pointee_ty(self: &ConstValue) -> &IrTy { self._data.ptr_data.pointee_ty }
+    fn place_ty(self: &ConstValue) -> &IrTy { self._data.ptr_data.place_ty }
 
     fn make_void() -> ConstValue {
         ConstValue { tag: CValTag::Void, _data: _ConstValueData { int_data: _CVIntData { builtin_type: BuiltinType::Void, int_val: 0 } } }
@@ -1001,7 +1031,13 @@ impl ConstValue {
     }
 
     fn make_pointer(lv: &ConstLValue, ty: &IrTy) -> ConstValue {
-        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, pointee_ty: ty } } }
+        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, place_ty: ty } } }
+    }
+
+    /// Whether the value of a pointer of type `ptr_ty` is to a place of
+    /// another type (as a cast gives).
+    fn is_punned(self: &ConstValue, ptr_ty: &IrTy) -> bool {
+        !ptr_ty.inner().same_as(self.place_ty())
     }
 
     fn make_lvalue(lv: &ConstLValue) -> ConstValue {

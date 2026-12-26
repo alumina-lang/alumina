@@ -79,7 +79,7 @@ impl ExprParser {
             NodeKind::IfExpression => self.parse_if(node, span),
             NodeKind::SwitchExpression => self.parse_switch(node, span),
             NodeKind::WhileExpression => self.parse_while(node, span),
-            NodeKind::ForExpression => self.parse_for(node, span),
+            NodeKind::ForExpression => self.parse_for(node, span, ExprTag::For),
             NodeKind::LoopExpression => self.parse_loop(node, span),
             NodeKind::BreakExpression => self.parse_break(node, span),
             NodeKind::ContinueExpression => {
@@ -182,7 +182,7 @@ impl ExprParser {
                 // Turbofish as standalone expression: func::<T> used as a value (e.g. fn pointer)
                 self.parse_turbofish_value(node, span)
             },
-            NodeKind::StaticForExpression => self.parse_static_for(node, span),
+            NodeKind::StaticForExpression => self.parse_for(node, span, ExprTag::StaticFor),
             NodeKind::EtCeteraExpression => self.parse_et_cetera(node, span),
             NodeKind::EmptyStatement => self.alloc_void(span),
             NodeKind::LineComment => self.alloc_void(span),
@@ -483,6 +483,10 @@ impl ExprParser {
         let resolved = self.ctx.scopes.resolve(self.scope_idx, name);
         if resolved.is_some() {
             let item = resolved.unwrap();
+            if self.is_unbound_variable(item, name) {
+                self.report_unbound(node, name);
+                return self.alloc_void(span);
+            }
             if item.kind.tag == scope::NamedItemTag::Local {
                 let id = item.kind.id();
                 let e = self.make_expr(ExprTag::Local, span);
@@ -555,6 +559,21 @@ impl ExprParser {
         }
     }
 
+    /// Whether an item is a variable of a function around the closure that
+    /// this is in, which the closure does not bind.
+    fn is_unbound_variable(self: &ExprParser, item: scope::NamedItem, name: &[u8]) -> bool {
+        switch item.kind.tag {
+            scope::NamedItemTag::Local, scope::NamedItemTag::Param, scope::NamedItemTag::BoundValue =>
+                self.ctx.scopes.is_outside_closure(self.scope_idx, name),
+            _ => false,
+        }
+    }
+
+    fn report_unbound(self: &ExprParser, node: Node, name: &[u8]) {
+        self.ctx.error(node, std::fmt::format!("cannot reference `{}` in a nested function", name).unwrap().as_slice());
+        self.ctx.diag.hint(std::fmt::format!("bind it: `|={0}|` for its value, `|&{0}|` to refer to it", name).unwrap().as_slice());
+    }
+
     /// Report a path that resolves to nothing (as alumina-boot words it).
     fn unresolved_path(self: &ExprParser, span: Span, path: &[u8]) -> &Expr {
         // (Through an import that does not resolve, which is reported.)
@@ -564,22 +583,7 @@ impl ExprParser {
             && self.ctx.scopes.follow_use_alias(item.unwrap()).is_none() {
             return self.alloc_void(span);
         }
-        // (In a nested function, it may be a variable of the function around
-        // it, which it cannot use.)
-        let functions = 0usize;
-        let scope = Option::some(self.scope_idx);
-        while scope.is_some() {
-            if self.ctx.scopes.get(scope.unwrap()).kind == scope::ScopeKind::Function {
-                functions += 1;
-            }
-            scope = self.ctx.scopes.get(scope.unwrap()).parent;
-        }
-        let message = if functions > 1 && std::string::find_char(path, ':').is_none() {
-            std::fmt::format!("could not resolve the path `{}` (a nested function cannot use the variables of the one around it)", path)
-        } else {
-            std::fmt::format!("could not resolve the path `{}`", path)
-        };
-        self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()));
+        self.ctx.unresolved_path(span, self.scope_idx, path, suggest::Wanted::Value);
         self.alloc_void(span)
     }
 
@@ -1342,7 +1346,9 @@ impl ExprParser {
         self.ctx.alloc_expr(e)
     }
 
-    fn parse_for(self: &ExprParser, node: Node, span: Span) -> &Expr {
+    /// `for item in iterable { body }`, `for (a, b, ...) in iterable { body }`
+    /// and `for const` loops (`tag`).
+    fn parse_for(self: &ExprParser, node: Node, span: Span, tag: ExprTag) -> &Expr {
         let name_node = child_by!(node, FieldKind::Name);
         let iter_node = child_by!(node, FieldKind::Value);
         let body = child_by!(node, FieldKind::Body);
@@ -1355,7 +1361,7 @@ impl ExprParser {
         let loop_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
         let loop_parser = ExprParser::new(self.ctx, loop_scope);
 
-        let e = self.make_expr(ExprTag::For, span);
+        let e = self.make_expr(tag, span);
 
         if name_node.is_some() {
             // Simple case: for item in iterable { body }
@@ -1596,6 +1602,7 @@ impl ExprParser {
                         }
                         fields.push(FieldInit {
                             name: name,
+                            span: self.ctx.make_span(name_node.unwrap()),
                             value: self.parse_expr(value_node.unwrap()),
                         });
                     }
@@ -1654,6 +1661,7 @@ impl ExprParser {
 
         // Create a child scope for the lambda (captures and params live here)
         let lambda_scope = self.ctx.scopes.create_scope(scope::ScopeKind::Block, Option::some(self.scope_idx));
+        self.ctx.scopes.closure_scopes.insert(lambda_scope);
 
         let params: Vector<LambdaParam> = Vector::new();
         defer params.free();
@@ -1691,7 +1699,10 @@ impl ExprParser {
                             let resolved = self.ctx.scopes.resolve(self.scope_idx, name);
                             if resolved.is_some() {
                                 let item = resolved.unwrap();
-                                if item.kind.tag == scope::NamedItemTag::Local {
+                                if self.is_unbound_variable(item, name) {
+                                    self.report_unbound(child, name);
+                                    self.alloc_void(span)
+                                } else if item.kind.tag == scope::NamedItemTag::Local {
                                     let ve = self.make_expr(ExprTag::Local, span);
                                     ve._data.id_ref.id = item.kind.id();
                                     self.ctx.alloc_expr(ve)
@@ -1712,7 +1723,7 @@ impl ExprParser {
                                     self.alloc_void(span)
                                 }
                             } else {
-                                self.ctx.error(child, std::fmt::format!("could not resolve the path `{}`", name).unwrap().as_slice());
+                                self.ctx.unresolved_path(self.ctx.make_span(child), self.scope_idx, name, suggest::Wanted::Value);
                                 self.alloc_void(span)
                             }
                         };
@@ -1934,6 +1945,10 @@ impl ExprParser {
                 if resolved.is_some() && resolved.unwrap().kind.tag == scope::NamedItemTag::Macro {
                     macro_item_id = resolved.unwrap().kind.id()._value;
                 }
+                if macro_item_id == 0 {
+                    self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+                    return self.alloc_void(span);
+                }
             }
             let defining = self.ctx.defining_macro;
             if defining.is_some() && macro_item_id != 0 && macro_item_id == defining.unwrap().0 {
@@ -1974,10 +1989,7 @@ impl ExprParser {
         // Name resolution does not depend on which `when` branch survives
         // monomorphization, so an unresolved macro is an error right away
         // (as in alumina-boot). It used to be silently dropped.
-        self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
-            span,
-            std::fmt::format!("could not resolve the path `{}`", name).unwrap().as_slice(),
-        ));
+        self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
         self.alloc_void(span)
     }
 
@@ -2211,6 +2223,7 @@ impl ExprParser {
         defer string_part.free();
         let next_arg_idx: usize = 0;
         let error: Option<&[u8]> = Option::none();
+        let in_braces = false;
 
         let i: usize = 0;
         while i < fmt_str.len() && error.is_none() {
@@ -2248,6 +2261,7 @@ impl ExprParser {
             }
             if fmt_str[i] != '}' {
                 error = Option::some("unexpected character");
+                in_braces = true;
                 continue;
             }
             i += 1;
@@ -2274,6 +2288,9 @@ impl ExprParser {
         if error.is_some() {
             self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
                 std::fmt::format!("invalid format string ({})", error.unwrap()).unwrap().as_slice()));
+            if in_braces {
+                self.ctx.diag.hint("only `{}` and `{0}` stand for arguments, which follow the string (e.g. `\"{}\", x`); other formats are functions, e.g. `std::fmt::hex(x)`");
+            }
             return self.alloc_void(span);
         }
 
@@ -2350,12 +2367,12 @@ impl ExprParser {
         // here) is expanded with the macro, as `m!(obj, args)` is.
         if self.ctx.in_macro_body {
             let resolved = self.ctx.scopes.resolve(self.scope_idx, name);
+            if resolved.is_none() || resolved.unwrap().kind.tag != scope::NamedItemTag::Macro {
+                self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+                return self.alloc_void(span);
+            }
             let e = self.make_expr(ExprTag::MacroInvocation, span);
-            e._data.macro_expr.macro_id = if resolved.is_some() && resolved.unwrap().kind.tag == scope::NamedItemTag::Macro {
-                resolved.unwrap().kind.id()._value
-            } else {
-                0usize
-            };
+            e._data.macro_expr.macro_id = resolved.unwrap().kind.id()._value;
             e._data.macro_expr.str_val = name;
             e._data.macro_expr.args = args_slice;
             e._data.macro_expr.flag = true;
@@ -2374,43 +2391,8 @@ impl ExprParser {
             return self.do_expand_macro(entry, args_slice, span);
         }
 
-        let e = self.make_expr(ExprTag::MacroInvocation, span);
-        e._data.macro_expr.str_val = name;
-        e._data.macro_expr.args = args_slice;
-        self.ctx.alloc_expr(e)
-    }
-
-    fn parse_static_for(self: &ExprParser, node: Node, span: Span) -> &Expr {
-        // Grammar: for const name in value { body }
-        // Fields: name (identifier), value (expression), body (block)
-        let name_node = child_by!(node, FieldKind::Name);
-        let iter_node = child_by!(node, FieldKind::Value);
-        let body = child_by!(node, FieldKind::Body);
-
-        if name_node.is_none() || iter_node.is_none() || body.is_none() {
-            return self.alloc_void(span);
-        }
-
-        let name_node_val = name_node.unwrap();
-        let var_id = self.ctx.next_id();
-        let var_name = self.ctx.intern_str(self.ctx.node_text(name_node_val));
-
-        // Create a child scope for the loop so the loop variable is accessible in the body
-        let loop_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
-        let loop_parser = ExprParser::new(self.ctx, loop_scope);
-
-        // Register the loop variable in the child scope
-        self.ctx.scopes.add_item(loop_scope, NamedItem {
-            name: var_name,
-            kind: NamedItemKind::local(var_id),
-            span: self.ctx.make_span(name_node_val),
-        });
-
-        let e = self.make_expr(ExprTag::StaticFor, span);
-        e._data.for_expr.id = var_id;
-        e._data.for_expr.lhs = self.parse_expr(iter_node.unwrap()); // iter parsed in parent scope
-        e._data.for_expr.rhs = loop_parser.parse_expr(body.unwrap()); // body parsed in child scope
-        self.ctx.alloc_expr(e)
+        self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+        self.alloc_void(span)
     }
 
     /// `expr...` (a tuple's elements spliced into a tuple) or, in a macro
@@ -2503,7 +2485,7 @@ impl ExprParser {
             std::fmt::format!("not enough macro arguments, at least {} expected", params - 1).unwrap()
         } else {
             if call_args.len() == params { return true; }
-            std::fmt::format!("expected {} arguments, found {}", params, call_args.len()).unwrap()
+            std::fmt::format!("expected {} argument{}, found {}", params, if params == 1 { "" } else { "s" }, call_args.len()).unwrap()
         };
         defer message.free();
         self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, self.ctx.intern_str(message.as_slice())));
@@ -2832,6 +2814,13 @@ impl ExprParser {
             }
             ExprTag::For, ExprTag::StaticFor => {
                 e._data.for_expr.lhs = self.expand_macro_expr(e._data.for_expr.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+                // (Fresh ids for the variables, as for `let`.)
+                let var_id = self.ctx.next_id();
+                id_map.insert(e._data.for_expr.id._value, var_id);
+                e._data.for_expr.id = var_id;
+                for name in e._data.for_expr.args {
+                    id_map.insert(name.id()._value, self.ctx.next_id());
+                }
                 e._data.for_expr.rhs = self.expand_macro_expr(e._data.for_expr.rhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 if !e._data.for_expr.args.is_empty() {
                     e._data.for_expr.args = self.expand_macro_args_list(e._data.for_expr.args, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
@@ -2857,6 +2846,7 @@ impl ExprParser {
                     for i in 0usize..e._data.struct_lit.field_inits.len() {
                         new_inits[i] = FieldInit {
                             name: e._data.struct_lit.field_inits[i].name,
+                            span: e._data.struct_lit.field_inits[i].span,
                             value: self.expand_macro_expr(e._data.struct_lit.field_inits[i].value, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map),
                         };
                     }
@@ -2864,7 +2854,12 @@ impl ExprParser {
                 }
             }
             ExprTag::TupleLit, ExprTag::ArrayLit, ExprTag::Block => {
-                if !e._data.list.args.is_empty() {
+                let args = e._data.list.args;
+                if e.tag == ExprTag::Block && !args.is_empty() && args[args.len() - 1].tag == ExprTag::MacroEtCetera {
+                    // (As the value of the block, rather than a statement.)
+                    return self.expand_macro_expr(args[args.len() - 1], param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+                }
+                if !args.is_empty() {
                     e._data.list.args = self.expand_macro_args_list(e._data.list.args, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 }
             }
@@ -2879,7 +2874,13 @@ impl ExprParser {
                     e._data.range.rhs = self.expand_macro_expr(e._data.range.rhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 }
             }
-            ExprTag::Defer, ExprTag::EtCetera, ExprTag::MacroEtCetera => {
+            ExprTag::MacroEtCetera => {
+                // (Where it is, a list of expressions is not allowed.)
+                self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(expr.span, "`$...` expansion is not allowed in this position"));
+                self.ctx.diag.hint("it can be an argument, an element of an array or of a tuple (`($a$...,)`, with a comma), or a statement");
+                return self.alloc_void(expr.span);
+            }
+            ExprTag::Defer, ExprTag::EtCetera => {
                 e._data.defer.lhs = self.expand_macro_expr(e._data.defer.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
             }
             _ => {}

@@ -24,7 +24,7 @@ RUN mkdir -p /etc/apt/keyrings && \
     apt-get update && \
     apt-get install -y nodejs
 
-RUN cargo install tree-sitter-cli
+RUN cargo install tree-sitter-cli@0.26.5
 
 WORKDIR /alumina/deps
 RUN curl -fsSL https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.5.tar.gz | tar -xz

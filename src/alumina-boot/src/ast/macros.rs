@@ -4,6 +4,7 @@ use crate::ast::pretty::PrettyPrinter;
 use crate::ast::{
     AstCtx, Attribute, BuiltinMacro, BuiltinMacroKind, Expr, ExprKind, ExprP, FieldInitializer,
     FnKind, Id, Item, ItemP, Lit, Macro, MacroCtx, MacroParameter, Span, Statement,
+    StaticForLoopVariable,
 };
 use crate::common::{AluminaError, ArenaAllocatable, CodeDiagnostic, HashMap};
 use crate::global_ctx::GlobalCtx;
@@ -200,6 +201,13 @@ impl<'ast> MacroExpander<'ast> {
             et_cetera_arg: None,
             et_cetera_index: None,
         }
+    }
+
+    /// A fresh id for a variable that the macro declares.
+    fn replace_id(&mut self, id: Id) -> Id {
+        let replacement = self.ast.make_id();
+        self.id_replacements.insert(id, replacement);
+        replacement
     }
 
     pub fn expand(self) -> Result<ExprP<'ast>, AluminaError> {
@@ -477,8 +485,21 @@ impl<'ast> MacroExpander<'ast> {
                 self.visit_expr(then)?,
                 self.visit_expr(els)?,
             ),
-            StaticFor(id, range, body) => {
-                StaticFor(id, self.visit_expr(range)?, self.visit_expr(body)?)
+            StaticFor(variable, range, body) => {
+                let range = self.visit_expr(range)?;
+                // As for `let`, each expansion has variables of its own.
+                let variable = match variable {
+                    StaticForLoopVariable::Single(id) => {
+                        StaticForLoopVariable::Single(self.replace_id(id))
+                    }
+                    StaticForLoopVariable::Tuple(ids) => StaticForLoopVariable::Tuple(
+                        ids.iter()
+                            .map(|id| self.replace_id(*id))
+                            .collect::<Vec<_>>()
+                            .alloc_on(self.ast),
+                    ),
+                };
+                StaticFor(variable, range, self.visit_expr(body)?)
             }
             TypeCheck(expr, ty) => TypeCheck(self.visit_expr(expr)?, self.visit_ty(ty)?),
             Cast(inner, ty) => Cast(self.visit_expr(inner)?, self.visit_ty(ty)?),
@@ -560,8 +581,7 @@ impl<'ast> MacroExpander<'ast> {
             LetDeclaration(decl) => {
                 // Local variables declared in a macro must be renamed to avoid clashes if
                 // same macro is evaluated multiple times in one scope.
-                let replacement = self.ast.make_id();
-                self.id_replacements.insert(decl.id, replacement);
+                let replacement = self.replace_id(decl.id);
 
                 LetDeclaration(crate::ast::LetDeclaration {
                     id: replacement,

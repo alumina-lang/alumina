@@ -32,6 +32,7 @@ The compiler, `aluminac`, is written in Alumina and compiles to native code with
 # Quick links
 
 - [Installation](#installation)
+- [Getting started](./docs/getting_started.md)
 - [Language guide](./docs/lang_guide.md)
 - [Library documentation](https://docs.alumina-lang.net)
 - [Online compiler playground](https://play.alumina-lang.net)
@@ -143,7 +144,7 @@ To be done:
 - A good story for third-party libraries (something like `crates.io` maybe?)
 - Various rough edges, bugs and missing features
 
-Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md) (and for `aluminac`, [ALUMINAC_FUTURE.md](./ALUMINAC_FUTURE.md)).
+Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md) (and for `aluminac`, in its [development log](./docs/internals/development_log.md)).
 
 # Installation
 
@@ -165,7 +166,7 @@ aluminac hello.alu -o hello
 ./hello
 ```
 
-See [Using the compiler](#using-the-compiler) for more. [`tools/vscode-highlighting`](./tools/vscode-highlighting) has syntax highlighting for Visual Studio Code.
+[Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) has syntax highlighting for Visual Studio Code.
 
 ## With Docker or Podman
 
@@ -192,7 +193,7 @@ This is for working on the compiler, or for systems without releases (such as mu
 - A C compiler (GCC or Clang) and Make
 - A Rust toolchain (`rustup install stable`), for `alumina-boot`
 - LLVM 22 (e.g. `apt install llvm-22-dev` from [apt.llvm.org](https://apt.llvm.org), or `brew install llvm`). If `llvm-config-22` is not on your `PATH`, pass `LLVM_CONFIG=/path/to/llvm-config` to `make`.
-- Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli` or `cargo install tree-sitter-cli`)
+- Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli@0.26.5` or `cargo install tree-sitter-cli --version 0.26.5`)
 - The Tree-sitter library:
   ```bash
   git clone https://github.com/tree-sitter/tree-sitter
@@ -231,7 +232,9 @@ A program with several modules is given as all of its files. A file is the modul
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
-- `--cfg threading --link-args -lpthread`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
+- `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
+- `--cfg coroutines`: coroutines (e.g. [`examples/coroutines.alu`](./examples/coroutines.alu))
+- `-Z deny-warnings`, `-Z allow-warnings`: warnings are errors, or not shown
 - `--cfg <key>[=<value>]`: conditional compilation (`#[cfg(...)]`)
 - `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly or an object file instead of a program
 
@@ -265,13 +268,17 @@ Issues, pull requests, and feature requests are most welcome.
 - [`common`](./common): the Tree-sitter grammar
 - [`tests`](./tests), [`examples`](./examples), [`docs`](./docs)
 
+## How the compiler works
+
+[docs/internals](./docs/internals) has an overview of `aluminac`, for finding your way in its source.
+
 ## Tests
 
 ```bash
 make test
 ```
 
-runs the tests of the compiler, the standard library, the language, the libraries, the diagnostics and the debug information, and the documentation's (every example in the standard library's documentation is compiled and run). They can be run separately, e.g. `make test-std` or `make test-docs`. `make check` runs everything CI does, including the bootstrap check (the compiler, compiled by itself, compiles itself to the same code), `alumina-boot`'s tests and the examples.
+runs the tests of the compiler, the standard library, the language, the libraries, the diagnostics and the debug information, and the documentation's (every example in the standard library's documentation is compiled and run). The examples in [`docs`](./docs) are compiled and run too. Each kind can be run separately, e.g. `make test-std`, `make test-docs` or `make test-guide`. `make check` runs everything CI does, including the bootstrap check (the compiler, compiled by itself, compiles itself to the same code), `alumina-boot`'s tests and the examples.
 
 Standard library contributions are especially welcome! Ideas for contribution:
 

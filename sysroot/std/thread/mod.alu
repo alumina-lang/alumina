@@ -192,7 +192,11 @@ impl Builder {
         pthread_try!(libc::pthread_attr_init(&attr));
         pthread_try!(libc::pthread_attr_setdetachstate(&attr, libc::PTHREAD_CREATE_JOINABLE));
         if self._stack_size.is_some() {
-            pthread_try!(libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t));
+            let ret = libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t);
+            if ret != 0 {
+                libc::pthread_attr_destroy(&attr);
+                return Result::err(Error::from_errno_custom(ret));
+            }
         }
 
         let handle = mem::alloc::<internal::ThreadHandleFunc<F, T>>();
@@ -201,7 +205,7 @@ impl Builder {
 
         let ret = libc::pthread_create(
             &handle.inner.thread_info.id,
-            null,
+            &attr,
             internal::_run_thread::<T, F>,
             handle as &mut void
         );
@@ -226,7 +230,11 @@ impl Builder {
         pthread_try!(libc::pthread_attr_init(&attr));
         pthread_try!(libc::pthread_attr_setdetachstate(&attr, libc::PTHREAD_CREATE_DETACHED));
         if self._stack_size.is_some() {
-            pthread_try!(libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t));
+            let ret = libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t);
+            if ret != 0 {
+                libc::pthread_attr_destroy(&attr);
+                return Result::err(Error::from_errno_custom(ret));
+            }
         }
 
         let handle = mem::alloc::<internal::ThreadHandleFunc<F, ()>>();
@@ -235,7 +243,7 @@ impl Builder {
 
         let ret = libc::pthread_create(
             &handle.inner.thread_info.id,
-            null,
+            &attr,
             internal::_run_thread::<(), F>,
             handle as &mut void
         );
@@ -589,6 +597,24 @@ mod tests {
             .stack_size(1)
             .spawn(|| -> i32 { 42 })
             .unwrap_err();
+    }
+
+    #[test]
+    fn test_stack_size() {
+        fn depth(n: usize) -> usize {
+            // (Written to, so that it is not optimized away.)
+            let page: [u8; 16384];
+            let first = &page[0];
+            mem::write_volatile(first, n as u8);
+            if n == 0 { 0 } else { depth(n - 1) + 1 + (mem::read_volatile(first) as usize - (n as u8) as usize) }
+        }
+
+        // 32 MiB, more than the default anywhere
+        let t = Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| -> usize { depth(2048) })
+            .unwrap();
+        assert_eq!(t.join().unwrap(), 2048);
     }
 
     #[test]

@@ -1,10 +1,9 @@
-# aluminac — findings & opportunities
+# Development log of aluminac
 
-Status snapshot and forward-looking backlog for the self-hosted Alumina
-compiler (`src/aluminac/`, Alumina → LLVM IR). Written 2026-05-16 at the
-close of the alumina-boot → aluminac parity effort. This file replaces
-the now-removed `PORTING.md` / `PORTING_STATUS.md` / `CLAUDE.md` parity
-scaffolding; it is intentionally self-contained.
+What was found and decided while `aluminac` was brought up to and beyond what
+`alumina-boot` does (May to December 2026), with what is still open. Entries
+describe the state when they were written. For how the compiler works, see the
+[overview](./README.md).
 
 ## Where the project stands
 
@@ -13,8 +12,7 @@ scaffolding; it is intentionally self-contained.
 converges: alumina-boot compiles aluminac stage 1 (via C), stage 1
 compiles stage 2 (= `build/<profile>/aluminac`), and stage 3 (built by
 stage 2) emits **the same IR as stage 2**, all against `sysroot/`. The
-full test runner (`sysroot/test.alu`, reflective
-`attributed::<()>("test")` discovery) runs under aluminac.
+full test runner (`sysroot/test.alu`) runs under aluminac.
 
 The Makefile is aluminac-first (reworked 2026-09-24): everything but
 alumina-boot itself is compiled with aluminac (tests, examples, docs,

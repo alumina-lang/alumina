@@ -1,0 +1,31 @@
+name: Install Tree-sitter
+description: The command line tool, which generates the parser, and the library that aluminac is linked with
+inputs:
+  version:
+    default: "0.26.5"
+  library:
+    description: Install the library as well
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Install the command line tool
+      shell: bash
+      run: |
+        # (The package downloads the tool from GitHub, which may refuse if
+        # there have been many downloads.)
+        for delay in 15 60 120 0; do
+          npm install -g tree-sitter-cli@${{ inputs.version }} && exit 0
+          sleep $delay
+        done
+        exit 1
+    - name: Install the library
+      if: inputs.library == 'true'
+      shell: bash
+      run: |
+        dir=$(mktemp -d)
+        curl -fsSL --retry 5 --retry-all-errors -o "$dir/source.tar.gz" https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v${{ inputs.version }}.tar.gz
+        tar -xzf "$dir/source.tar.gz" -C "$dir" --strip-components=1
+        make -C "$dir" -j4
+        sudo make -C "$dir" install
+        if [ "$RUNNER_OS" = "Linux" ]; then sudo ldconfig; fi

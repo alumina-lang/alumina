@@ -521,11 +521,39 @@ impl CodegenCtx {
         for (i, field) in fields.iter().enumerate() {
             members[self.llvm_field_index(ty, i as u32) as usize] = field;
         }
-        if ty.tag == IrTyTag::Tuple {
-            LLVMConstStructInContext(self.context, &members[0], members.len() as u32, 0i32)
+        // (With unions in it, it is of a type of its own: see `const_union`.)
+        let has_unions = members.iter().enumerate().any(|=llvm_ty, m: (usize, LLVMValueRef)| -> bool {
+            LLVMTypeOf(m.1) != LLVMStructGetTypeAtIndex(llvm_ty, m.0 as u32)
+        });
+        if ty.tag == IrTyTag::Tuple || has_unions {
+            LLVMConstStructInContext(self.context, &members[0], members.len() as u32, LLVMIsPackedStruct(llvm_ty))
         } else {
             LLVMConstNamedStruct(llvm_ty, &members[0], members.len() as u32)
         }
+    }
+
+    /// The constant value of a union with that of one of its fields. A union's
+    /// LLVM type only has bytes, which cannot be e.g. the address of a global,
+    /// so the constant has a type of its own, with the union's layout. So do
+    /// the aggregates and globals that contain it.
+    fn const_union(self: &mut CodegenCtx, ty: &IrTy, item: &IrExpr) -> LLVMValueRef {
+        let size = compute_type_size(item.ty, self.pointer_size as usize);
+        if size == 0 {
+            return LLVMConstNull(self.llvm_type(ty));
+        }
+        let layout = layout_of(ty, self.pointer_size as usize);
+        let value = self.gen_const_init(item);
+        if (value as usize) == 0 {
+            return value;
+        }
+        // (Packed, for the alignment to be the union's, not the field's.)
+        let bytes = self.arena.alloc_slice::<LLVMValueRef>(2);
+        bytes[0] = value;
+        bytes[1] = LLVMConstNull(LLVMArrayType(self.i8_type, (layout.size - size) as u32));
+        let members = self.arena.alloc_slice::<LLVMValueRef>(2);
+        members[0] = LLVMConstStructInContext(self.context, &bytes[0], 2, 1i32);
+        members[1] = LLVMConstNull(self.alignment_member(layout.align));
+        LLVMConstStructInContext(self.context, &members[0], 2, 0i32)
     }
 
     /// A zero-sized aggregate member with the given alignment:
@@ -822,6 +850,28 @@ impl CodegenCtx {
         if LLVMGetTypeKind(ty) == LLVMTypeKind::Void {
             ty = LLVMStructTypeInContext(self.context, null, 0, 0i32);
         }
+        let global = self.add_global(ir_global, ty);
+        self.global_decls.insert(key, global);
+        global
+    }
+
+    /// Set a global's initial value.
+    fn initialize_global(self: &mut CodegenCtx, ir_global: &IrGlobal, value: LLVMValueRef) {
+        let global = self.declare_global(ir_global);
+        if LLVMTypeOf(value) == LLVMGlobalGetValueType(global) {
+            LLVMSetInitializer(global, value);
+            return;
+        }
+        // The value has another type (see `const_union`): so must the global.
+        LLVMSetValueName2(global, &"\0"[0] as &libc::c_char, 0);
+        let replacement = self.add_global(ir_global, LLVMTypeOf(value));
+        LLVMSetInitializer(replacement, value);
+        LLVMReplaceAllUsesWith(global, replacement);
+        LLVMDeleteGlobal(global);
+        self.global_decls.insert(ir_global.mangled_name, replacement);
+    }
+
+    fn add_global(self: &mut CodegenCtx, ir_global: &IrGlobal, ty: LLVMTypeRef) -> LLVMValueRef {
         let name = self.symbol_name(ir_global.mangled_name, ir_global.attributes);
         let global = LLVMAddGlobal(self.module, ty, &name[0] as &libc::c_char);
         LLVMSetAlignment(global, self.alignment_of(ir_global.ty));
@@ -853,8 +903,6 @@ impl CodegenCtx {
                 _ => {}
             }
         }
-
-        self.global_decls.insert(key, global);
         global
     }
 
@@ -916,10 +964,11 @@ impl CodegenCtx {
             }
             IrTag::FieldAccess => {
                 let base = place._data.field.lhs;
-                if base.ty.tag != IrTyTag::Struct && base.ty.tag != IrTyTag::Tuple || base.ty.tag == IrTyTag::Struct && base.ty.struct_ref().is_union {
+                if base.ty.tag != IrTyTag::Struct && base.ty.tag != IrTyTag::Tuple {
                     return std::mem::zeroed::<LLVMValueRef>();
                 }
                 let base_addr = self.gen_const_address(base);
+                if const_eval::is_union(base.ty) { return base_addr; }
                 if (base_addr as usize) == 0 { return base_addr; }
                 let indices = self.arena.alloc_slice::<LLVMValueRef>(2);
                 indices[0] = LLVMConstInt(self.i32_type, 0, 0i32);
@@ -987,6 +1036,14 @@ impl CodegenCtx {
             }
             self.gen_const_address(expr.lhs())
         }
+        IrTag::FieldAccess => {
+            // The pointer of a string.
+            if expr.lhs().tag == IrTag::StringLit && expr.field_idx() == 0 {
+                self.get_or_create_string(expr.lhs().str_val())
+            } else {
+                std::mem::zeroed::<LLVMValueRef>()
+            }
+        }
         IrTag::Cast => {
             let inner = self.gen_const_init(expr.lhs());
             if (inner as usize) == 0 { return std::mem::zeroed::<LLVMValueRef>(); }
@@ -1021,6 +1078,15 @@ impl CodegenCtx {
             if (lhs as usize) == 0 || (rhs as usize) == 0 {
                 return std::mem::zeroed::<LLVMValueRef>();
             }
+            // A pointer moves by elements.
+            if expr.lhs().ty.tag == IrTyTag::Pointer {
+                if LLVMGetTypeKind(LLVMTypeOf(rhs)) != LLVMTypeKind::Integer || expr.bin_op() != BinOp::Add && expr.bin_op() != BinOp::Sub {
+                    return std::mem::zeroed::<LLVMValueRef>();
+                }
+                if expr.lhs().ty.inner().is_zero_sized() { return lhs; }
+                let offset = if expr.bin_op() == BinOp::Add { rhs } else { LLVMConstNeg(rhs) };
+                return LLVMConstGEP2(self.llvm_type(expr.lhs().ty.inner()), lhs, &offset, 1);
+            }
             // LLVM 22 keeps add/sub/xor as constant expressions (needed for
             // relocatable pointer arithmetic) but dropped mul/and/or. The
             // mono const-eval pass already folds pure-integer arithmetic, so
@@ -1048,6 +1114,9 @@ impl CodegenCtx {
             if expr.items().len() == 0usize {
                 return LLVMConstNull(self.llvm_type(expr.ty));
             }
+            if const_eval::is_union(expr.ty) {
+                return self.const_union(expr.ty, expr.items()[0]);
+            }
             let fields = self.arena.alloc_slice::<LLVMValueRef>(expr.items().len());
             for (i, item) in expr.items().iter().enumerate() {
                 // A `()` field is a zero-sized member of the struct type.
@@ -1074,7 +1143,10 @@ impl CodegenCtx {
                     return std::mem::zeroed::<LLVMValueRef>();
                 }
             }
-            if elems.len() > 0usize {
+            // (With unions in it: see `const_union`.)
+            if elems.iter().any(|=elem_ty, e: LLVMValueRef| -> bool { LLVMTypeOf(e) != elem_ty }) {
+                LLVMConstStructInContext(self.context, &elems[0], elems.len() as u32, 0i32)
+            } else if elems.len() > 0usize {
                 LLVMConstArray(elem_ty, &elems[0], elems.len() as u32)
             } else {
                 let ty = self.llvm_type(expr.ty);
@@ -1544,12 +1616,8 @@ fn generate(
             let init_expr = global_def.init.unwrap();
             let const_val = ctx.gen_const_init(init_expr);
             if (const_val as usize) != 0 {
-                let key = global_def.mangled_name;
-                let global = ctx.global_decls.get(&key);
-                if global.is_some() {
-                    LLVMSetInitializer(global.unwrap(), const_val);
-                }
-            } else if global_def.is_const {
+                ctx.initialize_global(global_def, const_val);
+            } else {
                 // Neither the const evaluator nor the constant folder could
                 // produce a value. Leaving the zero initializer in place would
                 // silently miscompile every use of the constant.
@@ -1557,8 +1625,9 @@ fn generate(
                 // evaluated.)
                 let failure = global_def.const_failure;
                 let span = if failure.is_some() && !failure.unwrap().span.is_empty() { failure.unwrap().span } else { init_expr.span };
+                let reason = if failure.is_some() { failure.unwrap().code } else { const_eval::EvalError::Unsupported }.reason();
                 ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
-                    span, "this expression is not evaluable at compile time (not constant or unsupported expression)"));
+                    span, std::fmt::format!("this expression is not evaluable at compile time ({})", reason).unwrap().as_slice()));
                 if failure.is_some() {
                     for call in failure.unwrap().calls {
                         if !call.span.is_empty() {
@@ -1569,7 +1638,8 @@ fn generate(
                 }
                 ctx.diag.attach(diagnostics::CodeDiagnostic::generic_note(
                     init_expr.span,
-                    std::fmt::format!("while evaluating the constant `{}`", global_def.name).unwrap().as_slice(),
+                    std::fmt::format!("while evaluating the {} `{}`", if global_def.is_const { "constant" } else { "initial value of" },
+                        global_def.name).unwrap().as_slice(),
                 ));
             }
         }

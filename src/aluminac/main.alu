@@ -9,13 +9,13 @@
 use aluminac_common::arena::Arena;
 use aluminac::ast::*;
 use aluminac::scope::*;
-use aluminac::diagnostics::{DiagnosticContext, CodeDiagnostic};
+use aluminac::diagnostics::{DiagnosticContext, CodeDiagnostic, LintAction};
 use aluminac::cfg::CfgSet;
 use aluminac::target::Target;
 use tree_sitter::Tree;
 use std::collections::Vector;
 use std::option::Option;
-use std::string::{StringBuf, starts_with, ends_with, contains};
+use std::string::{StringBuf, starts_with, ends_with, contains, find, split};
 use std::fs::{Path, PathBuf, FileType, read_directory};
 
 extern "C" fn exit(code: i32) -> !;
@@ -53,6 +53,9 @@ struct CompilerOptions {
     /// CPU given with `--target-cpu` (`native` for the host's).
     target_cpu: Option<&[u8]>,
     extra_link_args: &[u8],
+    /// What to do with warnings that no attribute is about.
+    warnings: LintAction,
+    const_eval_limits: const_eval::Limits,
 }
 
 impl CompilerOptions {
@@ -70,7 +73,28 @@ impl CompilerOptions {
             target_triple: Option::none(),
             target_cpu: Option::none(),
             extra_link_args: "",
+            warnings: LintAction::Warn,
+            const_eval_limits: const_eval::Limits::default(),
         }
+    }
+
+    /// Set a `-Z` option, `name` or `name=value`. Returns whether there is one.
+    fn set_z_option(self: &mut CompilerOptions, option: &[u8]) -> bool {
+        let eq_pos = find(option, "=").unwrap_or(option.len());
+        let value: Option<usize> = if eq_pos < option.len() { usize::parse(option[eq_pos + 1..]) } else { Option::none() };
+        switch option[..eq_pos] {
+            "allow-warnings" => self.warnings = LintAction::Allow,
+            "deny-warnings" => self.warnings = LintAction::Deny,
+            "const-eval-max-iterations", "const-eval-max-depth" => {
+                if value.is_none() {
+                    return false;
+                }
+                let limits = &self.const_eval_limits;
+                *(if option[..eq_pos] == "const-eval-max-depth" { &limits.depth } else { &limits.iterations }) = value.unwrap();
+            },
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -100,7 +124,7 @@ impl Compiler {
             arena: Arena::new(),
             target: target,
             id_gen: IdGen::new(),
-            diag: DiagnosticContext::new(),
+            diag: DiagnosticContext::new(options.warnings),
             scopes: ScopeArena::new(),
             options: options,
             source_files: Vector::new(),
@@ -109,9 +133,9 @@ impl Compiler {
         }
     }
 
-    fn add_source(self: &mut Compiler, path: &[u8], contents: &[u8], module_path: &[u8]) {
+    fn add_source(self: &mut Compiler, path: &[u8], in_sysroot: bool, contents: &[u8], module_path: &[u8]) {
         // Register with diagnostics
-        self.diag.add_file(path, contents, &self.arena);
+        self.diag.add_file(path, in_sysroot, contents, &self.arena);
 
         self.source_files.push(SourceEntry {
             path: path,
@@ -136,7 +160,7 @@ impl Compiler {
 
         // Source text must outlive the StringBuf, so copy it into the arena.
         let contents = self.arena.alloc_slice_copy::<u8>(source.as_slice());
-        self.add_source(path, contents, module_path);
+        self.add_source(path, false, contents, module_path);
         true
     }
 
@@ -289,6 +313,7 @@ impl Compiler {
 
                     self.add_source(
                         path_copy as &[u8],
+                        true,
                         contents_copy as &[u8],
                         mod_path_copy as &[u8],
                     );
@@ -442,6 +467,7 @@ impl Compiler {
             &self.diag,
             items_slice,
             self.options.test_mode,
+            self.options.const_eval_limits,
         );
 
         self.diag.apply_lint_overrides();
@@ -578,8 +604,23 @@ impl Compiler {
         // Link through the system C compiler driver, via the shell so that
         // `cc` is found on PATH and `--link-args` may carry several
         // space-separated arguments.
-        let cmd = std::fmt::format!("cc -o {} {} -lm", output, obj_file).unwrap();
+        let cmd = std::fmt::format!("cc -o {} {} -lm", ShellWord { word: output }, ShellWord { word: obj_file }).unwrap();
         defer cmd.free();
+        if self.options.cfg.has("threading") {
+            cmd.extend_from_slice(" -lpthread");
+        }
+        // The runtime support for coroutines is a C library, which comes with
+        // the standard library.
+        let coroutines = std::fmt::format!("{}.minicoro.o", output).unwrap();
+        defer coroutines.free();
+        let has_coroutines = self.options.cfg.has("coroutines") && !self.options.sysroot.unwrap_or("").is_empty();
+        if has_coroutines {
+            if !self.compile_minicoro(coroutines.as_slice()) {
+                let _ = std::fs::remove_file(Path::new(obj_file));
+                return false;
+            }
+            std::fmt::write!(&cmd, " {}", ShellWord { word: coroutines.as_slice() }).unwrap();
+        }
         // (On macOS also for the host: `cc` links for the version of the SDK
         // if that is older than the system, and the linker warns about objects
         // built for a newer one.)
@@ -602,7 +643,7 @@ impl Compiler {
         // executable points to them): gather it into `<output>.dSYM` (as
         // clang does), before the object is removed.
         if link_ok && self.options.debug_info && self.target.os == aluminac::target::Os::MacOs {
-            let dsym = std::fmt::format!("dsymutil {}", output).unwrap();
+            let dsym = std::fmt::format!("dsymutil {}", ShellWord { word: output }).unwrap();
             defer dsym.free();
             if !run_shell(dsym.as_slice()) {
                 eprintln!("warning: dsymutil failed; the executable has no debug information");
@@ -610,7 +651,24 @@ impl Compiler {
         }
 
         let _ = std::fs::remove_file(Path::new(obj_file));
+        if has_coroutines {
+            let _ = std::fs::remove_file(Path::new(coroutines.as_slice()));
+        }
         link_ok
+    }
+
+    fn compile_minicoro(self: &mut Compiler, output: &[u8]) -> bool {
+        let cmd = std::fmt::format!("cc -O2 -w -DMINICORO_IMPL -DNDEBUG -o {} -xc -c {}/std/runtime/minicoro.h",
+            ShellWord { word: output }, ShellWord { word: self.options.sysroot.unwrap() }).unwrap();
+        defer cmd.free();
+        if !self.target.is_host || self.target.os == aluminac::target::Os::MacOs {
+            std::fmt::write!(&cmd, " --target={}", self.target).unwrap();
+        }
+        let ok = run_shell(cmd.as_slice());
+        if !ok {
+            eprintln!("error: cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
+        }
+        ok
     }
 
     /// Given a module path like "aluminac::ast", resolve or create
@@ -719,6 +777,11 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
     let options = CompilerOptions::default();
     let files: Vector<SourceArg> = Vector::new();
 
+    // (Those of alumina-boot that aluminac does not have are ignored here.)
+    for option in std::process::env().get("ALUMINA_OPTIONS").unwrap_or("").split(" ") {
+        options.set_z_option(option);
+    }
+
     let i: usize = 1; // skip program name
     // The value of an option that takes one (`-o <file>`).
     macro value($flag) {
@@ -767,7 +830,20 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
                 print_version();
                 exit(0i32);
             },
+            "-Z" => {
+                let option = value!(arg);
+                if !options.set_z_option(option) {
+                    usage_error("unknown or invalid option", option);
+                }
+            },
             _ => {
+                if arg.starts_with("-Z") {
+                    if !options.set_z_option(arg[2..]) {
+                        usage_error("unknown or invalid option", arg);
+                    }
+                    i += 1;
+                    continue;
+                }
                 if arg.is_empty() || arg[0] == '-' {
                     usage_error("unknown option", arg);
                 }
@@ -832,6 +908,33 @@ fn default_sysroot() -> Option<&[u8]> {
     Option::none()
 }
 
+/// A path that formats as one word of a shell command, whatever is in it.
+struct ShellWord {
+    word: &[u8]
+}
+
+impl ShellWord {
+    use std::fmt::{Formatter, Result};
+
+    fn fmt<F: Formatter<F>>(self: &ShellWord, f: &mut F) -> Result {
+        // (Quoted only if it has to be: the command is shown if it fails.)
+        let is_plain = |c: u8| -> bool {
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "/._-+=:,@".iter().any(|=c, x: u8| -> bool { x == c })
+        };
+        if !self.word.is_empty() && self.word[0] != '-' && self.word.iter().all(is_plain) {
+            return f.write_str(self.word);
+        }
+        f.write_str(if self.word.starts_with("-") { "'./" } else { "'" })?;
+        for (i, part) in self.word.split("'").enumerate() {
+            if i > 0 {
+                f.write_str("'\\''")?;
+            }
+            f.write_str(part)?;
+        }
+        f.write_str("'")
+    }
+}
+
 /// Run a command through the shell; whether it succeeded.
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
@@ -861,6 +964,12 @@ const USAGE: &[u8] = std::concat!(
     "  --cfg <key[=value]> Set a conditional compilation key\n",
     "  --test              Build the unit test runner\n",
     "  --link-args <args>  Extra arguments for the linker\n",
+    "  -Z allow-warnings   Do not show warnings\n",
+    "  -Z deny-warnings    Make warnings errors\n",
+    "  -Z const-eval-max-iterations=<n>, -Z const-eval-max-depth=<n>\n",
+    "                      Limits of constant evaluation (also of loops that do\n",
+    "                      not end; default: 10000000 expressions, 100 calls deep)\n",
+    "                      (-Z options can also be given in $ALUMINA_OPTIONS)\n",
     "  --dump-ir           Dump LLVM IR to stderr\n",
     "  --no-verify         Skip IR verification (aluminac's and LLVM's)\n",
     "  -h, --help          Show this help\n",
@@ -885,7 +994,28 @@ fn print_version() {
     }
 }
 
+/// The size of the compiler's stack. Lowering, code generation and constant
+/// evaluation are recursive, so that this is what limits how deep the program's
+/// expressions may nest, and the calls in its constants. (Only what is used
+/// takes memory.)
+const STACK_SIZE: usize = 1024 * 1024 * 1024;
+
 fn main(args: &[&[u8]]) -> i32 {
+    // The main thread's stack is as large as the environment says (8 MiB,
+    // usually).
+    let compiler = std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .catch_panic(false)
+        .spawn(|=args| -> i32 { run(args) });
+
+    // (If there is no address space for it, e.g. with `ulimit -v`.)
+    if compiler.is_err() {
+        return run(args);
+    }
+    compiler.unwrap().join().unwrap()
+}
+
+fn run(args: &[&[u8]]) -> i32 {
     let (options, files) = parse_args(args);
     defer files.free();
 

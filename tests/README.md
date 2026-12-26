@@ -1,9 +1,20 @@
 # Tests
 
-This directory contains tests for the compiler. They are organized into subdirectories:
-- [`lang`](./lang/) - tests for various language features that are not specific to standard library. These tests run through the standard test runner (the whole direcory is one module).
-- [`diag`](./diag/) - cases for which the compiler should emit a diagnostic (either a failed compilation or a warning). These tests are executed by the [`diag` test runner](../tools/diag.py). Each `.alu` file is compiled separately to C code, but the C code is not compiled into an executable.
+- [`lang`](./lang/): tests of the language, compiled into one test program
+  (`make test-lang`). Both compilers must agree on them.
+- [`diag`](./diag/): programs for which the compiler should report something,
+  with the errors and warnings in comments on the lines they are for. `make
+  test-diag` checks that aluminac reports an error or warning on each of these
+  lines, `make test-boot-diag` that alumina-boot reports exactly these
+  (`tools/diag.py --fix <file> <compiler>` writes the comments).
+- [`aluminac`](./aluminac/): programs with the exit code, output or error they
+  should have in comments (`make test-features`; `make cross-check` compiles
+  them with alumina-boot).
+- [`debuginfo`](./debuginfo/): programs run in lldb, with the values it should
+  show (`make test-debuginfo`).
 
-To run these tests, run `make test-lang` or `make test-diag`
-
-The standard library tests are not in this directory, but in [`sysroot`](../sysroot/) directory, collocated with the standard library source code.
+The standard library's tests are next to its code, in
+[`sysroot`](../sysroot/) (`make test-std`), and those of aluminac itself in
+[`src/aluminac`](../src/aluminac/) (`make test-unit`). `make test` runs all of
+aluminac's tests, `make check` everything that CI does.
+`TEST_FILTER=<part of a name>` picks tests.

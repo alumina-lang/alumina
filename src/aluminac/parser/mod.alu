@@ -19,11 +19,6 @@ use std::option::{Option, try};
 use std::result::Result;
 use std::string::{starts_with, split};
 
-struct ParseError {
-    message: &[u8],
-    span: Span,
-}
-
 // Sentinel value for "no variadic parameter" / "not in et cetera expansion"
 const NO_VARIADIC: i32 = -1i32;
 
@@ -453,6 +448,26 @@ impl ParseContext {
         });
     }
 
+    /// Report a path that resolves to nothing.
+    fn unresolved_path(self: &mut ParseContext, span: Span, scope_idx: u32, path: &[u8], wanted: suggest::Wanted) {
+        let segments: Vector<&[u8]> = Vector::from_iter(&path.split("::"));
+        defer segments.free();
+        let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
+        // (In a nested function, it may be a variable of the function around
+        // it: those declared after the function are not known yet.)
+        let reason = if wanted == suggest::Wanted::Value && segments.len() == 1 && hint.is_none()
+            && self.scopes.is_in_nested_function(scope_idx) {
+            " (a nested function cannot use the variables of the one around it)"
+        } else {
+            ""
+        };
+        self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
+            std::fmt::format!("could not resolve the path `{}`{}", path, reason).unwrap().as_slice()));
+        if hint.is_some() {
+            self.diag.hint(hint.unwrap());
+        }
+    }
+
     fn error(self: &mut ParseContext, node: Node, message: &[u8]) {
         self.diag.emit(diagnostics::CodeDiagnostic::generic_error(self.make_span(node), message));
     }
@@ -805,6 +820,10 @@ fn check_syntax_errors(
             let show = if text.len() > 40usize { text[0usize..40usize] } else { text };
             let span = Span { file_id: file_id, start: node.start_byte() as u32, end: node.end_byte() as u32, expansion: 0 };
             diag.emit(diagnostics::CodeDiagnostic::syntax_error(span, show));
+            let hint = suggest::syntax_hint(source, node.start_byte(), node.end_byte());
+            if hint.is_some() {
+                diag.hint(hint.unwrap());
+            }
         } else if node.is_missing() {
             let span = Span { file_id: file_id, start: node.start_byte() as u32, end: node.end_byte() as u32, expansion: 0 };
             diag.emit(diagnostics::CodeDiagnostic::syntax_missing(span, node.kind_name()));

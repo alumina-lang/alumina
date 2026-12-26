@@ -704,7 +704,16 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
             ""
         };
 
-        if item.r#extern {
+        let should_export = item.attributes.contains(&Attribute::Export);
+        let link_name = item
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::LinkName(name) => Some(format!(" asm({})", name)),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if item.r#extern || should_export {
             self.ctx
                 .register_name(id, CName::Native(item.name.unwrap()));
         } else if let Some(name) = item.name {
@@ -715,18 +724,21 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
             if item.r#extern {
                 w!(
                     self.fn_decls,
-                    "\nextern{} {} {};",
+                    "\nextern{} {} {}{};",
                     attributes,
                     self.ctx.get_type(item.ty),
-                    self.ctx.get_name(id)
+                    self.ctx.get_name(id),
+                    link_name
                 );
             } else {
                 w!(
                     self.fn_decls,
-                    "\nstatic{} {} {};",
+                    "\n{}{} {} {}{};",
+                    if should_export { "" } else { "static" },
                     attributes,
                     self.ctx.get_type(item.ty),
-                    self.ctx.get_name(id)
+                    self.ctx.get_name(id),
+                    if should_export { &link_name } else { "" }
                 );
             }
         }

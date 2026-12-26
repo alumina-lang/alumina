@@ -17,10 +17,10 @@ use mono::lower::Mono;
 // Frame in the monomorphization call stack for diagnostics
 struct MonoFrame {
     fn_name: &[u8],
+    /// What it is instantiated by (the function itself, if by no expression).
     span: Span,
 }
 
-// Context shared across all monomorphization
 /// A type in `MonoCtx::ty_cache`, and the next with the same hash.
 struct TyChain {
     ty: &IrTy,
@@ -79,6 +79,9 @@ struct MonoCtx {
     signatures_in_progress: Vector<MonoKey>,
     struct_cache: HashMap<MonoKey, usize>,
     struct_ty_cache: HashMap<MonoKey, &IrTy>,
+    /// Instances whose type arguments do not satisfy the parameters' bounds,
+    /// which was not reported as they were only used tentatively.
+    struct_unreported: HashSet<MonoKey>,
     /// The protocol instances whose arguments' bounds have been checked.
     checked_protocols: HashSet<MonoKey>,
     /// Whether types conform to protocols (with arguments), by
@@ -122,6 +125,7 @@ struct MonoCtx {
 
     // Pointer size
     pointer_size: usize,
+    const_eval_limits: const_eval::Limits,
 
     // Lang item IDs for compiler intrinsics
     slice_new_fn_id: usize,      // #[lang(slice_new)] - constructs slice from ptr+len
@@ -166,6 +170,7 @@ impl MonoCtx {
         id_gen: &mut IdGen,
         diag: &mut DiagnosticContext,
         items: &[Item],
+        const_eval_limits: const_eval::Limits,
     ) -> MonoCtx {
         let void_ty = arena.alloc(IrTy::mk_void());
         let never_ty = arena.alloc(IrTy::mk_never());
@@ -214,6 +219,7 @@ impl MonoCtx {
             signatures_in_progress: Vector::new(),
             struct_cache: HashMap::new(),
             struct_ty_cache: HashMap::new(),
+            struct_unreported: HashSet::new(),
             checked_protocols: HashSet::new(),
             conformance_cache: HashMap::new(),
             enum_cache: HashMap::new(),
@@ -239,6 +245,7 @@ impl MonoCtx {
             f32_ty: f32_ty,
             f64_ty: f64_ty,
             pointer_size: 8, // assume 64-bit
+            const_eval_limits: const_eval_limits,
             slice_new_fn_id: 0,
             lang_items: HashMap::new(),
             proto_method_self_id: HashMap::new(),
@@ -588,6 +595,13 @@ impl MonoCtx {
         }
     }
 
+    /// Whether code is in a file of the standard library (and not only from a
+    /// macro there).
+    fn is_in_sysroot(self: &MonoCtx, span: Span) -> bool {
+        let shown = self.diag.shown_span(span);
+        shown.file_id < self.diag.files.len() as u32 && self.diag.files[shown.file_id as usize].in_sysroot
+    }
+
     // Emit "note: in instantiation of 'X'" for each frame in the mono stack
     fn emit_mono_stack_notes(self: &mut MonoCtx) {
         // Walk in reverse, limit to 10 frames to avoid flooding
@@ -630,6 +644,7 @@ impl MonoCtx {
         self.fn_cache.free();
         self.struct_cache.free();
         self.struct_ty_cache.free();
+        self.struct_unreported.free();
         self.checked_protocols.free();
         self.conformance_cache.free();
         self.enum_cache.free();
@@ -677,8 +692,9 @@ fn monomorphize(
     diag: &mut DiagnosticContext,
     items: &[Item],
     test_mode: bool,
+    const_eval_limits: const_eval::Limits,
 ) -> CompilationUnit {
-    let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items);
+    let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items, const_eval_limits);
     ctx.check_self_confusion();
 
     // Find all root items (exported functions, main, statics)
@@ -707,6 +723,13 @@ fn monomorphize(
             if is_root && fn_def.generic_params.len() == 0 {
                 let mono = Mono::new(&ctx);
                 mono.mono_function(fn_def, &[]);
+                mono.free();
+            }
+        } else if item.tag == ItemTag::Static {
+            let def = item.static_def();
+            if def.generic_params.is_empty() && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export }) {
+                let mono = Mono::new(&ctx);
+                mono.lower_static_ref(def, &[]);
                 mono.free();
             }
         }
@@ -810,6 +833,7 @@ impl MonoCtx {
             span: Span::empty(),
             type_args: &[],
             namespace: "",
+            outer: 0,
         });
     }
 

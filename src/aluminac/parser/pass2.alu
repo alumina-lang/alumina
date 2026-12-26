@@ -696,7 +696,7 @@ impl Pass2 {
                         return self.ctx.alloc_ty(Ty::named(id));
                     }
                 }
-                self.ctx.error(node, std::fmt::format!("could not resolve the path `{}`", name).unwrap().as_slice());
+                self.ctx.unresolved_path(self.ctx.make_span(node), scope_idx, name, suggest::Wanted::Type);
                 self.ctx.alloc_ty(Ty::unresolved())
             },
             NodeKind::PointerOf => {
@@ -858,10 +858,7 @@ impl Pass2 {
                     }
                 }
                 // Path didn't resolve to anything (or resolved to an item kind
-                // that can't appear in a type position). Without this
-                // diagnostic, callers like resolve_named_type would silently
-                // fall through to void_ty — see the underlying_type_of
-                // regression in PORTING_STATUS.md item #6.
+                // that can't appear in a type position).
                 let text = self.ctx.node_text(node);
                 let buf = self.ctx.arena.alloc_slice::<u8>("unresolved type path: ".len() + text.len());
                 let msg = std::fmt::format_in!(buf, "unresolved type path: {}", text).unwrap();
@@ -1152,7 +1149,7 @@ impl Pass2 {
                 // `spec: timespec` under cfg(not(macos)) and `inner: u64`
                 // under cfg(macos)) both end up in the struct layout,
                 // doubling its size and shifting subsequent field
-                // offsets. See PORTING_STATUS.md `[PARTIAL] std/time.alu`.
+                // offsets.
                 if !self.eval_field_cfg(child) {
                     continue;
                 }

@@ -108,13 +108,21 @@ $(BOOT): $(BOOT_SOURCES)
 
 boot: $(BOOT)
 
-.PHONY: lint-boot test-boot
+.PHONY: lint-boot test-boot test-boot-diag
 lint-boot:
 	cargo fmt -- --check
 	cargo clippy --all-targets
 
 test-boot:
 	cargo test --all-targets
+
+# The diagnostics tests (tests/diag): exactly what the annotations say, one
+# compilation each.
+BOOT_DIAG_TESTS = $(wildcard tests/diag/*$(TEST_FILTER)*.alu)
+test-boot-diag: $(BOOT)
+	@printf '%s\n' $(BOOT_DIAG_TESTS) \
+		| xargs -P 8 -I '{}' python3 tools/diag.py '{}' $(BOOT) --sysroot $(SYSROOT)
+	@echo "$(words $(BOOT_DIAG_TESTS)) diagnostics tests passed"
 
 ## ------------------------------ The grammar -------------------------------
 
@@ -137,7 +145,7 @@ ALUMINAC_MODULES = \
 	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
 	$(call alumina_modules,$(ALUMINAC_SOURCES),src/,/)
 ALUMINAC_DEPS = $(SYSROOT_FILES) $(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES) $(ALUMINAC_SOURCES) $(PARSER)
-ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS) -lpthread
+ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
@@ -207,33 +215,27 @@ check-node-kinds: $(BUILD_DIR)/gen/node_kinds.alu
 
 ## --------------------------------- Tests ----------------------------------
 
-# Coroutines (for the programs that use them) are minicoro's until they are
-# LLVM's; nothing else links it.
-MINICORO = $(BUILD_DIR)/minicoro.o
+# (The compiler links the runtime support for coroutines, minicoro.)
 CORO_FLAGS = --cfg coroutines
-
-$(MINICORO): common/minicoro/minicoro.h
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -DMINICORO_IMPL -DNDEBUG -xc -c $< -o $@
 
 LANG_TEST_FILES := $(shell find tests/lang -type f -name '*.alu')
 TESTS_DIR = $(BUILD_DIR)/tests
 
 # The standard library's unit tests.
-$(TESTS_DIR)/std: $(ALUMINAC) $(SYSROOT_FILES) $(MINICORO)
+$(TESTS_DIR)/std: $(ALUMINAC) $(SYSROOT_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --cfg test_std --link-args "$(MINICORO) -lpthread" -o $@
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --cfg test_std -o $@
 
 # The language tests (tests/lang).
-$(TESTS_DIR)/lang: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES) $(MINICORO)
+$(TESTS_DIR)/lang: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test -o $@ \
 		$(call alumina_modules,$(LANG_TEST_FILES),tests/,)
 
 # The libraries' unit tests (libraries/).
-$(TESTS_DIR)/libraries: $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(PARSER) $(MINICORO)
+$(TESTS_DIR)/libraries: $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(PARSER)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 # aluminac's own unit tests.
@@ -241,7 +243,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -255,7 +257,7 @@ test-unit: $(TESTS_DIR)/aluminac
 	$< $(TEST_FLAGS)
 
 # The compiler's feature tests (tests/aluminac/*.alu; TEST_FILTER=<name part>).
-test-features: $(ALUMINAC) $(MINICORO)
+test-features: $(ALUMINAC)
 	./tests/aluminac/run_tests.sh $(ALUMINAC) $(TEST_FILTER)
 
 # aluminac's command line (how it finds the standard library, its errors).
@@ -266,6 +268,7 @@ test-driver: $(ALUMINAC)
 # the annotations give.
 test-diag: $(ALUMINAC)
 	python3 tests/aluminac/diag_check.py $(ALUMINAC) $(TEST_FILTER)
+	python3 tests/aluminac/hint_check.py $(ALUMINAC)
 
 # The debug information tests (tests/debuginfo): programs run in lldb.
 test-debuginfo: $(ALUMINAC)
@@ -276,7 +279,11 @@ test-debuginfo: $(ALUMINAC)
 test-docs: $(BUILD_DIR)/doctest
 	$< $(TEST_FLAGS)
 
-test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs
+# The programs in docs, run.
+test-guide: $(ALUMINAC)
+	python3 tests/aluminac/guide_check.py $(ALUMINAC) $(wildcard docs/*.md)
+
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
@@ -289,7 +296,7 @@ ALUMINA_DOC_SOURCES := $(shell find tools/alumina-doc -type f -name '*.alu')
 DOC_INPUTS = $(call alumina_modules,$(SYSROOT_FILES),$(SYSROOT)/,/) $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 $(ALUMINA_DOC): $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(ALUMINA_DOC_SOURCES) $(PARSER)
-	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/) \
 		$(call alumina_modules,$(ALUMINA_DOC_SOURCES),tools/,/)
 
@@ -302,8 +309,8 @@ $(BUILD_DIR)/doctest.alu: $(ALUMINA_DOC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) too
 	@rm -rf $(BUILD_DIR)/html $(BUILD_DIR)/doctest.alu
 	@mv $(BUILD_DIR)/~doctest/* $(BUILD_DIR)/ && rmdir $(BUILD_DIR)/~doctest
 
-$(BUILD_DIR)/doctest: $(BUILD_DIR)/doctest.alu $(ALUMINAC) $(PARSER) $(MINICORO)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
+$(BUILD_DIR)/doctest: $(BUILD_DIR)/doctest.alu $(ALUMINAC) $(PARSER)
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(BUILD_DIR)/doctest.alu $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 .PHONY: docs serve-docs watch-docs
@@ -319,9 +326,9 @@ watch-docs:
 
 EXAMPLES := $(shell find examples -type f -name '*.alu')
 
-$(BUILD_DIR)/examples/%: examples/%.alu $(ALUMINAC) $(SYSROOT_FILES) $(MINICORO)
+$(BUILD_DIR)/examples/%: examples/%.alu $(ALUMINAC) $(SYSROOT_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --link-args "$(MINICORO) -lpthread" -o $@ main=$<
+	$(ALUMINAC_CMD) $(CORO_FLAGS) -o $@ main=$<
 
 .PHONY: examples
 examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
@@ -329,7 +336,7 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 ## ---------------------------------- CI ------------------------------------
 
 .PHONY: check
-check: lint-boot test-boot bootstrap check-node-kinds test examples
+check: lint-boot test-boot test-boot-diag bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 

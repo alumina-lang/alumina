@@ -508,6 +508,8 @@ impl AssignOp {
 
 struct FieldInit {
     name: &[u8],
+    /// The name's.
+    span: Span,
     value: &Expr,
 }
 
@@ -533,7 +535,6 @@ enum ExprTag {
     Unary = 13i32,
     Assign = 14i32,
     Call = 15i32,
-    MethodCall = 16i32,
     FieldAccess = 17i32,
     TupleIndex = 18i32,
     Index = 19i32,
@@ -556,7 +557,6 @@ enum ExprTag {
     ArrayLit = 36i32,
     Lambda = 37i32,
     Defer = 38i32,
-    Try = 39i32,
     Range = 40i32,
     Void = 41i32,
     Zeroed = 42i32,
@@ -804,57 +804,11 @@ impl Expr {
 
     // --- Setter methods for expand_macro_expr ---
 
-    fn set_lhs(self: &mut Expr, val: &Expr) {
-        if self.tag == ExprTag::Binary { self._data.binary.lhs = val; }
-        else if self.tag == ExprTag::Unary { self._data.unary.lhs = val; }
-        else if self.tag == ExprTag::Assign { self._data.assign.lhs = val; }
-        else if self.tag == ExprTag::Call || self.tag == ExprTag::TurbofishValue { self._data.call.lhs = val; }
-        else if self.tag == ExprTag::FieldAccess { self._data.field.lhs = val; }
-        else if self.tag == ExprTag::Index || self.tag == ExprTag::TupleIndex { self._data.index.lhs = val; }
-        else if self.tag == ExprTag::Ref || self.tag == ExprTag::Deref || self.tag == ExprTag::Cast || self.tag == ExprTag::TypeCheck { self._data.typed.lhs = val; }
-        else if self.tag == ExprTag::If || self.tag == ExprTag::When { self._data.cond.lhs = val; }
-        else if self.tag == ExprTag::Switch { self._data.switch_expr.lhs = val; }
-        else if self.tag == ExprTag::While || self.tag == ExprTag::Loop { self._data.loop_expr.lhs = val; }
-        else if self.tag == ExprTag::For || self.tag == ExprTag::StaticFor { self._data.for_expr.lhs = val; }
-        else if self.tag == ExprTag::Lambda { self._data.lambda.lhs = val; }
-        else if self.tag == ExprTag::Range { self._data.range.lhs = val; }
-        else if self.tag == ExprTag::Defer || self.tag == ExprTag::EtCetera || self.tag == ExprTag::MacroEtCetera { self._data.defer.lhs = val; }
-    }
-
-    fn set_rhs(self: &mut Expr, val: &Expr) {
-        if self.tag == ExprTag::Binary { self._data.binary.rhs = val; }
-        else if self.tag == ExprTag::Assign { self._data.assign.rhs = val; }
-        else if self.tag == ExprTag::Index || self.tag == ExprTag::TupleIndex { self._data.index.rhs = val; }
-        else if self.tag == ExprTag::For || self.tag == ExprTag::StaticFor { self._data.for_expr.rhs = val; }
-        else if self.tag == ExprTag::Range { self._data.range.rhs = val; }
-    }
-
-    fn set_cond(self: &mut Expr, val: &Expr) {
-        if self.tag == ExprTag::If || self.tag == ExprTag::When { self._data.cond.cond = val; }
-        else if self.tag == ExprTag::While || self.tag == ExprTag::Loop { self._data.loop_expr.cond = val; }
-    }
-
     fn set_args(self: &mut Expr, val: &[&Expr]) {
         if self.tag == ExprTag::Call || self.tag == ExprTag::TurbofishValue { self._data.call.args = val; }
         else if self.tag == ExprTag::For || self.tag == ExprTag::StaticFor { self._data.for_expr.args = val; }
         else if self.tag == ExprTag::TupleLit || self.tag == ExprTag::ArrayLit || self.tag == ExprTag::Block { self._data.list.args = val; }
         else if self.tag == ExprTag::MacroInvocation { self._data.macro_expr.args = val; }
-    }
-
-    fn set_opt_expr(self: &mut Expr, val: Option<&Expr>) {
-        if self.tag == ExprTag::Index || self.tag == ExprTag::TupleIndex { self._data.index.opt_expr = val; }
-        else if self.tag == ExprTag::If || self.tag == ExprTag::When { self._data.cond.opt_expr = val; }
-        else if self.tag == ExprTag::Break || self.tag == ExprTag::Return || self.tag == ExprTag::Continue
-            || self.tag == ExprTag::Yield { self._data.jump.opt_expr = val; }
-        else if self.tag == ExprTag::Let { self._data.let_expr.opt_expr = val; }
-    }
-
-    fn set_switch_arms(self: &mut Expr, val: &[SwitchArm]) {
-        if self.tag == ExprTag::Switch { self._data.switch_expr.switch_arms = val; }
-    }
-
-    fn set_field_inits(self: &mut Expr, val: &[FieldInit]) {
-        if self.tag == ExprTag::StructLit { self._data.struct_lit.field_inits = val; }
     }
 
     fn set_id(self: &mut Expr, val: Id) {
@@ -902,6 +856,13 @@ impl Span {
     fn is_empty(self: &Span) -> bool {
         self.start == 0 && self.end == 0
     }
+
+    fn equals(self: &Span, other: &Span) -> bool {
+        self.file_id == other.file_id && self.start == other.start && self.end == other.end
+            && self.expansion == other.expansion
+    }
+
+    mixin std::cmp::Equatable<Span>;
 }
 
 // === AST Items ===
