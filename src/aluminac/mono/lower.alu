@@ -5128,7 +5128,8 @@ impl Mono {
             return Result::ok(proto_args);
         }
         if candidate.params.len() != method.params.len() {
-            return Result::err(" has wrong number of parameters");
+            return Result::err(std::fmt::format!(" has {} parameters instead of {}",
+                candidate.params.len(), method.params.len()).unwrap().as_slice());
         }
         // (Tentatively: resolving types, e.g. `typeof(...)`, lowers code, which
         // must leave no diagnostics or temporaries.)
@@ -5181,12 +5182,16 @@ impl Mono {
             self.type_map.insert(params[i].id._value, inferred[i]);
         }
         for (i, param) in candidate.params.iter().enumerate() {
-            if !self.resolve_type(param.ty).same_as(expected[i]) {
-                return Result::err(" has parameters of wrong type");
+            let ty = self.resolve_type(param.ty);
+            if !ty.same_as(expected[i]) {
+                return Result::err(std::fmt::format!(" takes `{}` as `{}` instead of `{}`",
+                    self.type_name(ty), param.name, self.type_name(expected[i])).unwrap().as_slice());
             }
         }
-        if !self.resolve_type(candidate.return_type).same_as(expected_ret) {
-            return Result::err(" has a wrong return type");
+        let ret = self.resolve_type(candidate.return_type);
+        if !ret.same_as(expected_ret) {
+            return Result::err(std::fmt::format!(" returns `{}` instead of `{}`",
+                self.type_name(ret), self.type_name(expected_ret)).unwrap().as_slice());
         }
         Result::ok(inferred as &[&IrTy])
     }

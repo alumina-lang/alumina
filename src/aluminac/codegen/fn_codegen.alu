@@ -1881,6 +1881,14 @@ impl FnCodegen {
         }
     }
 
+    /// Call an intrinsic of LLVM that takes one operand.
+    fn call_llvm(self: &mut FnCodegen, name: &[u8], overloads: &[LLVMTypeRef], operand: LLVMValueRef) -> LLVMValueRef {
+        let id = LLVMLookupIntrinsicID(&name[0] as &libc::c_char, name.len());
+        let callee = LLVMGetIntrinsicDeclaration(self.ctx.module, id, &overloads[0] as &mut LLVMTypeRef, overloads.len());
+        let ty = LLVMIntrinsicGetType(self.ctx.context, id, &overloads[0] as &mut LLVMTypeRef, overloads.len());
+        LLVMBuildCall2(self.ctx.builder, ty, callee, &operand, 1, self.temp_cname())
+    }
+
     fn gen_cast(self: &mut FnCodegen, inner: &IrExpr, target_ty: &IrTy, _result_ty: &IrTy) -> LLVMValueRef {
         let src_val = self.gen_expr(inner);
         let src_ty = inner.ty;
@@ -1919,12 +1927,11 @@ impl FnCodegen {
         if src_is_int && dst_is_int {
             LLVMBuildIntCast2(self.ctx.builder, src_val, dst_llvm, if src_is_signed { 1i32 } else { 0i32 }, n)
         } else if src_is_float && dst_is_int {
-            // (Signed or not as the integer type is.)
-            if target_ty.tag == IrTyTag::Builtin && target_ty.builtin().is_signed() {
-                LLVMBuildFPToSI(self.ctx.builder, src_val, dst_llvm, n)
-            } else {
-                LLVMBuildFPToUI(self.ctx.builder, src_val, dst_llvm, n)
-            }
+            // (Signed or not as the integer type is.) A number outside of its
+            // range becomes the nearest in it, as in constants, and NaN 0
+            // (the plain instructions leave these undefined).
+            let is_signed = target_ty.tag == IrTyTag::Builtin && target_ty.builtin().is_signed();
+            self.call_llvm(if is_signed { "llvm.fptosi.sat" } else { "llvm.fptoui.sat" }, &[dst_llvm, LLVMTypeOf(src_val)], src_val)
         } else if src_is_int && dst_is_float {
             if src_is_signed {
                 LLVMBuildSIToFP(self.ctx.builder, src_val, dst_llvm, n)
