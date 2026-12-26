@@ -1,0 +1,200 @@
+// Variables that are read before they have a value: `let x: i32; f(x)`.
+//
+// Only what is certain is reported: that the first thing that a function does
+// with a variable declared without a value is to read it. What is assigned to,
+// even a part of it, or pointed to on any path before, may have a value. (A
+// constant pointer, as `println!` takes, gives it none if nothing else does.)
+
+use mono::lower::Mono;
+use ir::*;
+use std::collections::{HashMap, Vector};
+
+/// A loop, and the number of conditions around it.
+struct Outer {
+    body: &IrExpr,
+    conditions: usize,
+}
+
+struct Finder {
+    m: &mut Mono,
+    /// The variables that have no value yet, and in how many loops they are.
+    empty: HashMap<usize, usize>,
+    /// The loops around what is looked at.
+    loops: Vector<Outer>,
+    /// How many conditions what is looked at depends on.
+    conditions: usize,
+    /// The variables that had no value when a constant pointer to them was
+    /// made, and that.
+    shown: Vector<&IrExpr>,
+}
+
+/// Warn about the variables in a function's body which are read before they
+/// have a value.
+fn check(m: &mut Mono, body: &IrExpr) {
+    let finder = Finder { m: m, empty: HashMap::new(), loops: Vector::new(), conditions: 0, shown: Vector::new() };
+    finder.visit(body);
+    for variable in finder.shown {
+        if !gives_value(body, variable._data.var.id._value) {
+            finder.report(variable);
+        }
+    }
+    finder.shown.free();
+    finder.empty.free();
+    finder.loops.free();
+}
+
+impl Finder {
+    fn visit(self: &mut Finder, e: &IrExpr) {
+        switch e.tag {
+            IrTag::Let => {
+                let value = e.opt_expr();
+                if value.is_some() {
+                    self.visit(value.unwrap());
+                } else if !e.ir_ty().is_zero_sized() {
+                    self.empty.insert(e._data.let_data.id._value, self.loops.len());
+                }
+            }
+            IrTag::Local => self.read(e),
+            IrTag::Assign => {
+                self.visit(e.rhs());
+                self.visit_place(e.lhs());
+            }
+            IrTag::Ref, IrTag::Cast => {
+                let place = constant_pointer(e);
+                if place.is_some() {
+                    let variable = root(place.unwrap());
+                    if variable.is_some() && self.empty.contains(&variable.unwrap()._data.var.id._value) {
+                        self.shown.push(variable.unwrap());
+                    }
+                    self.visit_place(place.unwrap());
+                } else if e.tag == IrTag::Ref {
+                    self.visit_place(e.lhs());
+                } else {
+                    self.visit(e.lhs());
+                }
+            }
+            IrTag::If => {
+                self.visit(e.cond());
+                self.conditions += 1;
+                self.visit(e.lhs());
+                if e.opt_expr().is_some() {
+                    self.visit(e.opt_expr().unwrap());
+                }
+                self.conditions -= 1;
+            }
+            IrTag::Binary => {
+                self.visit(e.lhs());
+                let is_conditional = e.bin_op().is_logical();
+                self.conditions += is_conditional as usize;
+                self.visit(e.rhs());
+                self.conditions -= is_conditional as usize;
+            }
+            IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit => for item in e.items() {
+                // (A part without a value, which is a way to say so.)
+                if item.tag == IrTag::Local {
+                    self.empty.remove(&item._data.var.id._value);
+                } else {
+                    self.visit(item);
+                }
+            }
+            // (Run later.)
+            IrTag::Defer => self.forget(e),
+            IrTag::While, IrTag::Loop => {
+                self.loops.push(Outer { body: e, conditions: self.conditions });
+                for child in e.children() {
+                    self.visit(child);
+                }
+                self.loops.pop();
+            }
+            // (It may write to any.)
+            IrTag::InlineAsm => self.empty.clear(),
+            _ => for child in e.children() {
+                self.visit(child);
+            }
+        }
+    }
+
+    /// What is assigned to or pointed to.
+    fn visit_place(self: &mut Finder, e: &IrExpr) {
+        switch e.tag {
+            IrTag::Local => { self.empty.remove(&e._data.var.id._value); }
+            IrTag::FieldAccess => self.visit_place(e.lhs()),
+            IrTag::Index => {
+                self.visit(e.rhs());
+                self.visit_place(e.lhs());
+            }
+            _ => self.visit(e),
+        }
+    }
+
+    fn read(self: &mut Finder, e: &IrExpr) {
+        let id = e._data.var.id._value;
+        let depth = self.empty.remove(&id);
+        // (In a loop, it may have a value from the time before, if this is not
+        // done the first time.)
+        if depth.is_none() || self.loops[depth.unwrap()..].iter().any(|=id, =self, l: Outer| -> bool {
+            l.conditions < self.conditions && gives_value(l.body, id)
+        }) {
+            return;
+        }
+        self.report(e);
+    }
+
+    /// Report that a variable is read (at `e`).
+    fn report(self: &mut Finder, e: &IrExpr) {
+        let id = e._data.var.id._value;
+        for def in self.m.local_defs {
+            if def.id._value == id && !def.name.is_empty() && !self.m.ctx.is_in_sysroot(def.span) {
+                let place = if e.span.is_empty() { def.span } else { e.span };
+                self.m.emit_diag_with_notes(
+                    diagnostics::CodeDiagnostic::lint(place, "uninitialized_variable",
+                        std::fmt::format!("`{}` is read before it has a value", def.name).unwrap().as_slice()),
+                    &[diagnostics::CodeDiagnostic::generic_note(def.span, "it is declared without one here")]);
+                return;
+            }
+        }
+    }
+
+    fn forget(self: &mut Finder, e: &IrExpr) {
+        if e.tag == IrTag::Local {
+            self.empty.remove(&e._data.var.id._value);
+        }
+        for child in e.children() {
+            self.forget(child);
+        }
+    }
+}
+
+/// The variable that a place is (a part of), if it is.
+fn root(place: &IrExpr) -> Option<&IrExpr> {
+    while place.tag == IrTag::FieldAccess || place.tag == IrTag::Index {
+        place = place.lhs();
+    }
+    if place.tag == IrTag::Local { Option::some(place) } else { Option::none() }
+}
+
+/// What it is a constant pointer to (`&x`, converted to one or not), if it is.
+fn constant_pointer(e: &IrExpr) -> Option<&IrExpr> {
+    if e.ty.tag != IrTyTag::Pointer || !e.ty.is_const() {
+        return Option::none();
+    }
+    while e.tag == IrTag::Cast {
+        e = e.lhs();
+    }
+    if e.tag == IrTag::Ref { Option::some(e.lhs()) } else { Option::none() }
+}
+
+/// Whether there is something in `e` that may give the variable a value.
+fn gives_value(e: &IrExpr, id: usize) -> bool {
+    let place = constant_pointer(e);
+    if place.is_some() {
+        return root(place.unwrap()).is_none() && gives_value(place.unwrap(), id);
+    }
+    if e.tag == IrTag::Assign || e.tag == IrTag::Ref {
+        let variable = root(e.lhs());
+        if variable.is_some() && variable.unwrap()._data.var.id._value == id {
+            return true;
+        }
+    }
+    e.tag == IrTag::InlineAsm || e.children().any(|=id, c: &IrExpr| -> bool { gives_value(c, id) })
+}

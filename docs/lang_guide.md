@@ -2258,6 +2258,7 @@ Common lints:
  - `uninitialized_field` - A field is skipped in a struct initializer.
  - `unused_must_use` - A result of a function call is not used. This is notably used on functions that return a `Result` to guard against forgetting to handle the error case.
  - `dangling_pointer` - A function returns a pointer to one of its own variables, or a slice of one, which is gone by the time the caller uses it.
+ - `uninitialized_variable` - A variable is declared without a value and read before it is given one.
  - `shift_overflow` - An integer is shifted by a constant that is not less than the bits it has.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
