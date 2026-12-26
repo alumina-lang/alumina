@@ -360,6 +360,18 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
     Option::some(hint)
 }
 
+/// For an assignment to a place that cannot be changed.
+fn const_place(place: &IrExpr) -> &[u8] {
+    while place.tag == IrTag::FieldAccess || (place.tag == IrTag::Index && place.lhs().ty.tag == IrTyTag::Array) {
+        place = place.lhs();
+    }
+    if place.tag == IrTag::GlobalRef {
+        "a `const` is a value, which does not change: a variable for the whole program is a `static`"
+    } else {
+        "it is behind a `&T` or `&[T]`, which is only for reading: that has to be a `&mut T` or `&mut [T]`"
+    }
+}
+
 /// For a value that must be a number of type `wanted`: if it is a variable (or
 /// something calculated with one) whose type is only that of a literal.
 fn untyped_variable(m: &mut Mono, expr: &Expr, wanted: &IrTy) -> Option<&[u8]> {

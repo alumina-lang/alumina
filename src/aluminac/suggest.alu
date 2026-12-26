@@ -130,6 +130,21 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         return foreign;
     }
 
+    // (Known by another name.)
+    if module.is_some() && failing == last {
+        let other: &[u8] = switch name {
+            "Vec", "ArrayList", "List" => "Vector",
+            "VecDeque", "Queue" => "Deque",
+            "Map", "Dict", "BTreeMap", "TreeMap" => "HashMap",
+            "Set", "BTreeSet", "TreeSet" => "HashSet",
+            "String", "StringBuilder" => "StringBuf",
+            _ => "",
+        };
+        if !other.is_empty() && scopes.resolve_in_module(module.unwrap(), &[other]).is_some() {
+            return Option::some(format!("it is `{}::{}`", std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
+        }
+    }
+
     if module.is_some() && name == "self" && failing == last {
         let path = std::string::join("::", &segments[..last].iter());
         return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
@@ -516,6 +531,28 @@ impl SyntaxErrorPlace {
         self.source[start..last.unwrap() + 1]
     }
 
+    /// The last character that is no space before the word before the error.
+    fn char_before_word(self: &SyntaxErrorPlace) -> u8 {
+        let last = self.before();
+        if last.is_none() {
+            return 0;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: last.unwrap() + 1 - self.word_before().len(), end: self.end };
+        place.char_before()
+    }
+
+    /// Whether it is in the braces after type arguments (`S<i32> {`).
+    fn is_after_type_arguments(self: &SyntaxErrorPlace) -> bool {
+        let brace = self.before();
+        if brace.is_none() || self.source[brace.unwrap()] != '{' {
+            return false;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: brace.unwrap(), end: self.end };
+        let last = place.before().unwrap_or(0);
+        // (Not a comparison, which has spaces around it.)
+        self.source[last] == '>' && last > 0 && !self.source[last - 1].is_whitespace()
+    }
+
     /// The first position after the error that is no space.
     fn after(self: &SyntaxErrorPlace) -> usize {
         let i = self.end;
@@ -574,6 +611,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let before = place.word_before();
     let char_before = place.char_before();
     let char_after = place.char_after();
+    let item = place.enclosing_item();
 
     if word == "let" {
         return Option::some(if before == "if" || before == "while" {
@@ -588,13 +626,32 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             return Option::some("there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`");
         }
     }
+    if word == "where" || std::string::contains(text, " where ") {
+        return Option::some("bounds are given with the type parameters: `fn f<T: Protocol<T>>(...)`");
+    }
+    if text.starts_with("const fn ") || before == "const" && word == "fn" {
+        return Option::some("any function can be used at compile time, there is no `const fn`");
+    }
+    if text.starts_with("->") && !place.word_at(start + 2).is_empty() && place.statement_word() != "fn" && (SyntaxErrorPlace::is_word(char_before) || char_before == ')' || char_before == ']') {
+        return Option::some(format!("`.` also goes through pointers: `{}.{}`", if before.is_empty() { "x" } else { before }, place.word_at(start + 2)).unwrap().as_slice());
+    }
+    if before == "dyn" {
+        return Option::some("a `dyn` is behind a pointer: `&dyn Protocol`");
+    }
+    if before == "mut" && !word.is_empty() && word != "self" && !word[0].is_digit()
+        && place.char_before_word() == '&' {
+        return Option::some(format!("a pointer to what can be changed is already a `&mut T`: `&{}`", word).unwrap().as_slice());
+    }
+    if item != "struct" && item != "union" && !word.is_empty() && place.is_after_type_arguments() {
+        // (`S<i32> { x: 1 }`)
+        return Option::some("type arguments in expressions follow `::`: `S::<i32> { ... }`");
+    }
     if (before == "mut" || before == "const") && place.start > before.len() {
         let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };
         if pointer.char_before() == '*' {
             return Option::some("pointers are `&T` and `&mut T`");
         }
     }
-    let item = place.enclosing_item();
     if item == "enum" && text[0] == '(' {
         return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
     }
