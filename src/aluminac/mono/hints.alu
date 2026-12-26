@@ -8,7 +8,7 @@ use scope::{NamedItem, NamedItemTag};
 use std::collections::Vector;
 use std::fmt::format;
 use std::option::{Option, try};
-use std::string::{contains, starts_with, trim_prefix};
+use std::string::{contains, ends_with, find, is_whitespace, starts_with, trim, trim_prefix, StringBuf};
 
 /// The source code at `span` if it can stand for itself in a hint, and
 /// `otherwise` if not.
@@ -21,6 +21,47 @@ fn code_at(m: &Mono, span: Span, otherwise: &[u8]) -> &[u8] {
         return otherwise;
     }
     code
+}
+
+/// The same in quotes.
+fn quoted_code_at(m: &Mono, span: Span, otherwise: &[u8]) -> &[u8] {
+    let code = code_at(m, span, "");
+    if code.is_empty() { otherwise } else { format!("`{}`", code).unwrap().as_slice() }
+}
+
+/// The declaration of the function at `span` (without its attributes and
+/// body), in one line.
+fn signature(m: &Mono, span: Span) -> &[u8] {
+    let code = m.ctx.diag.files[span.file_id as usize].contents[span.start as usize..span.end as usize];
+    while code.starts_with("#[") {
+        let end = code.find("]");
+        if end.is_none() {
+            break;
+        }
+        code = code[end.unwrap() + 1..].trim();
+    }
+    let line = StringBuf::new();
+    let depth = 0;
+    for c in code {
+        if depth == 0 && (c == '{' || c == ';') {
+            break;
+        }
+        switch c {
+            '(', '[' => depth += 1,
+            ')', ']' => depth -= 1,
+            _ => {},
+        }
+        let is_space = c.is_whitespace();
+        // (No space where a parameter list on several lines begins and ends.)
+        if is_space && (line.is_empty() || line[line.len() - 1] == ' ' || line[line.len() - 1] == '(') {
+            continue;
+        }
+        if c == ')' && line[..].ends_with(", ") {
+            line.truncate(line.len() - 2);
+        }
+        line.push(if is_space { ' ' } else { c });
+    }
+    line[..].trim()
 }
 
 /// The innermost macro the code at `span` comes from, if it is one of the
@@ -109,7 +150,7 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
     let name = call.lhs().str_val();
     if name == "fmt" {
         return Option::some(format!(
-            "to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `{}` does not have",
+            "with `use std::fmt::debug;`, `x.debug()` prints any value; to be printed as it is, `{}` needs a method `fmt` (see `std::fmt::Formattable`)",
             m.type_name(ty)).unwrap().as_slice());
     }
     if in_try(m, call.span) {
@@ -234,12 +275,16 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "as_str" => "as_slice",
         "contains_key" => "contains",
         "unwrap_or_default" => "unwrap_or",
+        "push_back" => "push",
+        "set", "put" => "insert",
+        "is_ok" => "is_some",
+        "is_err" => "is_none",
+        "is_some" => "is_ok",
+        "is_none" => "is_err",
         _ => "",
     };
-    if !method.is_empty() {
-        m.find_method_in_scope(ty, method)?;
-        return Option::some(format!("it is `{}({})`", method, if method == "len" || method == "as_slice" { "" } else { "..." })
-            .unwrap().as_slice());
+    if !method.is_empty() && m.find_method_in_scope(ty, method).is_some() {
+        return Option::some(format!("it is `{}({})`", method, if call.args().is_empty() { "" } else { "..." }).unwrap().as_slice());
     }
     let hint = switch name {
         "to_string" => format!("a value is formatted with `std::fmt::format!(\"{{}}\", {})`", receiver).unwrap().as_slice(),
@@ -328,6 +373,9 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
         if is_std_type(expected, "Option") && args[0].same_as(ty) {
             return Option::some(format!("wrap it: `Option::some({})`", code_at(m, span, "x")).unwrap().as_slice());
         }
+        if is_std_type(expected, "Path") && is_string(ty) {
+            return Option::some(format!("make it a path: `Path::new({})` (with `use std::fs::Path;`)", code_at(m, span, "x")).unwrap().as_slice());
+        }
         if is_std_type(expected, "Result") && args[0].same_as(ty) {
             return Option::some(format!("wrap it: `Result::ok({})`", code_at(m, span, "x")).unwrap().as_slice());
         }
@@ -371,6 +419,12 @@ fn operator(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy) -> Option<&[u8]> {
     if op == BinOp::Add && (is_text(lhs) || is_text(rhs)) {
         return Option::some("strings are joined with e.g. `std::fmt::format!(\"{}{}\", a, b)`");
     }
+    for (value, other) in [(lhs, rhs), (rhs, lhs)] {
+        let is_wrapped = is_std_type(value, "Option") || is_std_type(value, "Result");
+        if is_wrapped && value.struct_ref().type_args[0].same_as(other) {
+            return Option::some("take the value out of it, e.g. with `?`, `.unwrap()` or `.unwrap_or(...)`");
+        }
+    }
     if op.is_equality() && m.is_range_ty(rhs) {
         return Option::some("a value is in a range if e.g. `x >= 1 && x <= 3` (the cases of a `switch` are compared with `==`)");
     }
@@ -396,6 +450,17 @@ fn comparison(m: &mut Mono, lhs: &IrExpr, rhs: &IrExpr) -> Option<&[u8]> {
         if slice.is_some() && other.ty.tag == IrTyTag::Slice && slice.unwrap().inner().same_as(other.ty.inner()) {
             return Option::some(format!("compare a slice of it: `{}[..]`", code_at(m, value.span, "x")).unwrap().as_slice());
         }
+    }
+    Option::none()
+}
+
+/// For a type that a bound does not allow.
+fn bound(m: &mut Mono, ty: &IrTy, span: Span) -> Option<&[u8]> {
+    // (What printing a slice of anything but bytes comes down to: `span` is
+    // that of the method.)
+    let file = &m.ctx.diag.files[span.file_id as usize];
+    if ty.tag == IrTyTag::Pointer && file.in_sysroot && file.contents[span.start as usize..].starts_with("fn fmt<") {
+        return Option::some("only slices of bytes can be printed as they are; with `use std::fmt::debug;`, `x.debug()` prints any value");
     }
     Option::none()
 }

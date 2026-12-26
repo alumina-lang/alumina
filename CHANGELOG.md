@@ -17,16 +17,21 @@ If you have used `alumina-boot`:
 - Array indexes are checked in debug mode, like those of slices.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
+- `#[cfg]` applies to the methods of protocols.
+- A `when` whose condition is not constant is an error. It took the `else` branch.
+- The integer in a `Result` that `main` returns is the exit code.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `is_alphabetic` and `is_alphanumeric` for strings; `pow` of integers; `Option::expect`; `HashMap::get_or_insert`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `is_alphabetic` and `is_alphanumeric` for strings; `pow` of integers; `Option::expect`; `HashMap::get_or_insert`, `keys` and `values`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
 - `precision(n)` formats floating point numbers with a number of digits.
+- `debug()` prints collections as lists and maps, and structures that contain themselves.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
 - Inserting past the end of a `Vector` panics in debug mode.
 
 ### Tools
 
+- Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
 - `install.sh` installs the latest release. There are archives and container images too.
 - `alumina-lldb` is lldb with formatters for the standard library's types.
 - A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).

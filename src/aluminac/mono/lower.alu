@@ -583,8 +583,9 @@ impl Mono {
                     let ir_size = self.lower_constant(ty.typeof_expr(), Option::some(usize_ty));
                     let outcome = self.evaluate(ir_size, false);
                     let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
-                    if value.is_none() && !ir_size.ty.is_never() {
-                        self.report_const_outcome(outcome, ty.typeof_expr().span);
+                    if value.is_none() {
+                        self.report_const_outcome(outcome, ty.typeof_expr().span,
+                            Option::some("a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time"));
                     }
                     value.unwrap_or(0) as usize
                 } else {
@@ -743,9 +744,7 @@ impl Mono {
                 result.ty
             }
             TyTag::When => {
-                let cond_ir = self.lower_constant(ty.typeof_expr(), Option::none());
-                let cond_val = self.try_const_eval_bool(cond_ir);
-                if cond_val.is_some() && cond_val.unwrap() {
+                if self.evaluate_condition(ty.typeof_expr()) {
                     self.resolve_type(ty.inner())
                 } else {
                     self.resolve_type(ty.ret_ty())
@@ -2091,6 +2090,19 @@ impl Mono {
         if self.tentative { self.mk_void() } else { self.mk_error() }
     }
 
+    /// Report a call whose type arguments do not follow from its use (`receiver`
+    /// tells how many parameters are not for `expr`'s arguments): maybe it does
+    /// not have all arguments.
+    fn uninferred_call(self: &mut Mono, def: &FnDef, expr: &Expr, receiver: usize) -> &IrExpr {
+        let params = std::cmp::max(def.params.len(), receiver) - receiver;
+        let args = expr.args().len();
+        let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+        if !tuple_args && !def.is_variadic && args != params {
+            return self.wrong_arg_count(expr.span, params, args, def.span);
+        }
+        self.type_hint_required(expr.span)
+    }
+
     /// Lower an expression only to learn its type (see `tentative`).
     /// `tentative_incomplete` tells whether its type is unknown for lack of
     /// a hint (a failed inference within it).
@@ -2405,6 +2417,7 @@ impl Mono {
         let value = self.lower_expr_adapted(body, self.return_type);
         let coerced = self.try_coerce(value, self.return_type);
         if coerced.is_some() {
+            self.check_returned_pointer(body, coerced.unwrap().ty);
             return coerced.unwrap();
         }
         // Point at the value, not at the whole body.
@@ -2417,6 +2430,55 @@ impl Mono {
             hints::mismatch(self, result, value.ty, self.return_type)
         };
         self.report_mismatch(value.ty, self.return_type, result.span, hint)
+    }
+
+    /// Warn if what a function returns is (the address of) one of its own
+    /// variables, or a slice of one.
+    fn check_returned_pointer(self: &mut Mono, value: &Expr, ty: &IrTy) {
+        if self.tentative || ty.tag != IrTyTag::Pointer && ty.tag != IrTyTag::Slice {
+            return;
+        }
+        switch value.tag {
+            ExprTag::Block => {
+                if !value.args().is_empty() {
+                    self.check_returned_pointer(value.args()[value.args().len() - 1], ty);
+                }
+            }
+            ExprTag::If => {
+                self.check_returned_pointer(value.lhs(), ty);
+                if value.opt_expr().is_some() {
+                    self.check_returned_pointer(value.opt_expr().unwrap(), ty);
+                }
+            }
+            ExprTag::Cast => self.check_returned_pointer(value.lhs(), ty),
+            ExprTag::Ref => self.report_returned_pointer(value, value.lhs()),
+            ExprTag::Index => {
+                if value.rhs().tag == ExprTag::Range && self.lower_expr_tentative(value.lhs()).ty.tag == IrTyTag::Array {
+                    self.report_returned_pointer(value, value.lhs());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The same for a pointer to `place` in particular.
+    fn report_returned_pointer(self: &mut Mono, value: &Expr, place: &Expr) {
+        // The variable it is a part of, if it is one of the function's.
+        while place.tag == ExprTag::FieldAccess || place.tag == ExprTag::TupleIndex || place.tag == ExprTag::Index {
+            let ty = self.lower_expr_tentative(place.lhs()).ty;
+            if ty.tag == IrTyTag::Pointer || place.tag == ExprTag::Index && ty.tag != IrTyTag::Array {
+                return;
+            }
+            place = place.lhs();
+        }
+        let id = place.id()._value;
+        if place.tag != ExprTag::Local && place.tag != ExprTag::Param || self.local_types.get(&id).is_none()
+            || self.const_replacements.contains(&id) {
+            return;
+        }
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(value.span, "dangling_pointer",
+            std::fmt::format!("this points to {}, which is gone when the function returns", hints::quoted_code_at(self, place.span, "a variable of the function")).unwrap().as_slice()),
+            Option::some("return the value itself, or have the caller pass a pointer to where it goes"));
     }
 
     /// Report that a value has a wrong type. Returns an expression of the
@@ -3082,7 +3144,7 @@ impl Mono {
             self.caller_type_map = Option::none();
             for (i, param) in def.generic_params.iter().enumerate() {
                 if !inf.found[i] && param.default_ty.is_none() {
-                    return Option::some(self.type_hint_required(expr.span));
+                    return Option::some(self.uninferred_call(def, expr, 0));
                 }
             }
             method_type_args = inf.types;
@@ -4107,6 +4169,7 @@ impl Mono {
         if expr.opt_expr().is_some() {
             let ret_expr = expr.opt_expr().unwrap();
             let ir_val = self.lower_expr_coerced(ret_expr, self.return_type);
+            self.check_returned_pointer(ret_expr, ir_val.ty);
             let result = IrExpr::void_expr(self.ctx.never_ty);
             result.tag = IrTag::Return;
             result._data.ret.opt_expr = Option::some(ir_val);
@@ -5003,17 +5066,21 @@ impl Mono {
         self.ctx.arena.alloc_slice_copy(name.as_slice())
     }
 
+    /// The condition of a `when`, which must be known when compiling.
+    fn evaluate_condition(self: &mut Mono, cond: &Expr) -> bool {
+        let ir_cond = self.lower_constant(cond, Option::some(self.ctx.intern_builtin_ty(BuiltinType::Bool)));
+        let outcome = self.evaluate(ir_cond, false);
+        let value = outcome.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
+        if value.is_none() {
+            self.report_const_outcome(outcome, cond.span, Option::some("a `when` is decided when compiling; an `if` while the program runs"));
+        }
+        value.unwrap_or(false)
+    }
+
     // Lower "when" (static if) expression: evaluate condition at compile time
     fn lower_when(self: &mut Mono, expr: &Expr) -> &IrExpr {
-        // Lower the condition expression
-        let ir_cond = self.lower_constant(expr.cond(), Option::none());
-
-        // Try to const-evaluate the condition
-        let cond_result = self.try_const_eval_bool(ir_cond);
-        let cond_val = cond_result.unwrap_or(false);
-
         // The chosen branch is the value, so it gets the hint.
-        if cond_val {
+        if self.evaluate_condition(expr.cond()) {
             self.lower_expr_hinted(expr.lhs(), self.expected_type)
         } else {
             if expr.opt_expr().is_some() {
@@ -5104,7 +5171,7 @@ impl Mono {
         defer sf_vars.free();
         let init = self.const_evaluator(&sf_vars).outcome(init_block);
         if init.value.is_none() {
-            self.report_const_outcome(init, expr.lhs().span);
+            self.report_const_outcome(init, expr.lhs().span, Option::none());
             return self.mk_void();
         }
 
@@ -5134,7 +5201,7 @@ impl Mono {
             evaluator.heap = init.heap;
             let next = evaluator.outcome(ir_next_call);
             if next.value.is_none() || next.value.unwrap().tag != CValTag::Struct {
-                self.report_const_outcome(next, expr.lhs().span);
+                self.report_const_outcome(next, expr.lhs().span, Option::none());
                 break;
             }
 
@@ -5151,7 +5218,7 @@ impl Mono {
 
             self.adopt_baked(next.heap);
             if !self.only_constant_pointers(value) {
-                self.report_const_failure(Option::some(const_eval::ConstEvalFailure::pointer_to_local(expr.lhs().span)), expr.lhs().span);
+                self.report_const_failure(Option::some(const_eval::ConstEvalFailure::pointer_to_local(expr.lhs().span)), expr.lhs().span, Option::none());
                 break;
             }
 
@@ -5819,7 +5886,7 @@ impl Mono {
         // (Its first parameter is the receiver.)
         let params = proto_method.params.len() - 1;
         if expr.args().len() != params {
-            return Option::some(self.wrong_arg_count(expr.span, params, expr.args().len()));
+            return Option::some(self.wrong_arg_count(expr.span, params, expr.args().len(), proto_method.span));
         }
 
         let self_ty = proto_method.params[0].ty;
@@ -6531,8 +6598,7 @@ impl Mono {
         // Follow non-generic TypeAlias indirections so that
         // `type AnyOption = SameBaseAs<Option<()>>;` followed by
         // `value is AnyOption` routes through the SameBaseAs branch
-        // below. Generic aliases (those with their own type-args) need
-        // substitution and are left to resolve_type.
+        // below. (Generic aliases need substitution: see below.)
         let alias_steps: usize = 0;
         loop {
             if alias_steps >= 8 { break; }
@@ -6566,7 +6632,16 @@ impl Mono {
         // The protocol's arguments (`SameBaseAs<X>` -> [X]), however it is
         // written.
         let proto_args: &[&IrTy] = &[];
-        if check_ty.tag == TyTag::Named {
+        let head = if check_ty.tag == TyTag::Generic { check_ty.inner() } else { check_ty };
+        if head.tag == TyTag::Named && self.ctx.type_aliases.contains(&head.id()._value) {
+            // An alias of a protocol, with parameters.
+            let target = self.resolve_type(check_ty);
+            if target.tag == IrTyTag::Protocol {
+                proto_id_value = target.proto_id();
+                has_proto_id = true;
+                proto_args = target.proto_type_args();
+            }
+        } else if check_ty.tag == TyTag::Named {
             proto_id_value = check_ty.id()._value;
             has_proto_id = true;
         } else if check_ty.tag == TyTag::Generic && check_ty.inner().tag == TyTag::Named {
@@ -6873,7 +6948,8 @@ impl Mono {
         let message = std::fmt::format!("type `{}` {} `{}`{}", self.ir_type_name(ty),
             if negated { "matches" } else { "does not match" }, self.ir_type_name(bound_ir),
             if negated { ", which it must not" } else { "" });
-        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()));
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()),
+            if negated { Option::none() } else { hints::bound(self, ty, span) });
     }
 
     /// Report that `ty` does not match `proto` (see `protocol_mismatch`).
@@ -7053,7 +7129,7 @@ impl Mono {
         // (What is missing may be what the type arguments follow from.)
         let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
         if !tuple_args && !def.params.is_empty() && (total_args < def.params.len() || total_args > def.params.len() && !def.is_variadic) {
-            return Option::some(self.wrong_arg_count(expr.span, def.params.len() - 1, expr.args().len()));
+            return Option::some(self.wrong_arg_count(expr.span, def.params.len() - 1, expr.args().len(), def.span));
         }
 
         // Resolve type args from explicit turbofish
@@ -7274,7 +7350,7 @@ impl Mono {
             // A generic parameter that nothing determines needs a type hint.
             for (i, param) in def.generic_params.iter().enumerate() {
                 if !inf.found[i] && param.default_ty.is_none() {
-                    return Option::some(self.type_hint_required(expr.span));
+                    return Option::some(self.uninferred_call(def, expr, 1));
                 }
             }
             combined_type_args = inf.types;
@@ -7773,7 +7849,7 @@ impl Mono {
                     init_ir
                 } else {
                     if outcome.panic_msg.is_empty() {
-                        self.report_const_failure(outcome.failure, span);
+                        self.report_const_failure(outcome.failure, span, Option::none());
                     }
                     self.alloc(IrExpr::of(IrTag::Zeroed, ty))
                 }
@@ -7805,9 +7881,9 @@ impl Mono {
     }
 
     /// An evaluation without a value: the panic or what could not be evaluated.
-    fn report_const_outcome(self: &mut Mono, outcome: const_eval::ConstEvalOutcome, span: Span) {
+    fn report_const_outcome(self: &mut Mono, outcome: const_eval::ConstEvalOutcome, span: Span, hint: Option<&[u8]>) {
         if outcome.panic_msg.is_empty() {
-            self.report_const_failure(outcome.failure, span);
+            self.report_const_failure(outcome.failure, span, hint);
         } else {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, outcome.panic_msg));
         }
@@ -7815,7 +7891,7 @@ impl Mono {
 
     /// A constant that could not be evaluated (as alumina-boot, at the
     /// expression that could not be).
-    fn report_const_failure(self: &mut Mono, failure: Option<const_eval::ConstEvalFailure>, fallback: Span) {
+    fn report_const_failure(self: &mut Mono, failure: Option<const_eval::ConstEvalFailure>, fallback: Span, hint: Option<&[u8]>) {
         if failure.is_some() && failure.unwrap().code == const_eval::EvalError::Unreachable && self.ctx.diag.has_errors {
             // (Where an expression with an error would have been.)
             return;
@@ -7836,6 +7912,9 @@ impl Mono {
                 }
             }
         }
+        if hint.is_some() {
+            notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));
+        }
         self.emit_diag_with_notes(
             diagnostics::CodeDiagnostic::generic_error(
                 span,
@@ -7850,6 +7929,7 @@ impl Mono {
     fn check_arg_count(self: &mut Mono, call: &IrExpr, expr: &Expr) {
         let target = call.call_target();
         let env = 0usize;
+        let declaration = Span::empty();
         let (params, variadic) = if target.tag == CallKind::Direct {
             let idx = self.ctx.fn_indices.get(&target.fn_ref.mangled_name);
             if idx.is_none() { return; }
@@ -7858,6 +7938,7 @@ impl Mono {
             if f.params.len() > 0 && f.params[0].name == "__self" {
                 env = 1;
             }
+            declaration = f.span;
             (f.params.len(), f.is_variadic)
         } else if target.callee.ty.tag == IrTyTag::FnPointer {
             (target.callee.ty.elems().len(), false)
@@ -7879,12 +7960,19 @@ impl Mono {
             args -= 1;
             params -= 1;
         }
-        self.wrong_arg_count(expr.span, params, args);
+        self.wrong_arg_count(expr.span, params, args, declaration);
     }
 
-    fn wrong_arg_count(self: &mut Mono, span: Span, expected: usize, found: usize) -> &IrExpr {
-        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
-            std::fmt::format!("expected {} argument{}, found {}", expected, if expected == 1 { "" } else { "s" }, found).unwrap().as_slice()));
+    /// `declaration` is that of the function, if it has one.
+    fn wrong_arg_count(self: &mut Mono, span: Span, expected: usize, found: usize, declaration: Span) -> &IrExpr {
+        let error = diagnostics::CodeDiagnostic::generic_error(span,
+            std::fmt::format!("expected {} argument{}, found {}", expected, if expected == 1 { "" } else { "s" }, found).unwrap().as_slice());
+        if declaration.is_empty() || self.tentative {
+            self.emit_diag(error);
+        } else {
+            let message = std::fmt::format!("the function is `{}`", hints::signature(self, declaration)).unwrap();
+            self.emit_diag_with_notes(error, &[diagnostics::CodeDiagnostic::generic_note(declaration, message.as_slice())]);
+        }
         self.mk_error()
     }
 
@@ -8005,7 +8093,7 @@ impl Mono {
                     }
                     call_ta = full_ta;
                     if self.has_uninferred_generics(def, call_ta, resolved_type_args.len()) {
-                        return self.type_hint_required(expr.span);
+                        return self.uninferred_call(def, expr, 0);
                     }
                 }
 
@@ -8074,7 +8162,7 @@ impl Mono {
                     // (The expected type is part of the evidence.)
                     let call_ta = self.infer_type_args(def, expr.args());
                     if self.has_uninferred_generics(def, call_ta, 0) {
-                        return self.type_hint_required(expr.span);
+                        return self.uninferred_call(def, expr, 0);
                     }
                     if call_ta.len() > 0usize {
                         let fn_idx = self.mono_function(def, call_ta);

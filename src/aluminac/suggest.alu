@@ -117,12 +117,22 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             _ => foreign_value_hint(name),
         }
     } else if failing == 1 && last == 1 {
-        foreign_constant_hint(segments[0], name)
+        foreign_constant_hint(segments[0], name).or_else(|=scopes, =module, =segments, =name| -> Option<&[u8]> {
+            foreign_function_hint(scopes, module.unwrap(), segments[0], name)
+        })
     } else {
         Option::none()
     };
     if foreign.is_some() {
         return foreign;
+    }
+
+    if module.is_some() && name == "self" && failing == last {
+        let path = std::string::join("::", &segments[..last].iter());
+        return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
+    }
+    if module.is_some() && name == "env" && segments[last] == "args" {
+        return Option::some("the arguments of the program are those of `fn main(args: &[&[u8]])`");
     }
 
     let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
@@ -380,6 +390,14 @@ fn foreign_constant_hint(ty: &[u8], name: &[u8]) -> Option<&[u8]> {
     Option::some(format!("it is `{}::{}()`", ty, function).unwrap().as_slice())
 }
 
+/// For what other languages (Rust) call the functions of a type (or module).
+fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]) -> Option<&[u8]> {
+    if (name == "from" || name == "from_str") && scopes.get(scope).items.contains(&"from_slice") {
+        return Option::some(format!("it is `{}::from_slice(...)`", ty).unwrap().as_slice());
+    }
+    Option::none()
+}
+
 /// For what other languages call values.
 fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
     let hint = switch name {
@@ -587,6 +605,9 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         } else {
             "the body of a loop is a block: `for x in xs { ... }`"
         });
+    }
+    if text[0] == ':' && char_before == ')' && place.statement_word() == "fn" {
+        return Option::some("the return type of a function follows `->`: `fn f() -> i32 { ... }`");
     }
     if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
         return Option::some("there is no `?:`: `if x { a } else { b }`");

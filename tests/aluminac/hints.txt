@@ -127,7 +127,7 @@ fn main() { let _o = Option::none(); }
 > hint: `defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`
 fn main() { let x = 5; defer x = 0; println!("{}", x); }
 
-> hint: to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `S` does not have
+> hint: with `use std::fmt::debug;`, `x.debug()` prints any value; to be printed as it is, `S` needs a method `fmt` (see `std::fmt::Formattable`)
 > note: in the standard library's macro `static_format_args!`
 > --> main.alu:2:27
 struct S {}
@@ -486,3 +486,106 @@ fn main() { println!("{}", second!(1)); }
 > hint: the parameters of a macro are expressions, not types: `typeof($x)` is the type of one
 macro zero($t) { 0 as $t }
 fn main() { println!("{}", zero!(i32)); }
+
+> hint: the return type of a function follows `->`: `fn f() -> i32 { ... }`
+fn add(a: i32, b: i32): i32 { a + b }
+fn main() { println!("{}", add(1, 2)); }
+
+> hint: the format comes first, e.g. `println!("{}", x)`
+fn main() { let x = 5; println!(x); }
+
+> hint: the format comes first, e.g. `println!("{}", x)`
+fn main() { let x = "a"; println!(x); }
+
+> hint: import the module on its own: `use std::io;`
+use std::io::{self, Readable};
+fn main() {}
+
+> error: expected 1 argument, found 2
+> note: the function is `fn f(x: i32) -> i32`
+> --> main.alu:1:1
+> error: expected 0 arguments, found 1
+> note: the function is `|| -> i32`
+> error: expected 2 arguments, found 0
+> note: the function is `fn g<T>(self: &P, t: T, u: [i32; 2]) -> i32`
+fn f(x: i32) -> i32 { x }
+struct P {}
+impl P {
+    fn g<T>(
+        self: &P,
+        t: T, u: [i32; 2],
+    ) -> i32 { 1 }
+}
+fn main() { let g = || -> i32 { 1 }; println!("{} {} {}", f(1, 2), g(1), (P {}).g()); }
+
+> hint: a `when` is decided when compiling; an `if` while the program runs
+fn main(args: &[&[u8]]) { println!("{}", when args.len() > 2 { 1 } else { 2 }); }
+
+> error: panic during constant evaluation at main.alu:1:58: no length
+fn main() { let v: [i32; 1 + (if size() > 1 { 1 } else { panic!("no length") })]; println!("{}", v.len()); }
+fn size() -> i32 { 1 }
+
+# ------------------------- Printing, and the rest --------------------------
+
+> hint: with `use std::fmt::debug;`, `x.debug()` prints any value; to be printed as it is, `P` needs a method `fmt` (see `std::fmt::Formattable`)
+struct P { x: i32 }
+fn main() { println!("{}", P { x: 1 }); }
+
+> hint: only slices of bytes can be printed as they are; with `use std::fmt::debug;`, `x.debug()` prints any value
+fn main() { let a: [i32; 2] = [1, 2]; println!("{}", a[..]); }
+
+> hint: make it a path: `Path::new("x")` (with `use std::fs::Path;`)
+use std::fs::File;
+fn main() { let f = File::open("x").unwrap(); f.close().unwrap(); }
+
+> hint: it is `is_some()`
+fn main() { println!("{}", Option::some(1).is_ok()); }
+
+> hint: it is `is_err()`
+fn main() { let r: Result<i32, i32> = Result::ok(1); println!("{}", r.is_none()); }
+
+> hint: take the value out of it, e.g. with `?`, `.unwrap()` or `.unwrap_or(...)`
+fn main() { println!("{}", 1 + Option::some(1)); }
+
+> hint: it is `push(...)`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.push_back(1); }
+
+> hint: it is `StringBuf::from_slice(...)`
+use std::string::StringBuf;
+fn main() { println!("{}", StringBuf::from("a")); }
+
+> hint: the arguments of the program are those of `fn main(args: &[&[u8]])`
+fn main() { for arg in std::env::args() { println!("{}", arg); } }
+
+> error: this expression is not evaluable at compile time (not constant or unsupported expression)
+> hint: a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time
+fn main(args: &[&[u8]]) { let n = args.len(); let v: [i32; n]; println!("{}", v.len()); }
+
+# ---------------------- Pointers to a function's variables -----------------
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> &i32 { let x = 1; &x }
+fn main() { println!("{}", *f()); }
+
+> warning: this points to `buf`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f(c: bool) -> &[u8] { let buf: [u8; 4]; if c { "a" } else { buf[1..] } }
+fn main() { println!("{}", f(true)); }
+
+> warning: this points to `p`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+struct P { x: (i32, i32) }
+fn f(p: P) -> &i32 { return &p.x.1; }
+fn main() { println!("{}", *f(P { x: (1, 2) })); }
+
+# (These are elsewhere.)
+> warning: unused variable `unused`
+struct P { x: [i32; 2], y: &i32 }
+static BUF: [u8; 4];
+fn f(p: &P) -> &i32 { &p.x[1] }
+fn g(p: P) -> &i32 { &*p.y }
+fn h(s: &[u8]) -> &[u8] { s[1..] }
+fn i() -> &[u8] { BUF[..] }
+fn main() { let n = 1; let unused = 1; let p = P { x: [1, 2], y: &n }; println!("{} {} {} {}", *f(&p), *g(p), h("ab"), i()); }

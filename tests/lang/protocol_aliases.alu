@@ -1,0 +1,55 @@
+//! Aliases of protocols in type checks and bounds.
+
+use std::builtins::{SameBaseAs, PointerOf};
+use std::collections::{HashMap, Vector};
+
+protocol Scale<Self, T> {
+    fn scale(self: &Self, by: T) -> T;
+}
+
+struct Meters { value: i32 }
+
+impl Meters {
+    fn scale(self: &Meters, by: i32) -> i32 { self.value * by }
+}
+
+type AnyOf<T> = SameBaseAs<T>;
+type AnyMap = SameBaseAs<HashMap<u8, u8>>;
+type PointerTo<T> = PointerOf<T>;
+type ScaleBy<S, T> = Scale<S, T>;
+type Nested<T> = AnyOf<T>;
+
+fn scaled<S: ScaleBy<S, i32>>(s: S) -> i32 {
+    s.scale(3)
+}
+
+#[test]
+fn test_builtin() {
+    let map: HashMap<i32, i32> = HashMap::new();
+    let vector: Vector<i32> = Vector::new();
+    assert!(map is AnyMap);
+    assert!(!(vector is AnyMap));
+    assert!(map is AnyOf<HashMap<u8, u8>>);
+    assert!(!(map is AnyOf<Vector<u8>>));
+    assert!(vector is AnyOf<Vector<u8>>);
+    assert!(vector is Nested<Vector<u8>>);
+    assert!(&1i32 is PointerTo<i32>);
+    assert!(!(&1i32 is PointerTo<u8>));
+}
+
+#[test]
+fn test_own() {
+    let m = Meters { value: 5 };
+    assert!(m is ScaleBy<Meters, i32>);
+    assert!(!(m is ScaleBy<Meters, bool>));
+    assert!(!(5i32 is ScaleBy<i32, i32>));
+    assert_eq!(scaled(m), 15);
+}
+
+#[test]
+fn test_types() {
+    // (An alias of a type, not of a protocol.)
+    type Pair<T> = (T, T);
+    assert!((1i32, 2i32) is Pair<i32>);
+    assert!(!((1i32, 2u8) is Pair<i32>));
+}

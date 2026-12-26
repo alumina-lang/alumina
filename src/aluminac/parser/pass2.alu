@@ -1353,25 +1353,15 @@ impl Pass2 {
                 if fn_name_node.is_none() { continue; }
                 let fn_name = self.ctx.intern_str(self.ctx.node_text(fn_name_node.unwrap()));
 
-                // Look up the fn ID from the protocol's scope
-                let scope_item = self.ctx.scopes.resolve(pending.scope_idx, fn_name);
-                let fn_id = if scope_item.is_some() {
-                    scope_item.unwrap().kind.id()
-                } else {
-                    self.ctx.next_id()
-                };
-
-                // Find the function's own scope from pending_functions.
-                // Parameters are registered in the function scope (child of protocol scope),
-                // so we must use it for parsing params and body.
-                let fn_scope_idx = pending.scope_idx;
-                let fn_attributes: &[Attribute] = &[];
-                let pf_found = self.ctx.pending_functions.iter()
-                    .find(|=fn_id, pf: PendingFunction| -> bool { pf.id._value == fn_id._value });
-                if pf_found.is_some() {
-                    fn_scope_idx = pf_found.unwrap().scope_idx;
-                    fn_attributes = pf_found.unwrap().attributes;
-                }
+                // Parameters are registered in the function's own scope (a
+                // child of the protocol's), which parsing them and the body
+                // needs. (There is none if it is configured out.)
+                let found = self.ctx.pending_functions.iter()
+                    .find(|=child, pf: PendingFunction| -> bool { pf.node == child });
+                if found.is_none() { continue; }
+                let fn_id = found.unwrap().id;
+                let fn_scope_idx = found.unwrap().scope_idx;
+                let fn_attributes = found.unwrap().attributes;
 
                 let fn_generic_params = self.parse_generic_params(child, fn_scope_idx);
                 self.check_fn_declaration(child, true, fn_generic_params.len() > 0);

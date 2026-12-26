@@ -217,7 +217,7 @@ fn print() {
 }
 ```
 
-The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code). The following examples are all valid:
+The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1. The following examples are all valid:
 
 ```rust
 fn main() {
@@ -2165,6 +2165,7 @@ Common lints:
  - `defer_in_a_loop` - A `defer` statement is used in a loop. See [this section](#defer-expressions) for more details.
  - `uninitialized_field` - A field is skipped in a struct initializer.
  - `unused_must_use` - A result of a function call is not used. This is notably used on functions that return a `Result` to guard against forgetting to handle the error case.
+ - `dangling_pointer` - A function returns a pointer to one of its own variables, or a slice of one, which is gone by the time the caller uses it.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported but not used.
