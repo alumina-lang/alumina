@@ -8,6 +8,9 @@
 # Usage:
 #   ./tests/aluminac/run_tests.sh [path-to-aluminac] [filter]
 #
+# With SHARD=i/n (i from 0), only every n-th test is run, starting from i, so
+# that n runs side by side cover them all.
+#
 # Examples:
 #   ./tests/aluminac/run_tests.sh build/debug/aluminac
 #   ./tests/aluminac/run_tests.sh build/debug/aluminac mixin
@@ -29,8 +32,16 @@ if [ ! -x "$ALUMINAC" ]; then
     exit 1
 fi
 
+SHARD="${SHARD:-0/1}"
+INDEX=-1
+
 for src in "$TESTDIR"/*.alu; do
     name="$(basename "$src" .alu)"
+    INDEX=$((INDEX + 1))
+    if [ $((INDEX % ${SHARD#*/})) -ne "${SHARD%/*}" ]; then
+        SKIP=$((SKIP + 1))
+        continue
+    fi
 
     # Filter
     if [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]]; then
