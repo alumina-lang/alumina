@@ -1,0 +1,431 @@
+//! Backtraces with the names of functions, and messages for invalid memory accesses
+//!
+//! This is for debug builds (without `--cfg no_backtrace`), and does not need any other library,
+//! nor debug information: the names are those in the symbol table of the program. The stack is
+//! walked by the frame pointers, which `aluminac --debug` keeps. If there are none, as in C code
+//! that is compiled without, the backtrace only gets shorter. (With `--cfg libbacktrace`, those of
+//! panics have files and lines.)
+
+use panicking::internal::PanicFormatter;
+use fmt::{write, writeln};
+
+/// How many lines of a backtrace are printed.
+const MAX_LINES: usize = 24;
+
+/// The end of the stack of the main thread. (Its size is what `ulimit -s` says.)
+static MAIN_STACK_END: usize;
+
+/// Where signals are handled, as there is no place on a stack that overflowed.
+static SIGNAL_STACK: [u8; 65536];
+
+/// What every function starts with: a link to that of its caller, and the address to return to.
+struct Frame {
+    next: &Frame,
+    return_address: usize,
+}
+
+struct StackBounds {
+    start: usize,
+    end: usize,
+}
+
+impl StackBounds {
+    /// Those of the main thread.
+    fn main() -> StackBounds {
+        let limit: libc::rlimit;
+        let size = if libc::getrlimit(libc::RLIMIT_STACK, &limit) == 0 {
+            // (It may be unlimited.)
+            cmp::min(limit.rlim_cur, 1 << 30) as usize
+        } else {
+            8usize << 20
+        };
+        StackBounds {
+            start: MAIN_STACK_END - cmp::min(size, MAIN_STACK_END),
+            end: MAIN_STACK_END
+        }
+    }
+
+    /// Those of this thread, whichever it is.
+    #[cfg(target_os = "macos")]
+    fn current() -> StackBounds {
+        let thread = libc::pthread_self();
+        let end = libc::pthread_get_stackaddr_np(thread) as usize;
+        StackBounds { start: end - libc::pthread_get_stacksize_np(thread), end: end }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn current() -> StackBounds {
+        let none = StackBounds { start: 0, end: 0 };
+        let attr: libc::pthread_attr_t;
+        if libc::pthread_getattr_np(libc::pthread_self(), &attr) != 0 {
+            return none;
+        }
+        defer libc::pthread_attr_destroy(&attr);
+
+        let start: &mut void;
+        let size: libc::size_t;
+        if libc::pthread_attr_getstack(&attr, &start, &size) != 0 {
+            return none;
+        }
+        StackBounds { start: start as usize, end: start as usize + size }
+    }
+
+    /// Those of the stack that `address` is in; empty if it is in none that is known. (Coroutines
+    /// have stacks of their own.)
+    fn of(address: usize) -> StackBounds {
+        let bounds = StackBounds::main();
+        if !bounds.contains(address) {
+            bounds = StackBounds::current();
+        }
+        if bounds.contains(address) { bounds } else { StackBounds { start: 0, end: 0 } }
+    }
+
+    fn contains(self: &StackBounds, address: usize) -> bool {
+        address >= self.start && address < self.end
+    }
+}
+
+// Constants of the ELF format
+#[cfg(not(target_os = "macos"))]
+{
+    const SHT_SYMTAB: u32 = 2;
+    const STT_FUNC: u8 = 2;
+}
+
+/// The symbols of the program, from its file.
+#[cfg(not(target_os = "macos"))]
+struct Symbols {
+    symbols: &[libc::Elf64_Sym],
+    names: &libc::c_char,
+    /// Where the program is loaded.
+    base: usize,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Symbols {
+    fn load() -> Symbols {
+        let ret = Symbols { symbols: &[], names: null, base: 0 };
+
+        let fd = libc::open(ffi::c_str!("/proc/self/exe"), libc::O_RDONLY);
+        if fd < 0 {
+            return ret;
+        }
+        defer libc::close(fd);
+
+        let size = libc::lseek(fd, 0, libc::SEEK_END);
+        if size < mem::size_of::<libc::Elf64_Ehdr>() as libc::off_t {
+            return ret;
+        }
+        // (It is never unmapped: the program is about to end.)
+        let file = libc::mmap(null, size as usize, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) as &u8;
+        if file as usize == usize::max_value() {
+            return ret;
+        }
+
+        let header = file as &libc::Elf64_Ehdr;
+        if header.e_shoff == 0 {
+            return ret;
+        }
+        let sections = mem::slice::from_raw((file + header.e_shoff as usize) as &libc::Elf64_Shdr, header.e_shnum as usize);
+        for i in 0usize..sections.len() {
+            let section = &sections[i];
+            if section.sh_type == SHT_SYMTAB && (section.sh_link as usize) < sections.len() {
+                ret.symbols = mem::slice::from_raw(
+                    (file + section.sh_offset as usize) as &libc::Elf64_Sym,
+                    section.sh_size as usize / mem::size_of::<libc::Elf64_Sym>()
+                );
+                ret.names = (file + sections[section.sh_link as usize].sh_offset as usize) as &libc::c_char;
+            }
+        }
+
+        // The program itself is the first one.
+        libc::dl_iterate_phdr(|info: &mut libc::dl_phdr_info, _size: libc::size_t, base: &mut libc::c_void| -> libc::c_int {
+            *(base as &mut usize) = info.dlpi_addr as usize;
+            1
+        }, &ret.base as &mut void);
+
+        ret
+    }
+
+    /// The name of the function that `address` is in.
+    fn find(self: &Symbols, address: usize) -> Option<&[u8]> {
+        for i in 0usize..self.symbols.len() {
+            let symbol = &self.symbols[i];
+            let start = self.base + symbol.st_value as usize;
+            if symbol.st_info & 15 == STT_FUNC && address >= start && address < start + symbol.st_size as usize {
+                return Option::some(ffi::CString::from_raw(self.names + symbol.st_name as usize)[..]);
+            }
+        }
+        dynamic_symbol(address)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Symbols {}
+
+#[cfg(target_os = "macos")]
+impl Symbols {
+    fn load() -> Symbols {
+        Symbols {}
+    }
+
+    #[allow(unused_parameter)]
+    fn find(self: &Symbols, address: usize) -> Option<&[u8]> {
+        dynamic_symbol(address)
+    }
+}
+
+/// The name of a function according to the dynamic linker. (On macOS it knows all of them, on Linux
+/// those of shared libraries.)
+fn dynamic_symbol(address: usize) -> Option<&[u8]> {
+    let info: libc::Dl_info;
+    if libc::dladdr(address as &void, &info) != 0 && info.dli_sname != null {
+        Option::some(ffi::CString::from_raw(info.dli_sname)[..])
+    } else {
+        Option::none()
+    }
+}
+
+/// Writes the path of a function (`std::fmt::write`) that has the symbol `name`.
+fn write_name<F: fmt::Formatter<F>>(f: &mut F, name: &[u8]) -> fmt::Result {
+    use string::{starts_with, is_digit};
+
+    // `_ZN3std3fmt5writeE` with aluminac, `_AL5write...` (the name only) with alumina-boot
+    let rest = if name.starts_with("_ZN") {
+        name[3..]
+    } else if name.starts_with("_Z") {
+        name[2..]
+    } else if name.starts_with("_AL") {
+        name[3..]
+    } else {
+        return f.write_str(name);
+    };
+
+    if rest.is_empty() || !rest[0].is_digit() {
+        return f.write_str(name);
+    }
+
+    let is_first = true;
+    while !rest.is_empty() && rest[0].is_digit() {
+        let len = 0usize;
+        while !rest.is_empty() && rest[0].is_digit() {
+            len = len * 10 + (rest[0] - '0') as usize;
+            rest = rest[1..];
+        }
+        len = cmp::min(len, rest.len());
+        if !is_first {
+            f.write_str("::")?;
+        }
+        f.write_str(if len == 0 { "<anonymous>" } else { rest[..len] })?;
+        rest = rest[len..];
+        if !name.starts_with("_ZN") {
+            break;
+        }
+        is_first = false;
+    }
+    fmt::Result::ok(())
+}
+
+/// Prints the function that `address` is in and those that called it, from the innermost one.
+/// `frame` is where that function's frame is.
+fn print(formatter: &mut PanicFormatter, address: usize, frame: &Frame) -> fmt::Result {
+    let symbols = Symbols::load();
+    let bounds = StackBounds::of(frame as usize);
+
+    writeln!(formatter, "stack backtrace:")?;
+
+    // Recursion is one line, with how many times.
+    let last_address = 0usize;
+    let last: Option<&[u8]> = Option::none();
+    let times = 0usize;
+    let lines = 0usize;
+
+    loop {
+        let name = if address == last_address { last } else { symbols.find(address) };
+        let is_same = times > 0 && last.is_some() && name.is_some() && last.unwrap() == name.unwrap();
+        if !is_same {
+            if print_line(formatter, last, times)? {
+                lines += 1;
+            }
+            // (Then come the entrypoint and the C library.)
+            if (name.is_some() && (name.unwrap() == "main" || name.unwrap() == "_main")) || lines == MAX_LINES {
+                times = 0;
+                break;
+            }
+            times = 0;
+        }
+        times += 1;
+        last = name;
+        last_address = address;
+
+        // They are above each other on the stack.
+        #[allow(unnecessary_cast)]
+        let is_valid = bounds.contains(frame as usize)
+            && bounds.contains(frame as usize + mem::size_of::<Frame>())
+            && frame as usize % mem::align_of::<Frame>() == 0;
+        if !is_valid {
+            break;
+        }
+        let next = frame.next;
+        // (After a call, which may be the last thing in a function.)
+        address = frame.return_address - 1;
+        if frame.return_address == 0 || next as usize <= frame as usize {
+            frame = null;
+        } else {
+            frame = next;
+        }
+        if address == usize::max_value() {
+            break;
+        }
+    }
+    print_line(formatter, last, times)?;
+
+    if lines == MAX_LINES {
+        writeln!(formatter, "--> ...")?;
+    }
+    fmt::Result::ok(())
+}
+
+fn print_line(formatter: &mut PanicFormatter, name: Option<&[u8]>, times: usize) -> std::result::Result<bool, fmt::Error> {
+    use string::starts_with;
+
+    if times == 0 {
+        return std::result::Result::ok(false);
+    }
+    // (What prints this.)
+    if name.is_some() && (name.unwrap().starts_with("_ZN3std9panicking") || name.unwrap().starts_with("_ZN3std7runtime11stack_trace")) {
+        return std::result::Result::ok(false);
+    }
+    formatter.write_str("--> ")?;
+    write_name(formatter, name.unwrap_or("<unknown>"))?;
+    if times > 1 {
+        write!(formatter, " ({} times)", times)?;
+    }
+    formatter.write_str("\n")?;
+    std::result::Result::ok(true)
+}
+
+/// Where the frame of the function that calls this is.
+#[inline(always)]
+fn current_frame() -> &Frame {
+    #[cfg(boot)]
+    {
+        intrinsics::codegen_func::<&void>("__builtin_frame_address", 0) as &Frame
+    }
+    #[cfg(not(boot))]
+    {
+        intrinsics::llvm::<&void>("llvm.frameaddress", 0i32) as &Frame
+    }
+}
+
+/// Prints the functions that called the one that this is called from.
+#[inline(never)]
+fn print_current(formatter: &mut PanicFormatter) -> fmt::Result {
+    let frame = current_frame();
+    if !StackBounds::of(frame as usize).contains(frame as usize) {
+        return fmt::Result::ok(());
+    }
+    print(formatter, frame.return_address - 1, frame.next)
+}
+
+/// The address of the instruction, the frame, and the stack pointer, when a signal arrived.
+fn registers(context: &void) -> (usize, &Frame, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        // (`ucontext_t`, which alumina-boot cannot resolve: it is an alias of a type that refers to
+        // the alias.)
+        let state = &(*((context as &libc::__darwin_ucontext).uc_mcontext)).__ss;
+        #[cfg(target_arch = "aarch64")]
+        {
+            (state.__pc as usize, state.__fp as usize as &Frame, state.__sp as usize)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            (state.__rip as usize, state.__rbp as usize as &Frame, state.__rsp as usize)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let state = &(context as &libc::ucontext_t).uc_mcontext;
+            (state.pc as usize, state.regs[29] as usize as &Frame, state.sp as usize)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let state = &(context as &libc::ucontext_t).uc_mcontext;
+            (
+                state.gregs[libc::REG_RIP as usize] as usize,
+                state.gregs[libc::REG_RBP as usize] as usize as &Frame,
+                state.gregs[libc::REG_RSP as usize] as usize
+            )
+        }
+    }
+}
+
+/// Says why the program ends. It does so when this returns, by the same signal: the instruction
+/// runs again, and the signal has its default effect by then.
+fn on_invalid_access(_signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
+    let formatter = PanicFormatter::new();
+    let _ = print_invalid_access(&formatter, info, context);
+}
+
+fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, context: &void) -> fmt::Result {
+    #[cfg(target_os = "macos")]
+    let address = info.si_addr as usize;
+    #[cfg(not(target_os = "macos"))]
+    let address = (info as &libc::siginfo_sigfault).si_addr as usize;
+
+    let (instruction, frame, stack_pointer) = registers(context);
+
+    let stack = StackBounds::main();
+    // (Large variables may be far below its end.)
+    let overflow = StackBounds { start: stack.start - cmp::min(stack.start, 16usize << 20), end: stack.end };
+
+    if overflow.contains(address) && overflow.contains(stack_pointer) {
+        writeln!(formatter, "stack overflow: a function calls itself without end, or has variables that are too large")?;
+    } else if address < 4096 && info.si_code <= 2 {
+        writeln!(formatter, "invalid memory access: a null pointer was used (address 0x{})", fmt::hex(address))?;
+    } else if info.si_code <= 2 {
+        writeln!(formatter, "invalid memory access at address 0x{}", fmt::hex(address))?;
+    } else {
+        // (The address is not known.)
+        writeln!(formatter, "invalid memory access")?;
+    }
+
+    print(formatter, instruction, frame)
+}
+
+/// To be called at the start of the program.
+#[inline(always)]
+fn init() {
+    let end = 0usize;
+    MAIN_STACK_END = &end as usize;
+    install_handler();
+}
+
+#[inline(never)]
+fn install_handler() {
+    let stack = libc::stack_t {
+        ss_sp: &SIGNAL_STACK as &mut void,
+        ss_size: SIGNAL_STACK.len(),
+        ss_flags: 0
+    };
+    if libc::sigaltstack(&stack, null) != 0 {
+        return;
+    }
+
+    let signals = [libc::SIGSEGV, libc::SIGBUS];
+    for signal in signals {
+        // (Something else may handle it already, e.g. a sanitizer.)
+        let action: libc::sigaction_t;
+        if libc::sigaction(signal, null, &action) != 0 || action.sa_sigaction != libc::SIG_DFL {
+            continue;
+        }
+        let handler: fn(libc::c_int, &libc::siginfo_t, &void) = on_invalid_access;
+        action.sa_sigaction = handler as libc::sighandler_t;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
+        libc::sigemptyset(&action.sa_mask);
+        libc::sigaction(signal, &action, null);
+    }
+}
