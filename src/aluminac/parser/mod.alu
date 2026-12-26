@@ -113,18 +113,10 @@ struct PendingFunction {
     name: &[u8],
     attributes: &[Attribute],
     is_method: bool,
-    impl_generic_param_ids: &[Id],
-    // Names parallel to impl_generic_param_ids. Captured at pass1 visit time
-    // so pass2's build_function can re-register each impl's K/V/H in the
-    // method's function scope before parsing types. Without this, a later
-    // impl block of the same struct (which overwrites K in the struct's
-    // shared scope) would steer this method's `K` reference to the WRONG id.
-    impl_generic_param_names: &[&[u8]],
-    // The enclosing `impl Foo<...>` block, if any. Lets pass2 re-parse the
-    // impl's generic params *with bounds* — the ids/names lists above don't
-    // carry bounds, so impl-level bounds like `Rg: RangeOf<T>` would
-    // otherwise be lost when the impl generics are prepended to a method's
-    // generic_params.
+    // The generic parameters of the enclosing `impl` block (their names and
+    // ids), which build_function registers in the method's scope.
+    impl_generic_params: &[(&[u8], Id)],
+    // That block, if any, for the bounds of its parameters.
     impl_decl: Option<Node>,
 }
 
@@ -135,6 +127,8 @@ struct PendingStruct {
     name: &[u8],
     attributes: &[Attribute],
     is_union: bool,
+    // The scope of its generic parameters, in its own.
+    param_scope: u32,
 }
 
 struct PendingEnum {
@@ -181,7 +175,6 @@ struct PendingMixin {
 struct PendingImpl {
     node: Node,
     scope_idx: u32,
-    target_type_scope: u32,
 }
 
 struct PendingMacro {
@@ -857,7 +850,7 @@ fn check_syntax_errors(
 /// (`u32::to_be`) may name a mixed-in method.
 fn register_mixins(ctx: &mut ParseContext) {
     let p2 = pass2::Pass2::new(ctx);
-    p2.process_mixins();
+    p2.process_mixins(0);
 }
 
 fn parse_file_pass2(ctx: &mut ParseContext) -> &[Item] {
