@@ -969,7 +969,7 @@ let e = t[0]; // 1
 let s = t[1..3]; // [2, 3]
 ```
 
-In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior.
+In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior. The same goes for integer division by zero (with `--debug`).
 
 The syntax for slices (`&[T]`) implies that it is a kind of pointer to some `[T]` type. Unlike Rust, this is **NOT** the case in Alumina and `[T]` is simply invalid syntax. Under the hood slices are [just a struct](https://docs.alumina-lang.net/std/mem/slice.html) with a pointer to the first element and a length. They are commonly passed around by value, as they already contain a pointer inside.
 

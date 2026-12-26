@@ -14,7 +14,7 @@ If you have used `alumina-boot`:
 ### Language
 
 - `#[track_caller]`: a panic in a function that has it is reported where the function was called.
-- Array indexes are checked in debug mode, like those of slices.
+- Array indexes are checked in debug mode, like those of slices, and so are the divisors of integers.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
 - The integer in a `Result` that `main` returns is the exit code.
