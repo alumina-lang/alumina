@@ -302,6 +302,13 @@ int main() {
 }
 ```
 
+The library is compiled to an object file, and linked into the program by the C compiler (with `-lm`, which the standard library needs):
+
+```bash
+aluminac lib.alu -c -o lib.o
+cc main.c lib.o -lm -o main
+```
+
 ```bash
 aluminac -c lib.alu -o lib.o
 cc main.c lib.o -o main
@@ -339,6 +346,8 @@ Coroutines are functions that can suspend their execution and resume later, whil
 
 A special case of a coroutine is a so-called generator, which only yields values (`RecvT` is `()`). Generators can be used as iterators (e.g. in for loops) and are a convenient way to implement lazy sequences.
 
+A coroutine instance is created by simply calling the coroutine function.
+
 ```rust
 fn* fibonacci() -> Coroutine<i32> {
     let a = 0;
@@ -351,11 +360,7 @@ fn* fibonacci() -> Coroutine<i32> {
         b = tmp + b;
     }
 }
-```
 
-Coroutine instance is created by simply calling the coroutine function.
-
-```rust,ignore
 fn main() {
     let gen = fibonacci();
     defer gen.close();
@@ -366,11 +371,13 @@ fn main() {
 }
 ```
 
+Programs that use coroutines are compiled with `--cfg coroutines`, which links the runtime support for them.
+
 Coroutines allocate memory on the heap to store the state of the coroutine and need to be freed when they are no longer needed. See [Coroutine](https://docs.alumina-lang.net/std/runtime/Generator.html) for more details.
 
 ### Implementation details
 
-Coroutines are currently implemented using stackful coroutines using [minicoro](https://github.com/edubart/minicoro) library. The stack size of a coroutine is fixed at 64KB. It requires the `minicoro` library to be linked in the final binary. Default stack size is set to 56 kB, which can be controlled by compile flags of the `minicoro` library.
+Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB.
 
 For CPU-bound code, coroutines that context-switch often are roughly an order of magnitude slower than hand-crafted iterators, but they can be significantly faster than using an external thread (which offers similar ergonomics). The following table shows the results of a simple benchmark that calculates the sum of 10 million random numbers with a fixed seed (numbers are generated in the iterator/coroutine/thread, and summed outside of it).
 

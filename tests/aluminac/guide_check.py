@@ -74,7 +74,9 @@ def check(aluminac, path, line, tags, code):
         source, exe = os.path.join(tmp, "guide.alu"), os.path.join(tmp, "guide")
         with open(source, "w", encoding="utf-8") as f:
             f.write(program(code, line))
-        flags = ["--cfg", "threading", "--link-args", "-lpthread"] if "thread" in code else []
+        flags = ["--cfg", "threading"] if "thread" in code else []
+        if "fn*" in code:
+            flags += ["--cfg", "coroutines"]
         if "#[test]" in code:
             flags.append("--test")
         if "no_run" in tags:

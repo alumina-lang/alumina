@@ -469,6 +469,19 @@ impl DiagnosticContext {
         self.expansions.len() as u32
     }
 
+    /// Where the innermost of the macros that `span` comes from, except for
+    /// those called `names`, is written.
+    fn outside_macros(self: &DiagnosticContext, span: Span, names: &[&[u8]]) -> Span {
+        while span.expansion != 0 && (span.expansion as usize) <= self.expansions.len() {
+            let expansion = self.expansions[span.expansion as usize - 1];
+            if !names.iter().any(|=expansion, name: &[u8]| -> bool { name == expansion.macro_name }) {
+                break;
+            }
+            span = expansion.call_site;
+        }
+        span
+    }
+
     fn emit(self: &mut DiagnosticContext, diag: CodeDiagnostic) {
         if diag.attached {
             if self.dropped {

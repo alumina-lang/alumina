@@ -430,13 +430,17 @@ impl Item<'_> {
     }
 
     pub fn should_compile(&self) -> bool {
-        self.can_compile()
-            && match self {
-                Item::Function(Function { attributes, .. }) => {
-                    attributes.contains(&Attribute::Export)
-                }
-                _ => false,
+        match self {
+            Item::Function(Function { attributes, .. }) => {
+                self.can_compile() && attributes.contains(&Attribute::Export)
             }
+            Item::StaticOrConst(StaticOrConst {
+                placeholders,
+                attributes,
+                ..
+            }) => placeholders.is_empty() && attributes.contains(&Attribute::Export),
+            _ => false,
+        }
     }
 
     pub fn is_main_candidate(&self) -> bool {

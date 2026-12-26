@@ -120,7 +120,6 @@ fn return_address() -> &void {
 
 impl Coroutine<YieldT, RecvT> {
     use minicoro::*;
-    use internal::_ensure_coroutines;
     use mem::size_of;
 
     /// Cancels the coroutine
@@ -134,15 +133,13 @@ impl Coroutine<YieldT, RecvT> {
     fn cancel(self: &mut Coroutine<YieldT, RecvT>) {
         use internal::_minicoro_check as chk;
 
-        _ensure_coroutines!({
-            switch mco_status(self._coro) {
-                mco_state::MCO_DEAD => {}
-                mco_state::MCO_SUSPENDED => {
-                    self._coro.user_data = std::mem::dangling();
-                    mco_resume(self._coro).chk!();
-                }
+        switch mco_status(self._coro) {
+            mco_state::MCO_DEAD => {}
+            mco_state::MCO_SUSPENDED => {
+                self._coro.user_data = std::mem::dangling();
+                mco_resume(self._coro).chk!();
             }
-        })
+        }
     }
 
     /// Returns `true` if the coroutine has completed.
@@ -160,9 +157,7 @@ impl Coroutine<YieldT, RecvT> {
     /// ```
     #[inline(always)]
     fn is_complete(self: &Coroutine<YieldT, RecvT>) -> bool {
-        _ensure_coroutines!({
-            mco_status(self._coro) == mco_state::MCO_DEAD
-        })
+        mco_status(self._coro) == mco_state::MCO_DEAD
     }
 
     /// Sends a value to the coroutine and resumes its execution.
@@ -176,23 +171,21 @@ impl Coroutine<YieldT, RecvT> {
     fn send(self: &mut Coroutine<YieldT, RecvT>, val: RecvT) -> Option<YieldT> {
         use internal::_minicoro_check as chk;
 
-        _ensure_coroutines!({
-            when !typing::is_zero_sized::<RecvT>() {
-                mco_push(self._coro, &val as &(), mem::size_of::<RecvT>()).chk!();
-            }
-            mco_resume(self._coro).chk!();
-            switch mco_status(self._coro) {
-                mco_state::MCO_DEAD => Option::none(),
-                mco_state::MCO_SUSPENDED => {
-                    let value: YieldT;
-                    when !typing::is_zero_sized::<YieldT>() {
-                        mco_pop(self._coro, &value as &mut (), size_of::<YieldT>()).chk!();
-                    }
-                    Option::some(value)
+        when !typing::is_zero_sized::<RecvT>() {
+            mco_push(self._coro, &val as &(), mem::size_of::<RecvT>()).chk!();
+        }
+        mco_resume(self._coro).chk!();
+        switch mco_status(self._coro) {
+            mco_state::MCO_DEAD => Option::none(),
+            mco_state::MCO_SUSPENDED => {
+                let value: YieldT;
+                when !typing::is_zero_sized::<YieldT>() {
+                    mco_pop(self._coro, &value as &mut (), size_of::<YieldT>()).chk!();
                 }
-                _ => unreachable!()
+                Option::some(value)
             }
-        })
+            _ => unreachable!()
+        }
     }
 
     /// Cancels the coroutine and frees its resources.
@@ -285,22 +278,20 @@ impl Coroutine<T> {
 /// assert!(gen.next().unwrap());
 /// ```
 fn in_coroutine() -> bool {
-    internal::_ensure_coroutines!({
+    when cfg!("coroutines") {
         minicoro::mco_running() != null
-    })
+    } else {
+        false
+    }
 }
 
-#[cfg(not(output_type = "library"))]
 mod internal {
     use builtins::{return_type_of, arguments_of, NamedFunction};
     use mem::{slice, size_of};
 
-    macro _ensure_coroutines($body) {
-        when cfg!("coroutines") {
-            $body
-        } else {
-            panic!("coroutines require runtime support (--cfg coroutines)")
-        }
+    macro _ensure_coroutines() {
+        #[cfg(not(coroutines))]
+        compile_fail!("coroutines are not enabled (use --cfg coroutines)");
     }
 
     macro _minicoro_check($result) {
@@ -322,29 +313,29 @@ mod internal {
         use minicoro::*;
         use _minicoro_check as chk;
 
-        _ensure_coroutines!({
-            fn _coroutine_entry<Fun, Args>(coro: &mut mco_coro) {
-                let f = std::util::unit::<Fun>();
-                let args: Args;
-                when !typing::is_zero_sized::<Args>() {
-                    mco_pop(coro, &args as &mut (), size_of::<Args>()).chk!();
-                }
-                f.invoke(args);
-            }
+        _ensure_coroutines!();
 
-            let coro: &mut mco_coro;
-            mco_create(&coro, &mco_desc_init(
-                _coroutine_entry::<Func, Args>,
-                0
-            )).chk!();
-
+        fn _coroutine_entry<Fun, Args>(coro: &mut mco_coro) {
+            let f = std::util::unit::<Fun>();
+            let args: Args;
             when !typing::is_zero_sized::<Args>() {
-                mco_push(coro, &args as &(), size_of::<Args>()).chk!();
+                mco_pop(coro, &args as &mut (), size_of::<Args>()).chk!();
             }
-            Coroutine::<YieldT, RecvT> {
-                _coro: coro
-            }
-        })
+            f.invoke(args);
+        }
+
+        let coro: &mut mco_coro;
+        mco_create(&coro, &mco_desc_init(
+            _coroutine_entry::<Func, Args>,
+            0
+        )).chk!();
+
+        when !typing::is_zero_sized::<Args>() {
+            mco_push(coro, &args as &(), size_of::<Args>()).chk!();
+        }
+        Coroutine::<YieldT, RecvT> {
+            _coro: coro
+        }
     }
 
     /// Implementation of the `yield` keyword.
@@ -363,22 +354,20 @@ mod internal {
         use minicoro::*;
         use _minicoro_check as chk;
 
-        _ensure_coroutines!({
-            let running = mco_running();
-            when !typing::is_zero_sized::<YieldT>() {
-                mco_push(running, val as &(), size_of::<YieldT>()).chk!();
-            }
-            mco_yield(running).chk!();
-            if running.user_data == std::mem::dangling() {
-                return true;
-            }
+        let running = mco_running();
+        when !typing::is_zero_sized::<YieldT>() {
+            mco_push(running, val as &(), size_of::<YieldT>()).chk!();
+        }
+        mco_yield(running).chk!();
+        if running.user_data == std::mem::dangling() {
+            return true;
+        }
 
-            when !typing::is_zero_sized::<RecvT>() {
-                mco_pop(running, out as &mut (), size_of::<RecvT>()).chk!();
-            }
+        when !typing::is_zero_sized::<RecvT>() {
+            mco_pop(running, out as &mut (), size_of::<RecvT>()).chk!();
+        }
 
-            false
-        })
+        false
     }
 
     /// Maximum number of program arguments that can be stack-allocated.
@@ -410,7 +399,7 @@ mod internal {
         }
     }
 
-    #[cfg(not(custom_entrypoint))]
+    #[cfg(not(any(custom_entrypoint, output_type = "library")))]
     {
         /// Program entrypoint glue.
         ///

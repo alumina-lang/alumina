@@ -145,7 +145,7 @@ ALUMINAC_MODULES = \
 	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
 	$(call alumina_modules,$(ALUMINAC_SOURCES),src/,/)
 ALUMINAC_DEPS = $(SYSROOT_FILES) $(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES) $(ALUMINAC_SOURCES) $(PARSER)
-ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS) -lpthread
+ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
@@ -215,33 +215,27 @@ check-node-kinds: $(BUILD_DIR)/gen/node_kinds.alu
 
 ## --------------------------------- Tests ----------------------------------
 
-# Coroutines (for the programs that use them) are minicoro's until they are
-# LLVM's; nothing else links it.
-MINICORO = $(BUILD_DIR)/minicoro.o
+# (The compiler links the runtime support for coroutines, minicoro.)
 CORO_FLAGS = --cfg coroutines
-
-$(MINICORO): common/minicoro/minicoro.h
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -DMINICORO_IMPL -DNDEBUG -xc -c $< -o $@
 
 LANG_TEST_FILES := $(shell find tests/lang -type f -name '*.alu')
 TESTS_DIR = $(BUILD_DIR)/tests
 
 # The standard library's unit tests.
-$(TESTS_DIR)/std: $(ALUMINAC) $(SYSROOT_FILES) $(MINICORO)
+$(TESTS_DIR)/std: $(ALUMINAC) $(SYSROOT_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --cfg test_std --link-args "$(MINICORO) -lpthread" -o $@
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --cfg test_std -o $@
 
 # The language tests (tests/lang).
-$(TESTS_DIR)/lang: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES) $(MINICORO)
+$(TESTS_DIR)/lang: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test -o $@ \
 		$(call alumina_modules,$(LANG_TEST_FILES),tests/,)
 
 # The libraries' unit tests (libraries/).
-$(TESTS_DIR)/libraries: $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(PARSER) $(MINICORO)
+$(TESTS_DIR)/libraries: $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(PARSER)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 # aluminac's own unit tests.
@@ -263,7 +257,7 @@ test-unit: $(TESTS_DIR)/aluminac
 	$< $(TEST_FLAGS)
 
 # The compiler's feature tests (tests/aluminac/*.alu; TEST_FILTER=<name part>).
-test-features: $(ALUMINAC) $(MINICORO)
+test-features: $(ALUMINAC)
 	./tests/aluminac/run_tests.sh $(ALUMINAC) $(TEST_FILTER)
 
 # aluminac's command line (how it finds the standard library, its errors).
@@ -302,7 +296,7 @@ ALUMINA_DOC_SOURCES := $(shell find tools/alumina-doc -type f -name '*.alu')
 DOC_INPUTS = $(call alumina_modules,$(SYSROOT_FILES),$(SYSROOT)/,/) $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 $(ALUMINA_DOC): $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(ALUMINA_DOC_SOURCES) $(PARSER)
-	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER) -lpthread" -o $@ \
+	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/) \
 		$(call alumina_modules,$(ALUMINA_DOC_SOURCES),tools/,/)
 
@@ -315,8 +309,8 @@ $(BUILD_DIR)/doctest.alu: $(ALUMINA_DOC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) too
 	@rm -rf $(BUILD_DIR)/html $(BUILD_DIR)/doctest.alu
 	@mv $(BUILD_DIR)/~doctest/* $(BUILD_DIR)/ && rmdir $(BUILD_DIR)/~doctest
 
-$(BUILD_DIR)/doctest: $(BUILD_DIR)/doctest.alu $(ALUMINAC) $(PARSER) $(MINICORO)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER) $(MINICORO) -lpthread" -o $@ \
+$(BUILD_DIR)/doctest: $(BUILD_DIR)/doctest.alu $(ALUMINAC) $(PARSER)
+	$(ALUMINAC_CMD) $(CORO_FLAGS) --test --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
 		$(BUILD_DIR)/doctest.alu $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
 .PHONY: docs serve-docs watch-docs
@@ -332,9 +326,9 @@ watch-docs:
 
 EXAMPLES := $(shell find examples -type f -name '*.alu')
 
-$(BUILD_DIR)/examples/%: examples/%.alu $(ALUMINAC) $(SYSROOT_FILES) $(MINICORO)
+$(BUILD_DIR)/examples/%: examples/%.alu $(ALUMINAC) $(SYSROOT_FILES)
 	@mkdir -p $(@D)
-	$(ALUMINAC_CMD) $(CORO_FLAGS) --link-args "$(MINICORO) -lpthread" -o $@ main=$<
+	$(ALUMINAC_CMD) $(CORO_FLAGS) -o $@ main=$<
 
 .PHONY: examples
 examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))

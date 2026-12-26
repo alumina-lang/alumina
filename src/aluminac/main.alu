@@ -604,8 +604,23 @@ impl Compiler {
         // Link through the system C compiler driver, via the shell so that
         // `cc` is found on PATH and `--link-args` may carry several
         // space-separated arguments.
-        let cmd = std::fmt::format!("cc -o {} {} -lm", output, obj_file).unwrap();
+        let cmd = std::fmt::format!("cc -o {} {} -lm", ShellWord { word: output }, ShellWord { word: obj_file }).unwrap();
         defer cmd.free();
+        if self.options.cfg.has("threading") {
+            cmd.extend_from_slice(" -lpthread");
+        }
+        // The runtime support for coroutines is a C library, which comes with
+        // the standard library.
+        let coroutines = std::fmt::format!("{}.minicoro.o", output).unwrap();
+        defer coroutines.free();
+        let has_coroutines = self.options.cfg.has("coroutines") && !self.options.sysroot.unwrap_or("").is_empty();
+        if has_coroutines {
+            if !self.compile_minicoro(coroutines.as_slice()) {
+                let _ = std::fs::remove_file(Path::new(obj_file));
+                return false;
+            }
+            std::fmt::write!(&cmd, " {}", ShellWord { word: coroutines.as_slice() }).unwrap();
+        }
         // (On macOS also for the host: `cc` links for the version of the SDK
         // if that is older than the system, and the linker warns about objects
         // built for a newer one.)
@@ -628,7 +643,7 @@ impl Compiler {
         // executable points to them): gather it into `<output>.dSYM` (as
         // clang does), before the object is removed.
         if link_ok && self.options.debug_info && self.target.os == aluminac::target::Os::MacOs {
-            let dsym = std::fmt::format!("dsymutil {}", output).unwrap();
+            let dsym = std::fmt::format!("dsymutil {}", ShellWord { word: output }).unwrap();
             defer dsym.free();
             if !run_shell(dsym.as_slice()) {
                 eprintln!("warning: dsymutil failed; the executable has no debug information");
@@ -636,7 +651,24 @@ impl Compiler {
         }
 
         let _ = std::fs::remove_file(Path::new(obj_file));
+        if has_coroutines {
+            let _ = std::fs::remove_file(Path::new(coroutines.as_slice()));
+        }
         link_ok
+    }
+
+    fn compile_minicoro(self: &mut Compiler, output: &[u8]) -> bool {
+        let cmd = std::fmt::format!("cc -O2 -w -DMINICORO_IMPL -DNDEBUG -o {} -xc -c {}/std/runtime/minicoro.h",
+            ShellWord { word: output }, ShellWord { word: self.options.sysroot.unwrap() }).unwrap();
+        defer cmd.free();
+        if !self.target.is_host || self.target.os == aluminac::target::Os::MacOs {
+            std::fmt::write!(&cmd, " --target={}", self.target).unwrap();
+        }
+        let ok = run_shell(cmd.as_slice());
+        if !ok {
+            eprintln!("error: cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
+        }
+        ok
     }
 
     /// Given a module path like "aluminac::ast", resolve or create
@@ -877,6 +909,33 @@ fn default_sysroot() -> Option<&[u8]> {
 }
 
 /// Run a command through the shell; whether it succeeded.
+/// Formats as one word of a shell command, whatever is in it.
+struct ShellWord {
+    word: &[u8]
+}
+
+impl ShellWord {
+    use std::fmt::{Formatter, Result};
+
+    fn fmt<F: Formatter<F>>(self: &ShellWord, f: &mut F) -> Result {
+        // (Quoted only if it has to be: the command is shown if it fails.)
+        let is_plain = |c: u8| -> bool {
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "/._-+=:,@".iter().any(|=c, x: u8| -> bool { x == c })
+        };
+        if !self.word.is_empty() && self.word.iter().all(is_plain) {
+            return f.write_str(self.word);
+        }
+        f.write_str("'")?;
+        for (i, part) in self.word.split("'").enumerate() {
+            if i > 0 {
+                f.write_str("'\\''")?;
+            }
+            f.write_str(part)?;
+        }
+        f.write_str("'")
+    }
+}
+
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
         .args(&["-c", cmd])

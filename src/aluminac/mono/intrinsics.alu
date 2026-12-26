@@ -74,11 +74,13 @@ fn lower_const_eval(m: &mut Mono, _ir_type_args: &[&IrTy], expr: &Expr) -> &IrEx
     if !expr.args().is_empty() {
         let ir_expr = m.lower_expr(expr.args()[0]);
         let outcome = m.evaluate(ir_expr, false);
+        // (Messages are the program's: they are about where it gives them.)
+        let message_span = m.ctx.diag.outside_macros(expr.span, &["const_eval", "compile_fail", "compile_warn", "compile_note"]);
         if !outcome.warning_msg.is_empty() {
-            m.emit_diag(diagnostics::CodeDiagnostic::generic_warning(expr.span, outcome.warning_msg));
+            m.emit_diag(diagnostics::CodeDiagnostic::generic_warning(message_span, outcome.warning_msg));
         }
         if !outcome.note_msg.is_empty() {
-            m.emit_diag(diagnostics::CodeDiagnostic::generic_note(expr.span, outcome.note_msg));
+            m.emit_diag(diagnostics::CodeDiagnostic::generic_note(message_span, outcome.note_msg));
         }
         if outcome.value.is_some() {
             let value = outcome.value.unwrap();
@@ -94,11 +96,11 @@ fn lower_const_eval(m: &mut Mono, _ir_type_args: &[&IrTy], expr: &Expr) -> &IrEx
         }
         // `const_eval` must be evaluable (as alumina-boot).
         if !outcome.panic_msg.is_empty() {
-            m.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, outcome.panic_msg));
-        } else {
-            m.report_const_failure(outcome.failure, expr.span);
+            m.emit_diag(diagnostics::CodeDiagnostic::generic_error(message_span, outcome.panic_msg));
+            return m.mk_error();
         }
-        return ir_expr;
+        m.report_const_failure(outcome.failure, expr.span);
+        return if m.tentative { ir_expr } else { m.mk_error() };
     }
     let result = IrExpr::void_expr(m.ctx.void_ty);
     m.ctx.arena.alloc(result)
@@ -390,9 +392,7 @@ fn lower_compile_diag(m: &mut Mono, name: &[u8], expr: &Expr) -> &IrExpr {
 
     if name == "compile_fail" {
         m.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, msg));
-        let result = IrExpr::void_expr(m.ctx.void_ty);
-        result.tag = IrTag::Unreachable;
-        m.ctx.arena.alloc(result)
+        m.mk_error()
     } else if name == "compile_warn" {
         m.emit_diag(diagnostics::CodeDiagnostic::generic_warning(span, msg));
         let result = IrExpr::void_expr(m.ctx.void_ty);

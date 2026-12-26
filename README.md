@@ -232,7 +232,8 @@ A program with several modules is given as all of its files. A file is the modul
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
-- `--cfg threading --link-args -lpthread`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
+- `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
+- `--cfg coroutines`: coroutines (e.g. [`examples/coroutines.alu`](./examples/coroutines.alu))
 - `-Z deny-warnings`, `-Z allow-warnings`: warnings are errors, or not shown
 - `--cfg <key>[=<value>]`: conditional compilation (`#[cfg(...)]`)
 - `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly or an object file instead of a program

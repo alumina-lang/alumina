@@ -120,6 +120,42 @@ case "$(uname -m)" in
     *) other=x86_64-unknown-linux-gnu ;;
 esac
 check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
+# (Paths are quoted for the shell, and the runtime support of coroutines is
+# linked.)
+cat > coroutine.alu <<'ALU'
+fn* numbers() -> Coroutine<i32> { yield 1; yield 2; }
+
+fn main() {
+    let numbers = numbers();
+    defer numbers.close();
+    for i in numbers { println!("number {}", i); }
+}
+ALU
+compile_and_run_in_directory() {
+    mkdir -p "it's \$here" && "$ALUMINAC" "$@" -o "it's \$here/a b" && "./it's \$here/a b" && ls "it's \$here"
+}
+check quoted_paths 0 "Hello, world!
+a b" compile_and_run_in_directory hello.alu
+check coroutines 0 "number 1
+number 2
+a b" compile_and_run_in_directory --cfg coroutines coroutine.alu
+check coroutines_not_enabled 1 "coroutines are not enabled (use --cfg coroutines)" "$ALUMINAC" coroutine.alu
+# (An exported static is there even if nothing uses it.)
+cat > lib.alu <<'ALU'
+#[export] static ONE: i32 = 1;
+#[export] static ZEROS: [i32; 4];
+#[export] static AT_START: i32 = libc::getpid();
+ALU
+cat > lib.c <<'C'
+#include <stdio.h>
+#include <unistd.h>
+extern int ONE, ZEROS[4], AT_START;
+int main() { printf("%d %d %d\n", ONE, ZEROS[3], AT_START == getpid()); }
+C
+compile_library() {
+    "$ALUMINAC" lib.alu -O2 -c -o lib.o && cc lib.c lib.o -o lib && ./lib
+}
+check exported_statics 0 "1 0 1" compile_library
 check link_error 1 "linking failed" "$ALUMINAC" hello.alu -o hello --link-args -lno_such_library
 
 echo 'fn main() { let unused = 1; }' > warning.alu
