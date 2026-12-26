@@ -1093,6 +1093,19 @@ fn main() {
 }
 ```
 
+A macro can have anonymous functions in it, each expansion its own. The arguments of the macro are of the calling code, so an anonymous function that uses one has to capture it, through a variable of the macro. (`alumina-boot` does not support this.)
+
+```rust
+macro count_multiples($slice, $n) {
+    {
+        let n = $n;
+        $slice.iter().filter(|=n, x: i32| -> bool { x % n == 0 }).count()
+    }
+}
+
+assert_eq!(count_multiples!(&[1, 2, 3, 4], 2), 2);
+```
+
 Macros can be invoked as a function or with the universal call syntax (like it was a method of the first argument).
 
 ```rust

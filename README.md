@@ -145,7 +145,7 @@ To be done:
 - A good story for third-party libraries (something like `crates.io` maybe?)
 - Various rough edges, bugs and missing features
 
-Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md) (and for `aluminac`, in its [development log](./docs/internals/development_log.md)).
+Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md). [CHANGELOG.md](./CHANGELOG.md) lists what is new.
 
 # Installation
 
@@ -258,7 +258,7 @@ The formatters can also be loaded in any lldb with `command script import tools/
 
 # Contributing
 
-Issues, pull requests, and feature requests are most welcome.
+Issues, pull requests, and feature requests are most welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) has the practical side: setting up, which tests a change needs, and conventions.
 
 ## Repository layout
 
@@ -285,7 +285,6 @@ Standard library contributions are especially welcome! Ideas for contribution:
 
 - Better / more performant algorithms and collections (sorting, HashMap, ...)
 - Port the standard library to other platforms (e.g. Windows) or libc implementations
-- Unix domain socket support
 - More test cases and documentation / example code for existing functionality
 
 ## Projects using Alumina

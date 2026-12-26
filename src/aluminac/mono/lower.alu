@@ -32,6 +32,10 @@ struct Mono {
     fn_scope: bool,
     // Whether a deferred expression is being lowered.
     in_defer: bool,
+    // In an anonymous function: the state of the function that it is in.
+    enclosing: Option<&FnState>,
+    // In a `typeof(...)`: only the type is used.
+    in_typeof: bool,
     // The protocols whose parameters' bounds are being checked.
     resolving_protocols: Vector<(usize, &[&IrTy])>,
     // The span of the expression (or item) being lowered, for errors in the
@@ -128,6 +132,8 @@ struct FnState {
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
+    enclosing: Option<&FnState>,
+    in_typeof: bool,
 }
 
 /// The value of a `for const` loop's variable in the current iteration.
@@ -166,6 +172,8 @@ impl Mono {
             type_span: Span::empty(),
             fn_scope: false,
             in_defer: false,
+            enclosing: Option::none(),
+            in_typeof: false,
             resolving_protocols: Vector::new(),
             suppress_field_error: false,
             const_replacements: HashMap::new(),
@@ -207,7 +215,11 @@ impl Mono {
             inference_incomplete: self.inference_incomplete,
             fn_scope: self.fn_scope,
             in_defer: self.in_defer,
+            enclosing: self.enclosing,
+            in_typeof: self.in_typeof,
         };
+        self.enclosing = Option::none();
+        self.in_typeof = false;
         self.fn_scope = false;
         self.in_defer = false;
         self.local_types = HashMap::new();
@@ -251,6 +263,8 @@ impl Mono {
         self.inference_incomplete = saved.inference_incomplete;
         self.fn_scope = saved.fn_scope;
         self.in_defer = saved.in_defer;
+        self.enclosing = saved.enclosing;
+        self.in_typeof = saved.in_typeof;
         local_defs
     }
 
@@ -722,7 +736,10 @@ impl Mono {
                 self.mono_struct(sd.unwrap(), dyn_args)
             }
             TyTag::Typeof => {
+                let in_typeof = self.in_typeof;
+                self.in_typeof = true;
                 let result = self.lower_expr(ty.typeof_expr());
+                self.in_typeof = in_typeof;
                 result.ty
             }
             TyTag::When => {
@@ -1260,6 +1277,18 @@ impl Mono {
             return result;
         }
 
+        // (Only instances of generic ones can go on without an end.)
+        let is_instance = !cache_key.args.is_empty();
+        if is_instance {
+            self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
+        }
+        defer {
+            if is_instance { self.ctx.pop_mono_frame(); }
+        };
+        if is_instance && self.ctx.check_mono_depth(def.span, cache_key.args) {
+            return self.ctx.never_ty;
+        }
+
         // Field types are resolved with the struct's own generic params bound
         // on top of the lexically enclosing context (a local struct may use
         // the enclosing function's generics); the bindings must not leak out.
@@ -1553,7 +1582,7 @@ impl Mono {
 
         // Push mono stack frame and check depth
         self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
-        if self.ctx.check_mono_depth(def.span) {
+        if self.ctx.check_mono_depth(def.span, cache_key.args) {
             self.ctx.pop_mono_frame();
             self.current_fn_name = prev_fn_name;
             return 0usize;
@@ -2555,6 +2584,36 @@ impl Mono {
         }
     }
 
+    /// A variable of a function around the anonymous one that this is in, if
+    /// `expr` is one: a macro has it in its anonymous function, as (a part of)
+    /// an argument. (Anywhere else, the parser reports it.) That is fine for
+    /// a variable of a `for const` loop, which is a constant, and for its type.
+    fn enclosing_variable(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
+        let id = expr.id()._value;
+        let state = self.enclosing;
+        while state.is_some() {
+            let outer = state.unwrap();
+            let variable = outer.const_replacements.get(&id);
+            if variable.is_some() {
+                return Option::some(self.constvalue_to_ir(variable.unwrap().value, variable.unwrap().ty));
+            }
+            let ty = outer.local_types.get(&id).or_else(|=outer, =id| -> Option<&IrTy> {
+                outer.local_defs.iter().find(|=id, def: IrLocalDef| -> bool { def.id._value == id }).map(|def: IrLocalDef| -> &IrTy { def.ty })
+            });
+            if ty.is_some() {
+                if !self.in_typeof {
+                    self.emit_diag_with_notes(diagnostics::CodeDiagnostic::generic_error(expr.span,
+                        "the anonymous function of a macro cannot use the variables that are in the macro's arguments"),
+                        &[diagnostics::CodeDiagnostic::hint("in the macro, bind the argument's value: `let value = $x;`, then `|=value|`")]);
+                    return Option::some(self.mk_error());
+                }
+                return Option::some(self.mk_local(expr.id(), ty.unwrap()));
+            }
+            state = outer.enclosing;
+        }
+        Option::none()
+    }
+
     // Lower variable references: ExprTag::Local, ExprTag::Param, ExprTag::FnRef
     fn lower_variable(self: &mut Mono, expr: &Expr) -> &IrExpr {
         switch expr.tag {
@@ -2565,6 +2624,12 @@ impl Mono {
                     return self.constvalue_to_ir(variable.unwrap().value, variable.unwrap().ty);
                 }
                 let ty = self.local_types.get(&expr.id()._value);
+                if ty.is_none() && self.enclosing.is_some() {
+                    let outer = self.enclosing_variable(expr);
+                    if outer.is_some() {
+                        return outer.unwrap();
+                    }
+                }
                 let local_ty = if ty.is_some() { ty.unwrap() } else {
                     // HashMap miss - fall back to scanning local_defs vector
                     let fallback_ty = self.ctx.void_ty;
@@ -2581,6 +2646,12 @@ impl Mono {
             }
             ExprTag::Param => {
                 let ty = self.local_types.get(&expr.id()._value);
+                if ty.is_none() && self.enclosing.is_some() {
+                    let outer = self.enclosing_variable(expr);
+                    if outer.is_some() {
+                        return outer.unwrap();
+                    }
+                }
                 let param_ty = ty.unwrap_or(self.ctx.void_ty);
                 self.mk_local(expr.id(), param_ty)
             }
@@ -3257,8 +3328,19 @@ impl Mono {
             return self.mk_binary(op, ir_lhs, ir_rhs, result_ty.unwrap());
         }
         // Comparisons of other types go through the operator protocols
-        // (`Equatable`, `Comparable`).
+        // (`Equatable`, `Comparable`), those of arrays as slices.
         let lhs_tag = ir_lhs.ty.tag;
+        if op.is_comparison() && lhs_tag == IrTyTag::Array && ir_lhs.ty == ir_rhs.ty {
+            let slice_ty = self.ctx.make_slice_ty(ir_lhs.ty.inner(), true);
+            let lhs = self.try_coerce(self.mk_ref(ir_lhs, true), slice_ty);
+            let rhs = self.try_coerce(self.mk_ref(ir_rhs, true), slice_ty);
+            if lhs.is_some() && rhs.is_some() {
+                let overload = self.try_operator_overload(op, lhs.unwrap(), rhs.unwrap());
+                if overload.is_some() {
+                    return overload.unwrap();
+                }
+            }
+        }
         if op.is_comparison() && (lhs_tag == IrTyTag::Struct || lhs_tag == IrTyTag::Slice || lhs_tag == IrTyTag::Tuple) {
             let overload = self.try_operator_overload(op, ir_lhs, ir_rhs);
             if overload.is_some() {
@@ -7321,6 +7403,7 @@ impl Mono {
 
         // The lambda's body is lowered as a function of its own (see FnState).
         let saved_fn_state = self.enter_fn(self.ctx.void_ty);
+        self.enclosing = Option::some(&saved_fn_state as &FnState);
 
         let closure_ty: &IrTy = self.ctx.void_ty;
         if has_captures {

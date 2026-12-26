@@ -17,6 +17,7 @@ struct LLVMOpaqueTargetMachine {}
 struct LLVMTarget {}
 struct LLVMOpaqueMemoryBuffer {}
 struct LLVMOpaqueAttributeRef {}
+struct LLVMOpaqueUse {}
 
 type LLVMContextRef = &mut LLVMOpaqueContext;
 type LLVMModuleRef = &mut LLVMOpaqueModule;
@@ -30,6 +31,7 @@ type LLVMTargetMachineRef = &mut LLVMOpaqueTargetMachine;
 type LLVMTargetRef = &mut LLVMTarget;
 type LLVMMemoryBufferRef = &mut LLVMOpaqueMemoryBuffer;
 type LLVMAttributeRef = &mut LLVMOpaqueAttributeRef;
+type LLVMUseRef = &mut LLVMOpaqueUse;
 
 type LLVMBool = i32;
 type LLVMAttributeIndex = u32;
@@ -298,6 +300,7 @@ extern "C" fn LLVMIsAConstantInt(val: LLVMValueRef) -> LLVMValueRef;
 extern "C" fn LLVMConstIntGetZExtValue(val: LLVMValueRef) -> u64;
 
 // --- Values: Constants ---
+extern "C" fn LLVMIsNull(val: LLVMValueRef) -> LLVMBool;
 extern "C" fn LLVMConstNull(ty: LLVMTypeRef) -> LLVMValueRef;
 extern "C" fn LLVMConstAllOnes(ty: LLVMTypeRef) -> LLVMValueRef;
 extern "C" fn LLVMGetUndef(ty: LLVMTypeRef) -> LLVMValueRef;
@@ -340,6 +343,7 @@ extern "C" fn LLVMSetLinkage(val: LLVMValueRef, linkage: LLVMLinkage);
 extern "C" fn LLVMGetLinkage(val: LLVMValueRef) -> LLVMLinkage;
 extern "C" fn LLVMSetSection(val: LLVMValueRef, section: &c_char);
 extern "C" fn LLVMSetUnnamedAddr(val: LLVMValueRef, has_unnamed_addr: LLVMBool);
+extern "C" fn LLVMGetAlignment(val: LLVMValueRef) -> u32;
 extern "C" fn LLVMSetAlignment(val: LLVMValueRef, bytes: u32);
 extern "C" fn LLVMSetThreadLocal(val: LLVMValueRef, is_thread_local: LLVMBool);
 
@@ -369,8 +373,8 @@ extern "C" fn LLVMInsertBasicBlockInContext(c: LLVMContextRef, bb: LLVMBasicBloc
 extern "C" fn LLVMDeleteBasicBlock(bb: LLVMBasicBlockRef);
 extern "C" fn LLVMGetEntryBasicBlock(fn_val: LLVMValueRef) -> LLVMBasicBlockRef;
 extern "C" fn LLVMGetFirstBasicBlock(fn_val: LLVMValueRef) -> LLVMBasicBlockRef;
-extern "C" fn LLVMGetLastBasicBlock(fn_val: LLVMValueRef) -> LLVMBasicBlockRef;
 extern "C" fn LLVMGetNextBasicBlock(bb: LLVMBasicBlockRef) -> LLVMBasicBlockRef;
+extern "C" fn LLVMGetLastBasicBlock(fn_val: LLVMValueRef) -> LLVMBasicBlockRef;
 extern "C" fn LLVMCountBasicBlocks(fn_val: LLVMValueRef) -> u32;
 extern "C" fn LLVMMoveBasicBlockAfter(bb: LLVMBasicBlockRef, move_pos: LLVMBasicBlockRef);
 
@@ -429,6 +433,7 @@ extern "C" fn LLVMBuildInBoundsGEP2(b: LLVMBuilderRef, ty: LLVMTypeRef, ptr: LLV
 extern "C" fn LLVMBuildStructGEP2(b: LLVMBuilderRef, ty: LLVMTypeRef, ptr: LLVMValueRef, idx: u32, name: &c_char) -> LLVMValueRef;
 extern "C" fn LLVMBuildMemSet(b: LLVMBuilderRef, ptr: LLVMValueRef, val: LLVMValueRef, len: LLVMValueRef, align: u32) -> LLVMValueRef;
 extern "C" fn LLVMBuildMemCpy(b: LLVMBuilderRef, dst: LLVMValueRef, dst_align: u32, src: LLVMValueRef, src_align: u32, size: LLVMValueRef) -> LLVMValueRef;
+extern "C" fn LLVMBuildMemMove(b: LLVMBuilderRef, dst: LLVMValueRef, dst_align: u32, src: LLVMValueRef, src_align: u32, size: LLVMValueRef) -> LLVMValueRef;
 
 // --- Builder: Casts ---
 extern "C" fn LLVMBuildTrunc(b: LLVMBuilderRef, val: LLVMValueRef, ty: LLVMTypeRef, name: &c_char) -> LLVMValueRef;
@@ -489,6 +494,13 @@ extern "C" fn LLVMSetInstructionCallConv(instr: LLVMValueRef, cc: u32);
 extern "C" fn LLVMSetTailCall(call: LLVMValueRef, is_tail: LLVMBool);
 extern "C" fn LLVMGetBasicBlockTerminator(bb: LLVMBasicBlockRef) -> LLVMValueRef;
 extern "C" fn LLVMGetFirstInstruction(bb: LLVMBasicBlockRef) -> LLVMValueRef;
+extern "C" fn LLVMGetNextInstruction(inst: LLVMValueRef) -> LLVMValueRef;
+extern "C" fn LLVMGetInstructionOpcode(inst: LLVMValueRef) -> LLVMOpcode;
+extern "C" fn LLVMInstructionEraseFromParent(inst: LLVMValueRef);
+extern "C" fn LLVMGetOperand(val: LLVMValueRef, idx: u32) -> LLVMValueRef;
+extern "C" fn LLVMGetFirstUse(val: LLVMValueRef) -> LLVMUseRef;
+extern "C" fn LLVMGetNextUse(use_: LLVMUseRef) -> LLVMUseRef;
+extern "C" fn LLVMGetUser(use_: LLVMUseRef) -> LLVMValueRef;
 
 // --- Analysis ---
 extern "C" fn LLVMVerifyModule(m: LLVMModuleRef, action: LLVMVerifierFailureAction, out_msg: &mut &mut c_char) -> LLVMBool;
@@ -571,6 +583,8 @@ extern "C" fn LLVMDisposeErrorMessage(msg: &mut libc::c_char);
 extern "C" fn LLVMBuildFence(b: LLVMBuilderRef, ordering: LLVMAtomicOrdering, single_thread: LLVMBool, name: &c_char) -> LLVMValueRef;
 extern "C" fn LLVMBuildAtomicRMW(b: LLVMBuilderRef, op: LLVMAtomicRMWBinOp, ptr: LLVMValueRef, val: LLVMValueRef, ordering: LLVMAtomicOrdering, single_thread: LLVMBool) -> LLVMValueRef;
 extern "C" fn LLVMBuildAtomicCmpXchg(b: LLVMBuilderRef, ptr: LLVMValueRef, cmp: LLVMValueRef, new_val: LLVMValueRef, success_ordering: LLVMAtomicOrdering, failure_ordering: LLVMAtomicOrdering, single_thread: LLVMBool) -> LLVMValueRef;
+extern "C" fn LLVMGetOrdering(mem_access_inst: LLVMValueRef) -> LLVMAtomicOrdering;
+extern "C" fn LLVMGetVolatile(mem_access_inst: LLVMValueRef) -> LLVMBool;
 extern "C" fn LLVMSetOrdering(mem_access_inst: LLVMValueRef, ordering: LLVMAtomicOrdering);
 extern "C" fn LLVMSetVolatile(mem_access_inst: LLVMValueRef, is_volatile: LLVMBool);
 

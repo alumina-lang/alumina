@@ -58,6 +58,12 @@ def aluminac_diagnostics(output, path):
     return [(d["level"], d["message"], *d["places"][0]) for d in diags if d["places"]]
 
 
+# What aluminac does not report on purpose.
+DIVERGES = {
+    "macros_with_lambdas.alu",  # it supports them
+}
+
+
 def check(name):
     """What is wrong with the diagnostics of a test."""
     path = os.path.join(DIAG_DIR, name)
@@ -94,7 +100,7 @@ def check(name):
 
 
 def main():
-    names = [n for n in sorted(os.listdir(DIAG_DIR)) if n.endswith(".alu") and FILTER in n]
+    names = [n for n in sorted(os.listdir(DIAG_DIR)) if n.endswith(".alu") and FILTER in n and n not in DIVERGES]
     failed = 0
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for name, problems in zip(names, pool.map(check, names)):

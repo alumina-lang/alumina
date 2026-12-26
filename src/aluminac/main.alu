@@ -376,7 +376,12 @@ impl Compiler {
             // Check for syntax errors before proceeding
             let reported = self.diag.errors.len();
             aluminac::parser::check_syntax_errors(root, entry.contents, i as u32, &self.diag);
-            syntax_errors = syntax_errors || self.diag.errors.len() > reported;
+            trees.push(tree);
+            if self.diag.errors.len() > reported {
+                // (Nothing is certain about the rest of such a tree.)
+                syntax_errors = true;
+                continue;
+            }
 
             let ctx = aluminac::parser::parse_file_pass1(
                 root,
@@ -390,16 +395,13 @@ impl Compiler {
                 &self.options.cfg,
             );
 
-            trees.push(tree);
             contexts.push(ctx);
         }
         // (What follows would report errors that are only consequences of
         // the syntax errors, as in alumina-boot.)
         if syntax_errors {
-            for i in 0usize..trees.len() {
-                trees[i].free();
-                contexts.as_slice_mut()[i].free();
-            }
+            for tree in trees.iter_mut() { tree.free(); }
+            for ctx in contexts.iter_mut() { ctx.free(); }
             parser.free();
             self.diag.emit_all();
             return false;

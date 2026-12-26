@@ -1,0 +1,81 @@
+// BOOT_DIVERGES: alumina-boot reads arguments that are places after the calls among the later ones
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// Big values are copied in memory: what is copied is the value at the time it
+// is read, whatever happens until it is stored.
+
+struct Big { a: [i32; 100], b: i64 }
+union Overlap { whole: [i32; 60], parts: (i32, [i32; 59]) }
+struct Holder { first: Big, second: Big }
+
+static CALLS: i32 = 0;
+
+fn big(n: i32) -> Big {
+    let b: Big;
+    for const i in 0usize..100usize { b.a[i] = n + i as i32; }
+    b.b = n as i64;
+    b
+}
+
+fn change(b: &mut Big) -> i32 {
+    b.a[3] = -1;
+    CALLS += 1;
+    b.a[3]
+}
+
+fn three(x: Big, n: i32, y: Big) -> i32 {
+    x.a[3] += 1000;
+    x.a[3] + n + y.a[3]
+}
+
+fn swapped(h: Holder) -> Holder {
+    Holder { first: h.second, second: h.first }
+}
+
+fn choose(c: bool, x: &Big, y: &Big) -> Big {
+    if c { *x } else { *y }
+}
+
+fn main() -> i32 {
+    let b = big(10);
+    // (`x` is read before `change`, `y` after it.)
+    if three(b, change(&b), b) != 1013 - 1 - 1 { return 1; }
+    if CALLS != 1 { return 2; }
+
+    let h = Holder { first: big(1), second: big(2) };
+    h = Holder { first: h.second, second: h.first };
+    if h.first.b != 2 || h.second.b != 1 || h.first.a[99] != 101 { return 3; }
+    h = swapped(h);
+    if h.first.b != 1 || h.second.a[0] != 2 { return 4; }
+
+    let t = (h.first, change(&h.first), h.first.a[3]);
+    if t.0.a[3] != 4 || t.1 != -1 || t.2 != -1 { return 5; }
+
+    let o: Overlap;
+    let i = 0;
+    while i < 60 { o.whole[i as usize] = i; i += 1; }
+    let tail: [i32; 59] = o.parts.1;
+    o.whole = std::mem::zeroed();
+    o.whole[0] = 7;
+    o.parts.1 = tail;
+    if o.whole[0] != 7 || o.whole[1] != 1 || o.whole[59] != 59 { return 6; }
+
+    // In a loop, the copy is that of the iteration.
+    let last = big(0);
+    i = 0;
+    while i < 3 {
+        let before = last;
+        last = big(i * 100);
+        if before.b != (if i == 0 { 0i64 } else { (i as i64 - 1) * 100 }) { return 7; }
+        i += 1;
+    }
+
+    if choose(true, &h.first, &last).a[5] != 6 || choose(false, &h.first, &last).b != 200 { return 8; }
+
+    let zeros: [Big; 3];
+    zeros[1] = big(5);
+    zeros = std::mem::zeroed();
+    if zeros[1].b != 0 || zeros[1].a[50] != 0 || zeros[2].a[99] != 0 { return 9; }
+    0
+}

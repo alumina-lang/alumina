@@ -1656,11 +1656,6 @@ impl ExprParser {
         let outer_tracks_caller = self.ctx.tracks_caller;
         self.ctx.tracks_caller = false;
         defer { self.ctx.tracks_caller = outer_tracks_caller; };
-        if self.ctx.in_macro_body {
-            self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
-                "anonymous functions are not supported in a macro body (yet)"));
-            return self.alloc_void(span);
-        }
         let params_node = child_by!(node, FieldKind::Parameters);
         let body_node = child_by!(node, FieldKind::Body);
 
@@ -2697,6 +2692,12 @@ impl ExprParser {
                     return self.in_expansion(self.ctx.alloc_expr(e));
                 }
             }
+            if expr.tag == ExprTag::BoundValue {
+                let e = *expr;
+                e._data.id_ref.id = id_map.get(&expr.id()._value).unwrap_or(expr.id());
+                e._data.id_ref.id2 = id_map.get(&expr.id2()._value).unwrap_or(expr.id2());
+                return self.in_expansion(self.ctx.alloc_expr(e));
+            }
             return self.in_expansion(expr);
         }
 
@@ -2846,6 +2847,29 @@ impl ExprParser {
                 }
             }
             ExprTag::Lambda => {
+                // (Fresh ids for all that it declares, as for `let`. What it
+                // captures is evaluated outside of it.)
+                let bindings = self.ctx.arena.alloc_slice_copy::<ClosureBinding>(e._data.lambda.closure_bindings);
+                for binding in bindings.iter_mut() {
+                    binding.value = self.expand_macro_expr(binding.value, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+                }
+                for binding in bindings.iter_mut() {
+                    binding.id = self.fresh_id(binding.id, id_map);
+                }
+                e._data.lambda.closure_bindings = bindings;
+                e._data.lambda.id = self.fresh_id(e._data.lambda.id, id_map);
+
+                let params = self.ctx.arena.alloc_slice_copy::<LambdaParam>(e._data.lambda.lambda_params);
+                for param in params.iter_mut() {
+                    param.id = self.fresh_id(param.id, id_map);
+                    param.ty = param.ty.map(|=self, =param_args, =variadic_args, =variadic_param_idx, =et_cetera_idx, =id_map, t: &Ty| -> &Ty {
+                        self.expand_macro_ty(t, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map)
+                    });
+                }
+                e._data.lambda.lambda_params = params;
+                if e._data.lambda.opt_ty.is_some() {
+                    e._data.lambda.opt_ty = Option::some(self.expand_macro_ty(e._data.lambda.opt_ty.unwrap(), param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map));
+                }
                 e._data.lambda.lhs = self.expand_macro_expr(e._data.lambda.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
             }
             ExprTag::Range => {
@@ -2868,10 +2892,14 @@ impl ExprParser {
             _ => {}
         }
 
-        // (Not the types of a lambda's parameters: they belong to the function
-        // it was made into at the definition site, as in alumina-boot.)
-
         self.ctx.alloc_expr(e)
+    }
+
+    /// A new id for what a macro's body declares as `id`, in one expansion.
+    fn fresh_id(self: &ExprParser, id: Id, id_map: &mut HashMap<usize, Id>) -> Id {
+        let fresh = self.ctx.next_id();
+        id_map.insert(id._value, fresh);
+        fresh
     }
 
     /// Expand the expressions in a type: `typeof(...)`, array lengths, tuple

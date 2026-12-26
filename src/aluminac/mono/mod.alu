@@ -27,6 +27,10 @@ struct TyChain {
     next: Option<&TyChain>,
 }
 
+/// The most that the type arguments of an instance can consist of
+/// (see `MonoCtx::type_size`).
+const MAX_TYPE_SIZE: u64 = 65536;
+
 struct MonoCtx {
     arena: &mut Arena,
     scopes: &ScopeArena,
@@ -150,6 +154,8 @@ struct MonoCtx {
 
     // Monomorphization call stack for diagnostic notes
     mono_stack: Vector<MonoFrame>,
+    // See `type_size`.
+    type_sizes: HashMap<usize, u64>,
 
     // Cached dyn vtable references: hash(impl_ty_ptr, proto_id) -> IrExpr representing
     // `&VTABLE[0]` (the vtable pointer) for that (impl, proto) pair. Reused across
@@ -261,6 +267,7 @@ impl MonoCtx {
             proto_method_self_id: HashMap::new(),
             proto_method_proto_gp_ids: HashMap::new(),
             mono_stack: Vector::new(),
+            type_sizes: HashMap::new(),
             dyn_vtable_cache: HashMap::new(),
             locations: HashMap::new(),
             local_fn_ids: HashSet::new(),
@@ -595,15 +602,53 @@ impl MonoCtx {
         }
     }
 
-    // Returns true (and emits error) if depth > 500
-    fn check_mono_depth(self: &mut MonoCtx, span: Span) -> bool {
-        if self.mono_stack.len() > 500 {
-            self.diag.emit(diagnostics::CodeDiagnostic::depth_overflow(span));
-            self.emit_mono_stack_notes();
-            true
-        } else {
-            false
+    /// Whether the item on top of the stack is not to be instantiated, as
+    /// there seems to be no end to it: the instances are nested too deep, or
+    /// their type arguments grow too big (which can be long before that, e.g.
+    /// if `f::<T>` calls `f::<(T, T)>`). This is the last error that is
+    /// reported.
+    fn check_mono_depth(self: &mut MonoCtx, span: Span, type_args: &[&IrTy]) -> bool {
+        if self.diag.stopped {
+            return true;
         }
+        let size = 0u64;
+        for ty in type_args {
+            size += self.type_size(ty);
+        }
+        if self.mono_stack.len() <= 500 && size <= MAX_TYPE_SIZE {
+            return false;
+        }
+        self.diag.emit(diagnostics::CodeDiagnostic::depth_overflow(span));
+        self.emit_mono_stack_notes();
+        self.diag.stopped = true;
+        true
+    }
+
+    /// How many types a type consists of, as it would be written.
+    fn type_size(self: &mut MonoCtx, ty: &IrTy) -> u64 {
+        let parts: &[&IrTy] = switch ty.tag {
+            IrTyTag::Pointer, IrTyTag::Array, IrTyTag::Slice => return 1 + self.type_size(ty.inner()),
+            IrTyTag::Tuple, IrTyTag::FnPointer => ty.elems(),
+            IrTyTag::Struct => ty.struct_ref().type_args,
+            IrTyTag::Protocol => ty.proto_type_args(),
+            _ => &[],
+        };
+        if parts.is_empty() {
+            return 1;
+        }
+        let key = ty as &void as usize;
+        let known = self.type_sizes.get(&key);
+        if known.is_some() {
+            return known.unwrap();
+        }
+        let size = 1u64;
+        for part in parts {
+            size += self.type_size(part);
+        }
+        // (Beyond the limit, how much does not matter.)
+        size = std::cmp::min(size, MAX_TYPE_SIZE + 1);
+        self.type_sizes.insert(key, size);
+        size
     }
 
     /// Whether code is in a file of the standard library (and not only from a
@@ -663,6 +708,7 @@ impl MonoCtx {
         self.enum_cache.free();
         self.ty_cache.free();
         self.mono_stack.free();
+        self.type_sizes.free();
         self.dyn_vtable_cache.free();
         self.locations.free();
     }

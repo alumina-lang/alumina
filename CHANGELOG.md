@@ -1,0 +1,32 @@
+# Changelog
+
+## 0.1.0 (not released yet)
+
+The first release of `aluminac`, the Alumina compiler written in Alumina. It compiles to native code with LLVM 22, for Linux (x86_64 and aarch64) and macOS (arm64), and replaces `alumina-boot`, which compiles to C, as the compiler to use. `alumina-boot` stays, to build `aluminac` from nothing and for other platforms.
+
+If you have used `alumina-boot`:
+
+- `aluminac` makes a program, not C: `aluminac hello.alu -o hello`. Files can be given without their module (`main=hello.alu` still works).
+- The standard library is found without `--sysroot`.
+- `--debug` still means debug mode (`#[cfg(debug)]`). Debug information is `-g`, optimization `-O1` to `-O3`.
+- It accepts more: more types are inferred, constants can point to each other, and items in generic functions can use their parameters.
+
+### Language
+
+- `#[track_caller]`: a panic in a function that has it is reported where the function was called.
+- Array indexes are checked in debug mode, like those of slices.
+- Macros can use anonymous functions.
+- Arrays are compared with the `equals` of their elements.
+
+### Standard library
+
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `is_alphabetic` and `is_alphanumeric` for strings; `pow` of integers; `Option::expect`; `HashMap::get_or_insert`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
+- `precision(n)` formats floating point numbers with a number of digits.
+- Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
+- Inserting past the end of a `Vector` panics in debug mode.
+
+### Tools
+
+- `install.sh` installs the latest release. There are archives and container images too.
+- `alumina-lldb` is lldb with formatters for the standard library's types.
+- A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).

@@ -1,0 +1,69 @@
+// BOOT_DIVERGES: alumina-boot has no anonymous functions in macros
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// Each expansion of a macro has its own copy of the anonymous functions in it.
+
+macro add($n) { |x: i32| -> i32 { let y = x; y + $n } }
+macro sum_of($v, $f) { $v.iter().map(|x: i32| -> i32 { $f(x) }).sum::<i32>() }
+macro largest($v) { $v.iter().map(add!(1)).max().unwrap() }
+
+// Captured variables and `typeof`.
+macro twice($x) {
+    {
+        let k = 10;
+        let f = |=k, x: typeof($x)| -> typeof($x) { let z = x + k as typeof($x); z * 2 as typeof($x) };
+        f($x) + k as typeof($x)
+    }
+}
+
+macro nested($x) {
+    {
+        let a = $x;
+        let g = |=a, b: i32| -> i32 {
+            let h = |=a, =b, c: i32| -> i32 { a * 100 + b * 10 + c };
+            h(b + 1)
+        };
+        g(2)
+    }
+}
+
+macro by_reference($n) {
+    {
+        let count = 0;
+        let increase = |&count| { count += $n; };
+        increase();
+        increase();
+        count
+    }
+}
+
+// (The caller's `x` is not that of the function.)
+macro hygienic($x) {
+    { let v = $x; let f = |=v, x: i32| -> i32 { v * 10 + x }; f(1) }
+}
+
+fn generic<T>(t: T) -> T {
+    twice!(t)
+}
+
+fn main() -> i32 {
+    if add!(3)(4) != 7 || add!(5)(4) != 9 { return 1; }
+
+    let v: [i32; 3] = [1, 2, 3];
+    if sum_of!(v, |q: i32| -> i32 { q * q }) != 14 { return 2; }
+    if largest!(v) != 4 { return 3; }
+
+    if twice!(1i32) != 32 || twice!(1.5f64) != 33.0 { return 4; }
+    if generic(2i64) != 34 || generic(0.5f32) != 31.0 { return 5; }
+    if nested!(7) != 723 || nested!(8) != 823 { return 6; }
+    if by_reference!(4) != 8 { return 7; }
+
+    let sum = 0;
+    for const i in 0..3 { sum += add!(i)(1); }
+    if sum != 6 { return 8; }
+
+    let x = 5;
+    if hygienic!(x) != 51 { return 9; }
+    0
+}
