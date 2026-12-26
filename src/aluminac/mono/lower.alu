@@ -288,9 +288,9 @@ impl Mono {
     // multiple cascading failures from the same root cause used to be
     // hidden behind a !has_errors guard, which masked second-order
     // problems. Dedup in emit_all suppresses adjacent duplicate spans.
-    // Mono stack notes still fire only for the FIRST error per
-    // compilation so deep instantiation chains don't repeat on every
-    // cascading error.
+    // Mono stack notes come with the first error of the compilation, and
+    // with the first in an instance of something generic, so that they
+    // don't repeat on every cascading error.
     fn emit_diag(self: &mut Mono, diag: diagnostics::CodeDiagnostic) {
         self.emit_diag_with_notes(diag, &[]);
     }
@@ -303,14 +303,15 @@ impl Mono {
         }
         // (A note of its own has no instantiation notes.)
         // For the first error, and for one in a function of the standard
-        // library, how the program gets there.
-        let first_error = diag.level != diagnostics::DiagLevel::Note
-            && (!self.ctx.diag.has_errors || diag.level == diagnostics::DiagLevel::Error && self.ctx.is_in_sysroot(diag.span));
+        // library or in an instance, how the program gets there.
+        let is_error = diag.level == diagnostics::DiagLevel::Error;
+        let is_first = diag.level != diagnostics::DiagLevel::Note && !self.ctx.diag.has_errors;
+        let is_explained = is_error && (self.ctx.needs_explanation() || self.ctx.is_in_sysroot(diag.span)) || is_first;
         self.ctx.diag.emit(diag);
         for note in notes {
             self.ctx.diag.attach(note);
         }
-        if first_error {
+        if is_explained {
             self.ctx.emit_mono_stack_notes();
         }
     }
@@ -1338,7 +1339,7 @@ impl Mono {
         // (Only instances of generic ones can go on without an end.)
         let is_instance = !cache_key.args.is_empty();
         if is_instance {
-            self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
+            self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span }, true);
         }
         defer {
             if is_instance { self.ctx.pop_mono_frame(); }
@@ -1639,7 +1640,7 @@ impl Mono {
         }
 
         // Push mono stack frame and check depth
-        self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
+        self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span }, !cache_key.args.is_empty());
         if self.ctx.check_mono_depth(def.span, cache_key.args) {
             self.ctx.pop_mono_frame();
             self.current_fn_name = prev_fn_name;
@@ -3380,11 +3381,11 @@ impl Mono {
                     coerced = Option::some(ir_rhs);
                 }
             }
-            let rhs = if coerced.is_some() {
-                coerced.unwrap()
-            } else {
-                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs))
-            };
+            if coerced.is_none() {
+                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs));
+                return Option::some(self.mk_error());
+            }
+            let rhs = coerced.unwrap();
             return self.call_lang_fn(
                 lang_name,
                 &[ir_lhs.ty],

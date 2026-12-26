@@ -3921,8 +3921,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
     ) -> Result<ir::ExprP<'ir>, AluminaError> {
         if matches!(op, ast::BinOp::LShift | ast::BinOp::RShift) {
             // (No integer has fewer than 8 bits.)
-            let is_small =
-                matches!(rhs.kind, ir::ExprKind::Lit(Value::USize(value)) if value < 8);
+            let is_small = matches!(rhs.kind, ir::ExprKind::Lit(Value::USize(value)) if value < 8);
             if is_small || self.ctx.ast.lang_item(Lang::ShiftAmount).is_err() {
                 return Ok(rhs);
             }

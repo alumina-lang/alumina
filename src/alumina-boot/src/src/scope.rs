@@ -405,8 +405,11 @@ impl<'ast, 'src> Scope<'ast, 'src> {
             }
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
-                // Unnamed items do not generate name conflicts
-                if name.is_none() {
+                // Unnamed items do not generate name conflicts (`const _` has
+                // no name, only a value to check)
+                if name.is_none()
+                    || name == Some("_") && matches!(item.kind, NamedItemKind::Const(_))
+                {
                     existing.push(item);
                     return Ok(());
                 } else {

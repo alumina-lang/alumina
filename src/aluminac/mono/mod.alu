@@ -19,6 +19,10 @@ struct MonoFrame {
     fn_name: &[u8],
     /// What it is instantiated by (the function itself, if by no expression).
     span: Span,
+    /// Of something generic: an error in it may be due to the type arguments.
+    is_instance: bool,
+    /// Whether an error in it has been reported with how the program gets there.
+    is_explained: bool,
 }
 
 /// A type in `MonoCtx::ty_cache`, and the next with the same hash.
@@ -619,8 +623,20 @@ impl MonoCtx {
         self.cache_ty(key, result)
     }
 
-    fn push_mono_frame(self: &mut MonoCtx, fn_name: &[u8], span: Span) {
-        self.mono_stack.push(MonoFrame { fn_name: fn_name, span: span });
+    fn push_mono_frame(self: &mut MonoCtx, fn_name: &[u8], span: Span, is_instance: bool) {
+        self.mono_stack.push(MonoFrame { fn_name: fn_name, span: span, is_instance: is_instance, is_explained: false });
+    }
+
+    /// Whether the reader needs to see how the program gets to where it is
+    /// lowered: in an instance, for the first error.
+    fn needs_explanation(self: &mut MonoCtx) -> bool {
+        if self.mono_stack.is_empty() {
+            return false;
+        }
+        let frame = &self.mono_stack[self.mono_stack.len() - 1];
+        let ret = frame.is_instance && !frame.is_explained;
+        frame.is_explained = true;
+        ret
     }
 
     fn pop_mono_frame(self: &mut MonoCtx) {
@@ -899,7 +915,8 @@ fn monomorphize(
                 _ => false,
             }
         });
-        if is_root {
+        // (`const _` is there to be evaluated.)
+        if is_root || item.tag == ItemTag::Static && item.static_def().is_const && item.static_def().name == "_" {
             ctx.lower_item(item);
         }
     }

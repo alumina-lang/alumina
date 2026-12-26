@@ -14,7 +14,8 @@
 // - the protocol bounds of the type parameters, until nothing more follows:
 //   `F: Fn(A) -> R` with F known gives A and R (and a callable argument that
 //   cannot be typed on its own is lowered with the bound as its hint),
-//   `Ptr: PointerOf<T>` gives T, `R: RangeOf<T>` gives T.
+//   `Ptr: PointerOf<T>` gives T, `R: RangeOf<T>` gives T, and
+//   `I: Iterator<I, T>` gives T, by the methods of I.
 // The defaults of the parameters still unknown are the caller's to apply.
 
 use mono::*;
@@ -274,8 +275,89 @@ fn from_bounds(m: &mut Mono, inf: &mut Inference, params: &[FnParam], args: &[&E
         m.infer_callables_from_bounds(inf.params, params, args, inf.types, inf.found);
         m.infer_from_pointer_bounds(inf.params, inf.types, inf.found);
         m.infer_from_range_of_bounds(inf.params, inf.types, inf.found);
+        if inf.found_count() == before && inf.found_count() < inf.params.len() {
+            from_protocols(m, inf);
+        }
         if inf.found_count() == before {
             break;
+        }
+    }
+}
+
+/// `I: Iterator<I, T>` with I known gives T: its `next` returns an `Option<T>`.
+fn from_protocols(m: &mut Mono, inf: &mut Inference) {
+    for (i, param) in inf.params.iter().enumerate() {
+        if !inf.found[i] {
+            continue;
+        }
+        for bound in param.bounds {
+            if bound.tag != TyTag::Generic || bound.inner().tag != TyTag::Named
+                || !bound.elems().iter().any(|=inf, arg: &Ty| -> bool {
+                    let p = inf.parameter(arg);
+                    p.is_some() && !inf.found[p.unwrap()]
+                }) {
+                continue;
+            }
+            let proto = m.ctx.protocol_defs.get(&bound.inner().id()._value);
+            if proto.is_some() && proto.unwrap().generic_params.len() == bound.elems().len() {
+                from_protocol(m, inf, inf.types[i], proto.unwrap(), bound.elems());
+            }
+        }
+    }
+}
+
+/// The type arguments of a protocol (as they are written in a bound) that the
+/// methods of a type which it is for show.
+fn from_protocol(m: &mut Mono, inf: &mut Inference, ty: &IrTy, proto: &ProtocolDef, args: &[&Ty]) {
+    let of_proto = Inference::new(m, proto.generic_params);
+    for (i, arg) in args.iter().enumerate() {
+        let p = inf.parameter(arg);
+        if p.is_some() && inf.found[p.unwrap()] {
+            of_proto.bind(i, inf.types[p.unwrap()]);
+        }
+    }
+
+    for method in proto.methods.iter_ref() {
+        let candidate = m.method_def(ty, method.name);
+        if candidate.is_none() {
+            return;
+        }
+        let candidate = candidate.unwrap();
+        // (Those with a type parameter of their own, or mixed in, need the
+        // answer themselves.)
+        if !method.generic_params.is_empty() || candidate.params.len() != method.params.len() || candidate.params.is_empty()
+            || m.ctx.proto_method_proto_gp_ids.contains(&candidate.id._value) {
+            continue;
+        }
+        let of_type = Inference::new(m, candidate.generic_params);
+        let receiver = candidate.params[0].ty;
+        of_type.unify(m, receiver, if receiver.tag == TyTag::Pointer { m.ctx.make_ptr_ty(ty, receiver.is_const()) } else { ty });
+        if of_type.found_count() < candidate.generic_params.len() {
+            continue;
+        }
+
+        // (Tentatively, see `Mono::protocol_method_args`.)
+        let saved_tentative = m.tentative;
+        let saved_locals = m.local_defs.len();
+        m.tentative = true;
+        let outer_type_map = m.type_map;
+        m.type_map = outer_type_map.clone();
+        let captured = m.enter_type(ty);
+        m.bind_type_params(candidate.generic_params, of_type.types);
+        for (i, param) in candidate.params.iter_ref().enumerate() {
+            of_proto.unify(m, method.params[i].ty, m.resolve_type(param.ty));
+        }
+        of_proto.unify(m, method.return_type, m.resolve_type(candidate.return_type));
+        m.leave_type(captured);
+        m.type_map.free();
+        m.type_map = outer_type_map;
+        m.tentative = saved_tentative;
+        m.local_defs.truncate(saved_locals);
+    }
+
+    for (i, arg) in args.iter().enumerate() {
+        if of_proto.found[i] {
+            inf.unify(m, arg, of_proto.types[i]);
         }
     }
 }
