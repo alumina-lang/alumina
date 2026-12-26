@@ -55,6 +55,8 @@ struct Mono {
     // In a `#[track_caller]` function: the parameter that has the location of
     // the call (see `IrFunction::tracked`).
     caller_location: Option<&IrExpr>,
+    /// Whether this is only evaluated at compile time (see `lower_constant`).
+    in_constant: bool,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -131,6 +133,7 @@ struct FnState {
     const_replacements: HashMap<usize, StaticForVariable>,
     caller_type_map: Option<HashMap<usize, &IrTy>>,
     caller_location: Option<&IrExpr>,
+    in_constant: bool,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
@@ -184,6 +187,7 @@ impl Mono {
             const_replacements: HashMap::new(),
             caller_type_map: Option::none(),
             caller_location: Option::none(),
+            in_constant: false,
             current_fn_idx: 0usize,
             bound_check_depth: 0usize,
             loop_contexts: Vector::new(),
@@ -218,6 +222,7 @@ impl Mono {
             const_replacements: self.const_replacements,
             caller_type_map: self.caller_type_map,
             caller_location: self.caller_location,
+            in_constant: self.in_constant,
             inference_incomplete: self.inference_incomplete,
             fn_scope: self.fn_scope,
             in_defer: self.in_defer,
@@ -240,6 +245,7 @@ impl Mono {
         self.const_replacements = HashMap::new();
         self.caller_type_map = Option::none();
         self.caller_location = Option::none();
+        self.in_constant = false;
         self.inference_incomplete = false;
         saved
     }
@@ -266,6 +272,7 @@ impl Mono {
         self.const_replacements = saved.const_replacements;
         self.caller_type_map = saved.caller_type_map;
         self.caller_location = saved.caller_location;
+        self.in_constant = saved.in_constant;
         self.inference_incomplete = saved.inference_incomplete;
         self.fn_scope = saved.fn_scope;
         self.in_defer = saved.in_defer;
@@ -586,11 +593,11 @@ impl Mono {
                 let inner_ty = self.resolve_type(ty.inner());
                 let size: usize = if ty.typeof_expr() as &void as usize != 0 {
                     let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-                    let errors_before = self.ctx.diag.error_count();
+                    let errors_before = self.ctx.diag.errors_found;
                     let ir_size = self.lower_constant(ty.typeof_expr(), Option::some(usize_ty));
                     let outcome = self.evaluate(ir_size, false);
                     let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
-                    if value.is_none() && self.ctx.diag.error_count() == errors_before {
+                    if value.is_none() && self.ctx.diag.errors_found == errors_before {
                         self.report_const_outcome(outcome, ty.typeof_expr().span,
                             Option::some("a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time"));
                     }
@@ -2139,9 +2146,10 @@ impl Mono {
     /// In a `#[track_caller]` function, where that is called from is not known
     /// yet: the location is that of the expression.
     fn lower_constant(self: &mut Mono, expr: &Expr, ty: Option<&IrTy>) -> &IrExpr {
-        let caller = self.caller_location;
+        let (caller, in_constant) = (self.caller_location, self.in_constant);
         self.caller_location = Option::none();
-        defer { self.caller_location = caller; };
+        self.in_constant = true;
+        defer { self.caller_location = caller; self.in_constant = in_constant; };
         if ty.is_some() { self.lower_expr_coerced(expr, ty.unwrap()) } else { self.lower_expr(expr) }
     }
 
@@ -5099,11 +5107,11 @@ impl Mono {
 
     /// The condition of a `when`, which must be known when compiling.
     fn evaluate_condition(self: &mut Mono, cond: &Expr) -> bool {
-        let errors_before = self.ctx.diag.error_count();
+        let errors_before = self.ctx.diag.errors_found;
         let ir_cond = self.lower_constant(cond, Option::some(self.ctx.intern_builtin_ty(BuiltinType::Bool)));
         let outcome = self.evaluate(ir_cond, false);
         let value = outcome.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
-        if value.is_none() && self.ctx.diag.error_count() == errors_before {
+        if value.is_none() && self.ctx.diag.errors_found == errors_before {
             self.report_const_outcome(outcome, cond.span, Option::some("a `when` is decided when compiling; an `if` while the program runs"));
         }
         value.unwrap_or(false)
@@ -7955,8 +7963,10 @@ impl Mono {
             }
         }
         // (The expression can be in a function that was inlined.)
-        if span.file_id != fallback.file_id || span.start < fallback.start || span.end > fallback.end {
-            notes.push(diagnostics::CodeDiagnostic::generic_note(fallback, "in this expression, evaluated at compile time"));
+        let is_inlined = notes.is_empty() && (span.file_id != fallback.file_id || span.start < fallback.start || span.end > fallback.end);
+        if is_inlined {
+            notes.push(diagnostics::CodeDiagnostic::generic_note(span, "this part of it is not"));
+            span = fallback;
         }
         if hint.is_some() {
             notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));
