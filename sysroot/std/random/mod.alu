@@ -204,8 +204,11 @@ impl Bernoulli {
     /// Creates a new Bernoulli distribution with the given probability.
     ///
     /// Panics if `p` is not in the range `[0, 1]`.
+    #[track_caller]
     fn new(p: f64) -> Bernoulli {
-        assert!(p >= 0.0 && p <= 1.0);
+        if !(p >= 0.0 && p <= 1.0) {
+            panic!("the probability is not between 0 and 1");
+        }
 
         Bernoulli {
             _threshold: (p * 2.0 * ((1u64 << 63) as f64)) as u64
@@ -695,6 +698,7 @@ protocol RngExt<Self: Rng<Self>> {
     /// let value: i32 = thread_rng().next(..);
     /// // Any possible value of i32
     /// ```
+    #[track_caller]
     fn next<T: Integer, R: builtins::RangeOf<T>>(rng: &mut Self, range: R) -> T {
         internal::gen_integer::<Self, T, R>(rng, range)
     }
@@ -749,8 +753,11 @@ protocol RngExt<Self: Rng<Self>> {
     ///
     /// assert!(value == "hello" || value == "world");
     /// ```
+    #[track_caller]
     fn choice<T>(rng: &mut Self, slice: &[T]) -> T {
-        assert!(slice.len() > 0);
+        if slice.is_empty() {
+            panic!("cannot choose from an empty slice");
+        }
 
         slice[rng.next(0usize..slice.len())]
     }
@@ -780,19 +787,24 @@ mod internal {
         }
     }
 
+    #[track_caller]
     fn gen_integer<R: Rng<R>, T: Integer, U: builtins::RangeOf<T>>(rng: &mut R, range: U) -> T {
         use builtins::unsigned_of;
         use range::{Range, RangeInclusive, RangeTo, RangeToInclusive, RangeFrom, RangeFull};
 
         when range is Range<T> {
-            assert!(range.lower < range.upper);
+            if range.lower >= range.upper {
+                panic!("the range is empty");
+            }
 
             let bound = (range.upper as unsigned_of<T>) - (range.lower as unsigned_of<T>);
             let ret = (range.lower as unsigned_of<T>) + gen_uniform(rng, bound);
 
             ret as T
         } else when range is RangeInclusive<T> {
-            assert!(range.lower <= range.upper);
+            if range.lower > range.upper {
+                panic!("the range is empty");
+            }
 
             let bound = ((range.upper as unsigned_of<T>) - (range.lower as unsigned_of<T>)) + 1;
             if bound == 0 {

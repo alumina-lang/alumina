@@ -406,6 +406,8 @@ impl<'src> AluminaVisitor<'src> for AttributeVisitor<'_, 'src> {
                 check_duplicate!(Attribute::TupleCall);
                 self.attributes.push(Attribute::TupleCall);
             }
+            // Panics have the locations of the library's functions here.
+            "track_caller" => {}
             "transparent" => {
                 check_duplicate!(Attribute::Transparent);
                 self.attributes.push(Attribute::Transparent);
@@ -615,6 +617,8 @@ impl<'src> AluminaVisitor<'src> for AttributeVisitor<'_, 'src> {
                 let enclosing_span = Span::from_node(self.scope.file_id(), self.applies_to_node);
                 self.global_ctx.diag().add_hidden_span(enclosing_span);
             }
+            // (The item does not exist if it is configured out.)
+            "lang" if self.should_skip => {}
             "lang" => {
                 let lang_type = node
                     .child_by_field(FieldKind::Arguments)

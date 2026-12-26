@@ -48,6 +48,9 @@ struct Mono {
     // of another instance of `f`, `m`'s parameters have the `T` of that
     // instance, but `T::x()` has that of the one being lowered.
     caller_type_map: Option<HashMap<usize, &IrTy>>,
+    // In a `#[track_caller]` function: the parameter that has the location of
+    // the call (see `IrFunction::tracked`).
+    caller_location: Option<&IrExpr>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -121,6 +124,7 @@ struct FnState {
     loop_contexts: Vector<LoopContext>,
     const_replacements: HashMap<usize, StaticForVariable>,
     caller_type_map: Option<HashMap<usize, &IrTy>>,
+    caller_location: Option<&IrExpr>,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
@@ -166,6 +170,7 @@ impl Mono {
             suppress_field_error: false,
             const_replacements: HashMap::new(),
             caller_type_map: Option::none(),
+            caller_location: Option::none(),
             current_fn_idx: 0usize,
             bound_check_depth: 0usize,
             loop_contexts: Vector::new(),
@@ -198,6 +203,7 @@ impl Mono {
             loop_contexts: self.loop_contexts,
             const_replacements: self.const_replacements,
             caller_type_map: self.caller_type_map,
+            caller_location: self.caller_location,
             inference_incomplete: self.inference_incomplete,
             fn_scope: self.fn_scope,
             in_defer: self.in_defer,
@@ -215,6 +221,7 @@ impl Mono {
         self.loop_contexts = Vector::new();
         self.const_replacements = HashMap::new();
         self.caller_type_map = Option::none();
+        self.caller_location = Option::none();
         self.inference_incomplete = false;
         saved
     }
@@ -240,6 +247,7 @@ impl Mono {
         self.loop_contexts = saved.loop_contexts;
         self.const_replacements = saved.const_replacements;
         self.caller_type_map = saved.caller_type_map;
+        self.caller_location = saved.caller_location;
         self.inference_incomplete = saved.inference_incomplete;
         self.fn_scope = saved.fn_scope;
         self.in_defer = saved.in_defer;
@@ -1707,6 +1715,9 @@ impl Mono {
             self.check_exported_once(mangled, def.span);
         }
 
+        let body_expr: Option<&Expr> = if bounds_ok { def.body } else { Option::none() };
+        let is_coroutine = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Coroutine });
+
         // Reserve index and cache it BEFORE lowering the body
         // to handle recursive functions
         let idx = self.ctx.ir_functions.len();
@@ -1726,20 +1737,43 @@ impl Mono {
             type_args: self.ctx.arena.alloc_slice_copy(type_args),
             namespace: self.item_namespace(def.id._value, true),
             outer: cache_key.outer,
+            tracked: 0,
         };
-        self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
+        // The body of a `#[track_caller]` function is that of another one,
+        // which takes the location too. This one is what is called where the
+        // caller is not known, e.g. through a function pointer.
+        let body_idx = idx;
+        if body_expr.is_some() && !keep_name && link_name.is_none() && !is_coroutine
+            && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TrackCaller }) {
+            body_idx = idx + 1;
+            placeholder.mangled_name = self.ctx.mangle_path(placeholder.namespace, "{untracked}", &[]);
+            placeholder.tracked = body_idx + 1;
+        }
+        self.ctx.fn_indices.insert(placeholder.mangled_name, idx);
         self.ctx.ir_functions.push(placeholder);
+        if body_idx != idx {
+            let location = IrParam { id: self.ctx.id_gen.next_id(), ty: self.location_type(), name: "caller" };
+            self.local_types.insert(location.id._value, location.ty);
+            self.caller_location = Option::some(self.mk_local(location.id, location.ty));
+            let tracked_params = self.ctx.arena.alloc_slice::<IrParam>(params.len() + 1);
+            params.copy_to_nonoverlapping(&tracked_params[0]);
+            tracked_params[params.len()] = location;
+            let tracked = placeholder;
+            tracked.mangled_name = mangled;
+            tracked.params = tracked_params;
+            tracked.tracked = 0;
+            self.ctx.fn_indices.insert(mangled, body_idx);
+            self.ctx.ir_functions.push(tracked);
+        }
         self.ctx.fn_cache.insert(cache_key.stored(self.ctx.arena), idx);
         self.ctx.signatures_in_progress.pop();
 
         // Update the mono-context fingerprint so nested fns we encounter
         // while lowering the body key their cache against this mono.
         let prev_fn_idx = self.current_fn_idx;
-        self.current_fn_idx = idx + 1;
+        self.current_fn_idx = body_idx + 1;
 
         // Lower body (may recursively call mono_function)
-        let body_expr: Option<&Expr> = if bounds_ok { def.body } else { Option::none() };
-        let is_coroutine = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Coroutine });
         self.fn_scope = true;
         let body: Option<&IrExpr> = if is_coroutine && body_expr.is_some() {
             Option::some(self.lower_coroutine(def, body_expr.unwrap(), params))
@@ -1772,8 +1806,20 @@ impl Mono {
         self.type_map = outer_type_map;
 
         // Update the placeholder with the actual body and local defs
-        self.ctx.ir_functions[idx].body = body;
-        self.ctx.ir_functions[idx].local_defs = self.leave_fn(saved_fn_state);
+        self.ctx.ir_functions[body_idx].body = body;
+        self.ctx.ir_functions[body_idx].local_defs = self.leave_fn(saved_fn_state);
+        if body_idx != idx {
+            // (Its location is that of the function itself.)
+            let args = self.ctx.arena.alloc_slice::<&IrExpr>(params.len());
+            for (i, param) in params.iter().enumerate() {
+                args[i] = self.mk_local(param.id, param.ty);
+            }
+            let caller = self.caller_location;
+            self.caller_location = Option::none();
+            let call = self.mk_tracked_call(&self.ctx.ir_functions[body_idx], args, self.location(def.span));
+            self.caller_location = caller;
+            self.ctx.ir_functions[idx].body = Option::some(call);
+        }
 
         self.current_fn_name = prev_fn_name;
         self.ctx.pop_mono_frame();
@@ -1818,6 +1864,7 @@ impl Mono {
             type_args: &[],
             namespace: self.ctx.fn_namespace(def.id._value),
             outer: self.current_fn_idx,
+            tracked: 0,
         };
         self.local_defs.clear();
         self.ctx.fn_indices.insert(body_fn.mangled_name, self.ctx.ir_functions.len());
@@ -2087,10 +2134,16 @@ impl Mono {
             ExprTag::Cast => self.lower_cast(expr),
             ExprTag::TypeCheck => self.lower_type_check(expr),
             ExprTag::StructLit => self.lower_struct_lit(expr),
+            ExprTag::CallerLocation => {
+                let ptr = self.location(expr.span);
+                let location = self.mk_deref(ptr, ptr.ty.inner());
+                self.mk_field(location, expr.index_val() as u32, location.ty.elems()[expr.index_val()])
+            }
             ExprTag::Call, ExprTag::TurbofishValue => {
                 let call = self.lower_call(expr);
                 if expr.tag == ExprTag::Call && call.tag == IrTag::Call {
                     self.check_arg_count(call, expr);
+                    call = self.track_call(call, expr.span);
                     // `#[inline(ir)]` functions are called by their bodies.
                     let target = call.call_target();
                     if target.tag == CallKind::Direct {
@@ -5457,6 +5510,18 @@ impl Mono {
         }
 
         if indexee.ty.tag == IrTyTag::Array {
+            // (The bounds check, if they are enabled.)
+            let len = indexee.ty.array_size() as u64;
+            // (`t[0]` of an empty array is what generic code writes to name the
+            // type of its elements.)
+            if ir_index.tag == IrTag::IntLit && ir_index.int_val() >= len && len > 0 {
+                self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.rhs().span, "index_out_of_bounds",
+                    std::fmt::format!("the index is out of bounds: the length of the array is {}", len).unwrap().as_slice()));
+            }
+            if (ir_index.tag != IrTag::IntLit || ir_index.int_val() >= len) && !ir_index.ty.is_never() {
+                ir_index = self.call_lang_fn("array_index", &[], &[self.mk_int_lit(usize_ty, len), ir_index], expr.span)
+                    .unwrap_or(ir_index);
+            }
             return self.mk_index(indexee, ir_index, indexee.ty.inner());
         }
 
@@ -5869,30 +5934,10 @@ impl Mono {
         let arr_ty = self.ctx.arena.alloc(IrTy::mk_array(opaque_fn_ty, arr_items.len())) as &IrTy;
         let arr_lit_expr = self.alloc(IrExpr::list(IrTag::ArrayLit, arr_ty, arr_items));
 
-        // Mangle a unique name for this vtable.
-        let base_name: &[u8] = "_dyn_vtable";
-        let mangled = self.ctx.mangle_name(base_name);
-        let global_id = self.ctx.id_gen.next_id();
-
-        self.ctx.ir_globals.push(IrGlobal {
-            id: global_id,
-            name: base_name,
-            mangled_name: mangled,
-            ty: arr_ty,
-            init: Option::some(arr_lit_expr),
-            is_const: true,
-            is_extern: false,
-            attributes: &[],
-            const_failure: Option::none(),
-        });
-
-        // Build IrTag::GlobalRef referring to the just-emitted global, then
-        // take its address. The address of the array (which is also the
-        // address of element 0) is what dyn._vtable should hold; cast to
-        // &fn() so callers can do pointer arithmetic.
-        let global_ref = self.alloc(IrExpr::of_global(arr_ty, IrGlobalRef { id: global_id, mangled_name: mangled }));
-
-        let arr_addr = self.mk_ref(global_ref, true);
+        // The address of the array (which is also the address of element 0)
+        // is what dyn._vtable should hold; cast to &fn() so callers can do
+        // pointer arithmetic.
+        let arr_addr = self.mk_ref(self.mk_const_global("_dyn_vtable", arr_ty, arr_lit_expr), true);
         let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
         let result = self.mk_cast(arr_addr, opaque_fn_ptr_ty);
 
@@ -6796,7 +6841,87 @@ impl Mono {
             ir_args[i] = self.check_and_coerce(args[i], ir_fn.params[i].ty, span);
         }
         let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
-        Option::some(self.mk_call(fn_ref, ir_args, ir_fn.return_type))
+        Option::some(self.track_call(self.mk_call(fn_ref, ir_args, ir_fn.return_type), span))
+    }
+
+    /// A call at `span` of a `#[track_caller]` function as one that passes
+    /// its location; other calls as they are.
+    fn track_call(self: &mut Mono, call: &IrExpr, span: Span) -> &IrExpr {
+        let target = call.call_target();
+        if target.tag != CallKind::Direct {
+            return call;
+        }
+        let idx = self.ctx.fn_indices.get(&target.fn_ref.mangled_name);
+        if idx.is_none() || self.ctx.ir_functions[idx.unwrap()].tracked == 0 {
+            return call;
+        }
+        let tracked = &self.ctx.ir_functions[self.ctx.ir_functions[idx.unwrap()].tracked - 1];
+        let args = call.items();
+        if args.len() + 1 != tracked.params.len() {
+            return call;
+        }
+        self.mk_tracked_call(tracked, args, self.location(span))
+    }
+
+    fn mk_tracked_call(self: &mut Mono, tracked: &IrFunction, args: &[&IrExpr], location: &IrExpr) -> &IrExpr {
+        let all = self.ctx.arena.alloc_slice::<&IrExpr>(args.len() + 1);
+        args.copy_to_nonoverlapping(&all[0]);
+        all[args.len()] = location;
+        self.mk_call(IrFnRef { id: tracked.id, mangled_name: tracked.mangled_name }, all, tracked.return_type)
+    }
+
+    /// The location of the code at `span`, for a `#[track_caller]` function
+    /// that it calls: a pointer to a file, line and column. In another such
+    /// function, it is the location of the call of that one.
+    fn location(self: &mut Mono, span: Span) -> &IrExpr {
+        if self.caller_location.is_some() {
+            return self.caller_location.unwrap();
+        }
+        let cache_key = (span.file_id, span.start, span.expansion);
+        let cached = self.ctx.locations.get(&cache_key);
+        if cached.is_some() {
+            return cached.unwrap();
+        }
+        let (file, line, column) = self.ctx.diag.location(span);
+        let ty = self.location_type().inner();
+        let name = IrExpr::void_expr(ty.elems()[0]);
+        name.tag = IrTag::StringLit;
+        name._data.lit.str_val = file;
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+        items[0] = self.alloc(name);
+        items[1] = self.mk_int_lit(ty.elems()[1], line as u64);
+        items[2] = self.mk_int_lit(ty.elems()[2], column as u64);
+        let place = self.mk_const_global("_location", ty, self.alloc(IrExpr::list(IrTag::TupleLit, ty, items)));
+        let result = self.mk_ref(place, true);
+        self.ctx.locations.insert(cache_key, result);
+        result
+    }
+
+    /// `&(&[u8], i32, i32)`
+    fn location_type(self: &mut Mono) -> &IrTy {
+        let i32_ty = self.ctx.intern_builtin_ty(BuiltinType::I32);
+        let elems = self.ctx.arena.alloc_slice::<&IrTy>(3);
+        elems[0] = self.ctx.make_slice_ty(self.ctx.intern_builtin_ty(BuiltinType::U8), true);
+        elems[1] = i32_ty;
+        elems[2] = i32_ty;
+        self.ctx.make_ptr_ty(self.ctx.make_tuple_ty(elems), true)
+    }
+
+    /// A new constant of the program, that is not one of the source.
+    fn mk_const_global(self: &mut Mono, name: &[u8], ty: &IrTy, init: &IrExpr) -> &IrExpr {
+        let global = IrGlobal {
+            id: self.ctx.id_gen.next_id(),
+            name: name,
+            mangled_name: self.ctx.mangle_name(name),
+            ty: ty,
+            init: Option::some(init),
+            is_const: true,
+            is_extern: false,
+            attributes: &[],
+            const_failure: Option::none(),
+        };
+        self.ctx.ir_globals.push(global);
+        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
     }
 
     /// Infer `def`'s type arguments by unifying its parameter types with the
@@ -7242,6 +7367,7 @@ impl Mono {
             type_args: &[],
             namespace: namespace,
             outer: self.current_fn_idx,
+            tracked: 0,
         };
         self.ctx.fn_indices.insert(placeholder.mangled_name, self.ctx.ir_functions.len());
         self.ctx.ir_functions.push(placeholder);

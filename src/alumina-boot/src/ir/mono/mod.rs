@@ -5525,6 +5525,17 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                         ast_span,
                     ));
                 }
+                // The bounds check, if they are enabled.
+                let index = if self.ctx.ast.lang_item(Lang::ArrayIndex).is_ok() {
+                    let len = self.exprs.literal(
+                        Value::USize(*len),
+                        self.types.builtin(BuiltinType::USize),
+                        ast_span,
+                    );
+                    self.call_lang_item(Lang::ArrayIndex, [], [len, index], ast_span)?
+                } else {
+                    index
+                };
                 return Ok(self.exprs.index(indexee, index, ast_span));
             }
         }

@@ -295,6 +295,21 @@ impl Pass2 {
         }
     }
 
+    /// The body of a function (with the function's `#[location]`, if any).
+    fn parse_fn_body(self: &mut Pass2, node: Node, attributes: &[Attribute], scope_idx: u32) -> Option<&Expr> {
+        let body = child_by!(node, FieldKind::Body)?;
+        let location = self.ctx.item_location(node);
+        if location.is_some() {
+            self.ctx.diag.locations.push((self.ctx.make_span(node), location.unwrap()));
+        }
+        let outer_tracks_caller = self.ctx.tracks_caller;
+        self.ctx.tracks_caller = attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TrackCaller });
+        defer { self.ctx.tracks_caller = outer_tracks_caller; };
+
+        let expr_parser = ExprParser::new(self.ctx, scope_idx);
+        Option::some(expr_parser.parse_expr(body))
+    }
+
     fn build_function(self: &mut Pass2, node: Node, pending: &PendingFunction) {
         let outer = self.ctx.enter_item(self.ctx.scopes.get(pending.scope_idx).parent.unwrap());
         defer self.ctx.leave_item(outer);
@@ -369,20 +384,7 @@ impl Pass2 {
             false
         };
 
-        // Parse body (with the item's `#[location]`, if any)
-        let body_node = child_by!(node, FieldKind::Body);
-        let outer_location = self.ctx.location_override;
-        let location = self.ctx.item_location(node);
-        if location.is_some() {
-            self.ctx.location_override = location;
-        }
-        let body: Option<&Expr> = if !body_node.is_none() {
-            let expr_parser = ExprParser::new(self.ctx, pending.scope_idx);
-            Option::some(expr_parser.parse_expr(body_node.unwrap()))
-        } else {
-            Option::none()
-        };
-        self.ctx.location_override = outer_location;
+        let body = self.parse_fn_body(node, pending.attributes, pending.scope_idx);
         if body.is_none() {
             // (The parameters of functions without bodies are not used.)
             self.ctx.scopes.unchecked_scopes.insert(pending.scope_idx);
@@ -1363,10 +1365,12 @@ impl Pass2 {
                 // Parameters are registered in the function scope (child of protocol scope),
                 // so we must use it for parsing params and body.
                 let fn_scope_idx = pending.scope_idx;
+                let fn_attributes: &[Attribute] = &[];
                 let pf_found = self.ctx.pending_functions.iter()
                     .find(|=fn_id, pf: PendingFunction| -> bool { pf.id._value == fn_id._value });
                 if pf_found.is_some() {
                     fn_scope_idx = pf_found.unwrap().scope_idx;
+                    fn_attributes = pf_found.unwrap().attributes;
                 }
 
                 let fn_generic_params = self.parse_generic_params(child, fn_scope_idx);
@@ -1374,15 +1378,11 @@ impl Pass2 {
                 let fn_params = self.parse_fn_params(child, fn_scope_idx);
                 let fn_ret = self.parse_return_type(child, fn_scope_idx);
 
-                // Parse optional body (default method implementation)
-                let fn_body_node = child_by!(child, FieldKind::Body);
-                let fn_body: Option<&Expr> = if !fn_body_node.is_none() {
-                    let expr_parser = ExprParser::new(self.ctx, fn_scope_idx);
-                    Option::some(expr_parser.parse_expr(fn_body_node.unwrap()))
-                } else {
+                // The body, of a default implementation.
+                let fn_body = self.parse_fn_body(child, fn_attributes, fn_scope_idx);
+                if fn_body.is_none() {
                     self.ctx.scopes.unchecked_scopes.insert(fn_scope_idx);
-                    Option::none()
-                };
+                }
 
                 // Mirror alumina-boot: a protocol method's generic_params are
                 // *only* the method's own. The protocol's generics (Self + any
@@ -1400,7 +1400,7 @@ impl Pass2 {
                     params: fn_params,
                     return_type: fn_ret,
                     body: fn_body,
-                    attributes: &[],
+                    attributes: fn_attributes,
                     is_variadic: false,
                     abi: Option::none(),
                     span: Span { file_id: self.ctx.file_id, start: child.start_byte() as u32, end: child.end_byte() as u32, expansion: 0 },

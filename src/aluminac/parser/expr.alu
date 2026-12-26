@@ -1653,6 +1653,9 @@ impl ExprParser {
     }
 
     fn parse_lambda(self: &ExprParser, node: Node, span: Span) -> &Expr {
+        let outer_tracks_caller = self.ctx.tracks_caller;
+        self.ctx.tracks_caller = false;
+        defer { self.ctx.tracks_caller = outer_tracks_caller; };
         if self.ctx.in_macro_body {
             self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
                 "anonymous functions are not supported in a macro body (yet)"));
@@ -2011,6 +2014,11 @@ impl ExprParser {
         } else {
             span
         };
+        if self.ctx.tracks_caller && (name == "file" || name == "line" || name == "column") {
+            let e = self.make_expr(ExprTag::CallerLocation, span);
+            e._data.index.index_val = if name == "file" { 0 } else if name == "line" { 1 } else { 2 };
+            return self.ctx.alloc_expr(e);
+        }
         switch name {
         "cfg" => {
             // cfg!("key") -> whether the cfg key is set (with any value)
@@ -2023,47 +2031,15 @@ impl ExprParser {
             }
             self.ctx.alloc_expr(e)
         }
-        "line" => {
-            let line: u64 = 0;
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                let (l, _c) = file.line_col(span.start);
-                line = l as u64;
-                let loc = self.ctx.location_override;
-                if loc.is_some() && loc.unwrap().file_id == span.file_id {
-                    line = (loc.unwrap().line + (l as usize - loc.unwrap().from_line)) as u64;
-                }
-            }
+        "line", "column" => {
+            let (_file, line, column) = self.ctx.diag.location(span);
             let e = self.make_expr(ExprTag::IntLit, span);
-            e._data.lit.int_val = line;
-            self.ctx.alloc_expr(e)
-        }
-        "column" => {
-            let col: u64 = 0;
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                let (_l, c) = file.line_col(span.start);
-                col = c as u64;
-                // (Discarded with an overridden location.)
-                if self.ctx.location_override.is_some() {
-                    col = 0;
-                }
-            }
-            let e = self.make_expr(ExprTag::IntLit, span);
-            e._data.lit.int_val = col;
+            e._data.lit.int_val = (if name == "line" { line } else { column }) as u64;
             self.ctx.alloc_expr(e)
         }
         "file" => {
-            let path: &[u8] = "";
-            if span.file_id < self.ctx.diag.files.len() as u32 {
-                let file = &self.ctx.diag.files[span.file_id as usize];
-                path = file.path;
-                if self.ctx.location_override.is_some() {
-                    path = self.ctx.location_override.unwrap().file;
-                }
-            }
             let e = self.make_expr(ExprTag::StringLit, span);
-            e._data.lit.str_val = path;
+            e._data.lit.str_val = self.ctx.diag.location(span).0;
             self.ctx.alloc_expr(e)
         }
         "stringify" => {
@@ -2670,7 +2646,7 @@ impl ExprParser {
         // Leaf expressions that don't need expansion
         if expr.tag == ExprTag::IntLit || expr.tag == ExprTag::FloatLit ||
            expr.tag == ExprTag::BoolLit || expr.tag == ExprTag::StringLit ||
-           expr.tag == ExprTag::NullLit ||
+           expr.tag == ExprTag::NullLit || expr.tag == ExprTag::CallerLocation ||
            expr.tag == ExprTag::Void || expr.tag == ExprTag::Zeroed {
             return self.in_expansion(expr);
         }

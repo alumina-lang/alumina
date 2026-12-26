@@ -13,6 +13,8 @@ pub enum Lang {
     SliceConstCast,
     SliceSlicify,
 
+    ArrayIndex,
+
     RangeFull,
     RangeFrom,
     RangeTo,
@@ -161,6 +163,8 @@ impl TryFrom<&str> for Lang {
             "slice_index" => Ok(Lang::SliceIndex),
             "slice_range_index" => Ok(Lang::SliceRangeIndex),
             "slice_slicify" => Ok(Lang::SliceSlicify),
+
+            "array_index" => Ok(Lang::ArrayIndex),
 
             "range_full" => Ok(Lang::RangeFull),
             "range_from" => Ok(Lang::RangeFrom),

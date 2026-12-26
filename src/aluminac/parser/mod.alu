@@ -25,11 +25,11 @@ const NO_VARIADIC: i32 = -1i32;
 /// The attributes there are (alumina-boot's, and aluminac's own); others
 /// are custom ones (for tools and `has_attribute`), which should be
 /// namespaced (`tool::name`).
-const KNOWN_ATTRIBUTES: [&[u8]; 32] = [
+const KNOWN_ATTRIBUTES: [&[u8]; 33] = [
     "cfg", "cfg_attr", "inline", "cold", "export", "test", "thread_local", "static_ctor", "no_return",
     "transparent", "must_use", "no_mangle", "const_only", "no_const", "const", "tuple_args", "packed",
     "builtin", "returns_twice", "test_main", "align", "link_name", "lang", "allow", "deny", "warn", "docs",
-    "location", "obsolete", "main", "name", "coroutine",
+    "location", "obsolete", "main", "name", "coroutine", "track_caller",
 ];
 
 struct MacroEntry {
@@ -63,6 +63,9 @@ struct ParseContext {
     pending_impls: Vector<PendingImpl>,
     pending_mixins: Vector<PendingMixin>,
     pending_macros: Vector<PendingMacro>,
+    /// Whether the code being parsed is that of a `#[track_caller]` function
+    /// (and not of a closure in it).
+    tracks_caller: bool,
     /// The scope that the item being parsed is in, whose variables it cannot
     /// use (see `is_outside_item`).
     item_scope: Option<u32>,
@@ -101,9 +104,6 @@ struct ParseContext {
     macro_outer_span: Option<Span>,
     // The macro expansion being expanded (see `Span::expansion`), or 0.
     current_expansion: u32,
-    // `#[location("file", line)]` on the item being parsed: what `file!`,
-    // `line!` and `column!` report in it.
-    location_override: Option<LocationOverride>,
 
     // Items ready for compilation
     items: Vector<Item>,
@@ -217,6 +217,7 @@ impl ParseContext {
             pending_impls: Vector::new(),
             pending_mixins: Vector::new(),
             pending_macros: Vector::new(),
+            tracks_caller: false,
             item_scope: Option::none(),
             type_captures: HashMap::new(),
             macro_defs: HashMap::new(),
@@ -233,7 +234,6 @@ impl ParseContext {
             defining_macro: Option::none(),
             expansion_depth: 0,
             current_expansion: 0,
-            location_override: Option::none(),
             items: Vector::new(),
         }
     }
@@ -295,7 +295,7 @@ impl ParseContext {
     /// item has no argument list.
     /// An item's `#[location("file", line)]`: its lines count from `line`
     /// at the start of the item (attributes included), as in alumina-boot.
-    fn item_location(self: &mut ParseContext, item: Node) -> Option<LocationOverride> {
+    fn item_location(self: &mut ParseContext, item: Node) -> Option<diagnostics::LocationOverride> {
         let attrs = child_by!(item, FieldKind::Attributes)?;
         let cursor = attrs.walk();
         defer cursor.free();
@@ -314,7 +314,7 @@ impl ParseContext {
             let path = self.node_text(args[0]);
             let file = &self.diag.files[self.file_id as usize];
             let (from_line, _column) = file.line_col(item.start_byte() as u32);
-            return Option::some(LocationOverride {
+            return Option::some(diagnostics::LocationOverride {
                 file_id: self.file_id,
                 file: unescape_string(path[1..path.len() - 1], self.arena),
                 line: parse_usize(self.node_text(args[1])),
@@ -910,14 +910,6 @@ fn link_builtin_lang_items(contexts: &[ParseContext], scopes: &mut ScopeArena, r
             }
         }
     }
-}
-
-/// See `ParseContext::location_override`.
-struct LocationOverride {
-    file_id: u32,
-    file: &[u8],
-    line: usize,
-    from_line: usize,
 }
 
 #[cfg(test)]
