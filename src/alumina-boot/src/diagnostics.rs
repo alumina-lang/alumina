@@ -145,6 +145,22 @@ impl DiagnosticsStack {
         markers
     }
 
+    /// Whether an error from evaluating an expression in the current item just means that
+    /// the expression needs a type hint. (Not so if it is in the body of an item that the
+    /// expression refers to: that is an error whatever the hint, and the item stays without
+    /// a body.)
+    pub fn is_missing_hint(&self, error: &CodeError) -> bool {
+        let depth = |backtrace: &[Marker]| {
+            backtrace
+                .iter()
+                .filter(|m| matches!(m, Marker::Monomorphization))
+                .count()
+        };
+
+        matches!(error.kind, CodeDiagnostic::TypeHintRequired)
+            && depth(&error.backtrace) <= depth(&self.materialize())
+    }
+
     pub fn err(&self, kind: CodeDiagnostic) -> AluminaError {
         AluminaError::CodeErrors(vec![CodeError {
             kind,
