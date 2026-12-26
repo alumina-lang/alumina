@@ -272,12 +272,15 @@ struct Big { a: u128, b: [u8; 100] }
 #[export] fn copy_big(p: &mut P, big: &Big) { p.big = *big; }
 #[export] fn read_big(p: &P) -> u128 { p.big.a }
 #[export] fn set_word(q: &mut Q) { q.a[1] = 3; }
+#[packed] struct R { c: u8, a: [u128; 4] }
+#[export] fn xor_words(r: &mut R, i: usize) { r.a[i] ^= r.a[1]; }
 fn main() {}
 ALU
 "$ALUMINAC" --emit-llvm packed.alu -o packed.ll
 check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
 check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
 check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
+check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"
