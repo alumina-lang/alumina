@@ -828,7 +828,7 @@ impl Mono {
         if self.expected_type.tag == IrTyTag::Struct
             && self.expected_type.struct_ref().id._value == struct_id
             && self.expected_type.struct_ref().type_args.len() > 0 {
-            return self.expected_type;
+            return self.mono_struct(sd.unwrap(), self.expected_type.struct_ref().type_args);
         }
 
         // Otherwise, infer them from the field values (which are lowered
@@ -1635,6 +1635,10 @@ impl Mono {
             // which tell its instances apart too: see `cache_key`.)
             self.ctx.mangle_path(namespace, def.name, cache_key.args)
         };
+
+        if (keep_name || link_name.is_some()) && def.body.is_some() {
+            self.check_exported_once(mangled, def.span);
+        }
 
         // Reserve index and cache it BEFORE lowering the body
         // to handle recursive functions
@@ -4010,6 +4014,9 @@ impl Mono {
         }
         let ir_next_call = next_result.unwrap();
         let opt_ty = ir_next_call.ty; // Option<T>
+        if !self.check_yields_option(iter_ty, opt_ty, expr.lhs().span) {
+            return self.mk_error();
+        }
 
         // Create local for the option
         let opt_var_id = self.ctx.id_gen.next_id();
@@ -4843,6 +4850,9 @@ impl Mono {
             return self.mk_error();
         }
         let ir_next_call = next_call.unwrap();
+        if !self.check_yields_option(iter_ty, ir_next_call.ty, expr.lhs().span) {
+            return self.mk_error();
+        }
 
         // 5. Build initialization block and const-evaluate it
         let init_block_items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
@@ -4862,11 +4872,7 @@ impl Mono {
         }
 
         // `next` returns an Option<T>: its fields are `_is_some` and `_inner`.
-        let elem_ty = if ir_next_call.ty.tag == IrTyTag::Struct && ir_next_call.ty.struct_ref().fields.len() == 2 {
-            ir_next_call.ty.struct_ref().fields[1].ty
-        } else {
-            self.ctx.void_ty
-        };
+        let elem_ty = ir_next_call.ty.struct_ref().fields[1].ty;
         let names = expr.args();
         if !names.is_empty() {
             let message = if elem_ty.tag != IrTyTag::Tuple {
@@ -5806,6 +5812,18 @@ impl Mono {
         Option::some(result)
     }
 
+    /// Whether `ty`, what `next` of the iterator returns, is an `Option`
+    /// (whose fields are `_is_some` and `_inner`).
+    fn check_yields_option(self: &mut Mono, iter_ty: &IrTy, ty: &IrTy, span: Span) -> bool {
+        if ty.tag == IrTyTag::Struct && ty.struct_ref().fields.len() == 2 {
+            return true;
+        }
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+            std::fmt::format!("`{}` is not an iterator: its `next` returns `{}`, not an `Option`",
+                self.ir_type_name(iter_ty), self.ir_type_name(ty)).unwrap().as_slice()));
+        false
+    }
+
     /// `val` as a value of `expected_ty`, if it coerces to it (as in
     /// alumina-boot).
     fn try_coerce(self: &mut Mono, val: &IrExpr, expected_ty: &IrTy) -> Option<&IrExpr> {
@@ -5884,44 +5902,24 @@ impl Mono {
             return Option::some(self.alloc(IrExpr::of_fn(expected_ty, fn_ref)));
         }
 
-        // Coerce &T (or any pointer) to a dyn struct (`&dyn Proto` resolved
-        // to the lang(dyn) struct). Builds a real vtable for T's
-        // implementation of Proto's methods and threads its address into
-        // the dyn fat pointer's `_vtable` slot. If vtable construction fails
-        // (e.g. unknown protocol), falls back to a null vtable so the
-        // coercion still type-checks (matching prior behaviour).
-        if expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Pointer {
-            let dyn_lang_id = self.ctx.get_lang_item("dyn");
-            if dyn_lang_id.is_some() && expected_ty.struct_ref().id._value == dyn_lang_id.unwrap() {
-                // Build dyn fat pointer: { _ptr: val (cast to &void), _vtable: &VTABLE[0] }
-                let void_ty = self.ctx.void_ty;
-                let void_ptr_ty = self.ctx.make_ptr_ty(void_ty, val.ty.is_const());
-                let data_cast = self.mk_cast(val, void_ptr_ty);
-                // _vtable field type: per sysroot, `&fn()` (a fn pointer to
-                // a no-arg function). The make_ptr_ty here pairs with the
-                // const opaque-fn-pointer type built by build_dyn_vtable_ref.
-                let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty);
-                let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
-
-                let impl_ty = val.ty.inner();
-                let protos_tuple = if expected_ty.struct_ref().type_args.len() > 0 {
-                    expected_ty.struct_ref().type_args[0]
-                } else {
-                    self.ctx.void_ty
-                };
-
-                let vtable_expr = self.build_dyn_vtable_ref(impl_ty, protos_tuple);
-                let vtable_cast: &IrExpr = if vtable_expr.is_some() {
-                    self.mk_cast(vtable_expr.unwrap(), opaque_fn_ptr_ty)
-                } else {
-                    self.alloc(IrExpr::of(IrTag::NullLit, opaque_fn_ptr_ty))
-                };
-
-                let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-                items[0] = data_cast;
-                items[1] = vtable_cast;
-                return Option::some(self.alloc(IrExpr::struct_lit(expected_ty, items)));
+        // Coerce a pointer to a `dyn` (the lang(dyn) struct over the protocols
+        // and the data pointer type): the pointer, and the vtable of its type.
+        if expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Pointer
+            && self.ctx.is_lang_item(expected_ty.struct_ref().id._value, "dyn") {
+            let args = expected_ty.type_args();
+            if args.len() != 2 || (val.ty.is_const() && !args[1].is_const()) {
+                return Option::none();
             }
+            // (Without one if the type does not have the protocols, which is
+            // reported.)
+            let vtable_ty = self.ctx.make_ptr_ty(self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty), true);
+            let vtable = self.build_dyn_vtable_ref(val.ty.inner(), args[0])
+                .unwrap_or(self.alloc(IrExpr::of(IrTag::NullLit, vtable_ty)));
+
+            let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+            items[0] = self.mk_cast(val, args[1]);
+            items[1] = vtable;
+            return Option::some(self.alloc(IrExpr::struct_lit(expected_ty, items)));
         }
 
         Option::none()
@@ -7348,6 +7346,14 @@ impl Mono {
         self.ctx.arena.alloc_slice_copy(buf.as_slice())
     }
 
+    /// Another function or static with a body must not have the symbol `name`.
+    fn check_exported_once(self: &mut Mono, name: &[u8], span: Span) {
+        if !self.ctx.exported.insert(name) {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+                std::fmt::format!("`{}` is exported more than once", name).unwrap().as_slice()));
+        }
+    }
+
     /// Emit the global for one instantiation of a static or const item and
     /// return its index in `ir_globals`.
     fn emit_static(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy], cache_key: MonoKey) -> usize {
@@ -7370,6 +7376,9 @@ impl Mono {
             let namespace = self.item_namespace(def.id._value, false);
             self.ctx.mangle_path(namespace, def.name, type_args)
         };
+        if (keep_name || link_name.is_some()) && !is_extern {
+            self.check_exported_once(mangled, def.span);
+        }
 
         // The initializer is lowered like a function body of its own: with
         // the item's generic params bound, and none of the referencing

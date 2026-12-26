@@ -1,0 +1,36 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// BOOT_DIVERGES: alumina-boot cannot compile an enum that uses the parameters of the function around it
+// EXPECTED_EXIT: 0
+//
+// An enum declared in a generic function is another one for each instance of
+// the function, whose parameters its values and methods can use.
+
+use std::option::Option;
+
+protocol Sized<Self> {
+    fn total(self: &Self) -> usize;
+}
+
+fn size<T>(x: T) -> usize {
+    enum Size { Of = std::mem::size_of::<T>(), Next }
+    impl Size {
+        fn of() -> Size { Size::Of }
+        fn plus(self: &Size, _x: T) -> usize { *self as usize + std::mem::size_of::<T>() }
+        fn total(self: &Size) -> usize { *self as usize + std::mem::align_of::<T>() }
+    }
+    struct Holder { size: Size }
+    fn unwrapped(h: Option<Holder>) -> usize { h.unwrap().size as usize }
+
+    let d: &dyn Sized<Self> = &Size::Next;
+    assert_eq!(d.total(), Size::Of as usize + 1 + std::mem::align_of::<T>());
+    assert!(Size::of() == Size::Of && Size::Of != Size::Next);
+    assert_eq!(unwrapped(Option::some(Holder { size: Size::Of })), std::mem::size_of::<T>());
+    Size::of().plus(x)
+}
+
+fn main() -> i32 {
+    assert_eq!(size(1u8), 2);
+    assert_eq!(size(1i64), 16);
+    assert_eq!(size(1u8), 2);
+    0
+}
