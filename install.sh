@@ -9,6 +9,7 @@
 #   rm -r ~/.alumina ~/.local/bin/aluminac ~/.local/bin/alumina-lldb
 
 set -eu
+unset CDPATH
 
 REPOSITORY="${ALUMINA_REPOSITORY:-https://github.com/alumina-lang/alumina}"
 HOME_DIR="${ALUMINA_HOME:-$HOME/.alumina}"
@@ -42,12 +43,12 @@ main() {
         fail "the releases for Linux need glibc, not musl; $build_it"
     fi
 
-    mkdir -p "$HOME_DIR" "$BIN_DIR"
+    mkdir -p "$HOME_DIR/bin" "$HOME_DIR/share" "$BIN_DIR"
     HOME_DIR="$(cd "$HOME_DIR" && pwd)"
     BIN_DIR="$(cd "$BIN_DIR" && pwd)"
     # (Whether there are links to make, from one directory to the other.)
     links=yes
-    if [ "$(cd "$BIN_DIR" && pwd -P)" = "$(cd "$HOME_DIR" && pwd -P)/bin" ]; then
+    if [ "$(cd "$BIN_DIR" && pwd -P)" = "$(cd "$HOME_DIR/bin" && pwd -P)" ]; then
         links=no
     fi
     for program in aluminac alumina-lldb; do
@@ -91,7 +92,8 @@ main() {
 
     # (Only what is aluminac's is replaced: the directories may have other
     # things in them, e.g. with ALUMINA_HOME=/usr/local.)
-    mkdir -p "$HOME_DIR/bin" "$HOME_DIR/share" "$tmp/old"
+    mkdir "$tmp/old"
+    trap '' HUP INT TERM
     for directory in alumina aluminac; do
         if [ -e "$HOME_DIR/share/$directory" ]; then
             mv "$HOME_DIR/share/$directory" "$tmp/old/"

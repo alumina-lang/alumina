@@ -71,6 +71,12 @@ done
 ALUMINA_HOME=relative ALUMINA_BIN=relative/links sh "$repository/install.sh"
 (cd / && expect "relative directories" "$("$dir/relative/links/aluminac" --version | head -n 1)" "aluminac $version")
 
+# A directory for the links that is the installation's own, by another name.
+mkdir -p "$dir/linked/links"
+ln -s links "$dir/linked/bin"
+ALUMINA_HOME="$dir/linked" ALUMINA_BIN="$dir/linked/links" sh "$repository/install.sh"
+expect "linked directories" "$("$dir/linked/bin/aluminac" --version | head -n 1)" "aluminac $version"
+
 # Another program of the name is not replaced.
 mkdir "$dir/bin"
 echo "mine" > "$dir/bin/aluminac"
