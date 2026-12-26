@@ -1,0 +1,52 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// BOOT_DIVERGES: alumina-boot traps where a generic type is used with `!`
+// EXPECTED_EXIT: 0
+//
+// What has the type `!` in an instance of a generic item need not diverge:
+// the missing value of an `Option<!>` does not. In code that is never
+// reached, a variable of type `!` can be used as anything.
+
+use std::option::Option;
+use std::collections::HashMap;
+
+struct Tagged<T> { tag: i32, value: T }
+
+fn tagged<T>() -> Tagged<T> { Tagged { tag: 4 } }
+
+fn swap_values<T>(a: &mut Tagged<T>, b: &mut Tagged<T>) {
+    std::mem::swap(&a.value, &b.value);
+    a.tag = b.tag;
+}
+
+fn none_after<T>(n: i32) -> Option<T> {
+    let i = 0;
+    loop {
+        if i == n { return Option::none(); }
+        i += 1;
+    }
+}
+
+fn unreached(n: i32) -> i32 {
+    let x = { if n > 0 { return n; } return 7; 1 };
+    let y = x + 1;
+    if x == 3 || x.is_some() { y } else { x as i32 }
+}
+
+fn main() -> i32 {
+    let o: Option<!> = Option::none();
+    assert!(o.is_none() && !o.is_some());
+    assert!(none_after::<!>(3).is_none());
+
+    let map: HashMap<i32, !> = HashMap::new();
+    defer map.free();
+    assert!(map.get(&2).is_none());
+
+    let a = tagged::<!>();
+    let b = Tagged { tag: 5, value: a.value };
+    swap_values(&a, &b);
+    assert_eq!(a.tag, 5);
+
+    assert_eq!(unreached(3), 3);
+    assert_eq!(unreached(0), 7);
+    0
+}
