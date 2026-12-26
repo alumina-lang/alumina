@@ -274,6 +274,15 @@ check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
 check check_function 1 "unused.alu:4:29" "$ALUMINAC" --check unused.alu
 check check_static 1 "unused.alu:3:22" "$ALUMINAC" --check unused.alu
 check check_generic 1 "error: type mismatch: expected 'i32', got '&[u8]'" "$ALUMINAC" --check unused.alu
+cat > in_generic.alu <<'ALU'
+struct W<T> { inner: T }
+impl W<T> {
+    fn method(self: &W<T>) { fn helper(w: &W<T>) { w.inner.go(); } helper(self); }
+}
+fn outer<T>(x: T) { fn inner(x: T) { x.go(); } inner(x); }
+fn main() {}
+ALU
+check check_in_generic 0 "" "$ALUMINAC" --check in_generic.alu
 check check_no_errors 0 "" "$ALUMINAC" --check hello.alu
 check check_no_main 0 "" "$ALUMINAC" --check no_main.alu
 check check_no_output 1 "" test -e a.out

@@ -250,7 +250,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide check-sysroot cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -277,6 +277,10 @@ test-diag: $(ALUMINAC)
 	python3 tests/aluminac/diag_check.py $(ALUMINAC) $(TEST_FILTER)
 	python3 tests/aluminac/hint_check.py $(ALUMINAC)
 
+# All of the standard library, for each platform.
+check-sysroot: $(ALUMINAC)
+	./tests/aluminac/sysroot_check.sh $(ALUMINAC)
+
 # The extension for Visual Studio Code (needs Node.js, so it is not in `test`).
 .PHONY: test-vscode
 test-vscode: $(ALUMINAC)
@@ -295,7 +299,7 @@ test-docs: $(BUILD_DIR)/doctest
 test-guide: $(ALUMINAC)
 	python3 tests/aluminac/guide_check.py $(ALUMINAC) $(wildcard docs/*.md)
 
-test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide check-sysroot
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)

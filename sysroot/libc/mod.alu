@@ -201,6 +201,74 @@ fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
     if next + std::mem::size_of::<cmsghdr>() <= end { next as &mut cmsghdr } else { null }
 }
 
+#[cfg(target_os = "linux")]
+{
+    /// Makes a set of processors, for `sched_setaffinity`, empty.
+    fn CPU_ZERO(cpuset: &mut cpu_set_t) {
+        *cpuset = std::mem::zeroed();
+    }
+
+    /// Adds a processor to a set (if it is not too large for one).
+    fn CPU_SET(cpu: usize, cpuset: &mut cpu_set_t) {
+        if cpu / 8 < std::mem::size_of::<cpu_set_t>() {
+            let byte = cpuset as &mut u8 + cpu / 8;
+            *byte = *byte | (1u8 << (cpu % 8));
+        }
+    }
+
+    /// Removes a processor from a set.
+    fn CPU_CLR(cpu: usize, cpuset: &mut cpu_set_t) {
+        if cpu / 8 < std::mem::size_of::<cpu_set_t>() {
+            let byte = cpuset as &mut u8 + cpu / 8;
+            *byte = *byte & ~(1u8 << (cpu % 8));
+        }
+    }
+
+    /// Whether a processor is in a set.
+    fn CPU_ISSET(cpu: usize, cpuset: &cpu_set_t) -> bool {
+        cpu / 8 < std::mem::size_of::<cpu_set_t>() && *(cpuset as &u8 + cpu / 8) & (1u8 << (cpu % 8)) != 0
+    }
+
+    /// The number of processors in a set.
+    fn CPU_COUNT(cpuset: &cpu_set_t) -> c_int {
+        let count = 0 as c_int;
+        for cpu in 0usize..8 * std::mem::size_of::<cpu_set_t>() {
+            if CPU_ISSET(cpu, cpuset) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// The number of an `ioctl` request (see `_IOR` and `_IOW`).
+    #[allow(unnecessary_cast)]
+    fn _IOC(dir: u32, ty: u32, nr: u32, size: usize) -> Ioctl {
+        ((dir << 30) | ((size as u32) << 16) | (ty << 8) | nr) as Ioctl
+    }
+
+    fn _IO(ty: u32, nr: u32) -> Ioctl { _IOC(0, ty, nr, 0) }
+    /// The number of an `ioctl` request that writes a `T`.
+    fn _IOW<T>(ty: u32, nr: u32) -> Ioctl { _IOC(1, ty, nr, std::mem::size_of::<T>()) }
+    /// The number of an `ioctl` request that reads a `T`.
+    fn _IOR<T>(ty: u32, nr: u32) -> Ioctl { _IOC(2, ty, nr, std::mem::size_of::<T>()) }
+    /// The number of an `ioctl` request that writes a `T` and reads one.
+    fn _IOWR<T>(ty: u32, nr: u32) -> Ioctl { _IOC(3, ty, nr, std::mem::size_of::<T>()) }
+
+    /// The kind of a device (see `makedev`).
+    #[allow(unnecessary_cast)]
+    fn major(dev: dev_t) -> c_uint {
+        let dev = dev as u64;
+        (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)) as c_uint
+    }
+
+    /// Which device of its kind it is (see `makedev`).
+    #[allow(unnecessary_cast)]
+    fn minor(dev: dev_t) -> c_uint {
+        let dev = dev as u64;
+        ((dev & 0xff) | ((dev >> 12) & 0xffffff00)) as c_uint
+    }
+}
+
 use libc::bindings::*;
 
 #[cfg(all(test, test_std))]
@@ -272,5 +340,35 @@ mod tests {
         // (alumina-boot has no constants that are pointers to a fixed address.)
         #[cfg(not(boot))]
         assert!(libc::MAP_FAILED as usize == usize::max_value());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_cpu_set() {
+        let set: cpu_set_t;
+        CPU_ZERO(&set);
+        CPU_SET(0, &set);
+        CPU_SET(65, &set);
+        CPU_SET(100000, &set);
+        assert_eq!(CPU_COUNT(&set), 2);
+        assert!(CPU_ISSET(65, &set) && !CPU_ISSET(1, &set) && !CPU_ISSET(100000, &set));
+        CPU_CLR(65, &set);
+        assert_eq!(CPU_COUNT(&set), 1);
+
+        assert_eq!(libc::sched_getaffinity(0, std::mem::size_of::<cpu_set_t>(), &set), 0);
+        assert!(CPU_COUNT(&set) > 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unnecessary_cast)]
+    fn test_request_and_device_numbers() {
+        // (`BLKGETSIZE64` and `EVIOCGVERSION`.)
+        assert_eq!(_IOR::<usize>(0x12, 114) as u32, 0x80081272);
+        assert_eq!(_IOR::<c_int>('E' as u32, 0x01) as u32, 0x80044501);
+
+        let device = makedev(0x12345, 0x6789a);
+        assert_eq!(major(device), 0x12345);
+        assert_eq!(minor(device), 0x6789a);
     }
 }
