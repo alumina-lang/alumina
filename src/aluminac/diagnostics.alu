@@ -564,40 +564,30 @@ impl DiagnosticContext {
             let _ = f.flush();
             f.free();
         };
-        // Dedup adjacent identical diagnostics by (kind, span). The mono
-        // pass can re-emit the same error if a generic instantiates twice
-        // with the same shape — only show it once.
-        let prev_kind: i32 = -1i32;
-        let prev_file: u32 = 0u32;
-        let prev_start: u32 = 0u32;
-        let prev_end: u32 = 0u32;
-        let allowed = false;
+        // Of adjacent diagnostics of the same kind at the same place, only
+        // the first one is shown (generic code gives them for each instance).
+        let prev_kind: Option<CodeDiagKind> = Option::none();
+        let prev_span = Span::empty();
+        // Whether the last diagnostic is not shown (nor are its notes).
+        let skipped = false;
         // Whether the code around a diagnostic in the standard library is
         // still to be shown: that of the program which leads to it.
         let show_use = false;
         for i in 0usize..self.errors.len() {
             let diag = &self.errors[i];
-            // (With the notes of an allowed warning.)
-            if diag.attached {
-                if allowed {
-                    continue;
-                }
-            } else {
-                allowed = diag.level == DiagLevel::Allowed;
-            }
-            // Compare against the previous unsuppressed diagnostic.
-            let cur_kind = diag.kind as i32;
-            if i > 0usize
-                && cur_kind == prev_kind
-                && diag.span.file_id == prev_file
-                && diag.span.start == prev_start
-                && diag.span.end == prev_end {
+            if diag.attached && skipped {
                 continue;
             }
-            prev_kind = cur_kind;
-            prev_file = diag.span.file_id;
-            prev_start = diag.span.start;
-            prev_end = diag.span.end;
+            // (Each expansion of a macro is a place of its own.)
+            let same = prev_kind.is_some() && prev_kind.unwrap() == diag.kind && prev_span == diag.span;
+            if !diag.attached {
+                skipped = same || diag.level == DiagLevel::Allowed;
+            }
+            if same {
+                continue;
+            }
+            prev_kind = Option::some(diag.kind);
+            prev_span = diag.span;
             if diag.level == DiagLevel::Allowed {
                 continue;
             }

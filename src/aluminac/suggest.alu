@@ -121,7 +121,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         }
     }
 
-    let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none());
+    let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
     if elsewhere.is_some() {
         return elsewhere;
     }
@@ -152,9 +152,11 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
 }
 
 /// A hint for a name that is one of items elsewhere: to import one, or only
-/// where they are.
-fn import_hint(scopes: &ScopeArena, name: &[u8], wanted: Wanted, import: bool) -> Option<&[u8]> {
-    let paths = item_paths(scopes, name, wanted, !import);
+/// where they are. `accepts` tells which of them may be meant.
+fn import_hint<F: Fn(NamedItem) -> bool>(
+    scopes: &ScopeArena, name: &[u8], wanted: Wanted, import: bool, accepts: F
+) -> Option<&[u8]> {
+    let paths = item_paths(scopes, name, wanted, !import, accepts);
     defer paths.free();
     if paths.is_empty() || paths.len() > 4 {
         return Option::none();
@@ -206,7 +208,9 @@ fn is_wanted(scopes: &ScopeArena, item: NamedItem, wanted: Wanted) -> bool {
 
 /// The paths of the items of a name in modules, or also those in types,
 /// sorted.
-fn item_paths(scopes: &ScopeArena, name: &[u8], wanted: Wanted, of_types: bool) -> Vector<&[u8]> {
+fn item_paths<F: Fn(NamedItem) -> bool>(
+    scopes: &ScopeArena, name: &[u8], wanted: Wanted, of_types: bool, accepts: F
+) -> Vector<&[u8]> {
     let paths: Vector<&[u8]> = Vector::new();
     for (idx, scope) in scopes.scopes.iter_ref().enumerate() {
         if scope.kind != ScopeKind::Module && scope.kind != ScopeKind::Root {
@@ -215,7 +219,7 @@ fn item_paths(scopes: &ScopeArena, name: &[u8], wanted: Wanted, of_types: bool) 
         let item = scope.items.get(&name);
         if item.is_none() || item.unwrap().kind.tag == NamedItemTag::UseAlias
             || item.unwrap().kind.tag == NamedItemTag::BuiltinType || !is_wanted(scopes, item.unwrap(), wanted)
-            || !of_types && scope_type(scopes, idx as u32).is_some() {
+            || !of_types && scope_type(scopes, idx as u32).is_some() || !accepts(item.unwrap()) {
             continue;
         }
         let path = item_path(scopes, idx as u32, item.unwrap());
@@ -397,7 +401,10 @@ impl SyntaxErrorPlace {
     fn enclosing_item(self: &SyntaxErrorPlace) -> &[u8] {
         let depth = 0;
         let i = self.start;
-        while i > 0 {
+        loop {
+            if i == 0 {
+                return "";
+            }
             i -= 1;
             switch self.source[i] {
                 '}' => depth += 1,
@@ -408,12 +415,16 @@ impl SyntaxErrorPlace {
                 _ => {}
             }
         }
-        // (The first word after the end of what is before it.)
+        SyntaxErrorPlace { source: self.source, start: i, end: i }.statement_word()
+    }
+
+    /// The first word of the item or statement the error is in.
+    fn statement_word(self: &SyntaxErrorPlace) -> &[u8] {
+        let i = self.start;
         while i > 0 && !std::string::contains(";{}]", self.source[i - 1..i]) {
             i -= 1;
         }
-        let start = SyntaxErrorPlace { source: self.source, start: i, end: i }.after();
-        self.word_at(start)
+        self.word_at(SyntaxErrorPlace { source: self.source, start: i, end: i }.after())
     }
 
     fn char_after(self: &SyntaxErrorPlace) -> u8 {
@@ -433,6 +444,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let word = place.word_at(start);
     let before = place.word_before();
     let char_before = place.char_before();
+    let char_after = place.char_after();
 
     if word == "let" {
         return Option::some(if before == "if" || before == "while" {
@@ -450,6 +462,9 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let item = place.enclosing_item();
     if item == "enum" && text[0] == '(' {
         return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
+    }
+    if (word == "struct" || word == "union") && std::string::contains(text, "(") {
+        return Option::some("the fields of a `struct` have names: `struct S { x: i32 }`");
     }
     if (item == "struct" || item == "union") && std::string::contains(text, ";") {
         return Option::some("fields are separated by `,`");
@@ -478,7 +493,11 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
     }
     if text[0] == '"' {
-        return Option::some("the string is not closed");
+        return Option::some(if text.len() > 1 && std::string::contains(text[1..], "\"") {
+            "there may be a `,` or an operator missing before the string"
+        } else {
+            "the string is not closed"
+        });
     }
     if text[0] == '\'' {
         return Option::some("there are no lifetimes");
@@ -492,30 +511,40 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if word == "for" {
         return Option::some(if text.starts_with("for (") {
             "a `for` loop is over an iterable: `for i in 0..10 { ... }`"
-        } else {
+        } else if place.statement_word() == "impl" {
             "methods are in the `impl` of the type itself, those of protocols too"
+        } else {
+            "the body of a loop is a block: `for x in xs { ... }`"
         });
     }
-    if char_before == '?' {
+    if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
         return Option::some("there is no `?:`: `if x { a } else { b }`");
     }
-    if text.len() > word.len() && !word.is_empty() && source[SyntaxErrorPlace { source: source, start: start, end: start + word.len() }.after()] == '='
+    if std::string::contains(text, "=>") && char_before == '{' && text[text.len() - 1] == ';' || word == "_" && char_before == ';' {
+        return Option::some("the cases of a `switch` are separated by `,`");
+    }
+    if text.len() > word.len() && !word.is_empty() && !word[0].is_digit() && !std::string::contains(text, "=>") && source[SyntaxErrorPlace { source: source, start: start, end: start + word.len() }.after()] == '='
         && (char_before == '{' || char_before == ',') {
         return Option::some(format!("a field is initialized with `{}: ...`", word).unwrap().as_slice());
     }
     // (`name` where there should be `name: ...`)
     let only_word = word.len() == text.len();
-    let char_after = place.char_after();
     if only_word && !word[0].is_digit() {
         if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {
-            return Option::some(format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice());
+            return Option::some(if place.statement_word() == "macro" {
+                format!("the parameters of a macro start with `$`: `${}`", word).unwrap().as_slice()
+            } else {
+                format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice()
+            });
         }
         if (char_before == '{' || char_before == ',') && (char_after == '}' || char_after == ',') {
             return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
         }
     }
     // (A complete operand, and then another one.)
-    if only_word && word != "fn" && place.after() > end && (SyntaxErrorPlace::is_word(char_after) || char_after == '"') {
+    let statement = place.statement_word();
+    let in_header = statement == "for" || statement == "while" || statement == "if";
+    if only_word && !in_header && word != "fn" && place.after() > end && (SyntaxErrorPlace::is_word(char_after) || char_after == '"') {
         return Option::some(format!("there may be a `;` or an operator missing after `{}`", word).unwrap().as_slice());
     }
     Option::none()

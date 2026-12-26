@@ -273,9 +273,14 @@ impl Mono {
 
     /// A hint for a field that a type does not have.
     fn field_hint(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&[u8]> {
-        let methods = self.ctx.scopes.get(self.method_scope(ty));
-        if methods.items.contains(&name) && self.method_scope(ty) != 0 {
-            return Option::some(std::fmt::format!("`{0}` is a method: `{0}()`", name).unwrap().as_slice());
+        let method = self.ctx.scopes.get(self.method_scope(ty)).items.get(&name);
+        if self.method_scope(ty) != 0 && method.is_some() && method.unwrap().kind.tag == NamedItemTag::Method {
+            let def = self.ctx.fn_defs.get(&method.unwrap().kind.id()._value);
+            return Option::some(if def.is_some() && def.unwrap().params.len() > 0 && def.unwrap().params[0].name == "self" {
+                std::fmt::format!("`{0}` is a method: `{0}()`", name).unwrap().as_slice()
+            } else {
+                std::fmt::format!("`{0}` is a function of the type: `{1}::{0}()`", name, self.type_name(ty)).unwrap().as_slice()
+            });
         }
         if ty.tag != IrTyTag::Struct {
             return Option::none();
@@ -295,23 +300,24 @@ impl Mono {
                 "to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `{}` does not have",
                 self.type_name(ty)).unwrap().as_slice());
         }
-        // (A function can be called like a method where it is in scope.)
-        let function = suggest::import_hint(self.ctx.scopes, name, suggest::Wanted::Function, true);
-        if function.is_some() {
-            return function;
-        }
         let scope_idx = self.method_scope(ty);
-        if scope_idx == 0 {
-            return Option::none();
-        }
         let best = suggest::BestMatch::new(name);
-        for (method, item) in self.ctx.scopes.get(scope_idx).items {
-            if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
-                best.consider(method);
+        if scope_idx != 0 {
+            for (method, item) in self.ctx.scopes.get(scope_idx).items {
+                if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
+                    best.consider(method);
+                }
             }
         }
-        let similar = best.best?;
-        Option::some(std::fmt::format!("did you mean `{}`?", similar).unwrap().as_slice())
+        if best.best.is_some() {
+            return Option::some(std::fmt::format!("did you mean `{}`?", best.best.unwrap()).unwrap().as_slice());
+        }
+        // (A function can be called like a method where it is in scope.)
+        suggest::import_hint(self.ctx.scopes, name, suggest::Wanted::Function, true, |=self, =ty, item: scope::NamedItem| -> bool {
+            self.ctx.fn_defs.get(&item.kind.id()._value)
+                .map(|=ty, def: &FnDef| -> bool { def.params.len() > 0 && may_take(def.params[0].ty, ty) })
+                .unwrap_or(false)
+        })
     }
 
     /// What an expression that was reported as erroneous lowers to: `!`,
@@ -1118,6 +1124,9 @@ impl Mono {
         let cache_key = MonoKey::new(def.id, type_args);
         let cached = self.ctx.struct_ty_cache.get(&cache_key);
         if cached.is_some() {
+            if !self.tentative && self.ctx.struct_unreported.remove(&cache_key) {
+                self.check_generic_bounds(def.generic_params, type_args, self.type_span);
+            }
             return cached.unwrap();
         }
         let cached2 = self.ctx.struct_cache.get(&cache_key);
@@ -1138,7 +1147,9 @@ impl Mono {
         }
         // The type arguments must satisfy the parameters' bounds (checked
         // once per instance, where it is first used).
-        self.check_generic_bounds(def.generic_params, type_args, self.type_span);
+        if !self.check_generic_bounds(def.generic_params, type_args, self.type_span) && self.tentative {
+            self.ctx.struct_unreported.insert(cache_key.stored(self.ctx.arena));
+        }
 
         // Use scope_idx directly from StructDef
         let scope_idx = def.scope_idx;
@@ -1170,6 +1181,13 @@ impl Mono {
         // We will update the fields in-place after resolving them.
         let result = self.ctx.arena.alloc(IrTy::mk_struct(ir_struct));
         self.ctx.struct_ty_cache.insert(cache_key.stored(self.ctx.arena), result);
+
+        // (Once for all uses: also if the first one is tentative.)
+        let tentative = self.tentative;
+        self.tentative = false;
+        defer {
+            self.tentative = tentative;
+        };
 
         // Now resolve field types (may recurse back to this struct via pointer fields)
         let fields = self.ctx.arena.alloc_slice::<IrField>(def.fields.len());
@@ -1213,6 +1231,13 @@ impl Mono {
             let idx = cached.unwrap();
             return self.ctx.arena.alloc(IrTy::mk_enum(self.ctx.ir_enums[idx]));
         }
+
+        // (Once for all uses: also if the first one is tentative.)
+        let tentative = self.tentative;
+        self.tentative = false;
+        defer {
+            self.tentative = tentative;
+        };
 
         // The underlying type is the type of the first variant's value (as
         // in alumina-boot), i32 if it has none.
@@ -1595,21 +1620,7 @@ impl Mono {
             Option::some(self.lower_coroutine(def, body_expr.unwrap(), params))
         } else {
             body_expr.map(|=self, v: &Expr| -> &IrExpr {
-                let value = self.lower_expr_adapted(v, self.return_type);
-                let coerced = self.try_coerce(value, self.return_type);
-                if coerced.is_some() {
-                    return coerced.unwrap();
-                }
-                // Point at the value, not at the whole body.
-                let result = if v.tag == ExprTag::Block && !value.ty.is_void() { v.args()[v.args().len() - 1] } else { v };
-                let hint = if self.return_type.is_void() {
-                    self.no_return_type_hint(value.ty)
-                } else if value.ty.is_void() {
-                    Option::some("a function returns its last expression, which has no `;` after it")
-                } else {
-                    self.mismatch_hint(result, value.ty, self.return_type)
-                };
-                self.report_mismatch(value.ty, self.return_type, result.span, hint)
+                self.lower_fn_body(v)
             })
         };
         if body.is_some() && tuple_param.is_some() {
@@ -2162,7 +2173,7 @@ impl Mono {
         let is_literal = expr.tag == ExprTag::IntLit;
         if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
             if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
-                return Option::some(format!("write it as `{}{}.0`", if expr.is_negative() { "-" } else { "" }, expr.int_val_u128())
+                return Option::some(format!("write it as `{}{}.0`", if expr.is_negative() { "-" } else { "" }, expr.int_magnitude())
                     .unwrap().as_slice());
             }
             if ty.builtin().is_numeric() && expected.builtin().is_numeric() {
@@ -2184,7 +2195,31 @@ impl Mono {
         Option::none()
     }
 
+    /// Lower the body of a function (or an anonymous one), whose value is the
+    /// one it returns.
+    fn lower_fn_body(self: &mut Mono, body: &Expr) -> &IrExpr {
+        let value = self.lower_expr_adapted(body, self.return_type);
+        let coerced = self.try_coerce(value, self.return_type);
+        if coerced.is_some() {
+            return coerced.unwrap();
+        }
+        // Point at the value, not at the whole body.
+        let result = if body.tag == ExprTag::Block && !value.ty.is_void() { body.args()[body.args().len() - 1] } else { body };
+        let hint = if self.return_type.is_void() {
+            self.no_return_type_hint(value.ty)
+        } else if value.ty.is_void() {
+            Option::some("a function returns its last expression, which has no `;` after it")
+        } else {
+            self.mismatch_hint(result, value.ty, self.return_type)
+        };
+        self.report_mismatch(value.ty, self.return_type, result.span, hint)
+    }
+
     fn no_return_type_hint(self: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
+        // (The types of functions have no names.)
+        if ty.tag == IrTyTag::Fn || ty.tag == IrTyTag::Closure {
+            return Option::none();
+        }
         Option::some(std::fmt::format!("a function that returns something has a return type: `-> {}`", self.type_name(ty)).unwrap().as_slice())
     }
 
@@ -3657,7 +3692,7 @@ impl Mono {
         loop_expr._data.single.lhs = ir_body;
         let loop_alloc = self.ctx.arena.alloc(loop_expr) as &IrExpr;
 
-        if !ctx_popped.has_value {
+        if !ctx_popped.has_value || ctx_popped.break_value_ty.is_void() {
             loop_alloc
         } else {
             let break_ty = ctx_popped.break_value_ty;
@@ -3805,60 +3840,52 @@ impl Mono {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "break outside of loop"));
             return self.mk_error();
         }
-        // `break value;` flows the value through the enclosing loop's
-        // result slot. Without this, the value is evaluated for side
-        // effects and discarded — the codegen-side Break path drops
-        // its argument because gen_loop doesn't return a value. We
-        // lower to { _slot = value; break; } so the slot read after
-        // the loop sees the right value. Mirrors alumina-boot's
-        // `lower_break` (src/alumina-boot/src/ir/mono/mod.rs:4572).
-        if !self.loop_contexts.is_empty() {
-            let ctx = &self.loop_contexts[self.loop_contexts.len() - 1];
-            ctx.has_break = true;
-            if expr.opt_expr().is_some() && !ctx.allows_value {
-                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
-                    expr.span, "`break` with a value is only allowed in `loop`"));
+        let ctx_idx = self.loop_contexts.len() - 1usize;
+        let ctx = &self.loop_contexts[ctx_idx];
+        ctx.has_break = true;
+        let mk_break = |=self| -> &IrExpr { self.alloc(IrExpr::of(IrTag::Break, self.ctx.never_ty)) };
+        if expr.opt_expr().is_none() {
+            if ctx.has_value && !ctx.break_value_ty.is_void() {
+                self.report_mismatch(self.ctx.void_ty, ctx.break_value_ty, expr.span, Option::none());
             }
+            // (`()` is the type of the loop.)
+            if ctx.allows_value && !ctx.has_value {
+                ctx.break_value_ty = self.ctx.void_ty;
+                ctx.has_value = true;
+            }
+            return mk_break();
         }
-        if expr.opt_expr().is_some() && self.loop_contexts.len() > 0 {
-            let ctx_idx = self.loop_contexts.len() - 1usize;
-            // Determine the break value type by lowering with the
-            // already-committed type as expected_type if available,
-            // else fall back to the outer expected_type so the very
-            // first break can pick up a hint from `let x: Option<…> =
-            // loop { break Option::none() … }` shaped contexts.
-            let preview_ty = self.loop_contexts[ctx_idx].break_value_ty;
-            let break_expr = expr.opt_expr().unwrap();
-            let ir_val = if self.loop_contexts[ctx_idx].has_value {
-                self.lower_expr_coerced(break_expr, preview_ty)
-            } else if !preview_ty.is_void() {
-                self.lower_expr_adapted(break_expr, preview_ty)
-            } else {
-                self.lower_expr(break_expr)
-            };
-            if !self.loop_contexts[ctx_idx].has_value && !ir_val.ty.is_void() {
-                self.loop_contexts[ctx_idx].break_value_ty = ir_val.ty;
-                self.loop_contexts[ctx_idx].has_value = true;
-            }
-            let slot_id = self.loop_contexts[ctx_idx].result_slot_id;
-            let slot_ty = self.loop_contexts[ctx_idx].break_value_ty;
-            let slot_local = self.mk_local(slot_id, slot_ty);
-            let assign = self.mk_assign(slot_local, ir_val);
-            let break_only = IrExpr::void_expr(self.ctx.never_ty);
-            break_only.tag = IrTag::Break;
-            break_only._data.ret.opt_expr = Option::none();
-            let break_alloc = self.ctx.arena.alloc(break_only) as &IrExpr;
-            let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-            stmts[0] = assign;
-            stmts[1] = break_alloc;
-            self.mk_block(stmts)
+        if !ctx.allows_value {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                expr.span, "`break` with a value is only allowed in `loop`"));
+        }
+
+        // `break value;` is `{ _slot = value; break; }`: the loop's value is
+        // read from the slot after it. The first value which has a type (not
+        // `break return;`) decides what it is, with the loop's hint.
+        let value = expr.opt_expr().unwrap();
+        let ty = ctx.break_value_ty;
+        let ir_val = if ctx.has_value {
+            self.lower_expr_coerced(value, ty)
+        } else if !ty.is_void() {
+            self.lower_expr_adapted(value, ty)
         } else {
-            let ir_val: Option<&IrExpr> = expr.opt_expr().map(|=self, v: &Expr| -> &IrExpr { self.lower_expr(v) });
-            let result = IrExpr::void_expr(self.ctx.never_ty);
-            result.tag = IrTag::Break;
-            result._data.ret.opt_expr = ir_val;
-            self.ctx.arena.alloc(result)
+            self.lower_expr(value)
+        };
+        if ir_val.ty.is_never() {
+            return ir_val;
         }
+        // (Lowering the value may have grown the contexts.)
+        ctx = &self.loop_contexts[ctx_idx];
+        if !ctx.has_value {
+            ctx.break_value_ty = ir_val.ty;
+            ctx.has_value = true;
+        }
+        let slot = self.mk_local(ctx.result_slot_id, ctx.break_value_ty);
+        let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        stmts[0] = if ir_val.ty.is_void() { ir_val } else { self.mk_assign(slot, ir_val) };
+        stmts[1] = mk_break();
+        self.mk_block(stmts)
     }
 
     fn lower_continue(self: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -3902,8 +3929,8 @@ impl Mono {
         let iterable_ir = self.lower_expr(expr.lhs());
         let iterable_ty = iterable_ir.ty;
 
-        if iterable_ty.is_void() {
-            return self.mk_void();
+        if iterable_ty.is_never() {
+            return iterable_ir;
         }
 
         // Try calling .iter() on the iterable to get an iterator.
@@ -4005,7 +4032,11 @@ impl Mono {
         let next_result = self.resolve_method_call_on_type(iter_ty, "next", ir_iter_ref, &[]);
 
         if next_result.is_none() {
-            return self.mk_void();
+            let is_number = iterable_ty.tag == IrTyTag::Builtin && iterable_ty.builtin().is_integer();
+            self.emit_diag_with_hint(
+                diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)),
+                if is_number { Option::some("to count up to a number, use a range: `0..n`") } else { Option::none() });
+            return self.mk_error();
         }
         let ir_next_call = next_result.unwrap();
         let opt_ty = ir_next_call.ty; // Option<T>
@@ -5959,6 +5990,19 @@ impl Mono {
         // Coerce Fn (function item ZST) to fn pointer
         if expected_ty.tag == IrTyTag::FnPointer && val.ty.tag == IrTyTag::Fn {
             let fn_ref = val.ty.fn_item_ref();
+            let idx = self.ctx.fn_indices.get(&fn_ref.mangled_name);
+            if idx.is_some() {
+                let function = &self.ctx.ir_functions[idx.unwrap()];
+                let params = expected_ty.elems();
+                if params.len() != function.params.len() || !function.return_type.same_as(expected_ty.ret_ty()) {
+                    return Option::none();
+                }
+                for (i, param) in params.iter().enumerate() {
+                    if !function.params[i].ty.same_as(param) {
+                        return Option::none();
+                    }
+                }
+            }
             return Option::some(self.alloc(IrExpr::of_fn(expected_ty, fn_ref)));
         }
 
@@ -7346,7 +7390,7 @@ impl Mono {
 
         // Lower body; its value is expected to have the return type.
         self.fn_scope = true;
-        let body = self.lower_expr_hinted(expr.lhs(), ret_ty);
+        let body = self.lower_fn_body(expr.lhs());
 
         self.ctx.ir_functions[idx].body = Option::some(body);
         self.ctx.ir_functions[idx].local_defs = self.leave_fn(saved_fn_state);
@@ -8469,6 +8513,21 @@ impl Mono {
         self.type_map.free();
         self.local_types.free();
         self.local_defs.free();
+    }
+}
+
+/// Whether a parameter of the given type may take a value of type `ty`, or a
+/// pointer to one, by what the types look like.
+fn may_take(param: &Ty, ty: &IrTy) -> bool {
+    switch param.tag {
+        TyTag::Pointer => may_take(param.inner(), ty),
+        TyTag::Placeholder => true,
+        TyTag::Slice => (ty.tag == IrTyTag::Slice || ty.tag == IrTyTag::Array) && may_take(param.inner(), ty.inner()),
+        TyTag::Builtin => ty.tag == IrTyTag::Builtin && ty.builtin() == param.builtin(),
+        TyTag::Named => ty.tag == IrTyTag::Struct && ty.struct_ref().id._value == param.id()._value
+            || ty.tag == IrTyTag::Enum && ty.enum_ref().id._value == param.id()._value,
+        TyTag::Generic => may_take(param.inner(), ty),
+        _ => false,
     }
 }
 

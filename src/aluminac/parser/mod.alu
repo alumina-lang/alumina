@@ -455,12 +455,19 @@ impl ParseContext {
 
     /// Report a path that resolves to nothing.
     fn unresolved_path(self: &mut ParseContext, span: Span, scope_idx: u32, path: &[u8], wanted: suggest::Wanted) {
-        self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
-            std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
-
         let segments: Vector<&[u8]> = Vector::from_iter(&path.split("::"));
         defer segments.free();
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
+        // (In a nested function, it may be a variable of the function around
+        // it: those declared after the function are not known yet.)
+        let reason = if wanted == suggest::Wanted::Value && segments.len() == 1 && hint.is_none()
+            && self.scopes.is_in_nested_function(scope_idx) {
+            " (a nested function cannot use the variables of the one around it)"
+        } else {
+            ""
+        };
+        self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
+            std::fmt::format!("could not resolve the path `{}`{}", path, reason).unwrap().as_slice()));
         if hint.is_some() {
             self.diag.hint(hint.unwrap());
         }
