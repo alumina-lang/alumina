@@ -235,7 +235,7 @@ Of a directory, all files are used, and are modules named after their path in it
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
-- `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
+- `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks, and backtraces when the program fails)
 - `--check`: only look for errors, also in functions that the program does not use (`--diagnostics json` prints them for other programs, such as editors)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
 - `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))

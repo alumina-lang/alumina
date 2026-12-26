@@ -770,6 +770,32 @@ mod internal {
         panic!("division by zero")
     }
 
+    /// Check of the right operand of shifts.
+    ///
+    /// Compiler will convert `a << b` to `a << shift_amount::<A, B>(b)` (and similar for `>>`), if
+    /// this function exists.
+    #[cfg(debug)]
+    #[lang(shift_amount)]
+    #[inline(always)]
+    #[track_caller]
+    #[allow(unnecessary_cast)]
+    fn shift_amount<T: builtins::Integer, U: builtins::Integer>(amount: U) -> U {
+        // (A negative one is a large one.)
+        if amount as usize >= size_of::<T>() * 8 {
+            shift_too_large(amount as i128, size_of::<T>() * 8);
+        }
+
+        amount
+    }
+
+    #[cfg(debug)]
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn shift_too_large(amount: i128, bits: usize) -> ! {
+        panic!("shift by {}, but the integer has only {} bits", amount, bits)
+    }
+
     /// Implementation for range indexing for slices.
     ///
     /// Compiler will convert `slice[ran..ge]` to `slice_index(slice, ran..ge)`.

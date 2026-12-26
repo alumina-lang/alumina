@@ -349,6 +349,40 @@ check test_runner_filter 0 "running 1 tests (1 filtered out)" ./tests --filter t
 check test_runner_name 0 "running 1 tests (1 filtered out)" ./tests one
 check test_runner_unknown 1 "usage: ./tests" ./tests --unknown
 
+# Debug builds say where a program failed.
+cat > fails.alu <<'ALU'
+struct Node { next: &Node, value: i32 }
+mod inner {
+    #[inline(never)] fn get<T>(_x: T, i: usize) -> i32 { let a = [1, 2]; a[i] }
+}
+#[inline(never)] fn value(n: &Node) -> i32 { n.value }
+#[inline(never)] fn deep(n: i32) -> i32 { let a: [i32; 100]; a[n as usize % 100] = n; deep(n + 1) + a[3] }
+fn main(args: &[&[u8]]) {
+    println!("{}", switch args[1] {
+        "index" => inner::get(1u8, 7),
+        "null" => value(null),
+        "deep" => deep(0),
+        "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
+        "sent" => libc::raise(libc::SIGSEGV),
+        _ => 0
+    });
+}
+ALU
+"$ALUMINAC" --debug --cfg threading fails.alu -o fails
+# (The shell writes about the signal, too.)
+fails() { ./fails "$1" 2>&1; }
+check backtrace 134 "> fails::inner::get<u8>" fails index
+check backtrace_main 134 "> fails::main" fails index
+check null_pointer 139 "a null pointer was used" fails null
+check null_pointer_backtrace 139 "> fails::value" fails null
+check null_pointer_thread 139 "> fails::value" fails thread
+check stack_overflow 139 "stack overflow: " fails deep
+check stack_overflow_backtrace 139 "> fails::deep (" fails deep
+check sent_signal 139 "" fails sent
+"$ALUMINAC" --debug --cfg threading --cfg no_backtrace fails.alu -o fails
+check no_backtrace 134 "index is 7" fails index
+if ./fails index 2>&1 | grep -q "stack backtrace"; then echo "no_backtrace: there is one"; FAIL=$((FAIL + 1)); fi
+
 # The same program is compiled to the same code each time.
 cat > type_ids.alu <<'ALU'
 use std::fmt::debug;

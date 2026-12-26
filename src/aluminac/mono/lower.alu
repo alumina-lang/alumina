@@ -3543,8 +3543,25 @@ impl Mono {
     }
 
     /// The right operand of `op`, checked not to be zero if it is a division of
-    /// integers and such checks are enabled.
-    fn check_divisor(self: &mut Mono, op: BinOp, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+    /// integers, and to be less than the bits there are if it is a shift, if such
+    /// checks are enabled.
+    fn checked_operand(self: &mut Mono, op: BinOp, lhs_ty: &IrTy, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+        if op == BinOp::Shl || op == BinOp::Shr {
+            if lhs_ty.tag != IrTyTag::Builtin || ir_rhs.ty.tag != IrTyTag::Builtin {
+                return ir_rhs;
+            }
+            if ir_rhs.tag == IrTag::IntLit {
+                let bits = lhs_ty.builtin().bit_width();
+                if ir_rhs.int_val_u128() < bits as u128 {
+                    return ir_rhs;
+                }
+                if !self.tentative {
+                    self.emit_diag(diagnostics::CodeDiagnostic::lint(self.ctx.diag.written_span(span), "shift_overflow",
+                        std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()));
+                }
+            }
+            return self.call_lang_fn("shift_amount", &[lhs_ty, ir_rhs.ty], &[ir_rhs], span).unwrap_or(ir_rhs);
+        }
         if op != BinOp::Div && op != BinOp::Rem || ir_rhs.tag == IrTag::IntLit && ir_rhs.int_val_u128() != 0
             || ir_rhs.ty.tag != IrTyTag::Builtin || !ir_rhs.ty.builtin().is_integer() {
             return ir_rhs;
@@ -3562,7 +3579,7 @@ impl Mono {
 
         let result_ty = self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, span);
         if result_ty.is_some() {
-            return self.mk_binary(op, ir_lhs, self.check_divisor(op, ir_rhs, span), result_ty.unwrap());
+            return self.mk_binary(op, ir_lhs, self.checked_operand(op, ir_lhs.ty, ir_rhs, span), result_ty.unwrap());
         }
         // Comparisons of other types go through the operator protocols
         // (`Equatable`, `Comparable`), those of arrays as slices.
@@ -3992,7 +4009,7 @@ impl Mono {
                         && self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, expr.span).is_none() {
                         self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, expr.span, Option::some((expr.lhs(), expr.rhs())));
                     }
-                    ir_rhs = self.check_divisor(op, ir_rhs, expr.span);
+                    ir_rhs = self.checked_operand(op, ir_lhs.ty, ir_rhs, expr.span);
                     if ir_lhs.is_simple_place() {
                         return self.mk_assign(ir_lhs, self.mk_binary(op, ir_lhs, ir_rhs, ir_lhs.ty));
                     }

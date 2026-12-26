@@ -14,7 +14,7 @@ If you have used `alumina-boot`:
 ### Language
 
 - `#[track_caller]`: a panic in a function that has it is reported where the function was called.
-- Array indexes are checked in debug mode, like those of slices, and so are the divisors of integers.
+- Array indexes are checked in debug mode, like those of slices, and so are divisions by zero and shifts by too many bits.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
 - Enums are compared with their own `compare`, if they have one: with `mixin LexicographicComparable<E>;`, `E::A < E::B`.
@@ -30,6 +30,10 @@ If you have used `alumina-boot`:
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
 - Inserting past the end of a `Vector` panics in debug mode.
+- In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- `Command` finds programs by their name in `PATH`.
+- Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
+- `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA` and others in `libc` work.
 
 ### Tools
 

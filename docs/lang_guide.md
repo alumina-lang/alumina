@@ -992,7 +992,7 @@ let e = t[0]; // 1
 let s = t[1..3]; // [2, 3]
 ```
 
-In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior. The same goes for integer division by zero (with `--debug`).
+In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior. The same goes for integer division by zero, and for shifts by as many bits as the integer has or more (with `--debug`).
 
 The syntax for slices (`&[T]`) implies that it is a kind of pointer to some `[T]` type. Unlike Rust, this is **NOT** the case in Alumina and `[T]` is simply invalid syntax. Under the hood slices are [just a struct](https://docs.alumina-lang.net/std/mem/slice.html) with a pointer to the first element and a length. They are commonly passed around by value, as they already contain a pointer inside.
 
@@ -2192,6 +2192,7 @@ Common lints:
  - `uninitialized_field` - A field is skipped in a struct initializer.
  - `unused_must_use` - A result of a function call is not used. This is notably used on functions that return a `Result` to guard against forgetting to handle the error case.
  - `dangling_pointer` - A function returns a pointer to one of its own variables, or a slice of one, which is gone by the time the caller uses it.
+ - `shift_overflow` - An integer is shifted by a constant that is not less than the bits it has.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported but not used.

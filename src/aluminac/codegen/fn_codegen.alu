@@ -1825,7 +1825,7 @@ impl FnCodegen {
 
         // The arguments, as the signature passes them (after the result's
         // buffer, if any); those past the parameters of a variadic function
-        // as they are.
+        // as C promotes them.
         let arg_vals: std::collections::Vector<LLVMValueRef> = std::collections::Vector::new();
         defer arg_vals.free();
         let ret_buf = std::mem::zeroed::<LLVMValueRef>();
@@ -1839,7 +1839,7 @@ impl FnCodegen {
                 let v = self.exact_value("argument", value, sig.originals[i]);
                 arg_vals.push(self.to_abi(v, sig.params[i], sig.originals[i]));
             } else {
-                arg_vals.push(if LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMTypeKind::Void { LLVMGetUndef(self.ctx.zst_member_type()) } else { value });
+                arg_vals.push(self.promoted(value, arg.ty));
             }
         }
 
@@ -1854,6 +1854,30 @@ impl FnCodegen {
             LLVMGetUndef(self.ctx.void_type)
         } else {
             self.from_abi(call_val, sig.ret, sig.ret_original)
+        }
+    }
+
+    /// An argument of a variadic function that is not one of its parameters: C
+    /// makes small integers `int` and `float` `double`.
+    fn promoted(self: &mut FnCodegen, value: LLVMValueRef, ty: &IrTy) -> LLVMValueRef {
+        if LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMTypeKind::Void {
+            return LLVMGetUndef(self.ctx.zst_member_type());
+        }
+        if ty.tag != IrTyTag::Builtin {
+            return value;
+        }
+        let n = self.temp_cname();
+        if ty.builtin() == BuiltinType::F32 {
+            LLVMBuildFPExt(self.ctx.builder, value, LLVMDoubleTypeInContext(self.ctx.context), n)
+        } else if (ty.builtin().is_integer() || ty.builtin() == BuiltinType::Bool) && ty.builtin().bit_width() < 32 {
+            let int_type = LLVMInt32TypeInContext(self.ctx.context);
+            if ty.builtin().is_signed() {
+                LLVMBuildSExt(self.ctx.builder, value, int_type, n)
+            } else {
+                LLVMBuildZExt(self.ctx.builder, value, int_type, n)
+            }
+        } else {
+            value
         }
     }
 

@@ -186,7 +186,7 @@ aluminac --check main.alu words.alu
 
 ## Debug it
 
-- `--debug` compiles in more checks, in particular of indices and slices that are out of bounds. Without it, `v[10]` in a vector of 3 is undefined behavior, as in C. Use it during development.
+- `--debug` compiles in more checks, in particular of indices and slices that are out of bounds. Without it, `v[10]` in a vector of 3 is undefined behavior, as in C. When the program fails, by a panic, a null pointer or endless recursion, it also prints which functions were called. Use it during development.
 - `-g` adds debug information, for lldb and gdb. `alumina-lldb` comes with the compiler: it runs lldb (which has to be installed) and also shows the standard library's types (such as `Vector` and `StringBuf`) by their contents.
 
 ```bash
