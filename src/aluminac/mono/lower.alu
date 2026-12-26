@@ -4857,6 +4857,7 @@ impl Mono {
         // 6. Drive iteration: const-eval .next() repeatedly, lower body per value
         let stmts: Vector<&IrExpr> = Vector::new();
         let loop_var_id = expr.id()._value;
+        let diverges = false;
 
         loop {
             let next_result = self.const_evaluator(&sf_vars).eval(ir_next_call);
@@ -4912,6 +4913,12 @@ impl Mono {
             }
 
             stmts.push(body_ir);
+
+            // (Nothing after an iteration that does not complete runs.)
+            if body_ir.ty.is_never() {
+                diverges = true;
+                break;
+            }
         }
 
         // Clean up const replacement
@@ -4922,7 +4929,7 @@ impl Mono {
         }
 
         let result_items = self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice());
-        self.mk_block_void(result_items)
+        if diverges { self.mk_block(result_items) } else { self.mk_block_void(result_items) }
     }
 
     // Generate tuple unpacking let-bindings for `for (a, b, ...) in iterable` loops.

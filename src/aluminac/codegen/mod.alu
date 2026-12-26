@@ -921,20 +921,25 @@ impl CodegenCtx {
         }
     }
 
+    fn gen_int_lit(self: &mut CodegenCtx, expr: &IrExpr) -> LLVMValueRef {
+        let ty = self.llvm_type(expr.ty);
+        if LLVMGetTypeKind(ty) == LLVMTypeKind::Pointer {
+            // (A constant pointer that is not to anything, e.g. null.)
+            LLVMConstIntToPtr(LLVMConstInt(self.i64_type, expr.int_val(), 0i32), ty)
+        } else if LLVMGetIntTypeWidth(ty) > 64u32 {
+            // LLVMConstInt only takes 64 bits.
+            let words: [u64; 2];
+            words[0] = expr.int_val();
+            words[1] = expr.int_val_hi();
+            LLVMConstIntOfArbitraryPrecision(ty, 2u32, &words[0])
+        } else {
+            LLVMConstInt(ty, expr.int_val(), 1i32)
+        }
+    }
+
     fn gen_const_init(self: &mut CodegenCtx, expr: &IrExpr) -> LLVMValueRef {
         switch expr.tag {
-        IrTag::IntLit => {
-            let ty = self.llvm_type(expr.ty);
-            if LLVMGetTypeKind(ty) == LLVMTypeKind::Integer
-                && LLVMGetIntTypeWidth(ty) > 64u32 {
-                let words: [u64; 2];
-                words[0] = expr.int_val();
-                words[1] = expr.int_val_hi();
-                LLVMConstIntOfArbitraryPrecision(ty, 2u32, &words[0])
-            } else {
-                LLVMConstInt(ty, expr.int_val(), 1i32)
-            }
-        }
+        IrTag::IntLit => self.gen_int_lit(expr),
         IrTag::FloatLit => {
             let ty = self.llvm_type(expr.ty);
             LLVMConstReal(ty, expr.float_val())

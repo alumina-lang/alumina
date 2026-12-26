@@ -3041,7 +3041,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                         tentative_errors.extend(
                             errors
                                 .into_iter()
-                                .filter(|f| !matches!(f.kind, CodeDiagnostic::TypeHintRequired)),
+                                .filter(|f| !child.diag.is_missing_hint(f)),
                         );
                         Ok(None)
                     }
@@ -3208,7 +3208,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                     tentative_errors.extend(
                         errors
                             .into_iter()
-                            .filter(|f| !matches!(f.kind, CodeDiagnostic::TypeHintRequired)),
+                            .filter(|f| !child.diag.is_missing_hint(f)),
                     );
                     None
                 }

@@ -33,6 +33,10 @@ if [ ! -x "$ALUMINAC" ]; then
 fi
 
 SHARD="${SHARD:-0/1}"
+if ! [[ "$SHARD" =~ ^[0-9]+/[0-9]+$ ]] || [ "${SHARD%/*}" -ge "${SHARD#*/}" ]; then
+    echo "error: SHARD is <i>/<n>, with i from 0 to n - 1 (not \`$SHARD\`)"
+    exit 1
+fi
 INDEX=-1
 
 for src in "$TESTDIR"/*.alu; do
@@ -58,6 +62,8 @@ for src in "$TESTDIR"/*.alu; do
     flags_line=$(grep -m1 '^// ALUMINAC_FLAGS:' "$src" || true)
     if [ -n "$flags_line" ]; then
         extra_flags="${flags_line#// ALUMINAC_FLAGS:}"
+        # (Objects that make builds are next to the compiler, in its profile.)
+        extra_flags="${extra_flags//build\/debug\//$(dirname "$ALUMINAC")/}"
     fi
     # Tests are freestanding unless they ask for the standard library.
     if [[ "$extra_flags" != *"--sysroot "* ]]; then
