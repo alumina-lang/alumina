@@ -153,6 +153,8 @@ struct ConstEvaluator {
     id_gen: &mut IdGen,
     // Function lookup (already monomorphized)
     ir_functions: &[IrFunction],
+    /// Where in `ir_functions` a function is, by its mangled name.
+    fn_indices: &HashMap<&[u8], usize>,
     // Global variable lookup (for const globals)
     ir_globals: &[IrGlobal],
     // Cached const-evaluated values for const globals
@@ -192,6 +194,7 @@ impl ConstEvaluator {
         variables: &mut HashMap<usize, ConstValue>,
         id_gen: &mut IdGen,
         ir_functions: &[IrFunction],
+        fn_indices: &HashMap<&[u8], usize>,
         ir_globals: &[IrGlobal],
         const_values: &HashMap<usize, ConstValue>,
         baked: &HashMap<usize, HeapAlloc>,
@@ -204,6 +207,7 @@ impl ConstEvaluator {
             remapped: HashMap::new(),
             id_gen: id_gen,
             ir_functions: ir_functions,
+            fn_indices: fn_indices,
             ir_globals: ir_globals,
             const_values: const_values,
             return_slot: ConstValue::make_void(),
@@ -1371,11 +1375,9 @@ impl ConstEvaluator {
         }
 
         // Find function body in already-monomorphized IR
-        let func = self.ir_functions.iter_ref().find(|=target_name, e: &IrFunction| -> bool {
-            e.mangled_name == target_name
-        });
-        if func.is_none() { return Result::err(EvalError::Unsupported); }
-        let f = func.unwrap();
+        let idx = self.fn_indices.get(&target_name);
+        if idx.is_none() || idx.unwrap() >= self.ir_functions.len() { return Result::err(EvalError::Unsupported); }
+        let f = &self.ir_functions[idx.unwrap()];
         if f.body.is_none() { return Result::err(EvalError::Unsupported); }
 
         // Evaluate arguments
@@ -1411,6 +1413,7 @@ impl ConstEvaluator {
             remapped: child_remapped,
             id_gen: self.id_gen,
             ir_functions: self.ir_functions,
+            fn_indices: self.fn_indices,
             ir_globals: self.ir_globals,
             const_values: self.const_values,
             return_slot: ConstValue::make_void(),

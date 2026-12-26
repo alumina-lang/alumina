@@ -224,6 +224,36 @@ check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but 
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
 check panic_function 134 "panics.alu:20:38: called" ./panics function
 
+# --check: nothing is written, and code that is not used is checked too.
+cat > unused.alu <<'ALU'
+protocol Named<Self> { fn name(self: &Self) -> &[u8]; fn shout(self: &Self) -> &[u8] { self.name() } }
+fn generic<T>(t: T) -> i32 { t.missing() }
+static UNUSED: i32 = "static";
+fn unused(_x: i32) -> i32 { "function" }
+fn main() {}
+ALU
+rm -f a.out
+check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
+check check_function 1 "unused.alu:4:29" "$ALUMINAC" --check unused.alu
+check check_static 1 "unused.alu:3:22" "$ALUMINAC" --check unused.alu
+check check_generic 1 "error: type mismatch: expected 'i32', got '&[u8]'" "$ALUMINAC" --check unused.alu
+check check_no_errors 0 "" "$ALUMINAC" --check hello.alu
+check check_no_main 0 "" "$ALUMINAC" --check no_main.alu
+check check_no_output 1 "" test -e a.out
+
+# --diagnostics json: each error and warning on a line.
+printf 'fn main() {\n    let a = "\\t\\"\";\n    f(\"ü\", missing);\n}\nfn f(_a: &[u8], _b: i32) {}\n' > json.alu
+json_diagnostics() {
+    "$ALUMINAC" --check --diagnostics json "$@" 2>&1 | python3 -c '
+import json, sys
+for line in sys.stdin:
+    d = json.loads(line)
+    print(d["level"], d["message"], *(d.get(k) for k in ("file", "line", "column", "end_line", "end_column", "lint")), len(d["related"]))'
+}
+check json_error 0 "error could not resolve the path \`missing\` json.alu 3 13 3 20 None" json_diagnostics json.alu
+check json_no_place 0 "error cannot read \`missing.alu\`" json_diagnostics missing.alu
+check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
+
 # The same program is compiled to the same code each time.
 cat > type_ids.alu <<'ALU'
 use std::fmt::debug;

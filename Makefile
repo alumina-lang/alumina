@@ -277,6 +277,11 @@ test-diag: $(ALUMINAC)
 	python3 tests/aluminac/diag_check.py $(ALUMINAC) $(TEST_FILTER)
 	python3 tests/aluminac/hint_check.py $(ALUMINAC)
 
+# The extension for Visual Studio Code (needs Node.js, so it is not in `test`).
+.PHONY: test-vscode
+test-vscode: $(ALUMINAC)
+	cd tools/vscode-highlighting && ALUMINAC=$(abspath $(ALUMINAC)) node --test
+
 # The debug information tests (tests/debuginfo): programs run in lldb.
 test-debuginfo: $(ALUMINAC)
 	LLDB="$(LLDB)" LLVM_DWARFDUMP="$$($(LLVM_CONFIG) --bindir)/llvm-dwarfdump" \

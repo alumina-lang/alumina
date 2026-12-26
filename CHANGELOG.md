@@ -30,6 +30,8 @@ If you have used `alumina-boot`:
 ### Tools
 
 - Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
+- `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.
+- The extension for Visual Studio Code shows them in the editor.
 - `install.sh` installs the latest release. There are archives and container images too.
 - `alumina-lldb` is lldb with formatters for the standard library's types.
 - A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).

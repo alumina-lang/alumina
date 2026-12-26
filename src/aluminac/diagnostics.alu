@@ -398,10 +398,12 @@ struct DiagnosticContext {
     errors: std::collections::Vector<CodeDiagnostic>,
     has_errors: bool,
     has_warnings: bool,
+    /// Whether to print them as JSON.
+    json: bool,
 }
 
 impl DiagnosticContext {
-    fn new(default_action: LintAction) -> DiagnosticContext {
+    fn new(default_action: LintAction, json: bool) -> DiagnosticContext {
         DiagnosticContext {
             files: std::collections::Vector::new(),
             locations: std::collections::Vector::new(),
@@ -416,6 +418,7 @@ impl DiagnosticContext {
             errors: std::collections::Vector::new(),
             has_errors: false,
             has_warnings: false,
+            json: json,
         }
     }
 
@@ -618,24 +621,16 @@ impl DiagnosticContext {
         if result.is_empty() { span } else { result }
     }
 
-    fn emit_all(self: &DiagnosticContext) {
-        let stderr = StdioStream::stderr();
-        let f = std::io::BufferedWriter::new(&stderr, 4096);
-        defer {
-            let _ = f.flush();
-            f.free();
-        };
+    /// The diagnostics to show (their indexes).
+    fn shown(self: &DiagnosticContext) -> std::collections::Vector<usize> {
+        let shown: std::collections::Vector<usize> = std::collections::Vector::new();
         // Of adjacent diagnostics of the same kind at the same place, only
         // the first one is shown (generic code gives them for each instance).
         let prev_kind: Option<CodeDiagKind> = Option::none();
         let prev_span = Span::empty();
         // Whether the last diagnostic is not shown (nor are its notes).
         let skipped = false;
-        // Whether the code around a diagnostic in the standard library is
-        // still to be shown: that of the program which leads to it.
-        let show_use = false;
-        for i in 0usize..self.errors.len() {
-            let diag = &self.errors[i];
+        for (i, diag) in self.errors.iter_ref().enumerate() {
             if diag.attached && skipped {
                 continue;
             }
@@ -649,9 +644,100 @@ impl DiagnosticContext {
             }
             prev_kind = Option::some(diag.kind);
             prev_span = diag.span;
-            if diag.level == DiagLevel::Allowed {
-                continue;
+            if diag.level != DiagLevel::Allowed {
+                shown.push(i);
             }
+        }
+        shown
+    }
+
+    /// An error that is not about a place in the program.
+    fn emit_message(self: &DiagnosticContext, message: &[u8]) {
+        if self.json {
+            eprintln!("{{\"level\":\"error\",\"message\":{},\"related\":[]}}", JsonString { value: message });
+        } else {
+            eprintln!("error: {}", message);
+        }
+    }
+
+    /// Print the diagnostics as JSON, each on a line:
+    ///
+    /// `{"level":"error","message":"...","file":"main.alu","line":3,"column":5,
+    /// "end_line":3,"end_column":9,"lint":"...","related":[...]}`
+    ///
+    /// `level` is `error`, `warning`, `note` or `hint`; in `related` are the
+    /// notes and hints on it. The first line and column are 1, and columns are
+    /// counted in bytes. Without a place, there is no `file` or what follows
+    /// from it, and `lint` is only there for the warnings which have one.
+    fn emit_json<F: std::fmt::Formatter<F>>(self: &DiagnosticContext, f: &mut F) -> std::fmt::Result {
+        let shown = self.shown();
+        defer shown.free();
+        // Whether there is a diagnostic to be closed, and one in `related`.
+        let is_open = false;
+        let has_related = false;
+        for i in shown {
+            let diag = &self.errors[i];
+            if !diag.attached {
+                if is_open {
+                    f.write_str("]}\n")?;
+                }
+            } else if has_related {
+                f.write_str(",")?;
+            }
+            let level: &[u8] = switch diag.level {
+                DiagLevel::Error => "error",
+                DiagLevel::Warning => "warning",
+                DiagLevel::Hint => "hint",
+                _ => "note",
+            };
+            let message = std::fmt::format!("{}", diag)?;
+            #[allow(defer_in_a_loop)]
+            defer message.free();
+            write!(f, "{{\"level\":\"{}\",\"message\":{}", level, JsonString { value: message.as_slice() })?;
+            let span = self.shown_span(diag.span);
+            if span.file_id < self.files.len() as u32 && !span.is_empty() {
+                let file = &self.files[span.file_id as usize];
+                let (line, column) = file.line_col(span.start);
+                let (end_line, end_column) = file.line_col(span.end);
+                write!(f, ",\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}",
+                    JsonString { value: file.path }, line, column, end_line, end_column)?;
+            }
+            if !diag.lint.is_empty() {
+                write!(f, ",\"lint\":\"{}\"", diag.lint)?;
+            }
+            if diag.attached {
+                f.write_str("}")?;
+                has_related = true;
+            } else {
+                f.write_str(",\"related\":[")?;
+                is_open = true;
+                has_related = false;
+            }
+        }
+        if is_open {
+            f.write_str("]}\n")?;
+        }
+        std::fmt::Result::ok(())
+    }
+
+    fn emit_all(self: &DiagnosticContext) {
+        let stderr = StdioStream::stderr();
+        let f = std::io::BufferedWriter::new(&stderr, 4096);
+        defer {
+            let _ = f.flush();
+            f.free();
+        };
+        if self.json {
+            let _ = self.emit_json(&f);
+            return;
+        }
+        let shown = self.shown();
+        defer shown.free();
+        // Whether the code around a diagnostic in the standard library is
+        // still to be shown: that of the program which leads to it.
+        let show_use = false;
+        for i in shown {
+            let diag = &self.errors[i];
             let level_str: &[u8] = switch diag.level {
                 DiagLevel::Error => "error",
                 DiagLevel::Warning => "warning",
@@ -774,6 +860,29 @@ impl DiagnosticContext {
     }
 }
 
+/// A string that is formatted as in JSON.
+struct JsonString {
+    value: &[u8]
+}
+
+impl JsonString {
+    fn fmt<F: std::fmt::Formatter<F>>(self: &JsonString, f: &mut F) -> std::fmt::Result {
+        use std::fmt::hex;
+
+        f.write_str("\"")?;
+        for c in self.value {
+            switch c {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                '\n' => f.write_str("\\n")?,
+                '\t' => f.write_str("\\t")?,
+                _ => if c < 0x20 { write!(f, "\\u{}", c.hex().zero_pad(4))?; } else { f.write_byte(c)?; },
+            }
+        }
+        f.write_str("\"")
+    }
+}
+
 fn count_digits(n: u32) -> u32 {
     if n == 0u32 { return 1u32; }
     let count: u32 = 0;
@@ -798,7 +907,7 @@ mod tests {
 
     #[test]
     fn test_innermost_lint_level_wins() {
-        let diag = DiagnosticContext::new(LintAction::Warn);
+        let diag = DiagnosticContext::new(LintAction::Warn, false);
         defer diag.free();
         diag.add_override(LintOverride { span: span(0, 100), lint: "", action: LintAction::Deny });
         diag.add_override(LintOverride { span: span(10, 50), lint: "unused_variable", action: LintAction::Allow });
@@ -816,7 +925,7 @@ mod tests {
 
     #[test]
     fn test_lint_given_once_per_place() {
-        let diag = DiagnosticContext::new(LintAction::Warn);
+        let diag = DiagnosticContext::new(LintAction::Warn, false);
         defer diag.free();
         diag.emit(lint_at(1, 2));
         diag.attach(CodeDiagnostic::generic_note(span(3, 4), "in instantiation of ..."));

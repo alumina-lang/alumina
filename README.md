@@ -167,7 +167,7 @@ aluminac hello.alu -o hello
 ./hello
 ```
 
-[Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) has syntax highlighting for Visual Studio Code.
+[Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) is an extension for Visual Studio Code, with syntax highlighting and the compiler's errors.
 
 ## With Docker or Podman
 
@@ -232,6 +232,7 @@ A program with several modules is given as all of its files. A file is the modul
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
+- `--check`: only look for errors, also in functions that the program does not use (`--diagnostics json` prints them for other programs, such as editors)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
 - `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
 - `--cfg coroutines`: coroutines (e.g. [`examples/coroutines.alu`](./examples/coroutines.alu))

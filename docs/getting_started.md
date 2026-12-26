@@ -171,6 +171,16 @@ aluminac --test main.alu words.alu -o wordcount-test
 
 `./wordcount-test --help` lists its options, for example to run only some of the tests.
 
+## Check it
+
+`--check` only looks for errors and does not make a program, which is faster. It also finds errors in functions that nothing uses yet, which are not compiled otherwise:
+
+```bash
+aluminac --check main.alu words.alu
+```
+
+(What a generic function does with its parameters is only checked where it is used.) With `--diagnostics json`, errors and warnings are printed for other programs to read, such as editors.
+
 ## Debug it
 
 - `--debug` compiles in more checks, in particular of indices and slices that are out of bounds. Without it, `v[10]` in a vector of 3 is undefined behavior, as in C. Use it during development.
@@ -232,6 +242,6 @@ aluminac zlib.alu --link-args "-lz" -o zlib
 - The [language guide](./lang_guide.md): macros, protocols, compile-time evaluation, reflection, coroutines
 - The [examples](../examples)
 - The [standard library](https://docs.alumina-lang.net)
-- [Syntax highlighting for Visual Studio Code](../tools/vscode-highlighting)
+- [An extension for Visual Studio Code](../tools/vscode-highlighting), which shows errors when a file is saved
 - `aluminac --help`
 - Something is wrong or missing? [Open an issue](https://github.com/alumina-lang/alumina/issues)

@@ -764,6 +764,8 @@ fn monomorphize(
     diag: &mut DiagnosticContext,
     items: &[Item],
     test_mode: bool,
+    // Also what the program does not use, to find the errors in it.
+    check_all: bool,
     const_eval_limits: const_eval::Limits,
 ) -> CompilationUnit {
     let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items, const_eval_limits);
@@ -775,7 +777,9 @@ fn monomorphize(
         let item = &items[ii];
         if item.tag == ItemTag::Function {
             let fn_def = item.fn_def();
-            let is_root = false;
+            // (What `Self` is in a protocol's methods depends on the type.)
+            let is_root = check_all && fn_def.body.is_some() && !ctx.is_in_sysroot(fn_def.span)
+                && !ctx.proto_method_proto_gp_ids.contains(&fn_def.id._value);
             for attr in fn_def.attributes {
                 if attr.tag == AttrTag::Export {
                     is_root = true;
@@ -801,7 +805,8 @@ fn monomorphize(
         } else if item.tag == ItemTag::Static {
             let def = item.static_def();
             // (As for functions.)
-            if def.generic_params.is_empty() && def.captures.is_empty() && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export }) {
+            let is_root = check_all && !ctx.is_in_sysroot(def.span) || def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export });
+            if is_root && def.generic_params.is_empty() && def.captures.is_empty() {
                 let mono = Mono::new(&ctx);
                 mono.lower_static_ref(def, &[]);
                 mono.free();

@@ -26,6 +26,8 @@ enum OutputFormat {
     LlvmIr,
     Bitcode,
     Executable,
+    /// None: only the errors and warnings (`--check`).
+    Check,
 }
 
 enum OptLevel {
@@ -55,6 +57,8 @@ struct CompilerOptions {
     extra_link_args: &[u8],
     /// What to do with warnings that no attribute is about.
     warnings: LintAction,
+    /// Print diagnostics as JSON (see `DiagnosticContext::emit_json`).
+    json: bool,
     const_eval_limits: const_eval::Limits,
 }
 
@@ -74,6 +78,7 @@ impl CompilerOptions {
             target_cpu: Option::none(),
             extra_link_args: "",
             warnings: LintAction::Warn,
+            json: false,
             const_eval_limits: const_eval::Limits::default(),
         }
     }
@@ -112,6 +117,15 @@ struct Compiler {
     main_file: &[u8],
 }
 
+/// Report an error that is not about a place in the program.
+macro report_error($compiler, $args...) {
+    {
+        let message = std::fmt::format!($args$...).unwrap();
+        $compiler.diag.emit_message(message.as_slice());
+        message.free();
+    }
+}
+
 struct SourceEntry {
     path: &[u8],
     contents: &[u8],
@@ -124,7 +138,7 @@ impl Compiler {
             arena: Arena::new(),
             target: target,
             id_gen: IdGen::new(),
-            diag: DiagnosticContext::new(options.warnings),
+            diag: DiagnosticContext::new(options.warnings, options.json),
             scopes: ScopeArena::new(),
             options: options,
             source_files: Vector::new(),
@@ -147,7 +161,7 @@ impl Compiler {
     fn add_source_file(self: &mut Compiler, path: &[u8], module_path: &[u8]) -> bool {
         let result = std::fs::File::read_to_string(Path::new(path));
         if result.is_err() {
-            eprintln!("error: cannot read `{}`: {}", path, result.unwrap_err());
+            report_error!(self, "cannot read `{}`: {}", path, result.unwrap_err());
             return false;
         }
         let source = result.unwrap();
@@ -169,7 +183,7 @@ impl Compiler {
     /// e.g. sysroot/std/mem.alu -> "std::mem", sysroot/std/mod.alu -> "std"
     fn load_sysroot(self: &mut Compiler) -> bool {
         if self.options.sysroot.is_none() {
-            eprintln!("error: cannot find the standard library: set `ALUMINA_SYSROOT` or pass `--sysroot <dir>`");
+            report_error!(self, "cannot find the standard library: set `ALUMINA_SYSROOT` or pass `--sysroot <dir>`");
             return false;
         }
         let sysroot = self.options.sysroot.unwrap();
@@ -194,7 +208,7 @@ impl Compiler {
 
             let dir_iter_result = read_directory(dir_path.as_path());
             if dir_iter_result.is_err() {
-                eprintln!("error: cannot read the standard library in `{}`: {}", dir_path, dir_iter_result.unwrap_err());
+                report_error!(self, "cannot read the standard library in `{}`: {}", dir_path, dir_iter_result.unwrap_err());
                 dir_path.free();
                 mod_prefix.free();
                 return false;
@@ -279,7 +293,7 @@ impl Compiler {
                     let file_path_slice = file_path.inner.as_slice();
                     let read_result = std::fs::File::read_to_string(file_path.as_path());
                     if read_result.is_err() {
-                        eprintln!("error: cannot read `{}`: {}", file_path, read_result.unwrap_err());
+                        report_error!(self, "cannot read `{}`: {}", file_path, read_result.unwrap_err());
                         file_path.free();
                         module_path.free();
                         continue;
@@ -455,7 +469,7 @@ impl Compiler {
             && self.options.extra_link_args.is_empty()
         {
             self.diag.emit_all();
-            eprintln!("error: the program has no `main` function");
+            report_error!(self, "the program has no `main` function");
             return false;
         }
 
@@ -469,6 +483,7 @@ impl Compiler {
             &self.diag,
             items_slice,
             self.options.test_mode,
+            self.options.output_format == OutputFormat::Check,
             self.options.const_eval_limits,
         );
 
@@ -479,6 +494,11 @@ impl Compiler {
         if self.diag.has_errors {
             self.diag.emit_all();
             return false;
+        }
+
+        if self.options.output_format == OutputFormat::Check {
+            self.diag.emit_all();
+            return true;
         }
 
         // Code generation
@@ -512,7 +532,7 @@ impl Compiler {
 
         if self.options.verify_ir {
             if !ctx.verify() {
-                eprintln!("error: LLVM IR verification failed");
+                report_error!(self, "LLVM IR verification failed");
                 if !self.options.dump_ir {
                     ctx.dump();
                 }
@@ -524,7 +544,7 @@ impl Compiler {
         // Run optimization passes if requested
         if self.options.optimize != OptLevel::O0 {
             if !ctx.optimize() {
-                eprintln!("error: LLVM optimization passes failed");
+                report_error!(self, "LLVM optimization passes failed");
                 ctx.free();
                 return false;
             }
@@ -551,7 +571,7 @@ impl Compiler {
                 obj_name.extend_from_slice(".o");
                 let obj_file = obj_name.as_slice();
                 if !ctx.emit_to_object(obj_file) {
-                    eprintln!("error: cannot write `{}`", obj_file);
+                    report_error!(self, "cannot write `{}`", obj_file);
                     ctx.free();
                     return false;
                 }
@@ -562,7 +582,7 @@ impl Compiler {
         };
 
         if !success {
-            eprintln!("error: cannot write `{}`", self.options.output_file);
+            report_error!(self, "cannot write `{}`", self.options.output_file);
         }
 
         ctx.free();
@@ -638,7 +658,7 @@ impl Compiler {
 
         let link_ok = run_shell(cmd.as_slice());
         if !link_ok {
-            eprintln!("error: linking failed (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "linking failed (with the C compiler, `cc`): `{}`", cmd);
         }
 
         // On macOS, debug information stays in the object files (the
@@ -668,7 +688,7 @@ impl Compiler {
         }
         let ok = run_shell(cmd.as_slice());
         if !ok {
-            eprintln!("error: cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
         }
         ok
     }
@@ -801,6 +821,14 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "-S" => options.output_format = OutputFormat::Assembly,
             "-c" => options.output_format = OutputFormat::Object,
             "--emit-llvm" => options.output_format = OutputFormat::LlvmIr,
+            "--check" => options.output_format = OutputFormat::Check,
+            "--diagnostics" => {
+                switch value!(arg) {
+                    "json" => options.json = true,
+                    "text" => options.json = false,
+                    _ => usage_error("expected `text` or `json`, not", args[i]),
+                }
+            },
             "--emit-bc" => options.output_format = OutputFormat::Bitcode,
             "-O0" => options.optimize = OptLevel::O0,
             "-O", "-O1" => options.optimize = OptLevel::O1,
@@ -952,6 +980,8 @@ const USAGE: &[u8] = std::concat!(
     "  -o <file>           Output file (default: a.out)\n",
     "  -c                  Emit an object file\n",
     "  -S                  Emit assembly\n",
+    "  --check             Only show errors and warnings, also those of functions\n",
+    "                      that the program does not use\n",
     "  --emit-llvm         Emit LLVM IR\n",
     "  --emit-bc           Emit LLVM bitcode\n",
     "  -O/-O1/-O2/-O3/-Os  Optimization level (default: -O0)\n",
@@ -966,6 +996,7 @@ const USAGE: &[u8] = std::concat!(
     "  --cfg <key[=value]> Set a conditional compilation key\n",
     "  --test              Build the unit test runner\n",
     "  --link-args <args>  Extra arguments for the linker\n",
+    "  --diagnostics json  Print errors and warnings as JSON, one per line\n",
     "  -Z allow-warnings   Do not show warnings\n",
     "  -Z deny-warnings    Make warnings errors\n",
     "  -Z const-eval-max-iterations=<n>, -Z const-eval-max-depth=<n>\n",
