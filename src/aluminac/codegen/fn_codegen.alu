@@ -439,8 +439,10 @@ impl FnCodegen {
         LLVMBuildLoad2(self.ctx.builder, to, slot, self.temp_cname())
     }
 
-    /// A stack slot of type `ty`, aligned as `align_of`, in the entry block
-    /// (so that one in a loop is not allocated again at each iteration).
+    /// A stack slot of type `ty`, aligned as `align_of`. All of them but those
+    /// at the start of the function are allocated with this, in the entry
+    /// block: elsewhere, one in a loop would take more of the stack at each
+    /// iteration (and LLVM only optimizes those in the entry block).
     fn entry_alloca(self: &mut FnCodegen, ty: LLVMTypeRef, align_of: LLVMTypeRef) -> LLVMValueRef {
         let current = LLVMGetInsertBlock(self.ctx.builder);
         // (Positioning before an instruction takes its debug location too.)
@@ -741,11 +743,7 @@ impl FnCodegen {
                 }
                 IrTyTag::Slice => {
                     // Slice indexing: extract data pointer, then GEP
-                    let slice_llvm = self.ctx.llvm_type(lhs_ty);
-                    let slice_alloca = LLVMBuildAlloca(self.ctx.builder, slice_llvm, self.temp_cname());
-                    LLVMBuildStore(self.ctx.builder, base_val, slice_alloca);
-                    let ptr_ptr = LLVMBuildStructGEP2(self.ctx.builder, slice_llvm, slice_alloca, SLICE_DATA_FIELD, self.temp_cname());
-                    let data_ptr = LLVMBuildLoad2(self.ctx.builder, self.ctx.ptr_type, ptr_ptr, self.temp_cname());
+                    let data_ptr = LLVMBuildExtractValue(self.ctx.builder, base_val, SLICE_DATA_FIELD, self.temp_cname());
                     let typed_ptr = LLVMBuildBitCast(
                         self.ctx.builder, data_ptr,
                         LLVMPointerType(elem_ty, 0),
@@ -857,7 +855,7 @@ impl FnCodegen {
             }
 
             // Create an alloca, store fields, load result
-            let alloca = LLVMBuildAlloca(self.ctx.builder, llvm_ty, self.temp_cname());
+            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
 
             if expr.ir_ty().tag == IrTyTag::Struct && expr.ir_ty().struct_ref().is_union {
                 // Union: store the single initialized field via bitcast
@@ -905,7 +903,7 @@ impl FnCodegen {
             }
 
             let llvm_ty = self.ctx.llvm_type(expr.ty);
-            let alloca = LLVMBuildAlloca(self.ctx.builder, llvm_ty, self.temp_cname());
+            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
 
             for (i, elem_expr) in expr.items().iter().enumerate() {
                 let elem_val = self.gen_expr(elem_expr);
@@ -934,7 +932,7 @@ impl FnCodegen {
             if expr.items().len() == 0usize {
                 return LLVMGetUndef(llvm_ty);
             }
-            let alloca = LLVMBuildAlloca(self.ctx.builder, llvm_ty, self.temp_cname());
+            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
 
             for (i, elem_expr) in expr.items().iter().enumerate() {
                 let elem_val = self.gen_expr(elem_expr);
@@ -1120,7 +1118,7 @@ impl FnCodegen {
 
                 if expected_kind == LLVMTypeKind::Struct && llvm_field_count == alumina_field_count {
                     // Build a tuple by extracting each field and coercing
-                    let alloca = LLVMBuildAlloca(self.ctx.builder, expected_ty, self.temp_cname());
+                    let alloca = self.entry_alloca(expected_ty, expected_ty);
                     for i in 0u32..llvm_field_count {
                         let field_val = LLVMBuildExtractValue(self.ctx.builder, call_result, i, self.temp_cname());
                         let expected_field_ty = LLVMStructGetTypeAtIndex(expected_ty, i);
@@ -1234,12 +1232,7 @@ impl FnCodegen {
             if val_ty == target_ty {
                 val
             } else {
-                // Use alloca + store + load for type punning (like C union)
-                let alloca = LLVMBuildAlloca(self.ctx.builder, val_ty, self.temp_cname());
-                LLVMBuildStore(self.ctx.builder, val, alloca);
-                let cast_ptr = LLVMBuildBitCast(self.ctx.builder, alloca,
-                    LLVMPointerType(target_ty, 0u32), self.temp_cname());
-                LLVMBuildLoad2(self.ctx.builder, target_ty, cast_ptr, self.temp_cname())
+                self.reinterpret(val, val_ty, target_ty)
             }
         }
         _ => {
@@ -1365,14 +1358,10 @@ impl FnCodegen {
                 }
                 IrTyTag::Slice => {
                     // Slice lvalue indexing: extract data pointer, then GEP
-                    let slice_llvm = self.ctx.llvm_type(lhs_ty);
                     let elem_ty = self.ctx.llvm_type(lhs_ty.inner());
                     // (A zero-sized element: a stride of 0.)
                     let safe_elem = self.ctx.value_type(elem_ty);
-                    let slice_alloca = LLVMBuildAlloca(self.ctx.builder, slice_llvm, self.temp_cname());
-                    LLVMBuildStore(self.ctx.builder, base, slice_alloca);
-                    let ptr_ptr = LLVMBuildStructGEP2(self.ctx.builder, slice_llvm, slice_alloca, SLICE_DATA_FIELD, self.temp_cname());
-                    let data_ptr = LLVMBuildLoad2(self.ctx.builder, self.ctx.ptr_type, ptr_ptr, self.temp_cname());
+                    let data_ptr = LLVMBuildExtractValue(self.ctx.builder, base, SLICE_DATA_FIELD, self.temp_cname());
                     let typed_ptr = LLVMBuildBitCast(
                         self.ctx.builder, data_ptr,
                         LLVMPointerType(safe_elem, 0),
@@ -1400,7 +1389,7 @@ impl FnCodegen {
             if self.is_void_type(ty) {
                 return LLVMGetUndef(self.ctx.ptr_type);
             }
-            let alloca = LLVMBuildAlloca(self.ctx.builder, ty, self.temp_cname());
+            let alloca = self.entry_alloca(ty, ty);
             LLVMSetAlignment(alloca, self.ctx.alignment_of(expr.ty));
             LLVMBuildStore(self.ctx.builder, val, alloca);
             alloca
@@ -2206,10 +2195,7 @@ impl FnCodegen {
             }
         } else {
             // Store-and-load reinterpret for aggregate/other type mismatches
-            let alloca = LLVMBuildAlloca(self.ctx.builder, val_ty, self.temp_cname());
-            LLVMBuildStore(self.ctx.builder, val, alloca);
-            let cast_ptr = LLVMBuildBitCast(self.ctx.builder, alloca, LLVMPointerType(target_ty, 0), self.temp_cname());
-            LLVMBuildLoad2(self.ctx.builder, target_ty, cast_ptr, self.temp_cname())
+            self.reinterpret(val, val_ty, target_ty)
         }
     }
 
