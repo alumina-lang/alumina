@@ -1,0 +1,86 @@
+// Variables without a type that are used as an index are `usize`.
+// BOOT_DIVERGES: they are `i32` for alumina-boot
+// ALUMINAC_FLAGS: --sysroot sysroot
+
+use std::collections::Vector;
+
+fn is_usize<T>(_value: T) -> bool {
+    std::mem::size_of::<T>() == 8
+}
+
+fn count_words(text: &[u8]) -> usize {
+    let i = 0;
+    let count = 0;
+    while i < text.len() {
+        while i < text.len() && text[i] == ' ' { i += 1; }
+        let start = i;
+        while i < text.len() && text[i] != ' ' { i += 1; }
+        if start < i { count += 1; }
+    }
+    // (`count` is not an index.)
+    assert!(is_usize(i) && !is_usize(count));
+    count as usize
+}
+
+fn sum(values: &[i32]) -> i32 {
+    let total = 0;
+    for i in 0..3 { total += values[i]; }
+    for i in 0..=2 { total += values[i]; }
+    let f = |=values| -> i32 { let j = 1; values[j] };
+    let last = 2;
+    total + f() + values[0..last][1]
+}
+
+// An index in only one branch of a `when` does not count.
+fn first<T>(x: T, values: &[i32]) -> i32 {
+    let i = 0;
+    when x is i32 {
+        assert!(!is_usize(i));
+        i + x
+    } else {
+        values[i as usize]
+    }
+}
+
+// What an index is added to, or compared with, may be something else.
+fn pointers(values: &[i32]) -> i32 {
+    let p = if values.len() > 0 { &values[0] } else { null };
+    let q = &values[2];
+    let step = 1;
+    let sum = values[step];
+    p += step;
+    sum += *p;
+    let back = -1 * (q - &values[1]);
+    q += back;
+    q += step;
+    let left = 1 + (q - p);
+    while p - &values[0] < left && left > 0 {
+        p += step;
+        left -= 1;
+    }
+    sum * 100 + *p * 10 + *q
+}
+
+fn main() {
+    assert!(pointers(&[1, 2, 3, 4]) == 433);
+    assert!(count_words("ab  cde f") == 3);
+    assert!(sum(&[1, 2, 3]) == 16);
+    assert!(first(5, &[1]) == 5);
+    assert!(first(true, &[7]) == 7);
+
+    let v: Vector<i32> = Vector::from_slice(&[5, 6]);
+    defer v.free();
+    let i = 0;
+    v[i] = 9;
+    let j = if i == 0 { 1 } else { 0 };
+    assert!(v[i] == 9 && v[j] == 6);
+
+    // With a type (or a suffix), it stays what it is.
+    let k: u8 = 1;
+    let n = 1u16;
+    assert!(v[k as usize] == 6 && v[n as usize] == 6 && !is_usize(n));
+
+    let _table: [i32; 3] = [1, 2, 3];
+    let index = 2;
+    assert!(_table[index] == 3);
+}

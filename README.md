@@ -145,7 +145,7 @@ To be done:
 - A good story for third-party libraries (something like `crates.io` maybe?)
 - Various rough edges, bugs and missing features
 
-Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md) (and for `aluminac`, in its [development log](./docs/internals/development_log.md)).
+Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md). [CHANGELOG.md](./CHANGELOG.md) lists what is new.
 
 # Installation
 
@@ -167,7 +167,7 @@ aluminac hello.alu -o hello
 ./hello
 ```
 
-[Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) has syntax highlighting for Visual Studio Code.
+[Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) is an extension for Visual Studio Code, with syntax highlighting and the compiler's errors.
 
 ## With Docker or Podman
 
@@ -226,12 +226,17 @@ aluminac examples/hello_world.alu -o hello_world
 
 A program with several modules is given as all of its files. A file is the module of the same name, or the one given as `<module path>=<file>` (e.g. `my::module=./my/module.alu`); the program's `main` is in one of them.
 
+Of a directory, all files are used, and are modules named after their path in it: with `aluminac src -o program`, `src/net/http.alu` is `net::http` and `src/net/mod.alu` is `net`. With `<module path>=<directory>`, they are in that module.
+
 `aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
+- `--run`: run the program too, without keeping it (`aluminac --run hello.alu -- argument`)
+- `--check`: only look for errors, also in functions that are not used
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
+- `--check`: only look for errors, also in functions that the program does not use (`--diagnostics json` prints them for other programs, such as editors)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
 - `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))
 - `--cfg coroutines`: coroutines (e.g. [`examples/coroutines.alu`](./examples/coroutines.alu))
@@ -258,7 +263,7 @@ The formatters can also be loaded in any lldb with `command script import tools/
 
 # Contributing
 
-Issues, pull requests, and feature requests are most welcome.
+Issues, pull requests, and feature requests are most welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) has the practical side: setting up, which tests a change needs, and conventions.
 
 ## Repository layout
 
@@ -285,7 +290,6 @@ Standard library contributions are especially welcome! Ideas for contribution:
 
 - Better / more performant algorithms and collections (sorting, HashMap, ...)
 - Port the standard library to other platforms (e.g. Windows) or libc implementations
-- Unix domain socket support
 - More test cases and documentation / example code for existing functionality
 
 ## Projects using Alumina

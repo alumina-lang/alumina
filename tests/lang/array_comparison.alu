@@ -1,0 +1,66 @@
+//! Arrays and slices compare like their elements.
+
+use std::cmp::Equatable;
+use std::fmt::format;
+
+struct LastDigit { n: i32 }
+
+impl LastDigit {
+    fn equals(self: &LastDigit, other: &LastDigit) -> bool { self.n % 10 == other.n % 10 }
+    mixin Equatable<LastDigit>;
+}
+
+#[test]
+fn numbers() {
+    assert!([1, 2, 3] == [1, 2, 3]);
+    assert!([1, 2, 3] != [1, 2, 4]);
+    assert!([[1], [2]] == [[1], [2]]);
+    assert!([[1], [2]] != [[1], [3]]);
+}
+
+#[test]
+fn strings() {
+    // (Not the same pointers.)
+    let a = format!("{}", 1).unwrap();
+    defer a.free();
+    let b = format!("{}", 1).unwrap();
+    defer b.free();
+
+    assert!([a[..]] == [b[..]]);
+    assert!([(1, a[..])] == [(1, b[..])]);
+    assert!((1, [a[..]]) == (1, [b[..]]));
+}
+
+#[test]
+fn own_equals() {
+    let a = [LastDigit { n: 1 }, LastDigit { n: 2 }];
+    let b = [LastDigit { n: 11 }, LastDigit { n: 12 }];
+    assert!(a == b);
+    assert!(a[..] == b[..]);
+}
+
+#[test]
+fn floating_point() {
+    let zero = 0.0;
+    let nan = zero / zero;
+    assert!([zero] == [-zero]);
+    assert!([zero][..] == [-zero][..]);
+    assert!([nan] != [nan]);
+    assert!([nan][..] != [nan][..]);
+}
+
+#[test]
+fn large() {
+    let a: [i32; 100000] = std::mem::zeroed();
+    let b = a;
+    assert!(a == b);
+    b[99999] = 1;
+    assert!(a != b);
+}
+
+const IN_CONST: bool = [1, 2] == [1, 2] && ["a"] != ["b"];
+
+#[test]
+fn constants() {
+    assert!(IN_CONST);
+}

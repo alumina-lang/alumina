@@ -750,6 +750,83 @@ impl IrExpr {
         }
     }
 
+    /// Whether there is something to calculate in it (a plain constant).
+    fn has_arithmetic(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::Unary, IrTag::Binary => true,
+            IrTag::Cast => self.ty.tag != IrTyTag::Pointer || self.lhs().ty.tag != IrTyTag::Pointer || self.lhs().has_arithmetic(),
+            IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit => self.children().any(IrExpr::has_arithmetic),
+            _ => false,
+        }
+    }
+
+    /// Whether it is (made of) literals and addresses that the linker can
+    /// calculate, once the other arithmetic in it has been done.
+    fn is_known_to_linker(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
+            IrTag::Void, IrTag::Zeroed, IrTag::Undef => true,
+            IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit => self.children().all(IrExpr::is_known_to_linker),
+            _ => self.is_linked_address(),
+        }
+    }
+
+    /// Whether it is the address of a global or a function, maybe with an
+    /// offset, and as large as an address. The offset has to be small and
+    /// positive: the linker of macOS only stores addresses in or after the
+    /// program, and gets others wrong without saying so.
+    fn is_linked_address(self: &IrExpr) -> bool {
+        let offset = self.linked_address_offset();
+        offset.is_some() && offset.unwrap() >= 0 && offset.unwrap() < 1 << 30
+    }
+
+    /// Whether there is an address with any other offset in it.
+    fn has_far_address(self: &IrExpr) -> bool {
+        if self.linked_address_offset().is_some() {
+            !self.is_linked_address()
+        } else {
+            self.children().any(IrExpr::has_far_address)
+        }
+    }
+
+    /// The value of an integer literal, by its type.
+    fn signed_literal(self: &IrExpr) -> i128 {
+        if self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_signed() {
+            let unused = 64 - std::cmp::min(self.ty.builtin().bit_width(), 64);
+            (((self.int_val() << unused) as i64) >> unused) as i128
+        } else {
+            self.int_val() as i128
+        }
+    }
+
+    /// The offset from the address of a global or a function that it is, if it
+    /// is one.
+    fn linked_address_offset(self: &IrExpr) -> Option<i128> {
+        use std::option::try;
+
+        switch self.tag {
+            IrTag::FnRef => Option::some(0),
+            IrTag::Ref => if self.lhs().tag == IrTag::GlobalRef { Option::some(0) } else { Option::none() },
+            IrTag::Cast => {
+                let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
+                    || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() == 64;
+                if has_room { self.lhs().linked_address_offset() } else { Option::none() }
+            }
+            IrTag::Binary => {
+                if self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit {
+                    Option::some(self.rhs().linked_address_offset()? + self.lhs().signed_literal())
+                } else if self.bin_op() == BinOp::Add && self.rhs().tag == IrTag::IntLit {
+                    Option::some(self.lhs().linked_address_offset()? + self.rhs().signed_literal())
+                } else if self.bin_op() == BinOp::Sub && self.rhs().tag == IrTag::IntLit {
+                    Option::some(self.lhs().linked_address_offset()? - self.rhs().signed_literal())
+                } else {
+                    Option::none()
+                }
+            }
+            _ => Option::none(),
+        }
+    }
+
     /// Whether it is a constant a global can be initialized with directly:
     /// literals, aggregates and arithmetic of them, and addresses of globals
     /// and functions.
@@ -1035,6 +1112,11 @@ impl ConstValue {
     }
 
     fn make_float(v: f64, bt: BuiltinType) -> ConstValue {
+        // (The value is one that an `f32` can have. Rounding the result of an
+        // operation on such values is as if it had been done with `f32`s.)
+        if bt == BuiltinType::F32 {
+            v = v as f32 as f64;
+        }
         ConstValue { tag: CValTag::Float, _data: _ConstValueData { float_data: _CVFloatData { builtin_type: bt, float_val: v } } }
     }
 

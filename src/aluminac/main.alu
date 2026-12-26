@@ -26,6 +26,8 @@ enum OutputFormat {
     LlvmIr,
     Bitcode,
     Executable,
+    /// None: only the errors and warnings (`--check`).
+    Check,
 }
 
 enum OptLevel {
@@ -55,13 +57,18 @@ struct CompilerOptions {
     extra_link_args: &[u8],
     /// What to do with warnings that no attribute is about.
     warnings: LintAction,
+    /// Print diagnostics as JSON (see `DiagnosticContext::emit_json`).
+    json: bool,
+    /// Run the program (`--run`), with the arguments after `--`.
+    run: bool,
+    program_args: &[&[u8]],
     const_eval_limits: const_eval::Limits,
 }
 
 impl CompilerOptions {
     fn default() -> CompilerOptions {
         CompilerOptions {
-            output_file: "a.out",
+            output_file: "",
             output_format: OutputFormat::Executable,
             optimize: OptLevel::O0,
             dump_ir: false,
@@ -74,6 +81,9 @@ impl CompilerOptions {
             target_cpu: Option::none(),
             extra_link_args: "",
             warnings: LintAction::Warn,
+            json: false,
+            run: false,
+            program_args: &[],
             const_eval_limits: const_eval::Limits::default(),
         }
     }
@@ -112,6 +122,15 @@ struct Compiler {
     main_file: &[u8],
 }
 
+/// Report an error that is not about a place in the program.
+macro report_error($compiler, $args...) {
+    {
+        let message = std::fmt::format!($args$...).unwrap();
+        $compiler.diag.emit_message(message.as_slice());
+        message.free();
+    }
+}
+
 struct SourceEntry {
     path: &[u8],
     contents: &[u8],
@@ -124,7 +143,7 @@ impl Compiler {
             arena: Arena::new(),
             target: target,
             id_gen: IdGen::new(),
-            diag: DiagnosticContext::new(options.warnings),
+            diag: DiagnosticContext::new(options.warnings, options.json),
             scopes: ScopeArena::new(),
             options: options,
             source_files: Vector::new(),
@@ -144,191 +163,132 @@ impl Compiler {
         });
     }
 
-    fn add_source_file(self: &mut Compiler, path: &[u8], module_path: &[u8]) -> bool {
+    fn add_file(self: &mut Compiler, path: &[u8], module_path: &[u8], in_sysroot: bool) -> bool {
         let result = std::fs::File::read_to_string(Path::new(path));
         if result.is_err() {
-            eprintln!("error: cannot read `{}`: {}", path, result.unwrap_err());
+            report_error!(self, "cannot read `{}`: {}", path, result.unwrap_err());
             return false;
         }
         let source = result.unwrap();
         defer source.free();
 
-        // Empty files register no items; skip them (preserves prior behavior).
-        if source.as_slice().is_empty() {
-            return true;
-        }
-
         // Source text must outlive the StringBuf, so copy it into the arena.
         let contents = self.arena.alloc_slice_copy::<u8>(source.as_slice());
-        self.add_source(path, false, contents, module_path);
+        self.add_source(path, in_sysroot, contents, module_path);
         true
     }
 
-    /// Load all .alu files from the sysroot directory recursively.
-    /// Each file gets a module path derived from its relative path within sysroot.
-    /// e.g. sysroot/std/mem.alu -> "std::mem", sysroot/std/mod.alu -> "std"
+    /// Add the standard library, whose files are modules named after their
+    /// path in it (see `add_directory`).
     fn load_sysroot(self: &mut Compiler) -> bool {
         if self.options.sysroot.is_none() {
-            eprintln!("error: cannot find the standard library: set `ALUMINA_SYSROOT` or pass `--sysroot <dir>`");
+            report_error!(self, "cannot find the standard library: set `ALUMINA_SYSROOT` or pass `--sysroot <dir>`");
             return false;
         }
         let sysroot = self.options.sysroot.unwrap();
-        if sysroot.is_empty() {
-            return true;
+        sysroot.is_empty() || self.add_directory(sysroot, "", true)
+    }
+
+    /// Add all `.alu` files in a directory and those in it as modules in the
+    /// module `prefix`: `net/http.alu` is `net::http`, and `net/mod.alu` `net`.
+    /// Hidden directories, and links to directories, are left out.
+    fn add_directory(self: &mut Compiler, directory: &[u8], prefix: &[u8], in_sysroot: bool) -> bool {
+        let listing = read_directory(Path::new(directory));
+        if listing.is_err() {
+            if in_sysroot {
+                report_error!(self, "cannot read the standard library in `{}`: {}", directory, listing.unwrap_err());
+            } else {
+                report_error!(self, "cannot read `{}`: {}", directory, listing.unwrap_err());
+            }
+            return false;
         }
 
-        // Use a stack for iterative directory traversal
-        // Each entry is (directory_path, module_prefix)
-        // module_prefix is like "" for root, "std" for std/, "std::collections" etc.
-        let dir_stack: Vector<(PathBuf, StringBuf)> = Vector::new();
-        defer dir_stack.free();
-
-        let root_path = PathBuf::from_str(sysroot);
-        let root_prefix = StringBuf::new();
-        dir_stack.push((root_path, root_prefix));
-
-        while !dir_stack.is_empty() {
-            let entry_pair = dir_stack.pop().unwrap();
-            let dir_path = entry_pair.0;
-            let mod_prefix = entry_pair.1;
-
-            let dir_iter_result = read_directory(dir_path.as_path());
-            if dir_iter_result.is_err() {
-                eprintln!("error: cannot read the standard library in `{}`: {}", dir_path, dir_iter_result.unwrap_err());
-                dir_path.free();
-                mod_prefix.free();
+        // The entries in name order: the order the files are read in matters
+        // to nothing, but the listing's order varies with the file system
+        // (sorted on APFS, hashed on ext4), and a fixed one makes the output
+        // the same everywhere.
+        let entries: Vector<(&[u8], bool)> = Vector::new();
+        defer entries.free();
+        for entry in listing.unwrap() {
+            if entry.is_err() {
+                report_error!(self, "cannot read `{}`: {}", directory, entry.unwrap_err());
                 return false;
             }
-            let dir_iter = dir_iter_result.unwrap();
-            // The entries in name order: the order the files are read in
-            // matters to nothing, but the listing's order varies with the
-            // file system (sorted on APFS, hashed on ext4), and a fixed one
-            // makes the output the same everywhere.
-            let entries: Vector<(&[u8], bool)> = Vector::new();
-            #[allow(defer_in_a_loop)]
-            defer entries.free();
-            loop {
-                let entry_opt = dir_iter.next();
-                if entry_opt.is_none() { break; }
-                let entry_result = entry_opt.unwrap();
-                if entry_result.is_err() { continue; }
-                let entry = entry_result.unwrap();
-                let name = self.arena.alloc_slice_copy::<u8>(entry.name()) as &[u8];
-                entries.push((name, entry.file_type() == FileType::Directory));
+            let name = self.arena.alloc_slice_copy::<u8>(entry.unwrap().name()) as &[u8];
+            if name.starts_with(".") {
+                continue;
             }
-            std::cmp::sort_by(entries.as_slice_mut(), |a: &(&[u8], bool), b: &(&[u8], bool)| -> std::cmp::Ordering {
-                a.0.compare(&b.0)
-            });
-            for (name, is_dir) in entries {
-
-                // Skip . and ..
-                // Use character-level comparison to avoid potential slice == issues
-                let skip = false;
-                if name.len() == 1 && name[0] == '.' {
-                    skip = true;
-                }
-                if name.len() == 2 && name[0] == '.' && name[1] == '.' {
-                    skip = true;
-                }
-                if skip {
-                    continue;
-                }
-
-                if is_dir {
-                    // Build child path and module prefix
-                    let child_path = PathBuf::from_path(dir_path.as_path());
-                    child_path.push(Path::new(name));
-
-                    let child_prefix = StringBuf::new();
-                    if !mod_prefix.is_empty() {
-                        child_prefix.extend_from_slice(mod_prefix.as_slice());
-                        child_prefix.extend_from_slice("::");
-                    }
-                    child_prefix.extend_from_slice(name);
-
-                    dir_stack.push((child_path, child_prefix));
-                } else if name.ends_with(".alu") {
-                    // Skip test.alu in the sysroot root unless in test mode
-                    if name == "test.alu" && mod_prefix.is_empty() && !self.options.test_mode {
-                        continue;
-                    }
-
-                    // Build full file path
-                    let file_path = PathBuf::from_path(dir_path.as_path());
-                    file_path.push(Path::new(name));
-
-                    // Build module path: strip .alu suffix, handle "mod" specially
-                    let stem = name[0..name.len() - 4]; // strip ".alu"
-                    let module_path = StringBuf::new();
-
-                    if stem == "mod" {
-                        // mod.alu -> just the directory's module prefix
-                        if !mod_prefix.is_empty() {
-                            module_path.extend_from_slice(mod_prefix.as_slice());
-                        }
-                        // root mod.alu has empty module_path (maps to root scope)
-                    } else {
-                        if !mod_prefix.is_empty() {
-                            module_path.extend_from_slice(mod_prefix.as_slice());
-                            module_path.extend_from_slice("::");
-                        }
-                        module_path.extend_from_slice(stem);
-                    }
-
-                    // Read the file using std::fs
-                    let file_path_slice = file_path.inner.as_slice();
-                    let read_result = std::fs::File::read_to_string(file_path.as_path());
-                    if read_result.is_err() {
-                        eprintln!("error: cannot read `{}`: {}", file_path, read_result.unwrap_err());
-                        file_path.free();
-                        module_path.free();
-                        continue;
-                    }
-                    let file_contents = read_result.unwrap();
-
-                    // Copy path and contents into arena for lifetime management
-                    let path_copy: &[u8] = if !file_path_slice.is_empty() {
-                        let p = self.arena.alloc_slice::<u8>(file_path_slice.len());
-                        file_path_slice.copy_to_nonoverlapping(&p[0]);
-                        p as &[u8]
-                    } else {
-                        ""
-                    };
-
-                    let contents_copy: &[u8] = if !file_contents.is_empty() {
-                        let c = self.arena.alloc_slice::<u8>(file_contents.len());
-                        file_contents.as_slice().copy_to_nonoverlapping(&c[0]);
-                        c as &[u8]
-                    } else {
-                        ""
-                    };
-
-                    let mod_path_copy: &[u8] = if !module_path.is_empty() {
-                        let m = self.arena.alloc_slice::<u8>(module_path.len());
-                        module_path.as_slice().copy_to_nonoverlapping(&m[0]);
-                        m as &[u8]
-                    } else {
-                        ""
-                    };
-
-                    self.add_source(
-                        path_copy as &[u8],
-                        true,
-                        contents_copy as &[u8],
-                        mod_path_copy as &[u8],
-                    );
-
-                    file_path.free();
-                    file_contents.free();
-                    module_path.free();
-                }
+            let file_type = entry.unwrap().file_type();
+            if file_type == FileType::Unknown {
+                // (Some file systems do not say in the listing.)
+                let path = PathBuf::from_str(directory);
+                #[allow(defer_in_a_loop)]
+                defer path.free();
+                path.push(Path::new(name));
+                file_type = std::fs::FileAttr::from_path(path.as_path())
+                    .map(|a: std::fs::FileAttr| -> FileType { a.file_type() })
+                    .unwrap_or(file_type);
             }
-
-            let _ = dir_iter.close();
-            dir_path.free();
-            mod_prefix.free();
+            entries.push((name, file_type == FileType::Directory));
         }
+        let _ = listing.unwrap().close();
+        std::cmp::sort_by(entries[..], |a: &(&[u8], bool), b: &(&[u8], bool)| -> std::cmp::Ordering { a.0.compare(&b.0) });
 
+        for (name, is_directory) in entries {
+            // The module: without the extension, and that of the directory for
+            // `mod.alu`.
+            let is_source = !is_directory && name.ends_with(".alu");
+            // (The test runner is only for tests.)
+            if !is_directory && !is_source || in_sysroot && prefix.is_empty() && name == "test.alu" && !self.options.test_mode {
+                continue;
+            }
+            let stem = self.module_name(if is_source { name[..name.len() - ".alu".len()] } else { name });
+            let module = if is_source && stem == "mod" {
+                prefix
+            } else if prefix.is_empty() {
+                stem
+            } else {
+                self.intern_formatted(std::fmt::format!("{}::{}", prefix, stem).unwrap())
+            };
+
+            let path = PathBuf::from_str(directory);
+            path.push(Path::new(name));
+            let path = self.intern_formatted(path.inner);
+            let added = if is_directory { self.add_directory(path, module, in_sysroot) } else { self.add_file(path, module, in_sysroot) };
+            if !added {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The module for a file or directory: a `-` cannot be in its name.
+    fn module_name(self: &mut Compiler, stem: &[u8]) -> &[u8] {
+        self.intern_formatted(std::string::replace(stem, "-", "_"))
+    }
+
+    fn intern_formatted(self: &mut Compiler, text: StringBuf) -> &[u8] {
+        defer text.free();
+        self.intern_name(text[..])
+    }
+
+    /// Add what is given on the command line: a file, or a directory of them.
+    fn add_argument(self: &mut Compiler, arg: SourceArg) -> bool {
+        let attributes = std::fs::FileAttr::from_path(Path::new(arg.path));
+        if attributes.is_err() || attributes.unwrap().file_type() != FileType::Directory {
+            return self.add_file(arg.path, arg.module_path.unwrap_or_else(|=self, =arg| -> &[u8] {
+                // (As in alumina-boot, a module named after the file's stem.)
+                self.module_name(Path::new(arg.path).file_stem().unwrap_or(arg.path))
+            }), false);
+        }
+        let before = self.source_files.len();
+        if !self.add_directory(arg.path, arg.module_path.unwrap_or(""), false) {
+            return false;
+        }
+        if self.source_files.len() == before {
+            report_error!(self, "there are no Alumina files (`.alu`) in `{}`", arg.path);
+            return false;
+        }
         true
     }
 
@@ -376,7 +336,12 @@ impl Compiler {
             // Check for syntax errors before proceeding
             let reported = self.diag.errors.len();
             aluminac::parser::check_syntax_errors(root, entry.contents, i as u32, &self.diag);
-            syntax_errors = syntax_errors || self.diag.errors.len() > reported;
+            trees.push(tree);
+            if self.diag.errors.len() > reported {
+                // (Nothing is certain about the rest of such a tree.)
+                syntax_errors = true;
+                continue;
+            }
 
             let ctx = aluminac::parser::parse_file_pass1(
                 root,
@@ -390,16 +355,13 @@ impl Compiler {
                 &self.options.cfg,
             );
 
-            trees.push(tree);
             contexts.push(ctx);
         }
         // (What follows would report errors that are only consequences of
         // the syntax errors, as in alumina-boot.)
         if syntax_errors {
-            for i in 0usize..trees.len() {
-                trees[i].free();
-                contexts.as_slice_mut()[i].free();
-            }
+            for tree in trees.iter_mut() { tree.free(); }
+            for ctx in contexts.iter_mut() { ctx.free(); }
             parser.free();
             self.diag.emit_all();
             return false;
@@ -453,7 +415,7 @@ impl Compiler {
             && self.options.extra_link_args.is_empty()
         {
             self.diag.emit_all();
-            eprintln!("error: the program has no `main` function");
+            report_error!(self, "the program has no `main` function");
             return false;
         }
 
@@ -467,6 +429,7 @@ impl Compiler {
             &self.diag,
             items_slice,
             self.options.test_mode,
+            self.options.output_format == OutputFormat::Check,
             self.options.const_eval_limits,
         );
 
@@ -490,6 +453,7 @@ impl Compiler {
             self.options.test_mode,
             self.options.debug_info,
             self.options.optimize,
+            self.options.output_format == OutputFormat::Check,
         );
         self.diag.apply_lint_overrides();
         if self.diag.has_errors {
@@ -503,6 +467,10 @@ impl Compiler {
         if self.diag.has_warnings {
             self.diag.emit_all();
         }
+        if self.options.output_format == OutputFormat::Check {
+            ctx.free();
+            return true;
+        }
 
         if self.options.dump_ir {
             ctx.dump();
@@ -510,7 +478,7 @@ impl Compiler {
 
         if self.options.verify_ir {
             if !ctx.verify() {
-                eprintln!("error: LLVM IR verification failed");
+                report_error!(self, "LLVM IR verification failed");
                 if !self.options.dump_ir {
                     ctx.dump();
                 }
@@ -522,7 +490,7 @@ impl Compiler {
         // Run optimization passes if requested
         if self.options.optimize != OptLevel::O0 {
             if !ctx.optimize() {
-                eprintln!("error: LLVM optimization passes failed");
+                report_error!(self, "LLVM optimization passes failed");
                 ctx.free();
                 return false;
             }
@@ -549,7 +517,7 @@ impl Compiler {
                 obj_name.extend_from_slice(".o");
                 let obj_file = obj_name.as_slice();
                 if !ctx.emit_to_object(obj_file) {
-                    eprintln!("error: cannot write `{}`", obj_file);
+                    report_error!(self, "cannot write `{}`", obj_file);
                     ctx.free();
                     return false;
                 }
@@ -560,7 +528,7 @@ impl Compiler {
         };
 
         if !success {
-            eprintln!("error: cannot write `{}`", self.options.output_file);
+            report_error!(self, "cannot write `{}`", self.options.output_file);
         }
 
         ctx.free();
@@ -636,7 +604,7 @@ impl Compiler {
 
         let link_ok = run_shell(cmd.as_slice());
         if !link_ok {
-            eprintln!("error: linking failed (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "linking failed (with the C compiler, `cc`): `{}`", cmd);
         }
 
         // On macOS, debug information stays in the object files (the
@@ -666,7 +634,7 @@ impl Compiler {
         }
         let ok = run_shell(cmd.as_slice());
         if !ok {
-            eprintln!("error: cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
         }
         ok
     }
@@ -763,8 +731,10 @@ impl Compiler {
 // ============================================================
 
 struct SourceArg {
-    module_path: &[u8],
-    file_path: &[u8],
+    /// The module that is given with it (`module::path=file.alu`).
+    module_path: Option<&[u8]>,
+    /// A file or a directory.
+    path: &[u8],
 }
 
 /// Report a command line error and exit.
@@ -799,6 +769,22 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "-S" => options.output_format = OutputFormat::Assembly,
             "-c" => options.output_format = OutputFormat::Object,
             "--emit-llvm" => options.output_format = OutputFormat::LlvmIr,
+            "--check" => options.output_format = OutputFormat::Check,
+            "--run" => options.run = true,
+            "--" => {
+                if !options.run {
+                    usage_error("only for the arguments of a program that is run (`--run`):", arg);
+                }
+                options.program_args = args[i + 1..];
+                break;
+            },
+            "--diagnostics" => {
+                switch value!(arg) {
+                    "json" => options.json = true,
+                    "text" => options.json = false,
+                    _ => usage_error("expected `text` or `json`, not", args[i]),
+                }
+            },
             "--emit-bc" => options.output_format = OutputFormat::Bitcode,
             "-O0" => options.optimize = OptLevel::O0,
             "-O", "-O1" => options.optimize = OptLevel::O1,
@@ -847,14 +833,13 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
                 if arg.is_empty() || arg[0] == '-' {
                     usage_error("unknown option", arg);
                 }
-                // `module::path=file.alu`, or a bare file, which (as in
-                // alumina-boot) is a module named after the file's stem.
                 let eq_pos = arg.iter().find_index(|e: u8| -> bool { e == '=' });
-                files.push(if eq_pos.is_some() {
+                // (Otherwise, it is in the name of a directory.)
+                files.push(if eq_pos.is_some() && !std::string::contains(arg[..eq_pos.unwrap()], "/") {
                     let idx = eq_pos.unwrap();
-                    SourceArg { module_path: arg[..idx], file_path: arg[idx + 1..] }
+                    SourceArg { module_path: Option::some(arg[..idx]), path: arg[idx + 1..] }
                 } else {
-                    SourceArg { module_path: Path::new(arg).file_stem().unwrap_or(arg), file_path: arg }
+                    SourceArg { module_path: Option::none(), path: arg }
                 });
             },
         }
@@ -935,6 +920,101 @@ impl ShellWord {
     }
 }
 
+/// What is to be done about a signal while `--run` compiles or runs a program.
+mod interrupted {
+    /// The directory to remove (as a C string), or null.
+    static DIRECTORY: &libc::c_char;
+    /// The program that is running, or 0.
+    static PROGRAM: libc::pid_t;
+
+    extern "C" fn handle(signal: libc::c_int) {
+        if PROGRAM > 0 {
+            // (Those from the terminal go to the program too.)
+            if signal == libc::SIGTERM || signal == libc::SIGHUP {
+                libc::kill(PROGRAM, signal);
+            }
+            return;
+        }
+        // (Only with functions that are safe to call here.)
+        if DIRECTORY != null {
+            let pid = libc::fork();
+            if pid == 0 {
+                let args: [&mut libc::c_char; 4] = [
+                    &"rm\0"[0] as &libc::c_char as &mut libc::c_char,
+                    &"-rf\0"[0] as &libc::c_char as &mut libc::c_char,
+                    DIRECTORY as &mut libc::c_char,
+                    null,
+                ];
+                libc::execv(&"/bin/rm\0"[0] as &libc::c_char, &args[0]);
+                libc::_exit(1);
+            } else if pid > 0 {
+                libc::waitpid(pid, null, 0);
+            }
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+
+    /// (Handlers, unlike ignored signals, are not inherited by programs.)
+    fn install() {
+        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            if libc::signal(signal, handle as fn(libc::c_int) as usize as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+/// A directory for what `--run` compiles.
+fn create_temporary_directory() -> Option<StringBuf> {
+    let parent = std::process::env().get("TMPDIR").unwrap_or("");
+    let path = std::fmt::format!("{}/aluminac.XXXXXX\0", if parent.is_empty() { "/tmp" } else { parent }).unwrap();
+    if libc::mkdtemp(&path[0] as &mut libc::c_char) == null {
+        path.free();
+        return Option::none();
+    }
+    interrupted::DIRECTORY = &path[0] as &libc::c_char;
+    // (The end of the C string stays in the memory after it.)
+    path.pop();
+    Option::some(path)
+}
+
+fn remove_temporary_directory(path: &[u8]) {
+    // (With `-g`, there is a directory with debug information in it.)
+    let command = std::fmt::format!("rm -rf {}", ShellWord { word: path }).unwrap();
+    defer command.free();
+    run_shell(command[..]);
+}
+
+/// Run the compiled program; its exit code, as a shell would give it.
+fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
+    // An interrupt from the terminal is for the program; what it leaves behind
+    // is still to be removed.
+    interrupted::install();
+
+    let status = std::process::Command::new(Path::new(program)).args(args).spawn()
+        .and_then(|child: std::process::Child| -> std::io::Result<std::process::ExitStatus> {
+            interrupted::PROGRAM = child.pid;
+            let status = child.wait();
+            interrupted::PROGRAM = 0;
+            status
+        });
+    if status.is_err() {
+        eprintln!("error: cannot run `{}`: {}", program, status.unwrap_err());
+        return 1;
+    }
+    let status = status.unwrap();
+    let signal = status.signal();
+    if signal.is_some() {
+        // (As a shell: these are nothing unusual.)
+        if signal.unwrap() != libc::SIGINT && signal.unwrap() != libc::SIGPIPE {
+            eprintln!("error: the program was ended by signal {}", signal.unwrap());
+        }
+        return 128 + signal.unwrap();
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Run a command through the shell; whether it succeeded.
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
@@ -945,11 +1025,15 @@ fn run_shell(cmd: &[u8]) -> bool {
 }
 
 const USAGE: &[u8] = std::concat!(
-    "Usage: aluminac [options] <[module::path=]file.alu...>\n",
+    "Usage: aluminac [options] <[module::path=]file.alu or directory...>\n",
     "Options:\n",
     "  -o <file>           Output file (default: a.out)\n",
     "  -c                  Emit an object file\n",
     "  -S                  Emit assembly\n",
+    "  --run               Run the program, with the arguments after `--`:\n",
+    "                      aluminac --run hello.alu -- argument\n",
+    "  --check             Only show errors and warnings, also those of functions\n",
+    "                      that the program does not use\n",
     "  --emit-llvm         Emit LLVM IR\n",
     "  --emit-bc           Emit LLVM bitcode\n",
     "  -O/-O1/-O2/-O3/-Os  Optimization level (default: -O0)\n",
@@ -964,6 +1048,7 @@ const USAGE: &[u8] = std::concat!(
     "  --cfg <key[=value]> Set a conditional compilation key\n",
     "  --test              Build the unit test runner\n",
     "  --link-args <args>  Extra arguments for the linker\n",
+    "  --diagnostics json  Print errors and warnings as JSON, one per line\n",
     "  -Z allow-warnings   Do not show warnings\n",
     "  -Z deny-warnings    Make warnings errors\n",
     "  -Z const-eval-max-iterations=<n>, -Z const-eval-max-depth=<n>\n",
@@ -1045,6 +1130,39 @@ fn run(args: &[&[u8]]) -> i32 {
     target.add_cfgs(&options.cfg);
     options.cfg.add_default("output_type", "executable");
 
+    if options.run {
+        if options.output_format != OutputFormat::Executable {
+            eprintln!("error: `--run` needs a program, not another kind of output");
+            return 1i32;
+        }
+        if !target.is_host {
+            eprintln!("error: programs for `{}` do not run here", target);
+            return 1i32;
+        }
+    }
+    // (What is run is kept only if it was given a name.)
+    let temporary: Option<StringBuf> = Option::none();
+    defer {
+        if temporary.is_some() {
+            remove_temporary_directory(temporary.unwrap()[..]);
+        }
+    };
+    if options.output_file.is_empty() {
+        options.output_file = "a.out";
+        if options.run {
+            interrupted::install();
+            temporary = create_temporary_directory();
+            if temporary.is_none() {
+                eprintln!("error: cannot create a temporary directory");
+                return 1i32;
+            }
+            options.output_file = std::fmt::format!("{}/a.out", temporary.unwrap()).unwrap().as_slice();
+        }
+    } else if options.run && !std::string::contains(options.output_file, "/") {
+        // (Not looked for in PATH.)
+        options.output_file = std::fmt::format!("./{}", options.output_file).unwrap().as_slice();
+    }
+
     let compiler = Compiler::new(options, target);
     defer compiler.free();
 
@@ -1054,13 +1172,17 @@ fn run(args: &[&[u8]]) -> i32 {
     }
 
     for file in files {
-        if !compiler.add_source_file(file.file_path, file.module_path) {
+        let first = compiler.source_files.len();
+        if !compiler.add_argument(file) {
             return 1i32;
         }
-        if compiler.main_file.is_empty() {
-            compiler.main_file = file.file_path;
+        if compiler.main_file.is_empty() && compiler.source_files.len() > first {
+            compiler.main_file = compiler.source_files[first].path;
         }
     }
 
-    if compiler.compile() { 0i32 } else { 1i32 }
+    if !compiler.compile() {
+        return 1i32;
+    }
+    if options.run { run_program(options.output_file, options.program_args) } else { 0i32 }
 }

@@ -86,6 +86,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     // The first segment that does not resolve, in the module (or type) that
     // those before it lead to.
     let module: Option<u32> = Option::none();
+    let container: Option<NamedItem> = Option::none();
     let failing = 0usize;
     if segments[0].is_empty() {
         module = Option::some(0u32);
@@ -94,6 +95,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         let first = scopes.resolve_scoped(scope_idx, segments[0]);
         if first.is_some() {
             module = Option::some(first.unwrap().kind.scope_idx);
+            container = first;
             failing = 1;
         }
     }
@@ -103,6 +105,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             break;
         }
         module = Option::some(item.unwrap().kind.scope_idx);
+        container = item;
         failing += 1;
     }
     if failing > last {
@@ -117,12 +120,29 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             _ => foreign_value_hint(name),
         }
     } else if failing == 1 && last == 1 {
-        foreign_constant_hint(segments[0], name)
+        foreign_constant_hint(segments[0], name).or_else(|=scopes, =module, =segments, =name| -> Option<&[u8]> {
+            foreign_function_hint(scopes, module.unwrap(), segments[0], name)
+        })
     } else {
         Option::none()
     };
     if foreign.is_some() {
         return foreign;
+    }
+
+    if module.is_some() && name == "self" && failing == last {
+        let path = std::string::join("::", &segments[..last].iter());
+        return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
+    }
+    if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fs" && name == "write" {
+        return Option::some("it is `std::fs::File::write_string(path, contents)`");
+    }
+    if module.is_some() && name == "env" && segments[last] == "args" {
+        return Option::some("the arguments of the program are those of `fn main(args: &[&[u8]])`");
+    }
+
+    if failing == last && container.is_some() && container.unwrap().kind.tag == NamedItemTag::Enum {
+        return members_hint(scopes, module.unwrap(), std::string::join("::", &segments[..last].iter())[..], name);
     }
 
     let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
@@ -148,6 +168,9 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             scope = scopes.get(scope.unwrap()).parent;
         }
     }
+    if module.is_none() && name == "super" {
+        return Option::some("there is no `super`: what is in the modules around this one can be used as it is");
+    }
     if best.best.is_none() && module.is_none() && last > 0 && name[0] >= 'a' && name[0] <= 'z' {
         return Option::some(format!("if `{0}` is a module of the program, give its file to aluminac too: `aluminac main.alu {0}.alu`", name)
             .unwrap().as_slice());
@@ -164,6 +187,36 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         path.push('!');
     }
     Option::some(format!("did you mean `{}`?", path).unwrap().as_slice())
+}
+
+/// For something that an enum (its scope and path) does not have.
+fn members_hint(scopes: &ScopeArena, scope_idx: u32, path: &[u8], name: &[u8]) -> Option<&[u8]> {
+    let best = BestMatch::new(name);
+    let members: Vector<NamedItem> = Vector::new();
+    defer members.free();
+    for (item_name, item) in scopes.get(scope_idx).items {
+        best.consider(item_name);
+        if item.kind.tag == NamedItemTag::EnumVariant {
+            members.push(item);
+        }
+    }
+    if best.best.is_some() {
+        return Option::some(format!("did you mean `{}::{}`?", path, best.best.unwrap()).unwrap().as_slice());
+    }
+    if members.is_empty() {
+        return Option::none();
+    }
+    std::cmp::sort_by_key(members.as_slice_mut(), |item: &NamedItem| -> u32 { item.span.start });
+    let hint = StringBuf::from_slice("its members are ");
+    let shown = std::cmp::min(members.len(), 8);
+    for (i, item) in members[..shown].iter().enumerate() {
+        let separator = if i == 0 { "" } else if i + 1 == members.len() { " and " } else { ", " };
+        write!(&hint, "{}`{}`", separator, item.name).unwrap();
+    }
+    if shown < members.len() {
+        hint.extend_from_slice(", ...");
+    }
+    Option::some(hint.as_slice())
 }
 
 /// For a name that is a variant of an enum in scope, which is written with
@@ -380,6 +433,14 @@ fn foreign_constant_hint(ty: &[u8], name: &[u8]) -> Option<&[u8]> {
     Option::some(format!("it is `{}::{}()`", ty, function).unwrap().as_slice())
 }
 
+/// For what other languages (Rust) call the functions of a type (or module).
+fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]) -> Option<&[u8]> {
+    if (name == "from" || name == "from_str") && scopes.get(scope).items.contains(&"from_slice") {
+        return Option::some(format!("it is `{}::from_slice(...)`", ty).unwrap().as_slice());
+    }
+    Option::none()
+}
+
 /// For what other languages call values.
 fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
     let hint = switch name {
@@ -388,6 +449,7 @@ fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
         "Ok" => "it is `Result::ok`",
         "Err" => "it is `Result::err`",
         "NULL", "nullptr", "nil" => "it is `null`",
+        "move" => "anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself",
         "print", "printf" => "print with the macro `println!`, e.g. `println!(\"{}\", x)`",
         _ => return Option::none(),
     };
@@ -452,6 +514,17 @@ impl SyntaxErrorPlace {
             start -= 1;
         }
         self.source[start..last.unwrap() + 1]
+    }
+
+    /// Whether it is the first thing in braces that follow the name of a type.
+    fn is_in_struct_literal(self: &SyntaxErrorPlace) -> bool {
+        let brace = self.before();
+        if brace.is_none() || self.source[brace.unwrap()] != '{' {
+            return false;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: brace.unwrap(), end: self.end };
+        let last = place.char_before();
+        last == '>' || SyntaxErrorPlace::is_word(last)
     }
 
     /// The first position after the error that is no space.
@@ -520,6 +593,12 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             "outside functions, declare a `const X: T = ...;` or `static x: T = ...;`"
         });
     }
+    if before == "let" {
+        let keyword = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end }.word_before();
+        if keyword == "if" || keyword == "while" {
+            return Option::some("there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`");
+        }
+    }
     if (before == "mut" || before == "const") && place.start > before.len() {
         let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };
         if pointer.char_before() == '*' {
@@ -546,6 +625,10 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             "a number can end in its type: `1u8`, `1i64`, `1usize`, `1.5f32`"
         });
     }
+    if text[0] == '$' && (char_before == ':' || char_before == '>' || before == "as")
+        || std::string::contains(text, ": $") || std::string::contains(text, "as $") || text.starts_with("-> $") {
+        return Option::some("the parameters of a macro are expressions, not types: `typeof($x)` is the type of one");
+    }
     for name in [word, before] {
         let hint = foreign_syntax_hint(name);
         if hint.is_some() {
@@ -556,7 +639,11 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if text.starts_with("++") || text.starts_with("--") {
         return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
     }
-    if text[0] == '|' {
+    let is_doubled = start > 0 && source[start - 1] == text[0];
+    if is_doubled && (text[0] == '+' || text[0] == '-') {
+        return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
+    }
+    if text[0] == '|' || char_before == '|' && text.len() == word.len() && !word.is_empty() && char_after == '|' {
         return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
     }
     if text[0] == '"' {
@@ -584,6 +671,9 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             "the body of a loop is a block: `for x in xs { ... }`"
         });
     }
+    if text[0] == ':' && char_before == ')' && place.statement_word() == "fn" {
+        return Option::some("the return type of a function follows `->`: `fn f() -> i32 { ... }`");
+    }
     if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
         return Option::some("there is no `?:`: `if x { a } else { b }`");
     }
@@ -596,6 +686,11 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     // (`name` where there should be `name: ...`)
     let only_word = word.len() == text.len();
+    let may_be_field = char_before == ',' || place.is_in_struct_literal();
+    if may_be_field && !word.is_empty() && !word[0].is_digit()
+        && text.len() == word.len() + 1 && text[word.len()] == ',' {
+        return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+    }
     if only_word && !word[0].is_digit() {
         if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {
             return Option::some(if place.statement_word() == "macro" {
@@ -604,7 +699,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
                 format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice()
             });
         }
-        if (char_before == '{' || char_before == ',') && (char_after == '}' || char_after == ',') {
+        if may_be_field && (char_after == '}' || char_after == ',') {
             return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
         }
     }

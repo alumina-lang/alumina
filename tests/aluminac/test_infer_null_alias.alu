@@ -1,0 +1,39 @@
+// `null` and `&[]` say nothing about a type parameter, and one can be inferred
+// through a type alias that is not just another name.
+// BOOT_DIVERGES: alumina-boot infers from `null` too, and not through aliases
+// ALUMINAC_FLAGS: --sysroot sysroot
+
+struct Pair<T> { a: T, b: T }
+type Twin<T> = Pair<(T, T)>;
+type Swapped<A, B> = (B, A);
+
+fn bytes<T>(a: &[T], out: &mut T) -> usize {
+    if out as &void != null { *out = a[0]; }
+    a.len() * std::mem::size_of::<T>()
+}
+
+fn both<T>(a: &[T], b: &[T]) -> usize {
+    (a.len() * 10 + b.len()) * std::mem::size_of::<T>()
+}
+
+fn size<T>(_a: T, _b: &T) -> usize {
+    std::mem::size_of::<T>()
+}
+
+fn sum<T>(p: Twin<T>) -> T {
+    p.a.0 + p.b.1
+}
+
+fn sizes<A, B>(_p: Swapped<A, B>) -> usize {
+    std::mem::size_of::<A>() * 100 + std::mem::size_of::<B>()
+}
+
+fn main() -> i32 {
+    if bytes(&[41, 42], null) != 8 { return 1; }
+    if both(&[41, 42], &[]) != 80 { return 2; }
+    if both(&[], &[1u8, 2]) != 2 { return 3; }
+    if size(1u8, null) != 1 { return 4; }
+    if sum(Pair { a: (1, 2), b: (3, 4) }) != 5 { return 5; }
+    if sizes((1u8, 2u64)) != 801 { return 6; }
+    0
+}

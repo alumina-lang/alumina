@@ -102,6 +102,26 @@ fn is_untyped_constant(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression says nothing about its type: `null`, `[]`, or an
+/// array of them.
+fn has_no_type(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::Ref => e.lhs().tag == ExprTag::ArrayLit && has_no_type(e.lhs()),
+        ExprTag::ArrayLit => e.args().iter().all(has_no_type),
+        _ => e.tag == ExprTag::NullLit,
+    }
+}
+
+/// Whether an expression has a type that is only a default: an untyped
+/// constant, or an array of them.
+fn has_default_type(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::Ref => e.lhs().tag == ExprTag::ArrayLit && has_default_type(e.lhs()),
+        ExprTag::ArrayLit => e.args().iter().all(|a: &Expr| -> bool { has_no_type(a) || has_default_type(a) }),
+        _ => is_untyped_constant(e),
+    }
+}
+
 /// Whether an untyped constant is a floating point one.
 fn is_float_constant(e: &Expr) -> bool {
     switch e.tag {
@@ -130,6 +150,11 @@ fn infer_call(
     m.inside_arg_inference = true;
     let literals: Vector<(usize, &IrTy)> = Vector::new();
     defer literals.free();
+    let untyped: Vector<(usize, &IrTy)> = Vector::new();
+    defer untyped.free();
+    // The type parameters that were bound by an argument of that type.
+    let direct: Vector<usize> = Vector::new();
+    defer direct.free();
     if tuple_args && params.len() == 1 {
         // (#[tuple_args]: the arguments are the elements of the parameter.)
         let arg_tys = m.ctx.arena.alloc_slice::<&IrTy>(args.len());
@@ -142,9 +167,6 @@ fn infer_call(
             inf.unify(m, params[0].ty, m.ctx.make_tuple_ty(arg_tys));
         }
     } else {
-        // The type parameters that were bound by an argument of that type.
-        let direct: Vector<usize> = Vector::new();
-        defer direct.free();
         for i in 0usize..std::cmp::min(params.len(), args.len()) {
             let arg = args[i];
             let ty = m.lower_expr_tentative(arg).ty;
@@ -152,7 +174,11 @@ fn infer_call(
             if m.tentative_incomplete {
                 continue;
             }
-            if is_untyped_constant(arg) {
+            if has_no_type(arg) {
+                untyped.push((i, ty));
+                continue;
+            }
+            if has_default_type(arg) {
                 literals.push((i, ty));
                 continue;
             }
@@ -172,6 +198,7 @@ fn infer_call(
     }
     m.inside_arg_inference = saved_inside;
 
+    make_const(m, inf, params, ret, direct[..]);
     from_hint(m, inf, ret);
     for (i, ty) in implied.iter().enumerate() {
         if !ty.is_void() {
@@ -182,6 +209,31 @@ fn infer_call(
         inf.unify(m, params[i].ty, ty);
     }
     from_bounds(m, inf, params, args);
+    if !untyped.is_empty() {
+        for (i, ty) in untyped {
+            inf.unify(m, params[i].ty, ty);
+        }
+        from_bounds(m, inf, params, args);
+    }
+}
+
+/// Where a call makes something of its arguments (`Option::some(&x)`), and one
+/// with constant pointers is expected (`Option<&T>`), have it take those.
+fn make_const(m: &mut Mono, inf: &mut Inference, params: &[FnParam], ret: &Ty, direct: &[usize]) {
+    // (Only if nothing else depends on the type parameters: a result of the
+    // type itself can still be converted.)
+    if direct.is_empty() || ret.tag == TyTag::Placeholder
+        || params.iter_ref().any(|=inf, p: &FnParam| -> bool { inf.parameter(p.ty).is_none() })
+        || inf.params.iter_ref().any(|p: &GenericParam| -> bool { !p.bounds.is_empty() }) {
+        return;
+    }
+    let expected = Inference::new(m, inf.params);
+    from_hint(m, &expected, ret);
+    for param in direct {
+        if expected.found[param] && expected.types[param] == const_type(m, inf.types[param]) {
+            inf.types[param] = expected.types[param];
+        }
+    }
 }
 
 /// Infer from arguments already lowered (`params[i]` taking one of type

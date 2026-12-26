@@ -287,6 +287,25 @@ use super::builder::TypeBuilder;
 use super::{IntrinsicValueKind, ItemP};
 
 impl<'ir> Value<'ir> {
+    /// Whether it is the integer 0.
+    pub fn is_zero(&self) -> bool {
+        matches!(
+            self,
+            Value::U8(0)
+                | Value::U16(0)
+                | Value::U32(0)
+                | Value::U64(0)
+                | Value::U128(0)
+                | Value::I8(0)
+                | Value::I16(0)
+                | Value::I32(0)
+                | Value::I64(0)
+                | Value::I128(0)
+                | Value::USize(0)
+                | Value::ISize(0)
+        )
+    }
+
     fn equals(self, other: Value<'ir>) -> Result<Value<'ir>, ConstEvalErrorKind> {
         match (self, other) {
             (Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),

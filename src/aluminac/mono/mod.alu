@@ -27,6 +27,10 @@ struct TyChain {
     next: Option<&TyChain>,
 }
 
+/// The most that the type arguments of an instance can consist of
+/// (see `MonoCtx::type_size`).
+const MAX_TYPE_SIZE: u64 = 65536;
+
 struct MonoCtx {
     arena: &mut Arena,
     scopes: &ScopeArena,
@@ -150,6 +154,12 @@ struct MonoCtx {
 
     // Monomorphization call stack for diagnostic notes
     mono_stack: Vector<MonoFrame>,
+    /// The bounds that were reported not to hold, with their types.
+    unmet_bounds: HashSet<(usize, usize)>,
+    // See `type_size`.
+    type_sizes: HashMap<usize, u64>,
+    /// The `type_id`s given to types (by address).
+    type_ids: HashMap<usize, usize>,
 
     // Cached dyn vtable references: hash(impl_ty_ptr, proto_id) -> IrExpr representing
     // `&VTABLE[0]` (the vtable pointer) for that (impl, proto) pair. Reused across
@@ -167,6 +177,20 @@ struct MonoCtx {
     /// The function each item declared in a function body (a function, a
     /// static or a const) is in: its id and name.
     local_parents: HashMap<usize, (usize, &[u8])>,
+    /// Variables without a type that are initialized with an integer without
+    /// one, by id (the `let`), and those initialized with a pointer to another
+    /// variable (that one). For diagnostics, as are the elements of `for` loops.
+    untyped_variables: HashMap<usize, &Expr>,
+    pointers_to_locals: HashMap<usize, &Expr>,
+    loop_elements: HashSet<usize>,
+    /// The variables that are assigned to, or that there are pointers to.
+    changed_variables: HashSet<usize>,
+    /// The variables that are used as indices (see `mono::indexes`), and the
+    /// function bodies they were looked for in.
+    index_variables: HashSet<usize>,
+    index_bodies: HashSet<usize>,
+    /// The function that a method's type is declared in (for `--check`).
+    method_parents: HashMap<usize, usize>,
     /// How many closures each function (by path) has named so far.
     closure_counts: HashMap<&[u8], usize>,
 }
@@ -261,10 +285,20 @@ impl MonoCtx {
             proto_method_self_id: HashMap::new(),
             proto_method_proto_gp_ids: HashMap::new(),
             mono_stack: Vector::new(),
+            unmet_bounds: HashSet::new(),
+            type_sizes: HashMap::new(),
+            type_ids: HashMap::new(),
             dyn_vtable_cache: HashMap::new(),
             locations: HashMap::new(),
             local_fn_ids: HashSet::new(),
             local_parents: HashMap::new(),
+            method_parents: HashMap::new(),
+            untyped_variables: HashMap::new(),
+            pointers_to_locals: HashMap::new(),
+            loop_elements: HashSet::new(),
+            index_variables: HashSet::new(),
+            changed_variables: HashSet::new(),
+            index_bodies: HashSet::new(),
             closure_counts: HashMap::new(),
         };
 
@@ -595,15 +629,61 @@ impl MonoCtx {
         }
     }
 
-    // Returns true (and emits error) if depth > 500
-    fn check_mono_depth(self: &mut MonoCtx, span: Span) -> bool {
-        if self.mono_stack.len() > 500 {
-            self.diag.emit(diagnostics::CodeDiagnostic::depth_overflow(span));
-            self.emit_mono_stack_notes();
-            true
-        } else {
-            false
+    /// Whether the item on top of the stack is not to be instantiated, as
+    /// there seems to be no end to it: the instances are nested too deep, or
+    /// their type arguments grow too big (which can be long before that, e.g.
+    /// if `f::<T>` calls `f::<(T, T)>`). This is the last error that is
+    /// reported.
+    fn check_mono_depth(self: &mut MonoCtx, span: Span, type_args: &[&IrTy]) -> bool {
+        if self.diag.stopped {
+            return true;
         }
+        let size = 0u64;
+        for ty in type_args {
+            size += self.type_size(ty);
+        }
+        if self.mono_stack.len() <= 500 && size <= MAX_TYPE_SIZE {
+            return false;
+        }
+        self.diag.emit(diagnostics::CodeDiagnostic::depth_overflow(span));
+        self.emit_mono_stack_notes();
+        self.diag.stopped = true;
+        true
+    }
+
+    /// The number that tells a type apart, which is the same each time that a
+    /// program is compiled.
+    fn type_id(self: &mut MonoCtx, ty: &IrTy) -> usize {
+        // (There is one `IrTy` for each type.)
+        let next = self.type_ids.len() + 1;
+        *self.type_ids.get_or_insert(ty as &void as usize, next)
+    }
+
+    /// How many types a type consists of, as it would be written.
+    fn type_size(self: &mut MonoCtx, ty: &IrTy) -> u64 {
+        let parts: &[&IrTy] = switch ty.tag {
+            IrTyTag::Pointer, IrTyTag::Array, IrTyTag::Slice => return 1 + self.type_size(ty.inner()),
+            IrTyTag::Tuple, IrTyTag::FnPointer => ty.elems(),
+            IrTyTag::Struct => ty.struct_ref().type_args,
+            IrTyTag::Protocol => ty.proto_type_args(),
+            _ => &[],
+        };
+        if parts.is_empty() {
+            return 1;
+        }
+        let key = ty as &void as usize;
+        let known = self.type_sizes.get(&key);
+        if known.is_some() {
+            return known.unwrap();
+        }
+        let size = 1u64;
+        for part in parts {
+            size += self.type_size(part);
+        }
+        // (Beyond the limit, how much does not matter.)
+        size = std::cmp::min(size, MAX_TYPE_SIZE + 1);
+        self.type_sizes.insert(key, size);
+        size
     }
 
     /// Whether code is in a file of the standard library (and not only from a
@@ -614,6 +694,19 @@ impl MonoCtx {
     }
 
     // Emit "note: in instantiation of 'X'" for each frame in the mono stack
+    /// Where the program uses what is at `span`, if that is in the standard
+    /// library.
+    fn use_in_program(self: &MonoCtx, span: Span) -> Span {
+        if self.is_in_sysroot(span) {
+            for frame in self.mono_stack.iter().rev() {
+                if !frame.span.is_empty() && !self.is_in_sysroot(frame.span) {
+                    return frame.span;
+                }
+            }
+        }
+        span
+    }
+
     fn emit_mono_stack_notes(self: &mut MonoCtx) {
         // Walk in reverse, limit to 10 frames to avoid flooding
         let count = self.mono_stack.len();
@@ -633,6 +726,13 @@ impl MonoCtx {
         self.fn_namespaces.free();
         self.fn_symbols.free();
         self.local_parents.free();
+        self.method_parents.free();
+        self.untyped_variables.free();
+        self.pointers_to_locals.free();
+        self.loop_elements.free();
+        self.index_variables.free();
+        self.changed_variables.free();
+        self.index_bodies.free();
         self.closure_counts.free();
         self.fn_defs.free();
         self.struct_defs.free();
@@ -663,6 +763,9 @@ impl MonoCtx {
         self.enum_cache.free();
         self.ty_cache.free();
         self.mono_stack.free();
+        self.unmet_bounds.free();
+        self.type_sizes.free();
+        self.type_ids.free();
         self.dyn_vtable_cache.free();
         self.locations.free();
     }
@@ -695,6 +798,75 @@ impl MonoCtx {
     }
 }
 
+impl MonoCtx {
+    /// Lower a function or static that is compiled for its own sake.
+    ///
+    /// Not if it is generic: it takes concrete type arguments to make sense of
+    /// it. For example, the sysroot's `entrypoint<UserMain>` is `#[export]` but
+    /// only meaningful for the program's main function (by the entrypoint_glue
+    /// lang item). One that uses the parameters of the generic function around
+    /// it is compiled with that function.
+    fn lower_item(self: &mut MonoCtx, item: &Item) {
+        let mono = Mono::new(self);
+        defer mono.free();
+        if item.tag == ItemTag::Function {
+            let def = item.fn_def();
+            if def.generic_params.is_empty() && def.captures.is_empty() {
+                mono.mono_function(def, &[]);
+            }
+        } else if item.tag == ItemTag::Static {
+            let def = item.static_def();
+            if def.generic_params.is_empty() && def.captures.is_empty() {
+                mono.lower_static_ref(def, &[]);
+            }
+        }
+    }
+
+    /// Record which functions the types of methods are declared in.
+    fn find_method_parents(self: &mut MonoCtx) {
+        for (i, scope) in self.scopes.scopes.iter_ref().enumerate() {
+            if scope.kind == ScopeKind::Block {
+                continue;
+            }
+            let parent = self.scopes.function_around_type(i as u32);
+            if parent.is_none() {
+                continue;
+            }
+            for (_name, item) in scope.items {
+                if item.kind.tag == NamedItemTag::Method {
+                    self.method_parents.insert(item.kind.id2()._value, parent.unwrap());
+                }
+            }
+        }
+    }
+
+    /// Whether `--check` looks at an item even if the program does not use it.
+    fn is_checked_alone(self: &MonoCtx, item: &Item) -> bool {
+        if item.tag == ItemTag::Static {
+            return !self.is_in_sysroot(item.static_def().span);
+        }
+        if item.tag != ItemTag::Function || item.fn_def().body.is_none() || self.is_in_sysroot(item.fn_def().span) {
+            return false;
+        }
+        // (What `Self` is in a protocol's methods, and in the functions in
+        // them, depends on the type.)
+        let id = item.fn_def().id._value;
+        loop {
+            if self.proto_method_proto_gp_ids.contains(&id) {
+                return false;
+            }
+            let parent = self.local_parents.get(&id).map(|p: (usize, &[u8])| -> usize { p.0 });
+            if parent.is_none() {
+                parent = self.method_parents.get(&id);
+            }
+            if parent.is_none() {
+                return true;
+            }
+            id = parent.unwrap();
+        }
+    }
+}
+
 // ============================================================
 // Top-level monomorphization entry point
 // ============================================================
@@ -706,48 +878,29 @@ fn monomorphize(
     diag: &mut DiagnosticContext,
     items: &[Item],
     test_mode: bool,
+    // Also what the program does not use, to find the errors in it.
+    check_all: bool,
     const_eval_limits: const_eval::Limits,
 ) -> CompilationUnit {
     let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items, const_eval_limits);
     ctx.check_self_confusion();
+    if check_all {
+        ctx.find_method_parents();
+    }
 
     // Find all root items (exported functions, main, statics)
     // In test mode, also include #[test] functions
-    for ii in 0usize..items.len() {
-        let item = &items[ii];
-        if item.tag == ItemTag::Function {
-            let fn_def = item.fn_def();
-            let is_root = false;
-            for attr in fn_def.attributes {
-                if attr.tag == AttrTag::Export {
-                    is_root = true;
-                } else if attr.tag == AttrTag::Main && !test_mode {
-                    is_root = true;
-                } else if attr.tag == AttrTag::Test && test_mode {
-                    is_root = true;
-                } else if attr.tag == AttrTag::TestMain && test_mode {
-                    is_root = true;
-                }
+    for item in items.iter_ref() {
+        let is_root = item.attributes().iter().any(|=test_mode, a: Attribute| -> bool {
+            switch a.tag {
+                AttrTag::Export => true,
+                AttrTag::Main => !test_mode,
+                AttrTag::Test, AttrTag::TestMain => test_mode,
+                _ => false,
             }
-            // Skip generic functions: mono needs concrete type args to make
-            // sense of the body. For example, sysroot's `entrypoint<UserMain>`
-            // is `#[export]` but only meaningful once UserMain is the user's
-            // main function (handled via the entrypoint_glue lang item, not
-            // the generic export root). One that uses the parameters of the
-            // generic function around it is compiled with the function.
-            if is_root && fn_def.generic_params.is_empty() && fn_def.captures.is_empty() {
-                let mono = Mono::new(&ctx);
-                mono.mono_function(fn_def, &[]);
-                mono.free();
-            }
-        } else if item.tag == ItemTag::Static {
-            let def = item.static_def();
-            // (As for functions.)
-            if def.generic_params.is_empty() && def.captures.is_empty() && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export }) {
-                let mono = Mono::new(&ctx);
-                mono.lower_static_ref(def, &[]);
-                mono.free();
-            }
+        });
+        if is_root {
+            ctx.lower_item(item);
         }
     }
 
@@ -775,6 +928,15 @@ fn monomorphize(
             mono.mono_function(glue_def.unwrap(), &[main_ty]);
             mono.free();
             break;
+        }
+    }
+
+    // (After what the program uses, so that this is the same as without.)
+    if check_all {
+        for item in items.iter_ref() {
+            if ctx.is_checked_alone(item) {
+                ctx.lower_item(item);
+            }
         }
     }
 

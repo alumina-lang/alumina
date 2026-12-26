@@ -217,7 +217,7 @@ fn print() {
 }
 ```
 
-The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code). The following examples are all valid:
+The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1 (and whose value, if it is an integer, is the exit code otherwise). The following examples are all valid:
 
 ```rust
 fn main() {
@@ -711,6 +711,29 @@ const foo: i32 = 1;
 let a: foo; // a is zero-sized. This is valid, but not at all useful.
 ```
 
+## Numbers
+
+The type of a number follows from what it is used for. If nothing tells, it is an `i32`, or an `f64` if it has a decimal point. A suffix says which one it is: `1u8`, `0usize`, `1.5f32`.
+
+```rust
+let a: u8 = 1; // u8
+let b = 1; // i32
+let c = 1usize; // usize
+
+assert_eq!(b as usize, c); // there are no implicit conversions
+```
+
+With `aluminac`, a variable without a type that is used as an index is a `usize`:
+
+```rust
+let values = [1, 2, 3];
+let i = 0; // usize
+while i < values.len() {
+    println!("{}", values[i]);
+    i += 1;
+}
+```
+
 
 ## Fixed-size arrays
 
@@ -969,7 +992,7 @@ let e = t[0]; // 1
 let s = t[1..3]; // [2, 3]
 ```
 
-In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior.
+In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior. The same goes for integer division by zero (with `--debug`).
 
 The syntax for slices (`&[T]`) implies that it is a kind of pointer to some `[T]` type. Unlike Rust, this is **NOT** the case in Alumina and `[T]` is simply invalid syntax. Under the hood slices are [just a struct](https://docs.alumina-lang.net/std/mem/slice.html) with a pointer to the first element and a length. They are commonly passed around by value, as they already contain a pointer inside.
 
@@ -1091,6 +1114,19 @@ fn main() {
     inc!();
     println!("{}", counter); // 3
 }
+```
+
+A macro can have anonymous functions in it, each expansion its own. The arguments of the macro are of the calling code, so an anonymous function that uses one has to capture it, through a variable of the macro. (`alumina-boot` does not support this.)
+
+```rust
+macro count_multiples($slice, $n) {
+    {
+        let n = $n;
+        $slice.iter().filter(|=n, x: i32| -> bool { x % n == 0 }).count()
+    }
+}
+
+assert_eq!(count_multiples!(&[1, 2, 3, 4], 2), 2);
 ```
 
 Macros can be invoked as a function or with the universal call syntax (like it was a method of the first argument).
@@ -1435,7 +1471,8 @@ let b = switch a + 1 {
 };
 ```
 
-Is equivalent to
+is equivalent to
+
 ```rust
 let a = 5;
 
@@ -1450,6 +1487,8 @@ let b = if tmp == 1 {
     "many"
 };
 ```
+
+An arm can have several values: `1, 2 => "a few",`. If the `switch` has a value, there has to be a `_` arm, also if the others are all that there can be (`_ => unreachable!()`).
 
 ## Defer expressions
 
@@ -2152,6 +2191,7 @@ Common lints:
  - `defer_in_a_loop` - A `defer` statement is used in a loop. See [this section](#defer-expressions) for more details.
  - `uninitialized_field` - A field is skipped in a struct initializer.
  - `unused_must_use` - A result of a function call is not used. This is notably used on functions that return a `Result` to guard against forgetting to handle the error case.
+ - `dangling_pointer` - A function returns a pointer to one of its own variables, or a slice of one, which is gone by the time the caller uses it.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported but not used.

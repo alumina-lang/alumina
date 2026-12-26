@@ -204,6 +204,8 @@ fn main(args: &[&[u8]]) {
         "insert" => vector.insert(n, 1),
         "remove" => println!("{}", vector.remove(n)),
         "choice" => println!("{}", std::random::thread_rng().choice(slice[..0])),
+        "divide" => println!("{}", 10 / (n - 7)),
+        "remainder" => { let x = 10u8; x %= (n - 7) as u8; }
         "function" => println!("{}", Option::none::<i32>().map(|x: i32| -> i32 { x }).unwrap()),
         _ => { }
     }
@@ -211,6 +213,8 @@ fn main(args: &[&[u8]]) {
 use std::option::Option;
 ALU
 "$ALUMINAC" --debug panics.alu -o panics
+echo 'fn main() { let x = 1; println!("{}", x / 0); }' > divides.alu
+"$ALUMINAC" --debug divides.alu -o divides
 check panic_array 134 "panics.alu:9:35: index out of bounds: the len is 3 but the index is 7" ./panics array
 check panic_assign 134 "panics.alu:10:21: index out of bounds: the len is 3 but the index is 7" ./panics assign
 check panic_slice 134 "panics.alu:11:35: index out of bounds: the len is 3 but the index is 7" ./panics slice
@@ -222,7 +226,167 @@ check panic_result 134 "panics.alu:16:36: unwrap on an err value: bad" ./panics 
 check panic_insert 134 "panics.alu:17:21: the index is greater than the length" ./panics insert
 check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but the index is 7" ./panics remove
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
-check panic_function 134 "panics.alu:20:38: called" ./panics function
+check panic_divide 134 "panics.alu:20:36: division by zero" ./panics divide
+check panic_remainder 134 "panics.alu:21:40: division by zero" ./panics remainder
+check panic_divide_literal 134 "division by zero" ./divides
+check panic_function 134 "panics.alu:22:38: called" ./panics function
+
+# Directories: the files in them are modules named after their path.
+mkdir -p tree/net/tls tree/.hidden tree/none empty
+echo 'use net::http::get; use net::VERSION; fn main() { println!("{} {}", get(), VERSION); }' > tree/main.alu
+echo 'const VERSION: i32 = 7;' > tree/net/mod.alu
+echo 'use net::tls::key::KEY; fn get() -> i32 { KEY + 1 }' > tree/net/http.alu
+echo 'const KEY: i32 = 41;' > tree/net/tls/key.alu
+echo 'not a program' > tree/.hidden/main.alu
+echo 'nor this' > tree/net/notes.txt
+echo 'use lib::net::http::get; fn main() { println!("{}", get()); }' > uses_lib.alu
+mkdir -p vendor/net && echo 'fn get() -> i32 { 5 }' > vendor/net/http.alu
+compile_and_run_tree() { rm -f tree.out; "$ALUMINAC" "$@" -o tree.out && ./tree.out; }
+check directory 0 "42 7" compile_and_run_tree tree
+check directory_slash 0 "42 7" compile_and_run_tree tree/
+check directory_dot 0 "42 7" compile_and_run_tree tree/.
+check directory_in_module 0 "5" compile_and_run_tree lib=vendor uses_lib.alu
+echo 'use my_mod::f; fn main() { println!("{}", f()); }' > dash.alu
+echo 'fn f() -> i32 { 3 }' > my-mod.alu
+check dash_in_name 0 "3" compile_and_run_tree dash.alu my-mod.alu
+mkdir blank && : > blank/main.alu
+check directory_blank_file 1 "the program has no \`main\` function" "$ALUMINAC" blank
+check directory_empty 1 "there are no Alumina files (\`.alu\`) in \`empty\`" "$ALUMINAC" empty
+
+# --check: nothing is written, and code that is not used is checked too.
+cat > unused.alu <<'ALU'
+protocol Named<Self> { fn name(self: &Self) -> &[u8]; fn shout(self: &Self) -> &[u8] { self.name() } }
+fn generic<T>(t: T) -> i32 { t.missing() }
+static UNUSED: i32 = "static";
+fn unused(_x: i32) -> i32 { "function" }
+fn main() {}
+protocol Nested<Self> {
+    fn id(self: &Self) -> i32;
+    fn d(self: &Self) -> i32 {
+        struct R { s: &Self }
+        impl R { fn w(self: &R) -> i32 { fn dd(s: &Self) -> i32 { s.id() } dd(self.s) } }
+        R { s: self }.w()
+    }
+}
+ALU
+rm -f a.out
+check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
+check check_function 1 "unused.alu:4:29" "$ALUMINAC" --check unused.alu
+check check_static 1 "unused.alu:3:22" "$ALUMINAC" --check unused.alu
+check check_generic 1 "error: type mismatch: expected 'i32', got '&[u8]'" "$ALUMINAC" --check unused.alu
+check check_no_errors 0 "" "$ALUMINAC" --check hello.alu
+check check_no_main 0 "" "$ALUMINAC" --check no_main.alu
+check check_no_output 1 "" test -e a.out
+
+# Programs without errors have none with it either.
+cat > checked.alu <<'ALU'
+protocol Shape<Self> {
+    fn area(self: &Self) -> f64;
+    fn twice(self: &Self) -> f64 { fn helper(s: &Self) -> f64 { s.area() * 2.0 } helper(self) }
+}
+struct Square { a: f64 }
+impl Square { mixin Shape<Square>; fn area(self: &Square) -> f64 { self.a * self.a } }
+fn size(n: usize) -> usize { if n > 10 { fill() } else { n } }
+fn fill() -> usize { let buf: [u8; size(4)]; buf.len() }
+#[export] fn exported() -> i32 { 3 }
+mod other { extern "C" fn exported() -> i32; }
+fn declared() -> i32 { other::exported() + 1 }
+const EVALUATED: i32 = exported() + 1;
+fn main() { println!("{} {} {} {}", Square { a: 3.0 }.twice(), fill(), declared(), EVALUATED); }
+ALU
+check check_valid 0 "" "$ALUMINAC" --check checked.alu
+check compile_valid 0 "18.0 4 4 4" sh -c '"$0" checked.alu -o checked && ./checked' "$ALUMINAC"
+echo 'const PID: i32 = libc::getpid(); fn main() { println!("{}", PID); }' > constant.alu
+check check_constant 1 "error: this expression is not evaluable at compile time" "$ALUMINAC" --check constant.alu
+
+# --run: the program is run and removed.
+cat > run.alu <<'ALU'
+fn main(args: &[&[u8]]) -> i32 {
+    println!("{}: {}", args.len() - 1, args[args.len() - 1]);
+    if args.len() > 3 { panic!("too many"); }
+    args.len() as i32
+}
+ALU
+mkdir run_tmp
+check run_arguments 3 "2: b c" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" -g --run run.alu -- --help "b c"
+check run_panic 134 "too many" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run run.alu -- 1 2 3
+check run_error 1 "cannot read" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run missing.alu
+check run_removed 0 "" rmdir run_tmp
+check run_kept 0 "1: x" sh -c '"$0" --run run.alu -o kept -- x; ./kept x | grep x' "$ALUMINAC"
+check run_object 1 "needs a program" "$ALUMINAC" -c --run run.alu
+check arguments_without_run 1 "only for the arguments of a program that is run" "$ALUMINAC" run.alu -- x
+
+# --diagnostics json: each error and warning on a line.
+printf 'fn main() {\n    let a = "\\t\\"\";\n    f(\"ü\", missing);\n}\nfn f(_a: &[u8], _b: i32) {}\n' > json.alu
+json_diagnostics() {
+    "$ALUMINAC" --check --diagnostics json "$@" 2>&1 | python3 -c '
+import json, sys; sys.stdin.reconfigure(errors="strict")
+for line in sys.stdin:
+    d = json.loads(line)
+    print(d["level"], d["message"], *(d.get(k) for k in ("file", "line", "column", "end_line", "end_column", "lint")), len(d["related"]))'
+}
+check json_error 0 "error could not resolve the path \`missing\` json.alu 3 13 3 20 None" json_diagnostics json.alu
+check json_no_place 0 "error cannot read \`missing.alu\`" json_diagnostics missing.alu
+{ printf 'fn main() { let x = 1 a'; for _ in 1 2 3 4 5; do printf 'ééééééééé\351'; done; echo '; }'; } > invalid.alu
+check json_invalid_text 0 "error syntax error" json_diagnostics invalid.alu
+echo 'macro bad() { let _x: i32 = "a"; } fn main() { bad!(); }' > in_macro.alu
+check json_macro 1 "in this expansion of \`bad!\`" "$ALUMINAC" --check --diagnostics json in_macro.alu
+echo 'fn main() { let unused = 1; helper(); } fn helper() { std::compile_note!("hello"); }' > note.alu
+check json_note 0 "note hello note.alu" json_diagnostics note.alu
+check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
+
+# The options of the test runner.
+cat > tests.alu <<'ALU'
+#[cfg(test)]
+mod tests {
+    #[test] fn test_one() {}
+    #[test] fn test_two() {}
+}
+ALU
+check test_runner 0 "" "$ALUMINAC" --test tests.alu -o tests
+check test_runner_all 0 "running 2 tests (0 filtered out)" ./tests
+check test_runner_filter 0 "running 1 tests (1 filtered out)" ./tests --filter two
+check test_runner_name 0 "running 1 tests (1 filtered out)" ./tests one
+check test_runner_unknown 1 "usage: ./tests" ./tests --unknown
+
+# The same program is compiled to the same code each time.
+cat > type_ids.alu <<'ALU'
+use std::fmt::debug;
+fn main() { println!("{} {}", std::typing::Type::new::<(i32, bool)>().id(), debug(&[1, 2])); }
+ALU
+"$ALUMINAC" --emit-llvm type_ids.alu -o type_ids1.ll
+"$ALUMINAC" --emit-llvm type_ids.alu -o type_ids2.ll
+check reproducible 0 "" cmp type_ids1.ll type_ids2.ll
+
+# What LLVM is told about the alignment of a place in a packed struct (it may
+# use instructions that fail for unaligned addresses).
+cat > packed.alu <<'ALU'
+struct Big { a: u128, b: [u8; 100] }
+#[packed] struct P { c: u8, big: Big, z: u8 }
+#[packed(2)] struct Q { c: u8, a: [u64; 2] }
+#[export] fn copy_big(p: &mut P, big: &Big) { p.big = *big; }
+#[export] fn read_big(p: &P) -> u128 { p.big.a }
+#[export] fn set_word(q: &mut Q) { q.a[1] = 3; }
+#[packed] struct R { c: u8, a: [u128; 4] }
+#[export] fn xor_words(r: &mut R, i: usize) { r.a[i] ^= r.a[1]; }
+fn main() {}
+ALU
+"$ALUMINAC" --emit-llvm packed.alu -o packed.ll
+check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
+check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
+check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
+# Statics with addresses are constants, where possible.
+cat > addresses.alu <<'ALU'
+struct Data { base: &i32, size: usize }
+static VALUES: [i32; 4] = [1, 2, 3, 4];
+#[export] static DATA: Data = Data { base: &VALUES as &i32 + 1, size: 4 * 4 };
+#[export] static ADDRESS: (usize, i32) = (&VALUES as &void as usize, 3);
+fn main() {}
+ALU
+"$ALUMINAC" --no-sysroot --emit-llvm addresses.alu -o addresses.ll
+check static_addresses 1 "" grep "global_ctors\|zeroinitializer" addresses.ll
+
+check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 
 if [ "$FAIL" -ne 0 ]; then
     echo "$FAIL failed"

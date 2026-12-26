@@ -121,7 +121,7 @@ impl slice {
     use builtins::Pointer;
     use cmp::{Equatable, Comparable, Ordering};
     use hash::{Hasher, Hashable};
-    use builtins::{Primitive, PointerOf, ZeroSized};
+    use builtins::{FloatingPoint, Primitive, PointerOf, ZeroSized};
     use libc::memcmp;
 
     /// Empty slice
@@ -470,6 +470,9 @@ impl slice {
     fn equals<T: Equatable<T>, Ptr: PointerOf<T>>(lhs: &slice<Ptr>, rhs: &slice<Ptr>) -> bool {
         when *lhs._ptr is ZeroSized {
             lhs.len() == rhs.len()
+        } else when *lhs._ptr is FloatingPoint {
+            // (These can be equal to ones with other bytes, and unequal to ones with the same.)
+            internal::default_equals::<Ptr>(lhs, rhs)
         } else when *lhs._ptr is Primitive {
             // Optimization for slices of primitive types
             if runtime::in_const_context() {
@@ -700,6 +703,30 @@ mod internal {
         bounds_check!(idx < len, "the len is", len, "but the index is", idx);
 
         idx
+    }
+
+    /// Check of the divisor in divisions of integers.
+    ///
+    /// Compiler will convert `a / b` to `a / divisor(b)` (and similar for `%`), if this function
+    /// exists.
+    #[cfg(debug)]
+    #[lang(divisor)]
+    #[inline(always)]
+    #[track_caller]
+    fn divisor<T: builtins::Integer>(value: T) -> T {
+        if value == 0 {
+            division_by_zero();
+        }
+
+        value
+    }
+
+    #[cfg(debug)]
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn division_by_zero() -> ! {
+        panic!("division by zero")
     }
 
     /// Implementation for range indexing for slices.

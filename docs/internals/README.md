@@ -46,6 +46,7 @@ An error can be followed by a hint. For unresolved names and syntax errors they 
 | `make test-features` | programs that must run, or fail to compile with some error | `tests/aluminac/*.alu` |
 | `make test-diag` | where errors and warnings are, with hints | `tests/diag`, `tests/aluminac/hints.txt` |
 | `make test-driver` | command line options | `tests/aluminac/driver.sh` |
+| `make test-vscode` | the extension for Visual Studio Code (needs Node.js; not in `make test`) | `tools/vscode-highlighting/test` |
 | `make test-lang` | the language | `tests/lang` |
 | `make test-std`, `make test-libraries` | the standard library and `libraries` | in the source |
 | `make test-unit` | functions of the compiler | in the source |

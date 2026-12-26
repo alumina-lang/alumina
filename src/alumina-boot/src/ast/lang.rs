@@ -14,6 +14,7 @@ pub enum Lang {
     SliceSlicify,
 
     ArrayIndex,
+    Divisor,
 
     RangeFull,
     RangeFrom,
@@ -165,6 +166,7 @@ impl TryFrom<&str> for Lang {
             "slice_slicify" => Ok(Lang::SliceSlicify),
 
             "array_index" => Ok(Lang::ArrayIndex),
+            "divisor" => Ok(Lang::Divisor),
 
             "range_full" => Ok(Lang::RangeFull),
             "range_from" => Ok(Lang::RangeFrom),

@@ -262,6 +262,41 @@ impl Result<T, E> {
         }
     }
 
+    /// Returns the success value, if present, panics with the message and the error otherwise.
+    ///
+    /// ## Examples
+    /// ```
+    /// let r: Result<i32, i32> = Result::ok(10);
+    ///
+    /// assert_eq!(r.expect("no answer"), 10);
+    /// ```
+    /// ```panics
+    /// let r: Result<i32, i32> = Result::err(42);
+    ///
+    /// r.expect("no answer"); // panics
+    /// ```
+    #[inline(always)]
+    #[track_caller]
+    fn expect(self: Result<T, E>, message: &[u8]) -> T {
+        #[cold]
+        #[inline(never)]
+        #[track_caller]
+        fn expect_panic(message: &[u8], err: E) -> ! {
+            use fmt::debug;
+            when err is fmt::Formattable<E, panicking::internal::PanicFormatter> {
+                panic!("{}: {}", message, err)
+            } else {
+                panic!("{}: {}", message, err.debug())
+            }
+        }
+
+        if self.is_ok() {
+            self._inner.ok
+        } else {
+            expect_panic(message, self._inner.err);
+        }
+    }
+
     /// Return the error value, panicking if success value is present
     ///
     /// ## Examples

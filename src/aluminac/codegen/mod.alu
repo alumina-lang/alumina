@@ -1053,23 +1053,28 @@ impl CodegenCtx {
             if src_kind == LLVMTypeKind::Integer && dst_kind == LLVMTypeKind::Integer {
                 let src_bits = LLVMGetIntTypeWidth(LLVMTypeOf(inner));
                 let dst_bits = LLVMGetIntTypeWidth(target_ty);
-                if src_bits > dst_bits {
-                    LLVMConstTrunc(inner, target_ty)
-                } else if src_bits < dst_bits {
-                    // LLVM 22 dropped zext as a constant expression; `inner`
-                    // is a ConstantInt here, so zero-extend host-side.
-                    LLVMConstInt(target_ty, LLVMConstIntGetZExtValue(inner), 0i32)
-                } else {
+                if src_bits == dst_bits {
                     inner
+                } else if LLVMIsAConstantInt(inner) as &void == null {
+                    // (The linker can only fill in whole addresses.)
+                    std::mem::zeroed::<LLVMValueRef>()
+                } else if src_bits > dst_bits {
+                    LLVMConstTrunc(inner, target_ty)
+                } else if expr.lhs().ty.tag == IrTyTag::Builtin && expr.lhs().ty.builtin().is_signed() {
+                    LLVMConstInt(target_ty, LLVMConstIntGetSExtValue(inner) as u64, 1i32)
+                } else {
+                    LLVMConstInt(target_ty, LLVMConstIntGetZExtValue(inner), 0i32)
                 }
             } else if src_kind == LLVMTypeKind::Pointer && dst_kind == LLVMTypeKind::Pointer {
                 LLVMConstBitCast(inner, target_ty)
             } else if src_kind == LLVMTypeKind::Integer && dst_kind == LLVMTypeKind::Pointer {
                 LLVMConstIntToPtr(inner, target_ty)
             } else if src_kind == LLVMTypeKind::Pointer && dst_kind == LLVMTypeKind::Integer {
-                LLVMConstPtrToInt(inner, target_ty)
+                if LLVMGetIntTypeWidth(target_ty) == 64 { LLVMConstPtrToInt(inner, target_ty) } else { std::mem::zeroed::<LLVMValueRef>() }
+            } else if LLVMTypeOf(inner) as &void == target_ty as &void {
+                inner
             } else {
-                LLVMConstBitCast(inner, target_ty)
+                std::mem::zeroed::<LLVMValueRef>()
             }
         }
         IrTag::Binary => {
@@ -1086,6 +1091,14 @@ impl CodegenCtx {
                 if expr.lhs().ty.inner().is_zero_sized() { return lhs; }
                 let offset = if expr.bin_op() == BinOp::Add { rhs } else { LLVMConstNeg(rhs) };
                 return LLVMConstGEP2(self.llvm_type(expr.lhs().ty.inner()), lhs, &offset, 1);
+            }
+            // (Those of floating point numbers are not folded here, and
+            // neither are products of addresses.)
+            let is_integer = LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMTypeKind::Integer && LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMTypeKind::Integer;
+            let is_additive = expr.bin_op() == BinOp::Add || expr.bin_op() == BinOp::Sub || expr.bin_op() == BinOp::BitXor;
+            if !is_integer || !is_additive && (LLVMIsAConstantInt(lhs) as &void == null || LLVMIsAConstantInt(rhs) as &void == null
+                || LLVMGetIntTypeWidth(LLVMTypeOf(lhs)) > 64) {
+                return std::mem::zeroed::<LLVMValueRef>();
             }
             // LLVM 22 keeps add/sub/xor as constant expressions (needed for
             // relocatable pointer arithmetic) but dropped mul/and/or. The
@@ -1550,6 +1563,9 @@ fn generate(
     test_mode: bool,
     debug_enabled: bool,
     opt_level: main::OptLevel,
+    // Without the bodies of functions: to find the constants that cannot be
+    // evaluated.
+    only_constants: bool,
 ) -> CodegenCtx {
     let ctx = CodegenCtx::new(arena, diag, module_name, target, target_cpu, debug_enabled, opt_level);
 
@@ -1590,7 +1606,7 @@ fn generate(
 
     // Phase 4: Generate function bodies
     for ir_fn in unit.functions.iter_ref() {
-        if ir_fn.body.is_some() {
+        if ir_fn.body.is_some() && !only_constants {
             let llvm_fn = {
                 let key = ir_fn.mangled_name;
                 let decl = ctx.fn_decls.get(&key);
@@ -1599,6 +1615,7 @@ fn generate(
             };
             let fn_cg = FnCodegen::new(&ctx, llvm_fn, ir_fn);
             fn_cg.emit();
+            copies::copy_in_memory(&ctx, llvm_fn);
             fn_cg.free();
         }
     }
@@ -1614,7 +1631,7 @@ fn generate(
         // no LLVM representation).
         if global_def.init.is_some() && !global_def.is_extern && !global_def.ty.is_zero_sized() {
             let init_expr = global_def.init.unwrap();
-            let const_val = ctx.gen_const_init(init_expr);
+            let const_val = if init_expr.has_far_address() { std::mem::zeroed::<LLVMValueRef>() } else { ctx.gen_const_init(init_expr) };
             if (const_val as usize) != 0 {
                 ctx.initialize_global(global_def, const_val);
             } else {

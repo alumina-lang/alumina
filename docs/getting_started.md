@@ -30,6 +30,8 @@ aluminac hello.alu -o hello
 ./hello
 ```
 
+Or do both at once, without keeping the program: `aluminac --run hello.alu`. (Arguments for it go after `--`: `aluminac --run hello.alu -- one two`.)
+
 If you know Rust, most of the syntax will be familiar; the semantics are closer to C:
 
 - There is no borrow checker and there are no destructors. What is allocated is freed by hand, usually with `defer`.
@@ -97,6 +99,7 @@ fn main(args: &[&[u8]]) -> i32 {
 
 - Functions that can fail return a `Result`. `?` takes the value out of one, or returns from the function with the error. The `defer`s before it still run.
 - `text[..]` is a slice of the whole string: the `StringBuf` owns the memory, the slice only points to it.
+- A number without a type is an `i32`, or an `f64` with a decimal point, unless what it is used for tells something else. `0usize` or `1.5f32` say which type it is. Lengths and positions are of type `usize`.
 - The value of `main` is the exit code. (`main` can also return a `Result` itself. If it is an error, the program prints it and exits with 1.)
 
 The words are counted in another file, `words.alu`. Each file is a module, named after the file, which is why `main.alu` can say `use words::count_words;`. There is nothing else to declare.
@@ -169,7 +172,17 @@ aluminac --test main.alu words.alu -o wordcount-test
 ./wordcount-test
 ```
 
-`./wordcount-test --help` lists its options, for example to run only some of the tests.
+`./wordcount-test no_words` runs only the tests with that in their names.
+
+## Check it
+
+`--check` only looks for errors and does not make a program, which is faster. It also finds errors in functions that nothing uses yet, which are not compiled otherwise:
+
+```bash
+aluminac --check main.alu words.alu
+```
+
+(What a generic function does with its parameters is only checked where it is used.) With `--diagnostics json`, errors and warnings are printed for other programs to read, such as editors.
 
 ## Debug it
 
@@ -205,7 +218,7 @@ clean:
 	rm -f wordcount wordcount-test
 ```
 
-In larger programs, the files in directories are given as modules in modules: `net::http=net/http.alu` is `net::http`. A library is used in the same way, by giving its files to the compiler.
+In larger programs, put the files in a directory and give the compiler that: with `aluminac src -o program`, `src/main.alu` is the module `main`, `src/net/http.alu` is `net::http`, and `src/net/mod.alu` is `net` itself. (A `-` in a name becomes `_`. Hidden directories and links to directories are left out.) A library is used in the same way, and can be put in a module: `aluminac src json=vendor/json -o program`. (Directories also work for `--test` and `--check`.)
 
 ## Use a C library
 
@@ -232,6 +245,6 @@ aluminac zlib.alu --link-args "-lz" -o zlib
 - The [language guide](./lang_guide.md): macros, protocols, compile-time evaluation, reflection, coroutines
 - The [examples](../examples)
 - The [standard library](https://docs.alumina-lang.net)
-- [Syntax highlighting for Visual Studio Code](../tools/vscode-highlighting)
+- [An extension for Visual Studio Code](../tools/vscode-highlighting), which shows errors when a file is saved
 - `aluminac --help`
 - Something is wrong or missing? [Open an issue](https://github.com/alumina-lang/alumina/issues)

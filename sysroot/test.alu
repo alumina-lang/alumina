@@ -95,7 +95,7 @@ impl TestCase {
 
         if child.is_none() {
             test.test();
-            process::exit(0);
+            std::process::exit(0);
         }
 
         let child = child.unwrap();
@@ -174,9 +174,11 @@ impl TestResult {
 }
 
 /// Test runner entrypoint.
+///
+/// (Not `main`: a program can have a module `test` with a `main` of its own.)
 #[cfg(all(test, not(custom_test_framework)))]
 #[test_main]
-fn main(args: &[&[u8]]) -> i32 {
+fn _run_tests(args: &[&[u8]]) -> i32 {
     /// Command line arguments for the test runner.
     struct Args {
         prefix: Option<&[u8]>,
@@ -195,8 +197,8 @@ fn main(args: &[&[u8]]) -> i32 {
     }
 
     fn print_help_string(args: &[&[u8]]) -> ! {
-        eprintln!("usage: {} [--prefix <PREFIX>] [--filter <FILTER>] [--timings]", args[0]);
-        process::exit(1);
+        eprintln!("usage: {} [--prefix <PREFIX>] [--timings] [[--filter] <FILTER>]", args[0]);
+        std::process::exit(1);
     }
 
     /// Parse command line arguments.
@@ -223,7 +225,13 @@ fn main(args: &[&[u8]]) -> i32 {
                         res.timings = true;
                         State::Normal
                     },
-                    _ => print_help_string(args)
+                    _ => {
+                        if arg.is_empty() || arg[0] == '-' {
+                            print_help_string(args);
+                        }
+                        res.filter = Option::some(arg);
+                        State::Normal
+                    }
                 },
                 State::Prefix => {
                     res.prefix = Option::some(arg);
@@ -422,7 +430,7 @@ macro assert_terminates($inner) {
         .unwrap();
     if child.is_none() {
         $inner;
-        process::exit(0);
+        std::process::exit(0);
     }
     let child = child.unwrap();
     let output = child.wait().unwrap();

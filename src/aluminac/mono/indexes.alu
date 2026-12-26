@@ -1,0 +1,268 @@
+// The variables of a function that must be `usize` because of how they are
+// used: `let i = 0; ... a[i]`.
+//
+// The type of a literal without a suffix is only a default, and an index is
+// always a `usize`, so without this, such a function would not compile. (As
+// alumina-boot would not compile it, this can only make more programs valid,
+// not change what one means.) What is assigned to, calculated with, or
+// compared with such a variable has its type, as there are no implicit
+// conversions of numbers. (Except for `pointer += i`.)
+//
+// Only variables that would be an `i32` by default are of interest: those
+// that are initialized with such literals, or something calculated with them.
+// Any other has the type of its value.
+//
+// This goes by what the code looks like, before there are types. What is in a
+// `when` or a `for const` may not be compiled, so an index there only says
+// something about the variables that are declared there too (each branch is a
+// region), unless it is in both branches: `println!` has some of those.
+
+use ast::*;
+use std::collections::{HashMap, HashSet, Vector};
+
+struct Variable {
+    region: usize,
+    /// What it is initialized with, or the range that a loop goes through.
+    value: &Expr,
+}
+
+/// Two expressions of the same type, if it is a number's.
+struct Pair {
+    region: usize,
+    a: &Expr,
+    b: &Expr,
+    /// Whether it is `a += b` or similar, where `a` may be a pointer.
+    is_compound: bool,
+}
+
+struct Finder {
+    /// The variables without a declared type.
+    variables: HashMap<usize, Variable>,
+    /// Those with a value of a type that is only a default.
+    untyped: HashSet<usize>,
+    pairs: Vector<Pair>,
+    region: usize,
+    regions: usize,
+    /// The variables that must be a `usize`; what is wanted is those that are
+    /// untyped too.
+    found: HashSet<usize>,
+    /// The variables that are assigned to, or that there are pointers to.
+    changed: &mut HashSet<usize>,
+    /// The variables of regions around the current one that are indices in it.
+    outer: Vector<&Expr>,
+}
+
+impl Finder {
+    fn visit(self: &mut Finder, e: &Expr) {
+        if e == null {
+            return;
+        }
+        switch e.tag {
+            ExprTag::Let => {
+                if e.opt_ty().is_none() && e.opt_expr().is_some() {
+                    self.add_variable(e.id()._value, e.opt_expr().unwrap());
+                }
+            }
+            ExprTag::For => {
+                if e.lhs().tag == ExprTag::Range {
+                    self.add_variable(e.id()._value, e.lhs());
+                }
+            }
+            ExprTag::Ref => self.may_change(e.lhs()),
+            ExprTag::Index => self.must_be_index(e.rhs(), self.region),
+            ExprTag::Assign => {
+                self.may_change(e.lhs());
+                let op = e.assign_op().bin_op();
+                if op.is_none() || !op.unwrap().is_shift() {
+                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs(), is_compound: op.is_some() });
+                }
+            }
+            ExprTag::Binary => {
+                if e.bin_op().is_comparison() {
+                    self.pairs.push(Pair { region: self.region, a: e.lhs(), b: e.rhs(), is_compound: false });
+                }
+            }
+            ExprTag::When => {
+                self.visit(e.cond());
+                let otherwise = e.opt_expr().unwrap_or(null);
+                let known = known_condition(e.cond());
+                if known.is_some() {
+                    self.visit(if known.unwrap() { e.lhs() } else { otherwise });
+                    return;
+                }
+                let start = self.outer.len();
+                self.visit_apart(e.lhs());
+                let middle = self.outer.len();
+                self.visit_apart(otherwise);
+                let in_both: Vector<&Expr> = Vector::new();
+                for i in start..middle {
+                    for j in middle..self.outer.len() {
+                        if self.outer[i].id()._value == self.outer[j].id()._value {
+                            in_both.push(self.outer[i]);
+                            break;
+                        }
+                    }
+                }
+                self.outer.truncate(start);
+                for variable in in_both {
+                    self.must_be_index(variable, self.region);
+                }
+                in_both.free();
+                return;
+            }
+            ExprTag::StaticFor => {
+                self.visit(e.lhs());
+                let start = self.outer.len();
+                self.visit_apart(e.rhs());
+                self.outer.truncate(start);
+                return;
+            }
+            // (Its body is a function of its own.)
+            ExprTag::Lambda => {
+                for binding in e.closure_bindings() {
+                    if binding.bound_type == BoundType::ByReference {
+                        self.may_change(binding.value);
+                    }
+                    self.visit(binding.value);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.visit(e.lhs());
+        self.visit(e.rhs());
+        self.visit(e.cond());
+        self.visit(e.opt_expr().unwrap_or(null));
+        for arg in e.args() {
+            self.visit(arg);
+        }
+        for field in e.field_inits() {
+            self.visit(field.value);
+        }
+        for arm in e.switch_arms() {
+            for pattern in arm.pattern {
+                self.visit(pattern);
+            }
+            self.visit(arm.body);
+        }
+    }
+
+    fn may_change(self: &mut Finder, e: &Expr) {
+        if e.tag == ExprTag::Local {
+            self.changed.insert(e.id()._value);
+        }
+    }
+
+    fn add_variable(self: &mut Finder, id: usize, value: &Expr) {
+        self.variables.insert(id, Variable { region: self.region, value: value });
+        if self.is_untyped(value) {
+            self.untyped.insert(id);
+        }
+    }
+
+    /// Whether nothing in `e` says of which type it is, so that it is an `i32`
+    /// (or a range of them), and it could be a `usize`.
+    fn is_untyped(self: &Finder, e: &Expr) -> bool {
+        if e == null {
+            return true;
+        }
+        switch e.tag {
+            ExprTag::IntLit => e.type_suffix().is_none() && !e.is_negative(),
+            ExprTag::Local => self.untyped.contains(&e.id()._value),
+            ExprTag::Range => self.is_untyped(e.lhs()) && self.is_untyped(e.rhs()),
+            ExprTag::If => e.opt_expr().is_some() && self.is_untyped(e.lhs()) && self.is_untyped(e.opt_expr().unwrap()),
+            ExprTag::Block => {
+                let items = e.args();
+                !items.is_empty() && self.is_untyped(items[items.len() - 1])
+            }
+            _ => is_arithmetic(e) && self.is_untyped(e.lhs()) && self.is_untyped(e.rhs()),
+        }
+    }
+
+    /// Visit what may not be compiled.
+    fn visit_apart(self: &mut Finder, e: &Expr) {
+        let outer = self.region;
+        self.regions += 1;
+        self.region = self.regions;
+        self.visit(e);
+        self.region = outer;
+    }
+
+    /// Record the variables in `e`, an expression in `region` whose type must
+    /// be `usize` (or a range of them).
+    fn must_be_index(self: &mut Finder, e: &Expr, region: usize) {
+        if e == null {
+            return;
+        }
+        if e.tag == ExprTag::Local {
+            let id = e.id()._value;
+            let variable = self.variables.get(&id);
+            if variable.is_none() || self.found.contains(&id) {
+                return;
+            }
+            if variable.unwrap().region != region {
+                self.outer.push(e);
+                return;
+            }
+            self.found.insert(id);
+            self.must_be_index(variable.unwrap().value, region);
+        } else if e.tag == ExprTag::Range || is_arithmetic(e) {
+            self.must_be_index(e.lhs(), region);
+            self.must_be_index(e.rhs(), region);
+        }
+    }
+
+    /// Whether `e` is known to be a `usize`.
+    fn is_index(self: &Finder, e: &Expr) -> bool {
+        // (The other operand does not tell: `pointer + i` is a pointer.)
+        while is_arithmetic(e) {
+            e = e.lhs();
+        }
+        e.tag == ExprTag::Local && self.found.contains(&e.id()._value)
+    }
+}
+
+/// What the condition of a `when` is if it compares numbers, such as that of
+/// the arguments of a macro.
+fn known_condition(e: &Expr) -> Option<bool> {
+    if e.tag == ExprTag::Binary && e.bin_op() == BinOp::Eq && e.lhs().tag == ExprTag::IntLit && e.rhs().tag == ExprTag::IntLit {
+        Option::some(e.lhs().int_val_u128() == e.rhs().int_val_u128())
+    } else {
+        Option::none()
+    }
+}
+
+fn is_arithmetic(e: &Expr) -> bool {
+    e.tag == ExprTag::Binary && !e.bin_op().is_comparison() && !e.bin_op().is_logical() && !e.bin_op().is_shift()
+}
+
+/// Add the ids of such variables in the body of a function to `found`, and
+/// those of the variables that may change to `changed`.
+fn find_index_variables(body: &Expr, found: &mut HashSet<usize>, changed: &mut HashSet<usize>) {
+    let finder = Finder { variables: HashMap::new(), untyped: HashSet::new(), pairs: Vector::new(), region: 0, regions: 0, found: HashSet::new(), changed: changed, outer: Vector::new() };
+    defer {
+        finder.variables.free();
+        finder.untyped.free();
+        finder.found.free();
+        finder.pairs.free();
+        finder.outer.free();
+    };
+    let before = 0usize;
+    finder.visit(body);
+    // Until nothing more follows.
+    while finder.found.len() > before {
+        before = finder.found.len();
+        for pair in finder.pairs {
+            if finder.is_index(pair.a) {
+                finder.must_be_index(pair.b, pair.region);
+            } else if finder.is_index(pair.b) && (!pair.is_compound || finder.is_untyped(pair.a)) {
+                finder.must_be_index(pair.a, pair.region);
+            }
+        }
+    }
+    for id in finder.found {
+        if finder.untyped.contains(&id) {
+            found.insert(id);
+        }
+    }
+}

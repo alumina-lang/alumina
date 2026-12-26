@@ -287,7 +287,7 @@ impl ParseContext {
 
     fn intern_str(self: &mut ParseContext, s: &[u8]) -> &[u8] {
         let buf = self.arena.alloc_slice::<u8>(s.len());
-        s.copy_to_nonoverlapping(&buf[0]);
+        s.copy_to_nonoverlapping(buf.as_ptr());
         buf
     }
 
@@ -826,6 +826,17 @@ fn share_macros(contexts: &mut [ParseContext]) {
     }
 }
 
+/// How many syntax errors to report in a file: often, the parser takes a while
+/// to find its way after one.
+const MAX_SYNTAX_ERRORS: usize = 5;
+
+/// Whether there is an error inside of a node that is one.
+fn has_nested_error(node: Node) -> bool {
+    let cursor = node.walk();
+    defer cursor.free();
+    node.children(&cursor).any(|child: Node| -> bool { child.has_error() || child.is_missing() })
+}
+
 fn check_syntax_errors(
     root: Node,
     source: &[u8],
@@ -840,12 +851,32 @@ fn check_syntax_errors(
     let cursor = root.walk();
     defer cursor.free();
 
+    // If the parser found no structure in the whole file, it is an error
+    // itself: the first of those in it is what is wrong.
+    let is_lost = root.is_error() && has_nested_error(root);
+    let limit = if is_lost { 1usize } else { MAX_SYNTAX_ERRORS };
+    let found = 0usize;
     let done = false;
     while !done {
         let node = cursor.node();
-        if node.is_error() {
+        if (node.is_error() || node.is_missing()) && !(is_lost && has_nested_error(node)) {
+            found += 1;
+        }
+        if found > limit {
+            if !is_lost {
+                diag.attach(diagnostics::CodeDiagnostic::generic_note(Span::empty(),
+                    "there are more syntax errors in this file, which may come from these"));
+            }
+            return;
+        }
+        if node.is_error() && !(is_lost && has_nested_error(node)) {
             let text = node.text(source);
-            let show = if text.len() > 40usize { text[0usize..40usize] } else { text };
+            let show_len = std::cmp::min(text.len(), 40);
+            // (Not a part of a character.)
+            while show_len < text.len() && show_len > 0 && text[show_len] & 0xc0 == 0x80 {
+                show_len -= 1;
+            }
+            let show = text[..show_len];
             let span = Span { file_id: file_id, start: node.start_byte() as u32, end: node.end_byte() as u32, expansion: 0 };
             diag.emit(diagnostics::CodeDiagnostic::syntax_error(span, show));
             let hint = suggest::syntax_hint(source, node.start_byte(), node.end_byte());

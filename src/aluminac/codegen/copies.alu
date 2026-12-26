@@ -1,0 +1,128 @@
+// Copies of big values. The code generator loads and stores values whatever
+// their type, but LLVM takes the loaded ones apart into their scalars, which
+// takes minutes for an array of 100,000 elements, and does not make a good copy
+// of smaller ones either. So once a function is complete, what is loaded only
+// to be stored is copied in memory.
+
+use codegen::CodegenCtx;
+use llvm::*;
+use std::collections::Vector;
+
+// Smaller values are best as they are: in registers.
+const MIN_SIZE: u64 = 65;
+
+fn is_null<T>(ptr: &T) -> bool { ptr as &void == null }
+
+fn is_big(ctx: &CodegenCtx, ty: LLVMTypeRef) -> bool {
+    let kind = LLVMGetTypeKind(ty);
+    (kind == LLVMTypeKind::Array || kind == LLVMTypeKind::Struct) && LLVMABISizeOfType(ctx.target_data, ty) >= MIN_SIZE
+}
+
+/// Whether a load or store is neither volatile nor atomic.
+fn is_plain(inst: LLVMValueRef) -> bool {
+    LLVMGetVolatile(inst) == 0 && LLVMGetOrdering(inst) == LLVMAtomicOrdering::NotAtomic
+}
+
+/// Whether nothing between `load` and `store` can write to memory.
+fn is_unchanged(load: LLVMValueRef, store: LLVMValueRef) -> bool {
+    if LLVMGetInstructionParent(load) != LLVMGetInstructionParent(store) {
+        return false;
+    }
+    let inst = LLVMGetNextInstruction(load);
+    while inst != store {
+        let opcode = LLVMGetInstructionOpcode(inst);
+        if opcode != LLVMOpcode::Load && opcode != LLVMOpcode::GetElementPtr && opcode != LLVMOpcode::Alloca
+            && opcode != LLVMOpcode::BitCast {
+            return false;
+        }
+        inst = LLVMGetNextInstruction(inst);
+    }
+    true
+}
+
+/// Copy the big values of a function in memory (see the module comment).
+fn copy_in_memory(ctx: &mut CodegenCtx, llvm_fn: LLVMValueRef) {
+    let stores: Vector<LLVMValueRef> = Vector::new();
+    defer stores.free();
+    let loads: Vector<LLVMValueRef> = Vector::new();
+    defer loads.free();
+
+    let block = LLVMGetFirstBasicBlock(llvm_fn);
+    while !is_null(block) {
+        let inst = LLVMGetFirstInstruction(block);
+        while !is_null(inst) {
+            let opcode = LLVMGetInstructionOpcode(inst);
+            if opcode == LLVMOpcode::Load && is_big(ctx, LLVMTypeOf(inst)) && is_plain(inst) {
+                loads.push(inst);
+            } else if opcode == LLVMOpcode::Store && is_big(ctx, LLVMTypeOf(LLVMGetOperand(inst, 0))) && is_plain(inst) {
+                stores.push(inst);
+            }
+            inst = LLVMGetNextInstruction(inst);
+        }
+        block = LLVMGetNextBasicBlock(block);
+    }
+
+    // Zeros.
+    for store in stores {
+        let value = LLVMGetOperand(store, 0);
+        if LLVMIsNull(value) != 0 {
+            LLVMPositionBuilderBefore(ctx.builder, store);
+            LLVMBuildMemSet(ctx.builder, LLVMGetOperand(store, 1), LLVMConstInt(ctx.i8_type, 0, 0),
+                size_of(ctx, LLVMTypeOf(value)), LLVMGetAlignment(store));
+            LLVMInstructionEraseFromParent(store);
+        }
+    }
+    for load in loads {
+        copy_loaded(ctx, llvm_fn, load);
+    }
+}
+
+fn size_of(ctx: &CodegenCtx, ty: LLVMTypeRef) -> LLVMValueRef {
+    LLVMConstInt(ctx.i64_type, LLVMABISizeOfType(ctx.target_data, ty), 0)
+}
+
+/// Replace the stores of what `load` loads, and then the load.
+fn copy_loaded(ctx: &mut CodegenCtx, llvm_fn: LLVMValueRef, load: LLVMValueRef) {
+    let ty = LLVMTypeOf(load);
+    let source = LLVMGetOperand(load, 0);
+
+    // The stores, if that is all it is used for.
+    let stores: Vector<LLVMValueRef> = Vector::new();
+    defer stores.free();
+    let is_direct = true;
+    let next = LLVMGetFirstUse(load);
+    while !is_null(next) {
+        let user = LLVMGetUser(next);
+        if LLVMGetInstructionOpcode(user) != LLVMOpcode::Store || !is_plain(user) {
+            return;
+        }
+        is_direct = is_direct && is_unchanged(load, user);
+        stores.push(user);
+        next = LLVMGetNextUse(next);
+    }
+
+    let align = LLVMGetAlignment(load);
+    if !is_direct && !stores.is_empty() {
+        // The source may have changed until then: keep a copy.
+        LLVMPositionBuilderBefore(ctx.builder, LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(llvm_fn)));
+        let copy = LLVMBuildAlloca(ctx.builder, ty, &"copy\0"[0] as &libc::c_char);
+        let copy_align = LLVMABIAlignmentOfType(ctx.target_data, ty);
+        LLVMSetAlignment(copy, copy_align);
+        LLVMPositionBuilderBefore(ctx.builder, load);
+        LLVMBuildMemCpy(ctx.builder, copy, copy_align, source, align, size_of(ctx, ty));
+        source = copy;
+        align = copy_align;
+    }
+    for store in stores {
+        let target = LLVMGetOperand(store, 1);
+        LLVMPositionBuilderBefore(ctx.builder, store);
+        if is_direct {
+            // (They can overlap, e.g. as fields of a union.)
+            LLVMBuildMemMove(ctx.builder, target, LLVMGetAlignment(store), source, align, size_of(ctx, ty));
+        } else {
+            LLVMBuildMemCpy(ctx.builder, target, LLVMGetAlignment(store), source, align, size_of(ctx, ty));
+        }
+        LLVMInstructionEraseFromParent(store);
+    }
+    LLVMInstructionEraseFromParent(load);
+}

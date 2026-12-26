@@ -165,6 +165,9 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     }
 
     /// Inserts a value into the map under a given key.
+    ///
+    /// If there is a value under an equal key already, it is replaced and returned. The map keeps
+    /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
     fn insert(self: &mut HashMap<K, V, H>, key: K, value: V) -> Option<V> {
         if self._buckets.len() == 0 {
             self.rehash(INITIAL_SIZE);
@@ -308,6 +311,41 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
             inner: self._buckets.iter_mut(),
             remaining: self._length
         }
+    }
+
+    /// An iterator over the keys, in the order of [iter].
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let map: HashMap<&[u8], i32> = HashMap::new();
+    /// defer map.free();
+    ///
+    /// map.insert("a", 1);
+    /// for name in map.keys() {
+    ///     println!("{}", name); // prints 'a'
+    /// }
+    /// ```
+    fn keys(self: &HashMap<K, V, H>) -> HashMapKeys<K, V> {
+        HashMapKeys { inner: self.iter_ref() }
+    }
+
+    /// An iterator over the values, in the order of [iter].
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let map: HashMap<&[u8], i32> = HashMap::new();
+    /// defer map.free();
+    ///
+    /// map.insert("a", 1);
+    /// map.insert("b", 2);
+    /// assert_eq!(map.values().sum(), 3);
+    /// ```
+    fn values(self: &HashMap<K, V, H>) -> HashMapValues<K, V> {
+        HashMapValues { inner: self.iter_ref() }
     }
 
     fn _insert(self: &mut HashMap<K, V, H>, item: (K, V), grow: bool) -> Option<V> {
@@ -482,9 +520,41 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
 
 impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: Hasher<H> = DefaultHash> {
     /// Retreives the value by given borrowing of a key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: HashMap<StringBuf, i32> = HashMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    ///
+    /// assert_eq!(map.get_borrowed("one"), Option::some(1));
+    /// ```
     fn get_borrowed(self: &HashMap<K, V, H>, key: B) -> Option<V> {
         let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
         Option::some(self._get_slot(hash_of::<B, H>(&key), comparer)?.item.1)
+    }
+
+    /// Returns `true` if there is a value under a key, given a borrowing of it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: HashMap<StringBuf, i32> = HashMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    ///
+    /// assert!(map.contains_borrowed("one"));
+    /// assert!(!map.contains_borrowed("two"));
+    /// ```
+    fn contains_borrowed(self: &HashMap<K, V, H>, key: B) -> bool {
+        self.get_borrowed_ref(key).is_some()
     }
 
     /// Retreives a pointer to the value by given borrowing of a key.
@@ -697,6 +767,60 @@ impl HashMapIterator<K, V> {
     mixin iter::DoubleEndedIteratorExt<HashMapIterator<K, V>, (K, V)>;
 }
 
+/// Iterator over the keys in the hashmap
+struct HashMapKeys<K, V> {
+    inner: HashMapRefIterator<K, V>
+}
+
+impl HashMapKeys<K, V> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashMapKeys<K, V>) -> Option<K> {
+        self.inner.next().map(|item: (&K, &V)| -> K { *item.0 })
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    fn next_back(self: &mut HashMapKeys<K, V>) -> Option<K> {
+        self.inner.next_back().map(|item: (&K, &V)| -> K { *item.0 })
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &HashMapKeys<K, V>) -> Option<usize> {
+        self.inner.size_hint()
+    }
+
+    mixin iter::Iterator<HashMapKeys<K, V>, K>;
+    mixin iter::IteratorExt<HashMapKeys<K, V>, K>;
+    mixin iter::DoubleEndedIterator<HashMapKeys<K, V>, K>;
+    mixin iter::DoubleEndedIteratorExt<HashMapKeys<K, V>, K>;
+}
+
+/// Iterator over the values in the hashmap
+struct HashMapValues<K, V> {
+    inner: HashMapRefIterator<K, V>
+}
+
+impl HashMapValues<K, V> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashMapValues<K, V>) -> Option<V> {
+        self.inner.next().map(|item: (&K, &V)| -> V { *item.1 })
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    fn next_back(self: &mut HashMapValues<K, V>) -> Option<V> {
+        self.inner.next_back().map(|item: (&K, &V)| -> V { *item.1 })
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &HashMapValues<K, V>) -> Option<usize> {
+        self.inner.size_hint()
+    }
+
+    mixin iter::Iterator<HashMapValues<K, V>, V>;
+    mixin iter::IteratorExt<HashMapValues<K, V>, V>;
+    mixin iter::DoubleEndedIterator<HashMapValues<K, V>, V>;
+    mixin iter::DoubleEndedIteratorExt<HashMapValues<K, V>, V>;
+}
+
 #[cfg(all(test, test_std))]
 #[docs(hide)]
 mod tests {
@@ -719,6 +843,30 @@ mod tests {
         fn finish(self: &mut DummyHasher) -> u64 {
             self.state
         }
+    }
+
+    #[test]
+    fn test_keys_values() {
+        let map: HashMap<i32, i64> = HashMap::new();
+        defer map.free();
+        assert!(map.keys().next().is_none());
+        for i in 0..10 {
+            map.insert(i, 100 - i as i64);
+        }
+        map.remove(&3);
+
+        assert_eq!(map.keys().sum(), 42);
+        assert_eq!(map.values().sum(), 955 - 97);
+        assert_eq!(map.keys().size_hint().unwrap(), 9);
+        // In the same order as the items, from either end.
+        let values = map.values();
+        for (key, value) in map {
+            assert_eq!(values.next().unwrap(), value);
+            assert_eq!(map.get(&key).unwrap(), value);
+        }
+        let last = map.iter().next_back().unwrap();
+        assert_eq!(map.keys().next_back().unwrap(), last.0);
+        assert_eq!(map.values().next_back().unwrap(), last.1);
     }
 
     #[test]
@@ -1018,5 +1166,38 @@ mod tests {
         k.free();
 
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn test_enum_keys() {
+        use hash::{DefaultHashable, Hasher};
+        use cmp::DefaultEquatable;
+
+        enum Color { Red, Green }
+        impl Color {
+            mixin DefaultEquatable<Color>;
+            mixin<H: Hasher<H>> DefaultHashable<Color, H>;
+        }
+        enum Plain { A, B }
+        struct Key { plain: Plain, n: i32 }
+        impl Key {
+            mixin DefaultEquatable<Key>;
+            mixin<H: Hasher<H>> DefaultHashable<Key, H>;
+        }
+
+        let map: HashMap<Color, i32> = HashMap::new();
+        defer map.free();
+        map.insert(Color::Red, 1);
+        map.insert(Color::Green, 2);
+        map.insert(Color::Red, 3);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&Color::Red).unwrap(), 3);
+        assert_eq!(map.get(&Color::Green).unwrap(), 2);
+
+        let map: HashMap<Key, i32> = HashMap::new();
+        defer map.free();
+        map.insert(Key { plain: Plain::B, n: 1 }, 5);
+        assert_eq!(map.get(&Key { plain: Plain::B, n: 1 }).unwrap(), 5);
+        assert!(!map.contains(&Key { plain: Plain::A, n: 1 }));
     }
 }

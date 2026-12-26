@@ -1,0 +1,43 @@
+# Changelog
+
+## 0.1.0 (not released yet)
+
+The first release of `aluminac`, the Alumina compiler written in Alumina. It compiles to native code with LLVM 22, for Linux (x86_64 and aarch64) and macOS (arm64), and replaces `alumina-boot`, which compiles to C, as the compiler to use. `alumina-boot` stays, to build `aluminac` from nothing and for other platforms.
+
+If you have used `alumina-boot`:
+
+- `aluminac` makes a program, not C: `aluminac hello.alu -o hello`. Files can be given without their module (`main=hello.alu` still works).
+- The standard library is found without `--sysroot`.
+- `--debug` still means debug mode (`#[cfg(debug)]`). Debug information is `-g`, optimization `-O1` to `-O3`.
+- It accepts more: more types are inferred, constants can point to other constants, and items in generic functions can use their parameters.
+
+### Language
+
+- `#[track_caller]`: a panic in a function that has it is reported where the function was called.
+- Array indexes are checked in debug mode, like those of slices, and so are the divisors of integers.
+- Macros can use anonymous functions.
+- Arrays are compared with the `equals` of their elements.
+- Enums are compared with their own `compare`, if they have one: with `mixin LexicographicComparable<E>;`, `E::A < E::B`.
+- A variable that is initialized with a number without a type and used as an index is a `usize`.
+- The integer in a `Result` that `main` returns is the exit code.
+
+### Standard library
+
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- `precision(n)` formats floating point numbers with a number of digits.
+- `debug()` prints collections as lists and maps, and structures that contain themselves.
+- `write!` and `writeln!` to a file or another stream return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
+- Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
+- Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
+- Inserting past the end of a `Vector` panics in debug mode.
+
+### Tools
+
+- Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
+- The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
+- `aluminac --run hello.alu` compiles and runs a program.
+- `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.
+- The extension for Visual Studio Code shows them in the editor.
+- `install.sh` installs the latest release. There are archives and container images too.
+- `alumina-lldb` is lldb with formatters for the standard library's types.
+- A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).

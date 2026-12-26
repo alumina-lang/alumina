@@ -1,0 +1,48 @@
+// Statics with addresses in them: with offsets that the linker can calculate
+// they are constants (those that are initialized before can use them), and the
+// parts of an address are calculated at startup.
+// BOOT_DIVERGES: alumina-boot does not evaluate these constants
+// ALUMINAC_FLAGS: --sysroot sysroot
+
+struct Data { base: &i32, size: usize }
+struct Parts { a: u32, b: u32, c: u16 }
+
+static VALUES: [i32; 4] = [1, 2, 3, 4];
+static NUMBER: i32 = 5;
+fn function() {}
+
+// (The optimizer does not see what is read.)
+#[inline(never)]
+fn read(x: &usize) -> usize { *x }
+
+static OFFSET: Data = Data { base: &VALUES as &i32 + (1 + 1), size: 4 * 4 };
+static ADDRESS: usize = &NUMBER as &void as usize;
+static AFTER: usize = &NUMBER as &void as usize + 2 * 2;
+static PAIR: (usize, i32) = (&NUMBER as &void as usize, 3);
+
+static PARTS: Parts = Parts { a: function as fn() as usize as u32, b: 7, c: function as fn() as usize as u16 };
+static PART: [u32; 2] = [function as fn() as usize as u32, 5];
+static WHOLE: (usize, i32) = (function as fn() as usize, 9);
+
+// (Too far away for the linker of macOS: at startup.)
+static FAR_BEFORE: usize = &NUMBER as &void as usize - 131072;
+static TAGGED: usize = &NUMBER as &void as usize + 0x1000000000000;
+static TAGGED_POINTERS: [&i32; 2] = [(&NUMBER as &void as usize + (1usize << 48)) as &i32, &NUMBER];
+
+#[thread_local]
+static LOCAL: Data = Data { base: &NUMBER, size: 10 / 3 };
+
+fn main() {
+    let address = &NUMBER as &void as usize;
+    assert!(*OFFSET.base == 3 && OFFSET.size == 16);
+    assert!(ADDRESS == address && AFTER - address == 4 && PAIR.0 == address && PAIR.1 == 3);
+    assert!(read(&FAR_BEFORE) == address - 131072);
+    assert!(read(&TAGGED) == address + 0x1000000000000);
+    assert!(TAGGED_POINTERS[0] as usize == address + 0x1000000000000 && TAGGED_POINTERS[1] as usize == address);
+    assert!(*LOCAL.base == 5 && LOCAL.size == 3);
+
+    let address = function as fn() as usize;
+    assert!(PARTS.a == address as u32 && PARTS.b == 7 && PARTS.c == address as u16);
+    assert!(PART[0] == address as u32 && PART[1] == 5);
+    assert!(WHOLE.0 == address && WHOLE.1 == 9);
+}

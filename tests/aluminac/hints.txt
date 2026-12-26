@@ -113,7 +113,7 @@ fn main() {}
 > hint: the string is not closed
 fn main() { let s = "abc; }
 
-> hint: only `{}` and `{0}` stand for arguments, which follow the string (e.g. `"{}", x`); other formats are functions, e.g. `std::fmt::hex(x)`
+> hint: only `{}` and `{0}` stand for arguments, which follow the string (e.g. `"{}", x`); other formats are functions, e.g. `std::fmt::hex(x)`, and a brace itself is `{{` or `}}`
 fn main() { let x = 1; println!("{x}"); }
 
 # ---------------------------------- Types ----------------------------------
@@ -127,7 +127,7 @@ fn main() { let _o = Option::none(); }
 > hint: `defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`
 fn main() { let x = 5; defer x = 0; println!("{}", x); }
 
-> hint: to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `S` does not have
+> hint: with `use std::fmt::debug;`, `x.debug()` prints any value; to be printed as it is, `S` needs a method `fmt` (see `std::fmt::Formattable`)
 > note: in the standard library's macro `static_format_args!`
 > --> main.alu:2:27
 struct S {}
@@ -164,7 +164,7 @@ fn main() { f(P { x: 1 }); }
 > hint: dereference it with `*`
 fn main() { let x = 1; let p = &x; let _y: i32 = p; }
 
-> hint: numbers of different types are converted with `as`, e.g. `x as f64`
+> hint: write it as `1.0`
 fn main() { let _x = 1.5 + 1; }
 
 > hint: a function that returns something has a return type: `-> i32`
@@ -469,3 +469,370 @@ fn main() { let _x: i64 = "5"; }
 > hint: search it with `v.iter().any(|x: u8| -> bool { x == 'a' })`
 use std::collections::Vector;
 fn main() { let v: Vector<u8> = Vector::new(); println!("{}", v.contains('a')); }
+
+> error: the anonymous function of a macro cannot use the variables that are in the macro's arguments
+> hint: in the macro, bind the argument's value: `let value = $x;`, then `|=value|`
+macro next($x) { { let f = || -> i32 { $x + 1 }; f() } }
+fn main() { let k = 1; println!("{}", next!(k)); }
+
+# (Most of the rest of the file cannot be parsed either.)
+> note: there are more syntax errors in this file, which may come from these
+> hint: the parameters of a macro are expressions, not types: `typeof($x)` is the type of one
+> hint: the parameters of a macro are expressions, not types: `typeof($x)` is the type of one
+macro first($t, $x) { { let k = 10; let f = |=k, x: $t| -> $t { let z = x + k as $t; z * 2 }; f($x) + k as $t } }
+macro second($x) { { let a = $x; let g = |=a, b: i32| -> i32 { a + b }; g(2) } }
+fn main() { println!("{}", second!(1)); }
+
+> hint: the parameters of a macro are expressions, not types: `typeof($x)` is the type of one
+macro zero($t) { 0 as $t }
+fn main() { println!("{}", zero!(i32)); }
+
+> hint: the return type of a function follows `->`: `fn f() -> i32 { ... }`
+fn add(a: i32, b: i32): i32 { a + b }
+fn main() { println!("{}", add(1, 2)); }
+
+> hint: the format comes first, e.g. `println!("{}", x)`
+fn main() { let x = 5; println!(x); }
+
+> hint: the format comes first, e.g. `println!("{}", x)`
+fn main() { let x = "a"; println!(x); }
+
+> hint: import the module on its own: `use std::io;`
+use std::io::{self, Readable};
+fn main() {}
+
+> error: expected 1 argument, found 2
+> note: the function is `fn f(x: i32) -> i32`
+> --> main.alu:1:1
+> error: expected 0 arguments, found 1
+> note: the function is `|| -> i32`
+> error: expected 2 arguments, found 0
+> note: the function is `fn g<T>(self: &P, t: T, u: [i32; 2]) -> i32`
+fn f(x: i32) -> i32 { x }
+struct P {}
+impl P {
+    fn g<T>(
+        self: &P,
+        t: T, u: [i32; 2],
+    ) -> i32 { 1 }
+}
+fn main() { let g = || -> i32 { 1 }; println!("{} {} {}", f(1, 2), g(1), (P {}).g()); }
+
+> hint: a `when` is decided when compiling; an `if` while the program runs
+fn main(args: &[&[u8]]) { println!("{}", when args.len() > 2 { 1 } else { 2 }); }
+
+> error: panic during constant evaluation at main.alu:1:58: no length
+fn main() { let v: [i32; 1 + (if size() > 1 { 1 } else { panic!("no length") })]; println!("{}", v.len()); }
+fn size() -> i32 { 1 }
+
+# ------------------------- Printing, and the rest --------------------------
+
+> hint: with `use std::fmt::debug;`, `x.debug()` prints any value; to be printed as it is, `P` needs a method `fmt` (see `std::fmt::Formattable`)
+struct P { x: i32 }
+fn main() { println!("{}", P { x: 1 }); }
+
+> hint: only slices of bytes can be printed as they are; with `use std::fmt::debug;`, `x.debug()` prints any value
+fn main() { let a: [i32; 2] = [1, 2]; println!("{}", a[..]); }
+
+> hint: make it a path: `Path::new("x")` (with `use std::fs::Path;`)
+use std::fs::File;
+fn main() { let f = File::open("x").unwrap(); f.close().unwrap(); }
+
+> hint: it is `is_some()`
+fn main() { println!("{}", Option::some(1).is_ok()); }
+
+> hint: it is `is_err()`
+fn main() { let r: Result<i32, i32> = Result::ok(1); println!("{}", r.is_none()); }
+
+> hint: take the value out of it, e.g. with `?`, `.unwrap()` or `.unwrap_or(...)`
+fn main() { println!("{}", 1 + Option::some(1)); }
+
+> hint: it is `push(...)`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.push_back(1); }
+
+> hint: it is `StringBuf::from_slice(...)`
+use std::string::StringBuf;
+fn main() { println!("{}", StringBuf::from("a")); }
+
+> hint: the arguments of the program are those of `fn main(args: &[&[u8]])`
+fn main() { for arg in std::env::args() { println!("{}", arg); } }
+
+> error: this expression is not evaluable at compile time (not constant or unsupported expression)
+> hint: a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time
+fn main(args: &[&[u8]]) { let n = args.len(); let v: [i32; n]; println!("{}", v.len()); }
+
+# ---------------------- Pointers to a function's variables -----------------
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> &i32 { let x = 1; &x }
+fn main() { println!("{}", *f()); }
+
+> warning: this points to `buf`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f(c: bool) -> &[u8] { let buf: [u8; 4]; if c { "a" } else { buf[1..] } }
+fn main() { println!("{}", f(true)); }
+
+> warning: this points to `p`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+struct P { x: (i32, i32) }
+fn f(p: P) -> &i32 { return &p.x.1; }
+fn main() { println!("{}", *f(P { x: (1, 2) })); }
+
+# (These are elsewhere.)
+> warning: unused variable `unused`
+struct P { x: [i32; 2], y: &i32 }
+static BUF: [u8; 4];
+fn f(p: &P) -> &i32 { &p.x[1] }
+fn g(p: P) -> &i32 { &*p.y }
+fn h(s: &[u8]) -> &[u8] { s[1..] }
+fn i() -> &[u8] { BUF[..] }
+fn main() { let n = 1; let unused = 1; let p = P { x: [1, 2], y: &n }; println!("{} {} {} {}", *f(&p), *g(p), h("ab"), i()); }
+
+# ---------------------- Captured variables, `set`, comments -----------------
+
+> error: the anonymous function of a macro cannot use the variables that are in the macro's arguments
+> hint: in the macro, bind the argument's value: `let value = $x;`, then `|=value|`
+macro next($x) { { let f = || -> i32 { $x + 1 }; f() } }
+fn main() { let k = 5; let g = |=k| -> i32 { next!(k) }; println!("{}", g()); }
+
+> hint: an element is set with `v[i] = ...`
+fn main() { let v: std::collections::Vector<i32> = std::collections::Vector::new(); v.set(0, 5); }
+
+> hint: it is `insert(...)`
+fn main() { let v: std::collections::HashMap<i32, i32> = std::collections::HashMap::new(); v.put(0, 5); }
+
+> note: the function is `fn f(_a: i32, _b: i32)`
+/// Does nothing. (
+#[inline]
+// Really.
+fn f(_a: i32, /* { one */
+  // and another )
+  _b: i32) {}
+fn main() { f(1); }
+
+# (In every instance.)
+> error: type mismatch: expected 'bool', got 'i32'
+> hint: write `true` or `false`
+fn f<T>(_t: T) -> i32 { when 1 { 1 } else { 2 } }
+fn main() { println!("{} {}", f(1), f(true)); }
+
+> error: type mismatch: expected 'usize', got 'bool'
+fn main() { let c: [i32; true]; println!("{}", c.len()); }
+
+> note: this part of it is not
+> hint: a `when` is decided when compiling; an `if` while the program runs
+fn f(x: &[u8]) -> i32 { when x.len() == 0 { 1 } else { 2 } }
+fn main() { println!("{}", f("a")); }
+
+> error: cannot apply `<` to `[i32; 2]` and `[i32; 2]`
+fn main() { println!("{}", [1, 2] < [1, 3]); }
+
+# (At the place in the program, not the one in the library.)
+> error: type `P` does not match `Comparable<P>` (missing method `compare`)
+> hint: to order its values, add `fn compare(self: &P, other: &P) -> std::cmp::Ordering { ... }` and `mixin std::cmp::Comparable<P>;` to an `impl` of the type
+> note: required here in the standard library
+struct P { x: i32 }
+impl P { mixin std::cmp::DefaultEquatable<P>; }
+fn main() { let p = P { x: 1 }; println!("{}", p < p); println!("{}", p < p); }
+
+> error: an index cannot be negative
+> hint: the last element is `a[a.len() - 1]`
+fn main() { let a = [1, 2]; println!("{}", a[-1]); }
+
+> error: branches have incompatible types: `i32` and `f64`
+> hint: numbers of different types are converted with `as`, e.g. `x as f64`
+fn main(args: &[&[u8]]) { let _x = if args.len() > 1 { 1 } else { 2.0 }; }
+
+> hint: its length is fixed; a `std::collections::Vector` can grow, and `Vector::from_slice(...)` makes one of a copy
+fn main() { let a = [1, 2]; a.push(3); }
+
+> hint: it is `to_vector()`
+fn main() { let _v = (0..3).map(|x: i32| -> i32 { x }).collect(); }
+
+> hint: it is `get_or_insert(...)`
+fn main() { let m: std::collections::HashMap<i32, i32> = std::collections::HashMap::new(); m.entry(1); }
+
+> hint: it is `insert(...)`
+fn main() { let s: std::collections::HashSet<i32> = std::collections::HashSet::new(); s.add(1); }
+
+> hint: there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`
+fn main() { if let v = 1 { } }
+
+> hint: it is `std::fs::File::write_string(path, contents)`
+fn main() { std::fs::write("a", "b"); }
+
+> error: type mismatch: expected 'Result<(), i32>', got '()'
+> hint: return `Result::ok(...)`, or `Result::err(...)` for an error
+fn f(x: i32) -> std::result::Result<(), i32> { if x > 1 { return; } std::result::Result::ok(()) }
+fn main() { let _ = f(2); }
+
+> error: type mismatch: expected 'i32', got '()'
+fn f() -> i32 { return; }
+fn main() { f(); }
+
+> error: type mismatch: expected '!', got '()'
+fn f() -> ! { return; }
+fn main() { f(); }
+
+> error: could not resolve the path `super::f`
+> hint: there is no `super`: what is in the modules around this one can be used as it is
+mod a { fn f() {} mod b { use super::f; fn g() { f() } } }
+fn main() { a::b::g(); }
+
+> hint: it is `trim_start()`, with `use std::string::trim_start;`
+fn main() { println!("{}", " a".trim_left()); }
+
+> hint: it is `push(...)`
+> hint: it is `push(...)`
+use std::collections::Deque;
+fn main() { let d: Deque<i32> = Deque::new(); defer d.free(); d.push_back(1); d.add(2); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 0usize`
+fn f(_i: usize) {}
+fn main() { let i = 0; i += 1; f(i); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 0usize`
+fn main() { let x: [i32; 3]; x[..].fill(1); let i = 0; while i < x.len() { i += 1; } }
+
+> hint: `n` is an `i32`, as numbers are if nothing else is said: declare it with `let n = 0usize`
+fn main() { let x: [i32; 3]; x[..].fill(1); let n = 0; n += x.len(); }
+
+> hint: `i` is an `i32`, as numbers are if nothing else is said: declare it with `let i = 1usize`
+fn main() { let start = 0usize; let i = 1; start = i + 1; println!("{}", start); }
+
+> hint: write it as `0.0`
+fn main() { let r = 1.5; if r == 0 { println!("z"); } }
+
+> warning: this is one case, the bitwise `|` of two numbers
+> hint: cases are separated by `,`: `1, 2 => ...`
+fn main() { let x = 3; switch x { 1 | 2 => println!("a"), _ => {} } }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> Option<&i32> { let x = 1; Option::some(&x) }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+struct P { x: &i32 }
+fn f() -> (P, i32) { let x = 1; (P { x: &x }, 1) }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: return the value itself, or have the caller pass a pointer to where it goes
+fn f() -> &i32 { let x = 1; let p = &x; p }
+fn main() { let _ = f(); }
+
+> warning: this points to `x`, which is gone when the function returns
+> hint: `x` is a copy of the element; `iter_ref()` gives pointers to the elements themselves
+fn f(v: &[i32]) -> Option<&i32> { for x in v { if x == 1 { return Option::some(&x); } } Option::none() }
+fn main() { let _ = f(&[1]); }
+
+> hint: compare a slice of it: `s[..]`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::from_slice("a"); defer s.free(); assert_eq!(s, "a"); }
+
+> hint: a key can be given as a slice with `get_borrowed("a")`
+use std::collections::HashMap;
+use std::string::StringBuf;
+fn main() { let m: HashMap<StringBuf, i32> = HashMap::new(); defer m.free(); let _ = m.get("a"); }
+
+> hint: a byte is found with `find_char(b).is_some()` (with `use std::string::find_char;`)
+use std::string::contains;
+fn main() { let b = 'a'; println!("{}", "abc".contains(b)); }
+
+> error: 2 generic parameters expected, 1 found
+> hint: it is declared as `Hashable<Self, H>`
+use std::hash::Hashable;
+fn f<K: Hashable<K>>(_k: K) {}
+fn main() { f(1); }
+
+> hint: in this `impl`, `free` is that of the type; the other one is `std::mem::free`
+use std::mem::free;
+struct N { v: i32 }
+struct L { n: &mut N }
+impl L { fn free(self: &mut L) { free(self.n); } }
+fn main() { let l = L { n: std::mem::alloc::<N>() }; l.free(); }
+
+> hint: a field is initialized with `t: t`
+struct P { t: i32, pos: i32 }
+fn main() { let t = 1; let p = P { t, pos: 0 }; }
+
+> hint: its members are `Alpha` and `Beta`
+enum K { Alpha, Beta }
+fn main() { let _k = K::Alfa; }
+
+> hint: did you mean `K::Alpha`?
+enum K { Alpha, Beta }
+fn main() { let _k = K::Alpa; }
+
+> hint: there is no `++`: `x += 1`
+fn main() { let i = 0; i++; }
+
+> hint: anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself
+fn main() { let x = 1; let _f = move || { x }; }
+
+> hint: anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`
+fn main() { for i in (0..3).map(|x| { x + 1 }) { println!("{}", i); } }
+
+> hint: a `switch` without a default arm has no value: if the others are all there are, add `_ => unreachable!()`
+enum E { A, B }
+fn name(e: E) -> &[u8] { switch e { E::A => "a", E::B => "b" } }
+fn main() { println!("{}", name(E::A)); }
+
+> hint: `?` returns the error as it is: convert it before, with `.map_err(std::io::Error::from_fmt)?`
+use std::fmt::write;
+fn f(b: &mut std::string::StringBuf) -> std::io::Result<()> { write!(b, "x")?; std::io::Result::ok(()) }
+fn main() { let _ = f(null); }
+
+> error: type mismatch: expected '&mut [i32]', got '[i32; 2]'
+> hint: a constant cannot be changed: copy it, with `let copy = A;`, and give a slice of that: `copy[..]`
+const A: [i32; 2] = [1, 2];
+fn f(_a: &mut [i32]) {}
+fn main() { f(A); }
+
+> hint: convert it: `n as u8`
+fn t(_x: u8) {}
+fn main() { let n = 500; t(n); }
+
+> hint: `n` is an `i32`, as numbers are if nothing else is said: declare it with `let n = 3.0f32`
+fn t(_x: f32) {}
+fn main() { let n = 3; t(n); }
+
+> hint: convert it: `n as i32`
+fn t(_x: i32) {}
+fn main() { let a = [1, 2]; let n = 1; println!("{}", a[n]); t(n); }
+
+> hint: add `mixin std::cmp::DefaultEquatable<E>;` to an `impl` of the type, or to order its values `mixin std::cmp::LexicographicComparable<E>;`
+enum E { A, B }
+fn main() { println!("{}", E::A < E::B); }
+
+> error: syntax error: unexpected `+`
+fn main() { let i = 1; let _j = i + +5; }
+
+> error: syntax error: unexpected `t,`
+fn main() { let t = 1; let _j = { t, 5 }; }
+
+> warning: unused variable `no_other_warning`
+fn instance<T>(value: T, other: &[i32]) -> &[i32] {
+    let a = value;
+    let s = a[..];
+    when a is [i32; 2] { println!("{}", s[0]); } else { return s; }
+    other
+}
+fn assigned(a: &i32) -> &i32 {
+    let x = 5;
+    let p: &i32 = &x;
+    let i = 0;
+    while i < 3 { if i > 0 { return p; } p = a; i += 1; }
+    a
+}
+fn captured(a: &i32) -> &i32 { let x = 5; let p: &i32 = &x; let g = |&p, =a| { p = a; }; g(); p }
+fn main() {
+    let a = [1, 2];
+    println!("{} {}", instance([3, 4], a[..])[0], instance(a[..], a[..])[0]);
+    println!("{} {}", *assigned(&7), *captured(&7));
+    let no_other_warning = 1;
+}

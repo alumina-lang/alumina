@@ -1,6 +1,6 @@
 use io::{Result, Error, FileDescriptor};
 use option::{Option};
-use io::unix::{errno_try, FdReadWrite};
+use io::unix::errno_try;
 
 /// Which end(s) of the socket to shutdown
 enum Shutdown {
@@ -146,6 +146,14 @@ impl Socket {
         self.fd
     }
 
+    /// @ io::Writable::write
+    fn write(self: &Socket, buf: &[u8]) -> Result<usize> {
+        // (Unlike `write`, without a signal that ends the program if the
+        // connection is closed at the other end: it is an error.)
+        let n = errno_try!(libc::send(self.fd.value, buf.as_ptr() as &void, buf.len(), libc::MSG_NOSIGNAL));
+        Result::ok(n as usize)
+    }
+
     /// Shuts down the reading or writing end of the socket or both.
     fn shutdown(self: &Socket, how: Shutdown) -> Result<()> {
         errno_try!(libc::shutdown(self.fd.value, how as libc::c_int));
@@ -179,7 +187,7 @@ impl Socket {
         let n = errno_try!(
             libc::recvfrom(
                 self.fd.value,
-                &buf[0] as &mut void,
+                buf.as_ptr() as &mut void,
                 buf.len(),
                 flags,
                 &storage as &mut libc::sockaddr,
@@ -194,7 +202,7 @@ impl Socket {
         let n = errno_try!(
             libc::recv(
                 self.fd.value,
-                &buf[0] as &mut void,
+                buf.as_ptr() as &mut void,
                 buf.len(),
                 flags,
             )
@@ -217,7 +225,7 @@ impl Socket {
         Result::ok(internal::sockaddr_to_addr(&storage, len).unwrap())
     }
 
-    /// Returns the address of the remote peer
+    /// Returns the address that the socket is bound to
     fn socket_addr(self: &Socket) -> Result<SocketAddr> {
         let storage = mem::zeroed::<libc::sockaddr_storage>();
         let len: libc::socklen_t = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -235,9 +243,6 @@ impl Socket {
     fn move(self: &mut Socket) -> Socket {
         Socket { fd: self.fd.move() }
     }
-
-    // Only write, read is overriden
-    mixin FdReadWrite<Socket>;
 }
 
 /// A TCP connection
@@ -686,12 +691,6 @@ impl TcpListener {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use libc::MSG_NOSIGNAL;
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const MSG_NOSIGNAL: libc::c_int = 0;
-
 /// A UDP socket
 ///
 /// ## Example
@@ -826,9 +825,9 @@ impl UdpSocket {
 
         let ret = errno_try!(libc::sendto(
             self.socket.fd.value,
-            &buf[0] as &void,
+            buf.as_ptr() as &void,
             buf.len(),
-            MSG_NOSIGNAL,
+            libc::MSG_NOSIGNAL,
             &addr.inner as &libc::sockaddr,
             addr_len,
         ));
@@ -849,7 +848,7 @@ impl UdpSocket {
     /// Sends data to the socket.
     fn send(self: &UdpSocket, buf: &[u8]) -> Result<usize> {
         let ret = errno_try!(
-            libc::send(self.socket.fd.value, &buf[0] as &void, buf.len(), MSG_NOSIGNAL)
+            libc::send(self.socket.fd.value, buf.as_ptr() as &void, buf.len(), libc::MSG_NOSIGNAL)
         );
 
         Result::ok(ret as usize)
@@ -1293,12 +1292,12 @@ impl UnixStream {
 
     /// @ io::Readable::read
     fn read(self: &mut UnixStream, buf: &mut [u8]) -> Result<usize> {
-        self.socket.fd.read(buf)
+        self.socket.read(buf)
     }
 
     /// @ io::Writable::write
     fn write(self: &mut UnixStream, buf: &[u8]) -> Result<usize> {
-        self.socket.fd.write(buf)
+        self.socket.write(buf)
     }
 
     /// @ io::Writable::flush
@@ -1311,7 +1310,6 @@ impl UnixStream {
         UnixStream { socket: self.socket.move() }
     }
 
-    mixin FdReadWrite<UnixStream>;
     mixin io::Readable<UnixStream>;
     mixin io::Writable<UnixStream>;
 }
@@ -1632,7 +1630,7 @@ impl UnixDatagram {
 
         let ret = errno_try!(libc::recvfrom(
             self.socket.fd.value,
-            &buf[0] as &mut void,
+            buf.as_ptr() as &mut void,
             buf.len(),
             0,
             &addr as &mut libc::sockaddr,
@@ -1663,9 +1661,9 @@ impl UnixDatagram {
     fn send_to(self: &UnixDatagram, buf: &[u8], addr: &UnixAddr) -> Result<usize> {
         let ret = errno_try!(libc::sendto(
             self.socket.fd.value,
-            &buf[0] as &void,
+            buf.as_ptr() as &void,
             buf.len(),
-            MSG_NOSIGNAL,
+            libc::MSG_NOSIGNAL,
             &addr.inner as &libc::sockaddr,
             addr.len as libc::socklen_t
         ));
@@ -1692,7 +1690,7 @@ impl UnixDatagram {
     fn recv(self: &UnixDatagram, buf: &mut [u8]) -> Result<usize> {
         let ret = errno_try!(libc::recv(
             self.socket.fd.value,
-            &buf[0] as &mut void,
+            buf.as_ptr() as &mut void,
             buf.len(),
             0
         ));
@@ -1717,9 +1715,9 @@ impl UnixDatagram {
     fn send(self: &UnixDatagram, buf: &[u8]) -> Result<usize> {
         let ret = errno_try!(libc::send(
             self.socket.fd.value,
-            &buf[0] as &void,
+            buf.as_ptr() as &void,
             buf.len(),
-            MSG_NOSIGNAL
+            libc::MSG_NOSIGNAL
         ));
 
         Result::ok(ret as usize)
@@ -2415,6 +2413,43 @@ mod tests {
 
         let n = sock1.read(&buf).unwrap();
         assert_eq!(buf[..n] as &[u8], "Hello from sock2!");
+    }
+
+    #[test]
+    fn test_unix_stream_closed_peer() {
+        let (a, b) = UnixStream::pair().unwrap();
+        defer a.close();
+
+        a.write_all("hi").unwrap();
+        assert_eq!(a.write("").unwrap(), 0usize);
+        let buf: [u8; 8];
+        assert_eq!(b.read(&buf).unwrap(), 2usize);
+        b.close().unwrap();
+
+        // (An error, not a signal that ends the program.)
+        assert!(a.write("x").is_err());
+    }
+
+    #[test]
+    fn test_tcp_stream() {
+        let listener = TcpListener::bind(&SocketAddr::parse("127.0.0.1:0").unwrap()).unwrap();
+        defer listener.close();
+        let client = TcpStream::connect(&listener.socket_addr().unwrap()).unwrap();
+        defer client.close();
+        let (server, addr) = listener.accept().unwrap();
+        assert_eq!(addr, client.socket_addr().unwrap());
+
+        client.write_all("ping").unwrap();
+        let buf: [u8; 4];
+        server.read_exact(&buf).unwrap();
+        assert!("ping" == buf[..]);
+        server.close().unwrap();
+
+        // (The first one can succeed before the other end has answered it.)
+        let result = client.write("x");
+        while result.is_ok() {
+            result = client.write("x");
+        }
     }
 
     #[test]

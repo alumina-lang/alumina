@@ -3909,6 +3909,25 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         }
     }
 
+    /// The right operand of `op`, checked not to be zero if it is a division of
+    /// integers and such checks are enabled.
+    fn check_divisor(
+        &mut self,
+        op: ast::BinOp,
+        rhs: ir::ExprP<'ir>,
+        ast_span: Option<Span>,
+    ) -> Result<ir::ExprP<'ir>, AluminaError> {
+        let is_integer = matches!(rhs.ty, ir::Ty::Builtin(b) if b.is_integer());
+        if !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
+            || !is_integer
+            || matches!(rhs.kind, ir::ExprKind::Lit(v) if !v.is_zero())
+            || self.ctx.ast.lang_item(Lang::Divisor).is_err()
+        {
+            return Ok(rhs);
+        }
+        self.call_lang_item(Lang::Divisor, [rhs.ty], [rhs], ast_span)
+    }
+
     fn lower_binary(
         &mut self,
         op: ast::BinOp,
@@ -3945,7 +3964,10 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         }
 
         match self.typecheck_binary(op, lhs, rhs) {
-            Ok(result_ty) => Ok(self.exprs.binary(op, lhs, rhs, result_ty, ast_span)),
+            Ok(result_ty) => {
+                let rhs = self.check_divisor(op, rhs, ast_span)?;
+                Ok(self.exprs.binary(op, lhs, rhs, result_ty, ast_span))
+            }
             // Operator overloading
             Err(original_diag @ CodeDiagnostic::InvalidBinOp(..))
                 if matches!(op, Eq | Neq | Lt | Gt | GEq | LEq) =>
@@ -4030,6 +4052,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
             Err(e) => return Err(e).with_backtrace(&self.diag),
         }
 
+        let rhs = self.check_divisor(op, rhs, ast_span)?;
         Ok(self.exprs.assign_op(op, lhs, rhs, ast_span))
     }
 

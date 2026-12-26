@@ -1,0 +1,75 @@
+//! Generic functions of arrays, and lengths of arrays that are known although
+//! the arrays are not.
+
+fn sum_of_two<T>(a: [T; 3]) -> T { a[0] + a[1] }
+fn are_equal<T>(a: [T; 2], b: [T; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+#[test]
+fn inferred_from_elements() {
+    assert_eq!(sum_of_two([1, 2, 3]), 3);
+    assert_eq!(sum_of_two([1.5, 2.0, 3.0]), 3.5);
+    assert!(are_equal([1u8, 2], [1u8, 2]));
+}
+
+struct Pair<T> { items: [T; 2] }
+
+impl Pair<T> {
+    fn new(items: [T; 2]) -> Pair<T> { Pair { items: items } }
+}
+
+fn second<T>(a: [T; 2]) -> T { a[1] }
+fn second_of<T>(a: &[T; 2]) -> T { a[1] }
+fn either<T>(a: [T; 2], b: T) -> T { if a[0] == b { a[1] } else { b } }
+
+#[test]
+#[cfg(not(boot))]
+fn literals_take_type_of_the_rest() {
+    let a: i64 = second([1, 2]);
+    let b: u8 = second_of(&[1, 2]);
+    assert_eq!(a, 2);
+    assert_eq!(b, 2);
+    assert_eq!(either([1, 2], 1u8), 2u8);
+    let p: Pair<f32> = Pair::new([1.0, 2.0]);
+    assert_eq!(p.items[1], 2.0f32);
+    let x = 1;
+    assert_eq!(*either([null, null], &x), 1);
+}
+
+struct Lists { numbers: [i32; 3], none: [u8; 0] }
+
+impl Lists {
+    fn first(self: &Lists) -> i32 { when self.numbers.len() > 0 { self.numbers[0] } else { -1 } }
+    fn has_any(self: &Lists) -> bool { when self.none.len() == 0 { false } else { true } }
+}
+
+fn width(rows: &[[u8; 2]; 3]) -> usize { when rows[0].len() == 2 { 2 } else { 0 } }
+
+fn width_of(rows: &[[u8; 2]], array: &[[u8; 2]; 3], i: usize) -> usize {
+    when rows[i].len() == 2 && array[i].len() == 2 { 2 } else { 0 }
+}
+
+#[test]
+fn length_behind_pointer() {
+    assert_eq!(width_of(&[], &[[1, 2], [1, 2], [1, 2]], 5), 2);
+    let lists = Lists { numbers: [7, 8, 9], none: [] };
+    assert_eq!(lists.first(), 7);
+    assert!(!lists.has_any());
+    assert_eq!(width(&[[1, 2], [1, 2], [1, 2]]), 2);
+}
+
+static CALLS: i32 = 0;
+
+fn made() -> &[i32; 3] {
+    static ARRAY: [i32; 3] = [1, 2, 3];
+    CALLS += 1;
+    &ARRAY
+}
+
+// (alumina-boot does not evaluate it.)
+#[test]
+#[cfg(not(boot))]
+fn array_is_evaluated_for_length() {
+    let before = CALLS;
+    assert_eq!(made().len(), 3);
+    assert_eq!(CALLS, before + 1);
+}

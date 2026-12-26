@@ -1,28 +1,37 @@
 # List of known bugs and missing features
 
-## General
+What is about one compiler only is in the sections "aluminac" and "alumina-boot". The rest is about the language, the standard library and the tools.
 
-- Make IR inlining better
-  - Better error messages for why recursive functions can't be inlined (rather than just "Unpopulated symbol")
-- stack overflow in codegen stage because infinite size recursive structs are not rejected during monomorphization
-    - could be a similar issue with protocols, though these are more coservative vis-a-vis recursion
-- if tentative monomorphization fails (e.g. error), but type inference still succeeds, we are left with unpopulated symbols
-    - this is now especially an issue with `when` expressions which do tentative mono during proto bound checking
-    - This is a big problem, unfortunately there is no easy solution with the current `mono` architecture.
+## aluminac
+
+- Code is not yet as fast as the C of `alumina-boot` compiled with an optimizing C compiler
+- Every program is compiled from source in full, including what it uses from the standard library
+- A cycle of protocol bounds (`protocol P<T: P<T>>`) is an error, "recursive protocol bounds are not supported"
+- An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
+- Compile-time evaluation:
+  - a `const _` that nothing uses is not evaluated
+  - a run-time parameter in the array or tuple of a `for const` loop is taken as 0 instead of reported
+- `return;` is accepted in a function that returns a `Result<(), E>`
+- A type is not inferred through an alias that uses its parameter more than once (`type C<T> = A<(T, T)>`)
+- A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
+- On macOS, constant data with pointers in packed structs cannot be linked if they are at odd offsets
+- Using threads without `--cfg threading` gives several errors, of which only the first names the option
+- Passing or returning arrays of 100,000 elements and more by value takes minutes to compile (copying them does not)
+
+[Its development log](./docs/internals/development_log.md) has more, with the history.
+
+## Language
+
 - "any/don't care" in protocol bounds. Especially for things like `Hashable` and `Formattable`, it would be great if users didn't need to introduce a new generic parameter for the hasher and formatter (since that complicates type inference).
   - Alternatively, allow pre-monomorphized types to be used as protocol bounds
   - This could be solved by `infer`. It needs to do the same thing as `check_protocol_bounds` - go through all the AST methods of the protocol in the bound and IR method of the type in the slot and
   match the slots on all of them. It's quite a lot of work and also `infer` will probably need to start looping until no more changes are made (e.g. in nested protocol bounds), but it would be quite awesome. By doing that, protocols would actually start *helping* type inference instead of making it harder.
 - Some limited pattern matching in macros (optional arguments)
-- Local items (functions, structs defined in linear scopes) that bind ambient generic parameters
-  - Right now there is not even a good error message to say that this is not supported, just a cryptic "unbound placeholder" during mono
-- Recursive local functions lead to stack overflow as mono monomorphizes them over and over again. The local item handling for functions was designed for lambdas that cannot be recursive (without indirection)
-- Macros cannot define local items or use anonymous function. This is quite bad and should be fixed.
+- Macros cannot define local items, and with `alumina-boot`, they cannot use anonymous functions either. This is quite bad and should be fixed.
 - `if opt.is_some { opt.inner }` and  `if res.is_ok() { res.unwrap() }` do not spark joy. Full pattern matching is overkill, but this is very common and
   deserves a better idiom.
 - a coherent story for operator overloading
 - `dyn` pointers for certain builtin protocols. Specifically `dyn Callable<...>` would be very useful for being type-erased closures.
-- Fix that damn "local with unknown type" issue. It can happen that compilation will fail with 0 errors and 0 warnings now.
 - get rid of println! and eprintln! in const-eval, give them separate names
 
 ## Grammar, parsing, AST
@@ -32,8 +41,6 @@
 
 ## Std library
 
-
-- proper float parsing that can handle all the edge cases (curront one will reject numbers with a lot of digits)
 - extras, nice to have:
   - date/time???? this is a big can of worms
     - durations/monotonic timer are implemented
@@ -41,36 +48,32 @@
   - JSON? Some sort of Serde-like generic serialization/deserialization would be nice to have built-in
   - vectored I/O?
 
-## Optimizations
-
-- Get rid of all the redundant variable assignments and copying. I assume C compiler can optimize those well, but the
-  generated code looks very bloated.
-    - IR inlining and struct expressions made this much better
-- Maybe run `elide_zst` on everything, not just when ZSTs are present
-  - It works, but simple programs start being like 100,000 lines of generated C code. Not feasible until redundant variables are assigned
-
 ## Diagnostics
 
 - More warnings and notes
   - Allocating collections and not freeing them - this would be pretty great to have if I can figure out a way to do it without false positives and in a generic enough fashion
     - OTOH, this is a bit of a slippery slope. Do I need to invent whole ownership system for this? If so, it's not happening, Alumina is not C++ or Rust even though it doesn't try very hard to not look like them.
 - Add more specific spans to compile errors. It's pretty good right now, but could be better.
-- do not panic on cyclic/recursive protocol bounds (figure out which ones are appropriate), but rather give a meaningful error message
 
-## Compiler architecture
+## alumina-boot
 
-- Is IR low-level enough to eventually use LLVM as backend?
-  - IMO it should be mostly OK, modulo a few gaps:
-    - ABI awareness. Not sure how much of this LLVM gives you
-    - Copying and passing structs by value needs to be explicit
-    - Expressions need to be flattened into SSA form
-      - This should be easy enough, with two caveats which C handles for us today:
-          - order of evaluation needs to be exactly preserved.
-          - || and && need to short circuit
-    - Type casts need to be explicit
-    - Spaghetti gotos need to be converted to LLVM basic blocks
+- Make IR inlining better
+  - Better error messages for why recursive functions can't be inlined (rather than just "Unpopulated symbol")
+- stack overflow in codegen stage because infinite size recursive structs are not rejected during monomorphization
+    - could be a similar issue with protocols, though these are more coservative vis-a-vis recursion
+- if tentative monomorphization fails (e.g. error), but type inference still succeeds, we are left with unpopulated symbols
+    - this is now especially an issue with `when` expressions which do tentative mono during proto bound checking
+    - This is a big problem, unfortunately there is no easy solution with the current `mono` architecture.
+- Local items (functions, structs defined in linear scopes) that bind ambient generic parameters
+  - Right now there is not even a good error message to say that this is not supported, just a cryptic "unbound placeholder" during mono
+- "local with unknown type": it can happen that compilation fails with 0 errors and 0 warnings
+- Get rid of all the redundant variable assignments and copying. I assume C compiler can optimize those well, but the
+  generated code looks very bloated.
+    - IR inlining and struct expressions made this much better
+- Maybe run `elide_zst` on everything, not just when ZSTs are present
+  - It works, but simple programs start being like 100,000 lines of generated C code. Not feasible until redundant variables are assigned
 - Clean up `mono`. It's a mess.
-  -  It's been slightly cleaned up, and a major rewrite will probably never happen. I'd like to start focusing on the self-hosting compiler instead.
+  - It's been slightly cleaned up, and a major rewrite will probably never happen, now that there is `aluminac`.
 - Should monomorphization and type checking be separate stages? Can this even be done with the loose duck-typed language?
 - Will the compiler architecture scale to large programs?
     - So far it's looking good. Stdlib is ~70k lines of code and it compiles with tests in half a second. With serialized AST it's even faster and the bottleneck is mono, which means that even as stlib grows, small programs will still be fast to compile.

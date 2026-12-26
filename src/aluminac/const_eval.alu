@@ -153,6 +153,8 @@ struct ConstEvaluator {
     id_gen: &mut IdGen,
     // Function lookup (already monomorphized)
     ir_functions: &[IrFunction],
+    /// Where in `ir_functions` a function is, by its mangled name.
+    fn_indices: &HashMap<&[u8], usize>,
     // Global variable lookup (for const globals)
     ir_globals: &[IrGlobal],
     // Cached const-evaluated values for const globals
@@ -192,6 +194,7 @@ impl ConstEvaluator {
         variables: &mut HashMap<usize, ConstValue>,
         id_gen: &mut IdGen,
         ir_functions: &[IrFunction],
+        fn_indices: &HashMap<&[u8], usize>,
         ir_globals: &[IrGlobal],
         const_values: &HashMap<usize, ConstValue>,
         baked: &HashMap<usize, HeapAlloc>,
@@ -204,6 +207,7 @@ impl ConstEvaluator {
             remapped: HashMap::new(),
             id_gen: id_gen,
             ir_functions: ir_functions,
+            fn_indices: fn_indices,
             ir_globals: ir_globals,
             const_values: const_values,
             return_slot: ConstValue::make_void(),
@@ -916,16 +920,22 @@ impl ConstEvaluator {
         if inner.tag == CValTag::Int && target_bt.is_float() {
             let width = inner.builtin_type().bit_width();
             let bits = mask_to_width(inner.bits(), width);
+            // (Rounded once, not first to an `f64`.)
+            let to_f32 = target_bt == BuiltinType::F32;
             let fval: f64 = if width > 64 {
-                if inner.builtin_type().is_signed() { sign_extend(bits, width) as f64 } else { bits as f64 }
+                if inner.builtin_type().is_signed() {
+                    let value = sign_extend(bits, width);
+                    if to_f32 { value as f32 as f64 } else { value as f64 }
+                } else {
+                    if to_f32 { bits as f32 as f64 } else { bits as f64 }
+                }
             } else if inner.builtin_type().is_signed() {
-                sign_extend(bits, width) as i64 as f64
+                let value = sign_extend(bits, width) as i64;
+                if to_f32 { value as f32 as f64 } else { value as f64 }
             } else {
-                bits as u64 as f64
+                let value = bits as u64;
+                if to_f32 { value as f32 as f64 } else { value as f64 }
             };
-            if target_bt == BuiltinType::F32 {
-                fval = (fval as f32) as f64;
-            }
             return Result::ok(ConstValue::make_float(fval, target_bt));
         }
 
@@ -944,11 +954,7 @@ impl ConstEvaluator {
 
         // Float -> Float (f64 -> f32 or f32 -> f64)
         if inner.tag == CValTag::Float && target_bt.is_float() {
-            let fval = inner.float_val();
-            if target_bt == BuiltinType::F32 {
-                fval = (fval as f32) as f64;
-            }
-            return Result::ok(ConstValue::make_float(fval, target_bt));
+            return Result::ok(ConstValue::make_float(inner.float_val(), target_bt));
         }
 
         // Pointer casts (ptr -> ptr, fn -> fn_ptr, int -> ptr, ptr -> int).
@@ -972,6 +978,10 @@ impl ConstEvaluator {
             return Result::ok(inner);
         }
         if inner.tag == CValTag::FnPtr {
+            // (Of an address, only the whole is known.)
+            if expr.ir_ty().tag == IrTyTag::Builtin && !(target_bt.is_integer() && target_bt.bit_width() == 64) {
+                return Result::err(EvalError::Unsupported);
+            }
             return Result::ok(inner);
         }
         // (An uninitialized value stays one.)
@@ -1371,11 +1381,9 @@ impl ConstEvaluator {
         }
 
         // Find function body in already-monomorphized IR
-        let func = self.ir_functions.iter_ref().find(|=target_name, e: &IrFunction| -> bool {
-            e.mangled_name == target_name
-        });
-        if func.is_none() { return Result::err(EvalError::Unsupported); }
-        let f = func.unwrap();
+        let idx = self.fn_indices.get(&target_name);
+        if idx.is_none() || idx.unwrap() >= self.ir_functions.len() { return Result::err(EvalError::Unsupported); }
+        let f = &self.ir_functions[idx.unwrap()];
         if f.body.is_none() { return Result::err(EvalError::Unsupported); }
 
         // Evaluate arguments
@@ -1411,6 +1419,7 @@ impl ConstEvaluator {
             remapped: child_remapped,
             id_gen: self.id_gen,
             ir_functions: self.ir_functions,
+            fn_indices: self.fn_indices,
             ir_globals: self.ir_globals,
             const_values: self.const_values,
             return_slot: ConstValue::make_void(),

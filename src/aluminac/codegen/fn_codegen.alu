@@ -11,6 +11,32 @@ use diagnostics::DiagnosticContext;
 use std::collections::HashMap;
 use std::option::Option;
 
+/// The alignment that the fields of a packed struct have at most.
+fn field_alignment_limit(ty: &IrTy) -> Option<u32> {
+    if ty.tag != IrTyTag::Struct || !ty.struct_ref().is_packed {
+        return Option::none();
+    }
+    let s = ty.struct_ref();
+    Option::some(layout::AggregateLayout::of_struct(&s).custom_align as u32)
+}
+
+/// The alignment that a place has at most because it is in a packed struct.
+fn packed_alignment(place: &IrExpr) -> Option<u32> {
+    if place.tag == IrTag::Index {
+        return if place.lhs().ty.tag == IrTyTag::Array { packed_alignment(place.lhs()) } else { Option::none() };
+    }
+    if place.tag != IrTag::FieldAccess {
+        return Option::none();
+    }
+    let base = place.lhs();
+    if base.ty.tag == IrTyTag::Pointer {
+        return field_alignment_limit(base.ty.inner());
+    }
+    let limit = field_alignment_limit(base.ty);
+    let outer = packed_alignment(base);
+    if limit.is_some() && outer.is_some() { Option::some(std::cmp::min(limit.unwrap(), outer.unwrap())) } else { limit.or(outer) }
+}
+
 struct FnCodegen {
     ctx: &mut CodegenCtx,
     llvm_fn: LLVMValueRef,
@@ -654,7 +680,7 @@ impl FnCodegen {
             let rhs_val = self.gen_expr(expr.rhs());
             let lhs_ptr = self.gen_lvalue(expr.lhs());
             if LLVMGetTypeKind(LLVMTypeOf(rhs_val)) != LLVMTypeKind::Void {
-                self.safe_store(rhs_val, lhs_ptr);
+                self.aligned_as(expr.lhs(), self.safe_store(rhs_val, lhs_ptr));
             }
             LLVMGetUndef(self.ctx.void_type)
         }
@@ -690,7 +716,7 @@ impl FnCodegen {
             if lhs_ir_ty.tag == IrTyTag::Struct && lhs_ir_ty.struct_ref().is_union {
                 let field_ptr_ty = LLVMPointerType(result_ty, 0);
                 let field_ptr = LLVMBuildBitCast(self.ctx.builder, obj_ptr, field_ptr_ty, self.temp_cname());
-                return LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname());
+                return self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()));
             }
 
             let num_fields = LLVMCountStructElementTypes(obj_ty);
@@ -703,7 +729,7 @@ impl FnCodegen {
                 self.ctx.builder, obj_ty, obj_ptr, member,
                 self.temp_cname()
             );
-            LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname())
+            self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()))
         }
         IrTag::Index => {
             // The base (once; an array in memory), then the index.
@@ -730,7 +756,7 @@ impl FnCodegen {
                         self.ctx.builder, arr_ty, base_val,
                         &indices[0], 2, self.temp_cname()
                     );
-                    LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
+                    self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname()))
                 }
                 IrTyTag::Pointer => {
                     // Bitcast i8* to elem_ty* for correct GEP
@@ -876,6 +902,7 @@ impl FnCodegen {
                 }
             } else {
                 let llvm_field_count = LLVMCountStructElementTypes(llvm_ty);
+                let max_align = field_alignment_limit(expr.ir_ty());
                 for (i, field_expr) in expr.items().iter().enumerate() {
                     let field_val = self.gen_expr(field_expr);
                     let fv_ty = LLVMTypeOf(field_val);
@@ -896,7 +923,10 @@ impl FnCodegen {
                             self.ctx.builder, llvm_ty, alloca, member,
                             self.temp_cname()
                         );
-                        self.safe_store(coerced, field_ptr);
+                        let store = self.safe_store(coerced, field_ptr);
+                        if max_align.is_some() && LLVMGetAlignment(store) > max_align.unwrap() {
+                            LLVMSetAlignment(store, max_align.unwrap());
+                        }
                     }
                 }
             }
@@ -2239,10 +2269,10 @@ impl FnCodegen {
 
     /// Store a value to a pointer, handling type mismatches by bitcasting the pointer.
     /// Also coerces i1 values to i8 for bool storage.
-    fn safe_store(self: &mut FnCodegen, val: LLVMValueRef, ptr: LLVMValueRef) {
+    fn safe_store(self: &mut FnCodegen, val: LLVMValueRef, ptr: LLVMValueRef) -> LLVMValueRef {
         let val_ty = LLVMTypeOf(val);
         if LLVMGetTypeKind(val_ty) == LLVMTypeKind::Void {
-            return;
+            return LLVMGetUndef(self.ctx.void_type);
         }
         // Coerce i1 -> i8 for bool storage (i1 loads from memory are UB if byte != 0/1)
         let store_val = val;
@@ -2257,7 +2287,17 @@ impl FnCodegen {
             LLVMPointerType(store_ty, 0),
             self.temp_cname()
         );
-        LLVMBuildStore(self.ctx.builder, store_val, cast_ptr);
+        LLVMBuildStore(self.ctx.builder, store_val, cast_ptr)
+    }
+
+    /// Give a load from or store to `place` the alignment that the place has,
+    /// if it is less than that of its type: in a packed struct.
+    fn aligned_as(self: &mut FnCodegen, place: &IrExpr, inst: LLVMValueRef) -> LLVMValueRef {
+        let align = packed_alignment(place);
+        if align.is_some() && LLVMGetAlignment(inst) > align.unwrap() {
+            LLVMSetAlignment(inst, align.unwrap());
+        }
+        inst
     }
 
     fn free(self: &mut FnCodegen) {
