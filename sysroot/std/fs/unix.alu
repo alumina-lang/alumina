@@ -210,6 +210,41 @@ fn remove_file(path: Path) -> Result<()> {
     Result::ok(())
 }
 
+/// Rename a file or a directory. An existing file with the new name is replaced.
+///
+/// ## Example
+/// ```no_run
+/// use std::fs::{Path, rename};
+///
+/// rename(Path::new("old.txt"), Path::new("new.txt")).unwrap();
+/// ```
+fn rename(from: Path, to: Path) -> Result<()> {
+    let from_c = std::ffi::CString::from_slice(from.inner);
+    defer from_c.free();
+    let to_c = std::ffi::CString::from_slice(to.inner);
+    defer to_c.free();
+
+    errno_try!(libc::rename(from_c.ptr, to_c.ptr));
+
+    Result::ok(())
+}
+
+/// Returns `true` if there is something at the path (for a symbolic link: at its target).
+///
+/// It is also `false` if this cannot be determined, e.g. in a directory without the permission
+/// to access it. Use [FileAttr::from_path] to get the error.
+///
+/// ## Example
+/// ```
+/// use std::fs::{Path, exists};
+///
+/// assert!(exists(Path::new("/")));
+/// assert!(!exists(Path::new("/no/such/file")));
+/// ```
+fn exists(path: Path) -> bool {
+    FileAttr::from_path(path).is_ok()
+}
+
 /// Remove an empty directory
 fn remove_directory(path: Path) -> Result<()> {
     let path_c = std::ffi::CString::from_slice(path.inner);
@@ -699,6 +734,24 @@ mod tests {
 
         DirBuilder::new().recursive(true).create(nested.as_path()).unwrap();
         remove_directory(path.as_path()).unwrap_err();
+    }
+
+    #[test]
+    fn test_rename_exists() {
+        let from = mktemp();
+        defer from.free();
+        let to = mktemp();
+        defer to.free();
+
+        assert!(!exists(from.as_path()));
+        rename(from.as_path(), to.as_path()).unwrap_err();
+
+        File::create(from.as_path()).unwrap().close().unwrap();
+        assert!(exists(from.as_path()));
+        rename(from.as_path(), to.as_path()).unwrap();
+        assert!(!exists(from.as_path()) && exists(to.as_path()));
+
+        remove_file(to.as_path()).unwrap();
     }
 
     #[test]

@@ -474,6 +474,12 @@ impl ParseContext {
     fn unresolved_path(self: &mut ParseContext, span: Span, scope_idx: u32, path: &[u8], wanted: suggest::Wanted) {
         let segments: Vector<&[u8]> = Vector::from_iter(&path.split("::"));
         defer segments.free();
+        // (If it is through an import that does not resolve, that is wrong.)
+        let first: Option<scope::NamedItem> = if segments[0].is_empty() { Option::none() } else { self.scopes.resolve_raw(scope_idx, segments[0]) };
+        if first.is_some() && self.scopes.is_unresolved_alias(first.unwrap()) {
+            self.scopes.report_unresolved_alias(first.unwrap(), self.diag);
+            return;
+        }
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
         // (In a nested function, it may be a variable of the function around
         // it: those declared after the function are not known yet.)

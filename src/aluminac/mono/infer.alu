@@ -56,8 +56,25 @@ impl Inference {
         m.unify_type_for_inference(param, arg, self.types, self.found, self.params);
     }
 
+    /// Which of the parameters a type is, if it is one.
+    fn parameter(self: &Inference, ty: &Ty) -> Option<usize> {
+        if ty.tag != TyTag::Placeholder {
+            return Option::none();
+        }
+        self.params.iter().find_index(|=ty, p: GenericParam| -> bool { p.id._value == ty.id()._value })
+    }
+
     fn found_count(self: &Inference) -> usize {
         self.found.iter().filter(|f: bool| -> bool { f }).count()
+    }
+}
+
+/// The type of a constant pointer or slice for that of a mutable one.
+fn const_type(m: &mut Mono, ty: &IrTy) -> &IrTy {
+    switch ty.tag {
+        IrTyTag::Pointer => m.ctx.make_ptr_ty(ty.inner(), true),
+        IrTyTag::Slice => m.ctx.make_slice_ty(ty.inner(), true),
+        _ => ty,
     }
 }
 
@@ -125,6 +142,9 @@ fn infer_call(
             inf.unify(m, params[0].ty, m.ctx.make_tuple_ty(arg_tys));
         }
     } else {
+        // The type parameters that were bound by an argument of that type.
+        let direct: Vector<usize> = Vector::new();
+        defer direct.free();
         for i in 0usize..std::cmp::min(params.len(), args.len()) {
             let arg = args[i];
             let ty = m.lower_expr_tentative(arg).ty;
@@ -134,9 +154,20 @@ fn infer_call(
             }
             if is_untyped_constant(arg) {
                 literals.push((i, ty));
-            } else {
-                inf.unify(m, params[i].ty, ty);
+                continue;
             }
+            let param = inf.parameter(params[i].ty);
+            if param.is_some() {
+                let param = param.unwrap();
+                if !inf.found[param] {
+                    direct.push(param);
+                } else if direct.iter().any(|=param, d: usize| -> bool { d == param }) && ty == const_type(m, inf.types[param]) {
+                    // (`f<T>(a: T, b: T)` of a `&mut [u8]` and a `&[u8]`:
+                    // both can be a `&[u8]`.)
+                    inf.types[param] = ty;
+                }
+            }
+            inf.unify(m, params[i].ty, ty);
         }
     }
     m.inside_arg_inference = saved_inside;

@@ -1,6 +1,6 @@
 # Getting started with Alumina
 
-This walks through writing, building, testing and debugging a small program: one that counts the words in a file. The [language guide](./lang_guide.md) explains the language itself, and [docs.alumina-lang.net](https://docs.alumina-lang.net) has the documentation of the standard library.
+This walks through writing, building, testing and debugging a small program: one that counts the words in a file. The [language guide](./lang_guide.md) explains the language itself, and [docs.alumina-lang.net](https://docs.alumina-lang.net) has the documentation of the standard library. For short answers ("how do I read a line?"), see the [cookbook](./cookbook.md).
 
 ## Install the compiler
 
@@ -97,13 +97,14 @@ fn main(args: &[&[u8]]) -> i32 {
 
 - Functions that can fail return a `Result`. `?` takes the value out of one, or returns from the function with the error. The `defer`s before it still run.
 - `text[..]` is a slice of the whole string: the `StringBuf` owns the memory, the slice only points to it.
-- The value of `main` is the exit code.
+- The value of `main` is the exit code. (`main` can also return a `Result` itself. If it is an error, the program prints it and exits with 1.)
 
 The words are counted in another file, `words.alu`. Each file is a module, named after the file, which is why `main.alu` can say `use words::count_words;`. There is nothing else to declare.
 
 ```rust,file=words.alu
 use std::collections::{HashMap, Vector};
 use std::cmp::{lex_compare, sort_by, Ordering};
+use std::string::is_alphabetic;
 
 /// The words in a text and how often each occurs, the most common first.
 ///
@@ -114,10 +115,9 @@ fn count_words(text: &[u8]) -> Vector<(&[u8], usize)> {
 
     let start = 0usize;
     for i in 0usize..=text.len() {
-        if i == text.len() || !is_letter(text[i]) {
+        if i == text.len() || !text[i].is_alphabetic() {
             if i > start {
-                let word = text[start..i];
-                counts.insert(word, counts.get(&word).unwrap_or(0) + 1);
+                *counts.get_or_insert(text[start..i], 0) += 1;
             }
             start = i + 1;
         }
@@ -130,10 +130,6 @@ fn count_words(text: &[u8]) -> Vector<(&[u8], usize)> {
         a.0.compare(&b.0)
     });
     result
-}
-
-fn is_letter(c: u8) -> bool {
-    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 #[cfg(test)]

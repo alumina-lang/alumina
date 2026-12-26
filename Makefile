@@ -176,11 +176,11 @@ $(STAGE3): $(ALUMINAC) $(ALUMINAC_DEPS)
 
 $(BUILD_DIR)/bootstrap/stage2.ll: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
-	$(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --emit-llvm -o $@ $(ALUMINAC_MODULES)
+	$(ALUMINAC) $(ALUMINAC_FLAGS) -Z deny-warnings --sysroot $(SYSROOT) --emit-llvm -o $@ $(ALUMINAC_MODULES)
 
 $(BUILD_DIR)/bootstrap/stage3.ll: $(STAGE3) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
-	$(STAGE3) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --emit-llvm -o $@ $(ALUMINAC_MODULES)
+	$(STAGE3) $(ALUMINAC_FLAGS) -Z deny-warnings --sysroot $(SYSROOT) --emit-llvm -o $@ $(ALUMINAC_MODULES)
 
 .PHONY: bootstrap
 bootstrap: $(BUILD_DIR)/bootstrap/stage2.ll $(BUILD_DIR)/bootstrap/stage3.ll

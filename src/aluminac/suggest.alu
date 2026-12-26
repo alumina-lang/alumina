@@ -110,20 +110,31 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     }
     let name = segments[failing];
 
-    if module.is_none() && last == 0 {
-        let hint = switch wanted {
+    let foreign = if module.is_none() {
+        switch if last > 0 { Wanted::Type } else { wanted } {
             Wanted::Type => foreign_type_hint(name),
             Wanted::Macro => foreign_macro_hint(name),
             _ => foreign_value_hint(name),
-        };
-        if hint.is_some() {
-            return hint;
         }
+    } else if failing == 1 && last == 1 {
+        foreign_constant_hint(segments[0], name)
+    } else {
+        Option::none()
+    };
+    if foreign.is_some() {
+        return foreign;
     }
 
     let elsewhere = import_hint(scopes, name, if failing < last { Wanted::Type } else { wanted }, module.is_none(), |_item: NamedItem| -> bool { true });
     if elsewhere.is_some() {
         return elsewhere;
+    }
+
+    if module.is_none() && last == 0 && wanted == Wanted::Value {
+        let variant = variant_hint(scopes, scope_idx, name);
+        if variant.is_some() {
+            return variant;
+        }
     }
 
     // A similar one there.
@@ -137,6 +148,10 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             scope = scopes.get(scope.unwrap()).parent;
         }
     }
+    if best.best.is_none() && module.is_none() && last > 0 && name[0] >= 'a' && name[0] <= 'z' {
+        return Option::some(format!("if `{0}` is a module of the program, give its file to aluminac too: `aluminac main.alu {0}.alu`", name)
+            .unwrap().as_slice());
+    }
     let similar = best.best?;
     let path = StringBuf::new();
     for (i, segment) in segments.iter().enumerate() {
@@ -149,6 +164,37 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         path.push('!');
     }
     Option::some(format!("did you mean `{}`?", path).unwrap().as_slice())
+}
+
+/// For a name that is a variant of an enum in scope, which is written with
+/// the enum's name.
+fn variant_hint(scopes: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<&[u8]> {
+    let scope = Option::some(scope_idx);
+    while scope.is_some() {
+        let cur = scopes.get(scope.unwrap());
+        // (The first in the order of the source.)
+        let found: Option<NamedItem> = Option::none();
+        for (_name, item) in cur.items {
+            if item.kind.tag == NamedItemTag::Enum && item.kind.scope_idx != 0
+                && scopes.get(item.kind.scope_idx).items.get(&name).map(|item: NamedItem| -> bool { item.kind.tag == NamedItemTag::EnumVariant }).unwrap_or(false)
+                && (found.is_none() || item.span.start < found.unwrap().span.start) {
+                found = Option::some(item);
+            }
+        }
+        if found.is_some() {
+            return Option::some(format!("did you mean `{}::{}`?", found.unwrap().name, name).unwrap().as_slice());
+        }
+        scope = cur.parent;
+    }
+    Option::none()
+}
+
+/// The path of the function of a name that `accepts` takes, if there is one
+/// only.
+fn only_path<F: Fn(NamedItem) -> bool>(scopes: &ScopeArena, name: &[u8], accepts: F) -> Option<&[u8]> {
+    let paths = item_paths(scopes, name, Wanted::Function, false, accepts);
+    defer paths.free();
+    if paths.len() == 1 { Option::some(paths[0]) } else { Option::none() }
 }
 
 /// A hint for a name that is one of items elsewhere: to import one, or only
@@ -311,6 +357,23 @@ fn foreign_type_hint(name: &[u8]) -> Option<&[u8]> {
         _ => return Option::none(),
     };
     Option::some(hint)
+}
+
+/// For the constants that number types have in other languages (Rust).
+fn foreign_constant_hint(ty: &[u8], name: &[u8]) -> Option<&[u8]> {
+    let function = switch name {
+        "MAX" => "max_value",
+        "MIN" => "min_value",
+        "EPSILON" => "epsilon",
+        "NAN" => "nan",
+        "INFINITY" => "infinity",
+        "NEG_INFINITY" => "neg_infinity",
+        _ => return Option::none(),
+    };
+    if !std::string::contains(" u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 ", format!(" {} ", ty).unwrap().as_slice()) {
+        return Option::none();
+    }
+    Option::some(format!("it is `{}::{}()`", ty, function).unwrap().as_slice())
 }
 
 /// For what other languages call values.

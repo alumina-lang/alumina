@@ -288,55 +288,6 @@ impl Mono {
         }
     }
 
-    /// A hint for a field that a type does not have.
-    fn field_hint(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&[u8]> {
-        let method = self.ctx.scopes.get(self.method_scope(ty)).items.get(&name);
-        if self.method_scope(ty) != 0 && method.is_some() && method.unwrap().kind.tag == NamedItemTag::Method {
-            let def = self.ctx.fn_defs.get(&method.unwrap().kind.id()._value);
-            return Option::some(if def.is_some() && def.unwrap().params.len() > 0 && def.unwrap().params[0].name == "self" {
-                std::fmt::format!("`{0}` is a method: `{0}()`", name).unwrap().as_slice()
-            } else {
-                std::fmt::format!("`{0}` is a function of the type: `{1}::{0}()`", name, self.type_name(ty)).unwrap().as_slice()
-            });
-        }
-        if ty.tag != IrTyTag::Struct {
-            return Option::none();
-        }
-        let best = suggest::BestMatch::new(name);
-        for field in ty.struct_ref().fields.iter_ref() {
-            best.consider(field.name);
-        }
-        let similar = best.best?;
-        Option::some(std::fmt::format!("did you mean `{}`?", similar).unwrap().as_slice())
-    }
-
-    /// A hint for a method that a type does not have.
-    fn method_hint(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&[u8]> {
-        if name == "fmt" {
-            return Option::some(std::fmt::format!(
-                "to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `{}` does not have",
-                self.type_name(ty)).unwrap().as_slice());
-        }
-        let scope_idx = self.method_scope(ty);
-        let best = suggest::BestMatch::new(name);
-        if scope_idx != 0 {
-            for (method, item) in self.ctx.scopes.get(scope_idx).items {
-                if item.kind.tag == NamedItemTag::Function || item.kind.tag == NamedItemTag::Method {
-                    best.consider(method);
-                }
-            }
-        }
-        if best.best.is_some() {
-            return Option::some(std::fmt::format!("did you mean `{}`?", best.best.unwrap()).unwrap().as_slice());
-        }
-        // (A function can be called like a method where it is in scope.)
-        suggest::import_hint(self.ctx.scopes, name, suggest::Wanted::Function, true, |=self, =ty, item: scope::NamedItem| -> bool {
-            self.ctx.fn_defs.get(&item.kind.id()._value)
-                .map(|=ty, def: &FnDef| -> bool { def.params.len() > 0 && may_take(def.params[0].ty, ty) })
-                .unwrap_or(false)
-        })
-    }
-
     /// What an expression that was reported as erroneous lowers to: `!`,
     /// which fits any context, so that the error does not cascade.
     fn mk_error(self: &mut Mono) -> &IrExpr {
@@ -2050,9 +2001,15 @@ impl Mono {
     /// an error, unless lowered only tentatively, where it means "no type
     /// from this argument" (see `inference_incomplete`).
     fn type_hint_required(self: &mut Mono, span: Span) -> &IrExpr {
+        self.type_hint_required_with(span, Option::none())
+    }
+
+    fn type_hint_required_with(self: &mut Mono, span: Span, hint: Option<&[u8]>) -> &IrExpr {
         self.inference_incomplete = true;
-        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, "type hint required"),
-            Option::some("its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)"));
+        if !self.ctx.diag.is_error_in_macro(span) {
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, "type hint required"),
+                hint.or_else(|=self, =span| -> Option<&[u8]> { Option::some(hints::type_arguments(self, span)) }));
+        }
         if self.tentative { self.mk_void() } else { self.mk_error() }
     }
 
@@ -2345,36 +2302,7 @@ impl Mono {
         if coerced.is_some() {
             return coerced.unwrap();
         }
-        self.report_mismatch(val.ty, expected_ty, expr.span, self.mismatch_hint(expr, val.ty, expected_ty))
-    }
-
-    /// How to make a value of type `ty` one of the expected type.
-    fn mismatch_hint(self: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u8]> {
-        use std::fmt::format;
-
-        let is_literal = expr.tag == ExprTag::IntLit;
-        if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
-            if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
-                return Option::some(format!("write it as `{}{}.0`", if expr.is_negative() { "-" } else { "" }, expr.int_magnitude())
-                    .unwrap().as_slice());
-            }
-            if ty.builtin().is_numeric() && expected.builtin().is_numeric() {
-                return Option::some(format!("convert it with `as {}`", self.type_name(expected)).unwrap().as_slice());
-            }
-            if ty.builtin().is_integer() && expected.builtin() == BuiltinType::Bool {
-                return Option::some(if is_literal { "write `true` or `false`" } else { "compare it with a number, e.g. `x != 0`" });
-            }
-        }
-        if expr.tag == ExprTag::Assign && expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::Bool {
-            return Option::some("`=` assigns, `==` compares");
-        }
-        if expected.tag == IrTyTag::Pointer && expected.inner().same_as(ty) {
-            return Option::some("take its address with `&`");
-        }
-        if ty.tag == IrTyTag::Pointer && ty.inner().same_as(expected) {
-            return Option::some("dereference it with `*`");
-        }
-        Option::none()
+        self.report_mismatch(val.ty, expected_ty, expr.span, hints::mismatch(self, expr, val.ty, expected_ty))
     }
 
     /// Lower the body of a function (or an anonymous one), whose value is the
@@ -2388,21 +2316,13 @@ impl Mono {
         // Point at the value, not at the whole body.
         let result = if body.tag == ExprTag::Block && !value.ty.is_void() { body.args()[body.args().len() - 1] } else { body };
         let hint = if self.return_type.is_void() {
-            self.no_return_type_hint(value.ty)
+            hints::no_return_type(self, value.ty)
         } else if value.ty.is_void() {
             Option::some("a function returns its last expression, which has no `;` after it")
         } else {
-            self.mismatch_hint(result, value.ty, self.return_type)
+            hints::mismatch(self, result, value.ty, self.return_type)
         };
         self.report_mismatch(value.ty, self.return_type, result.span, hint)
-    }
-
-    fn no_return_type_hint(self: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
-        // (The types of functions have no names.)
-        if ty.tag == IrTyTag::Fn || ty.tag == IrTyTag::Closure {
-            return Option::none();
-        }
-        Option::some(std::fmt::format!("a function that returns something has a return type: `-> {}`", self.type_name(ty)).unwrap().as_slice())
     }
 
     /// Report that a value has a wrong type. Returns an expression of the
@@ -2412,8 +2332,14 @@ impl Mono {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
                 "anonymous functions that bind environment variables cannot be coerced to a function pointer"));
         } else {
-            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(
-                span, self.ir_type_name(expected), self.ir_type_name(ty)), hint);
+            // (Different types can have the same name.)
+            let (expected_name, name) = (self.ir_type_name(expected), self.ir_type_name(ty));
+            if expected_name == name {
+                expected_name = self.ir_type_path(expected);
+                name = self.ir_type_path(ty);
+            }
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(span, expected_name, name),
+                hint.or_else(|=self, =ty, =expected, =span| -> Option<&[u8]> { hints::conversion(self, ty, expected, span) }));
         }
         self.alloc(IrExpr::void_expr(expected))
     }
@@ -3365,16 +3291,6 @@ impl Mono {
     }
 
     fn report_invalid_binop(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span) {
-        let numbers = lhs.tag == IrTyTag::Builtin && rhs.tag == IrTyTag::Builtin
-            && lhs.builtin().is_numeric() && rhs.builtin().is_numeric();
-        let hint: Option<&[u8]> = if numbers && !lhs.same_as(rhs) {
-            Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(lhs))
-                .unwrap().as_slice())
-        } else if op == BinOp::Add && lhs.tag == IrTyTag::Slice && rhs.tag == IrTyTag::Slice {
-            Option::some("strings are joined with e.g. `std::fmt::format!(\"{}{}\", a, b)`")
-        } else {
-            Option::none()
-        };
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!(
@@ -3383,7 +3299,7 @@ impl Mono {
                 self.type_name(lhs),
                 self.type_name(rhs),
             ).unwrap().as_slice(),
-        ), hint);
+        ), hints::operator(self, op, lhs, rhs));
     }
 
     /// Lower a tuple literal. Its elements get the expected tuple's element
@@ -4907,7 +4823,7 @@ impl Mono {
     /// `std::typing::type_name`.
     /// A type, formatted as its name.
     fn type_name(self: &Mono, ty: &IrTy) -> mono::names::TypeName {
-        mono::names::TypeName { ty: ty, ctx: self.ctx }
+        mono::names::TypeName { ty: ty, ctx: self.ctx, with_paths: false }
     }
 
     /// A type's name (as a string that lives as long as the IR).
@@ -4916,6 +4832,13 @@ impl Mono {
             return ty.builtin().name();
         }
         let name = std::fmt::format!("{}", self.type_name(ty)).unwrap();
+        defer name.free();
+        self.ctx.arena.alloc_slice_copy(name.as_slice())
+    }
+
+    /// A type's name with the paths of the structs and enums in it.
+    fn ir_type_path(self: &mut Mono, ty: &IrTy) -> &[u8] {
+        let name = std::fmt::format!("{}", mono::names::TypeName { ty: ty, ctx: self.ctx, with_paths: true }).unwrap();
         defer name.free();
         self.ctx.arena.alloc_slice_copy(name.as_slice())
     }
@@ -5348,7 +5271,7 @@ impl Mono {
             if expr.str_val().len() > 0usize && !self.suppress_field_error {
                 let ty_name = self.ir_type_name(actual_obj.ty);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_field(expr.span, expr.str_val(), ty_name),
-                    self.field_hint(actual_obj.ty, expr.str_val()));
+                    hints::field(self, actual_obj.ty, expr.str_val()));
             }
             return self.mk_error();
         }
@@ -5418,10 +5341,12 @@ impl Mono {
         }
         // (Other than slices and arrays, only collections, which are
         // indexed as slices, are indexable.)
-        if derefed.ty.tag != IrTyTag::Slice && derefed.ty.tag != IrTyTag::Array && derefed.ty.tag != IrTyTag::Struct {
+        if derefed.ty.tag != IrTyTag::Slice && derefed.ty.tag != IrTyTag::Array
+            && (derefed.ty.tag != IrTyTag::Struct || self.find_method_in_scope(derefed.ty, "as_slice").is_none()) {
             self.lower_expr(expr.rhs());
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span,
-                std::fmt::format!("cannot index into a value of type `{}`", self.type_name(derefed.ty)).unwrap().as_slice()));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span,
+                std::fmt::format!("cannot index into a value of type `{}`", self.type_name(derefed.ty)).unwrap().as_slice()),
+                hints::index(self, derefed.ty, expr.lhs()));
             return self.mk_error();
         }
 
@@ -6359,6 +6284,12 @@ impl Mono {
                 self.unify_type_for_inference(param_ty.inner(), arg_ty.inner().inner(), inferred, found, generic_params);
             }
         } else if param_ty.tag == TyTag::Generic && param_ty.elems().len() > 0 {
+            // (Another generic type says nothing about the arguments.)
+            if arg_ty.tag == IrTyTag::Struct && param_ty.inner().tag == TyTag::Named
+                && param_ty.inner().id()._value != arg_ty.struct_ref().id._value
+                && self.ctx.struct_defs.contains(&param_ty.inner().id()._value) {
+                return;
+            }
             if arg_ty.tag == IrTyTag::Struct && arg_ty.struct_ref().type_args.len() >= param_ty.elems().len() {
                 for i in 0usize..param_ty.elems().len() {
                     self.unify_type_for_inference(param_ty.elems()[i], arg_ty.struct_ref().type_args[i], inferred, found, generic_params);
@@ -6799,7 +6730,8 @@ impl Mono {
         let quote = if method.is_empty() { "" } else { "`" };
         let message = std::fmt::format!("type `{}` does not match `{}` ({}{}{}{}{})",
             self.ir_type_name(ty), self.ir_type_name(proto), before, quote, method, quote, after);
-        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()));
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span, message.unwrap().as_slice()),
+            hints::protocol(self, ty, proto));
     }
 
     /// The generic parameters of the struct, protocol or type alias `id`.
@@ -6886,6 +6818,11 @@ impl Mono {
         let def = fn_def?;
 
         let total_args = 1usize + expr.args().len();
+        // (What is missing may be what the type arguments follow from.)
+        let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+        if !tuple_args && !def.params.is_empty() && (total_args < def.params.len() || total_args > def.params.len() && !def.is_variadic) {
+            return Option::some(self.wrong_arg_count(expr.span, def.params.len() - 1, expr.args().len()));
+        }
 
         // Resolve type args from explicit turbofish
         let type_args: &[&IrTy] = &[];
@@ -6902,6 +6839,10 @@ impl Mono {
                 ast_args[1 + i] = expr.args()[i];
             }
             type_args = self.infer_type_args(def, ast_args);
+            if self.has_uninferred_generics(def, type_args, 0) {
+                let hint = hints::receiver(self, expr, ir_obj.ty, def);
+                return Option::some(self.type_hint_required_with(expr.span, hint));
+            }
         }
 
         // Build IR args: use already-lowered ir_obj, lower remaining args
@@ -8077,7 +8018,7 @@ impl Mono {
                 }
                 let ty_name = self.ir_type_name(recv_ty);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_method(expr.span, expr.lhs().str_val(), ty_name),
-                    self.method_hint(recv_ty, expr.lhs().str_val()));
+                    hints::method(self, expr, recv_ty));
             } else if ir_callee.ty.is_never() {
                 // (Reported, or the call is never made.)
                 return self.mk_never(ir_callee);
@@ -8144,7 +8085,7 @@ impl Mono {
             if i.is_none() {
                 self.lower_expr(fi.value);
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_field(
-                    fi.span, fi.name, self.ir_type_name(ir_ty)), self.field_hint(ir_ty, fi.name));
+                    fi.span, fi.name, self.ir_type_name(ir_ty)), hints::field(self, ir_ty, fi.name));
                 continue;
             }
             if initialized[i.unwrap()] {

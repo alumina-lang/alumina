@@ -589,6 +589,22 @@ impl ScopeArena {
         target
     }
 
+    /// Whether an item is an import of something that is not there.
+    fn is_unresolved_alias(self: &ScopeArena, item: NamedItem) -> bool {
+        item.kind.tag == NamedItemTag::UseAlias && self.follow_use_alias(item).is_none()
+    }
+
+    fn report_unresolved_alias(self: &ScopeArena, item: NamedItem, diag: &mut diagnostics::DiagnosticContext) {
+        let path = std::string::join("::", &item.kind.path_segments().iter());
+        defer path.free();
+        diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
+            std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
+        let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
+        if hint.is_some() {
+            diag.hint(hint.unwrap());
+        }
+    }
+
     /// Every `use` outside functions must name an item (as in
     /// alumina-boot, which resolves them eagerly; aluminac otherwise
     /// resolves them only when used).
@@ -613,15 +629,7 @@ impl ScopeArena {
                         cycle_reported = true;
                     }
                 } else if target.is_none() {
-                    let segments = item.kind.path_segments().iter();
-                    let path = std::string::join("::", &segments);
-                    diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
-                        std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
-                    let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
-                    if hint.is_some() {
-                        diag.hint(hint.unwrap());
-                    }
-                    path.free();
+                    self.report_unresolved_alias(item, diag);
                 }
             }
         }

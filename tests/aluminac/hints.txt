@@ -138,6 +138,7 @@ fn main() { let s = S {}; println!("{}", s); }
 > note: in instantiation of 'assert_eq'
 > --> main.alu:2:26
 > 2 | fn main() { let s = S{}; assert_eq!(s, s); }
+> hint: if that is by all of its fields, add `mixin std::cmp::DefaultEquatable<S>;` to an `impl` of the type
 struct S {}
 fn main() { let s = S{}; assert_eq!(s, s); }
 
@@ -243,3 +244,128 @@ fn main() { fn f<T>() -> usize { size_of::<T>() } f::<i32>(); }
 
 > error: could not resolve the path `y` (a nested function cannot use the variables of the one around it)
 fn main() { let y = 1; fn f() -> i32 { y } f(); }
+
+# ------------------------- Types and their methods -------------------------
+
+> hint: `sort` takes a slice: `v[..].sort()` (with `use std::cmp::sort;`)
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.sort(); }
+
+> hint: `reverse` is a method of slices: `a[..].reverse()`
+fn main() { let a = [1, 2]; a.reverse(); }
+
+> hint: `lines` takes a slice: `s[..].lines()` (with `use std::string::lines;`)
+use std::string::StringBuf;
+fn main() { let s = StringBuf::new(); s.lines(); }
+
+> hint: `enumerate` is a method of iterators: `v.iter().enumerate()`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); for (i, x) in v.enumerate() { println!("{} {}", i, x); } }
+
+> hint: search it with e.g. `v.iter().any(|x: i32| -> bool { x == 1 })`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.contains(1); }
+
+> hint: swap two elements with `std::mem::swap(&v[i], &v[j])`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.swap(0, 1); }
+
+> hint: a value is formatted with `std::fmt::format!("{}", x)`
+fn main() { let x = 1; x.to_string(); }
+
+> hint: a number is parsed with the function of its type, e.g. `i32::parse("12")`
+fn main() { "12".parse(); }
+
+> hint: add `use std::string::parse_integer;`
+fn main() { let _x: i32 = "12".parse_integer(10).unwrap(); }
+
+> hint: take a slice of it: `v[..]`
+use std::collections::Vector;
+fn f(_x: &[i32]) {}
+fn main() { let v: Vector<i32> = Vector::new(); f(&v); }
+
+> hint: take a slice of it: `v[..]`
+use std::collections::Vector;
+use std::cmp::sort;
+fn main() { let v: Vector<i32> = Vector::new(); v.sort(); }
+
+> hint: copy it: `StringBuf::from_slice("a")`
+use std::string::StringBuf;
+fn main() { let _s: StringBuf = "a"; }
+
+> hint: a byte is written with single quotes: `'a'`
+fn f(_x: u8) {}
+fn main() { f("a"); }
+
+> hint: a string is written with double quotes, a byte of it with single ones: `'a'`
+fn main() { let s = "abc"; if s[0] == "a" { println!("yes"); } }
+
+> hint: a value is in a range if e.g. `x >= 1 && x <= 3` (the cases of a `switch` are compared with `==`)
+fn main() { let x = 5; switch x { 1..=3 => println!("a"), _ => println!("b") } }
+
+> hint: wrap it: `Option::some(5)`
+fn main() { let _x: Option<i32> = 5; }
+
+> hint: wrap it: `Result::ok(x)`
+fn f(x: i32) -> Result<i32, i32> { x }
+fn main() { let _r = f(1); }
+
+> hint: take the value out of it, e.g. with `?`, `.unwrap()` or `.unwrap_or(...)`
+fn main() { let x: i32 = Option::some(1); println!("{}", x); }
+
+> hint: if that is by all of its fields, add `mixin std::cmp::DefaultEquatable<P>;` to an `impl` of the type
+struct P { x: i32 }
+fn main() { println!("{}", P { x: 1 } == P { x: 2 }); }
+
+> hint: if that is by all of its fields, add `mixin<H: std::hash::Hasher<H>> std::hash::DefaultHashable<P, H>;` to an `impl` of the type
+use std::collections::HashSet;
+struct P { x: i32 }
+impl P { mixin std::cmp::DefaultEquatable<P>; }
+fn main() { let s: HashSet<P> = HashSet::new(); s.insert(P { x: 1 }); }
+
+> hint: use `m.get(&key)` and `m.insert(key, value)`
+use std::collections::HashMap;
+fn main() { let m: HashMap<&[u8], i32> = HashMap::new(); m["a"] = 1; }
+
+> hint: they go after the name of the function: `P::new::<i32>(...)`
+struct P<T> { x: T }
+impl P<T> { fn new(x: T) -> P<T> { P { x: x } } }
+fn main() { let _p = P::<i32>::new(1); }
+
+> hint: it is `i32::max_value()`
+fn main() { println!("{}", i32::MAX); }
+
+> hint: did you mean `E::A`?
+enum E { A, B }
+fn main() { let e = E::B; switch e { A => {}, _ => {} } }
+
+> hint: add `use std::collections::Vector;` and use `Vector`
+fn main() { let _v = Vec::new(); }
+
+> hint: if `words` is a module of the program, give its file to aluminac too: `aluminac main.alu words.alu`
+fn main() { words::count(); }
+
+# The import is wrong, not its use.
+> hint: did you mean `std::fs::exists`?
+fn main() { use std::fs::{Path, exits}; exits(Path::new("/")); }
+
+# ----------------------------------- `?` -----------------------------------
+
+> hint: for `?` on an `Option`, add `use std::option::try;`
+fn f(a: Option<i32>) -> Option<i32> { let x = a?; Option::some(x + 1) }
+fn main() { let _x = f(Option::some(1)); }
+
+> hint: `?` returns from the function if there is no value, so that has to return a `Result` (or an `Option`), not `i32`
+fn f(a: Result<i32, i32>) -> i32 { a? }
+fn main() { let _x = f(Result::ok(1)); }
+
+> error: type mismatch: expected 'std::result::Result<std::string::StringBuf, main::Error>', got 'std::result::Result<std::string::StringBuf, std::io::unix::Error>'
+> hint: `?` returns the error as it is: convert it before, with `.map_err(...)?`
+use std::string::StringBuf;
+struct Error { a: i32 }
+fn f() -> Result<StringBuf, Error> { Result::ok(std::fs::File::read_to_string(std::fs::Path::new("a"))?) }
+fn main() { let _x = f(); }
+
+> error: type mismatch: expected '&mut main::C (of the instance for &[u8])', got '&mut main::C (of the instance for u8)'
+#[allow(unused_parameter)] fn f<T>(t: T) { struct C { t: T } static X: C; let _c: &mut C = &X; }
+fn main() { f(1u8); f("a"); }

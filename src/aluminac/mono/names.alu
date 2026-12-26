@@ -10,11 +10,13 @@ use std::fmt::{Formatter, Result, write};
 struct TypeName {
     ty: &IrTy,
     ctx: &MonoCtx,
+    /// Whether structs and enums are written with their paths.
+    with_paths: bool,
 }
 
 impl TypeName {
     fn of(self: &TypeName, ty: &IrTy) -> TypeName {
-        TypeName { ty: ty, ctx: self.ctx }
+        TypeName { ty: ty, ctx: self.ctx, with_paths: self.with_paths }
     }
 
     fn write_list<F: Formatter<F>>(self: &TypeName, f: &mut F, tys: &[&IrTy], separator: &[u8]) -> Result {
@@ -27,6 +29,14 @@ impl TypeName {
         Result::ok(())
     }
 
+    fn write_path<F: Formatter<F>>(self: &TypeName, f: &mut F, namespace: &[u8], name: &[u8]) -> Result {
+        if self.with_paths && !namespace.is_empty() {
+            f.write_str(namespace)?;
+            f.write_str("::")?;
+        }
+        f.write_str(name)
+    }
+
     /// `<A, B>`, if there are type arguments.
     fn write_args<F: Formatter<F>>(self: &TypeName, f: &mut F, args: &[&IrTy]) -> Result {
         if args.is_empty() {
@@ -35,6 +45,17 @@ impl TypeName {
         f.write_str("<")?;
         self.write_list(f, args, ", ")?;
         f.write_str(">")
+    }
+
+    /// Which instance of the function around it a local type is from.
+    fn write_captured<F: Formatter<F>>(self: &TypeName, f: &mut F) -> Result {
+        let captured = self.ty.captured();
+        if !self.with_paths || captured.is_empty() {
+            return Result::ok(());
+        }
+        f.write_str(" (of the instance for ")?;
+        self.write_list(f, captured, ", ")?;
+        f.write_str(")")
     }
 
     fn fmt<F: Formatter<F>>(self: &TypeName, f: &mut F) -> Result {
@@ -74,12 +95,16 @@ impl TypeName {
                     self.write_list(f, protos, " + ")?;
                     return if protos.len() > 1 { f.write_str(")") } else { Result::ok(()) };
                 }
-                f.write_str(s.name)?;
-                self.write_args(f, args)
+                self.write_path(f, s.namespace, s.name)?;
+                self.write_args(f, args)?;
+                self.write_captured(f)
             }
             // (As alumina-boot.)
             IrTyTag::Closure => f.write_str("{{anonymous}}"),
-            IrTyTag::Enum => f.write_str(ty.enum_ref().name),
+            IrTyTag::Enum => {
+                self.write_path(f, ty.enum_ref().namespace, ty.enum_ref().name)?;
+                self.write_captured(f)
+            }
             IrTyTag::Fn => {
                 // The function's name and the type arguments of this instance.
                 let fn_ref = ty.fn_item_ref();

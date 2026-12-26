@@ -334,11 +334,6 @@ aluminac lib.alu -c -o lib.o
 cc main.c lib.o -lm -o main
 ```
 
-```bash
-aluminac -c lib.alu -o lib.o
-cc main.c lib.o -o main
-```
-
 Similarly, Alumina can use foreign functions with the `extern "ABI"` syntax. Only C ABI with standard calling convention for the target platform is supported at the moment.
 
 ```c

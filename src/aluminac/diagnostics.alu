@@ -469,6 +469,23 @@ impl DiagnosticContext {
         self.expansions.len() as u32
     }
 
+    /// Whether the code at `span` comes from a macro, and an error in the same
+    /// expansion of it was given last (which others are likely to follow from).
+    fn is_error_in_macro(self: &DiagnosticContext, span: Span) -> bool {
+        if span.expansion == 0 {
+            return false;
+        }
+        let i = self.errors.len();
+        while i > 0 {
+            i -= 1;
+            let diag = &self.errors[i];
+            if !diag.attached {
+                return diag.level == DiagLevel::Error && diag.span.expansion == span.expansion;
+            }
+        }
+        false
+    }
+
     /// Where the innermost of the macros that `span` comes from, except for
     /// those called `names`, is written.
     fn outside_macros(self: &DiagnosticContext, span: Span, names: &[&[u8]]) -> Span {
@@ -519,12 +536,16 @@ impl DiagnosticContext {
     }
 
     /// What tells diagnostics apart: the level, kind, message and place
-    /// (where the code is written: its macro expansions do not count).
+    /// (where the code is written: its macro expansions do not count, and
+    /// neither do the places in the standard library where an error is found).
     fn diagnostic_key(self: &DiagnosticContext, diag: &CodeDiagnostic) -> u64 {
         let message = StringBuf::new();
         defer message.free();
         let _ = write!(&message, "{}", *diag);
         let span = self.written_span(diag.span);
+        if diag.level == DiagLevel::Error && span.file_id < self.files.len() as u32 && self.files[span.file_id as usize].in_sysroot {
+            span = Span::empty();
+        }
         let key = 1469598103934665603u64;
         for b in message.as_slice() {
             key = (key ^ (b as u64)) * 1099511628211u64;

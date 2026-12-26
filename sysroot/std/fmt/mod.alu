@@ -110,6 +110,9 @@ protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
 
 /// Write a formatted string into a given formatter.
 ///
+/// It can also be written directly to a stream, i.e. what implements [io::Writable], such as a
+/// [std::fs::File]. This is not buffered: use an [io::BufferedWriter] to write a lot.
+///
 /// ## Example
 /// ```
 /// use std::fmt::{write, SliceFormatter};
@@ -122,6 +125,7 @@ protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
 /// ```
 macro write($fmt, $fmt_str, $arg...) {
     let fmt = $fmt;
+    let fmt = when internal::is_stream(fmt) { &StreamFormatter::new(fmt) } else { fmt };
     format_args!(
             macros::bind!(internal::static_format_args, fmt),
             $fmt_str,
@@ -280,6 +284,18 @@ mod internal {
         self
     }
 
+    /// Whether to write to what `fmt` points to through a [StreamFormatter].
+    #[allow(unused_parameter)]
+    #[inline(ir)]
+    fn is_stream<T>(fmt: T) -> bool {
+        when fmt is builtins::Pointer {
+            typing::matches::<typeof(*fmt), io::Writable<typeof(*fmt)>>()
+                && !typing::matches::<typeof(*fmt), Formatter<typeof(*fmt)>>()
+        } else {
+            false
+        }
+    }
+
     fn _finish_format(buf: &string::StringBuf, ret: Result) -> std::result::Result<string::StringBuf, Error> {
         if ret.is_ok() {
             std::result::Result::ok::<string::StringBuf, Error>(*buf)
@@ -370,22 +386,20 @@ mod internal {
         Result::ok(())
     }
 
-    fn format_float<T: builtins::FloatingPoint, F: Formatter<F>>(
-        val: T,
-        fmt: &mut F,
-        _precision: u16
-    ) -> Result {
-        // TODO: precision doesn't do anything yet
-        if val.is_nan() {
-            return fmt.write_str("NaN")
-        }
+    fn format_non_finite<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+        fmt.write_str(if val.is_nan() {
+            "NaN"
+        } else if val.is_sign_negative() {
+            "-inf"
+        } else {
+            "inf"
+        })
+    }
 
-        if val.is_infinite() {
-            if val.is_sign_negative() {
-                return fmt.write_str("-inf");
-            } else {
-                return fmt.write_str("inf");
-            }
+    /// Writes the shortest decimal number that is read back as the same value.
+    fn format_float<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+        if !val.is_finite() {
+            return format_non_finite(val, fmt);
         }
 
         // f64 representations are at most 24 bytes long, f32 ones are at most 16 bytes long
@@ -397,6 +411,119 @@ mod internal {
         };
 
         fmt.write_str(buf[..written])
+    }
+
+    // A finite f64 has up to 309 digits before the decimal point and 1074 after it, and here they
+    // are in groups of 9.
+    const INTEGER_GROUPS: usize = 35;
+    const FRACTION_GROUPS: usize = 120;
+
+    /// Writes a number with the given number of digits after the decimal point, correctly rounded
+    /// (if it is exactly between two, to the one with an even last digit).
+    fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, precision: u16, fmt: &mut F) -> Result {
+        if !val.is_finite() {
+            return format_non_finite(val, fmt);
+        }
+
+        // The value is `mantissa * 2^exponent`.
+        let bits = (val as f64).to_bits();
+        let mantissa = bits & ((1u64 << 52) - 1);
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        if exponent == 0 {
+            exponent = 1;
+        } else {
+            mantissa += 1u64 << 52;
+        }
+        exponent -= 1075;
+
+        // All of its digits, as numbers with 9 each: those in `first..last`, of which the ones
+        // from `INTEGER_GROUPS` on are after the decimal point. (The others are 0.)
+        let groups: [u32; INTEGER_GROUPS + FRACTION_GROUPS];
+        let first = INTEGER_GROUPS;
+        let last = INTEGER_GROUPS;
+        while mantissa > 0 {
+            first -= 1;
+            groups[first] = (mantissa % 1000000000) as u32;
+            mantissa /= 1000000000;
+        }
+        while exponent > 0 {
+            let shift = cmp::min(exponent, 29) as u32;
+            let carry = 0u64;
+            for i in (first..last).rev() {
+                let group = ((groups[i] as u64) << shift) + carry;
+                groups[i] = (group % 1000000000) as u32;
+                carry = group / 1000000000;
+            }
+            if carry > 0 {
+                first -= 1;
+                groups[first] = carry as u32;
+            }
+            exponent -= shift as i32;
+        }
+        while exponent < 0 {
+            // (10^9 can be halved 9 times.)
+            let shift = cmp::min(-exponent, 9) as u32;
+            let carry = 0u32;
+            for i in first..last {
+                let group = groups[i];
+                groups[i] = (group >> shift) + carry;
+                carry = (group & ((1u32 << shift) - 1)) * (1000000000u32 >> shift);
+            }
+            if carry > 0 {
+                groups[last] = carry;
+                last += 1;
+            }
+            exponent += shift as i32;
+        }
+
+        // The digits themselves, after a 0 that may become a 1 when rounding.
+        let digits: [u8; 1 + 9 * (INTEGER_GROUPS + FRACTION_GROUPS)];
+        digits[0] = '0';
+        let len = 1usize;
+        for i in cmp::min(first, INTEGER_GROUPS)..last {
+            let group = groups[i];
+            for j in (0usize..9).rev() {
+                digits[len + j] = '0' + (group % 10) as u8;
+                group /= 10;
+            }
+            len += 9;
+        }
+        let point = 1 + 9 * (INTEGER_GROUPS - first);
+
+        let end = point + precision as usize;
+        if end < len {
+            let round_up = if digits[end] != '5' {
+                digits[end] > '5'
+            } else {
+                digits[end + 1..len].iter().any(|d: u8| -> bool { d != '0' }) || digits[end - 1] % 2 == 1
+            };
+            len = end;
+            if round_up {
+                let i = end - 1;
+                while digits[i] == '9' {
+                    digits[i] = '0';
+                    i -= 1;
+                }
+                digits[i] += 1;
+            }
+        }
+
+        let start = 0usize;
+        while start + 1 < point && digits[start] == '0' {
+            start += 1;
+        }
+        if val.is_sign_negative() {
+            fmt.write_byte('-')?;
+        }
+        fmt.write_str(digits[start..point])?;
+        if precision > 0 {
+            fmt.write_byte('.')?;
+            fmt.write_str(digits[point..len])?;
+            for _ in len..end {
+                fmt.write_byte('0')?;
+            }
+        }
+        Result::ok(())
     }
 
     fn write_fmt<F: Formatter<F>>(parts: &[&dyn Formattable<Self, F>], f: &mut F) -> Result {
@@ -441,7 +568,7 @@ mod internal {
 
     impl FloatFormatAdapter<T: builtins::FloatingPoint> {
         fn fmt<F: Formatter<F>>(self: &FloatFormatAdapter<T>, fmt: &mut F) -> Result {
-            format_float::<T, F>(self.value, fmt, self.precision)
+            format_float_fixed::<T, F>(self.value, self.precision, fmt)
         }
     }
 
@@ -705,6 +832,16 @@ fn zero_pad<T: builtins::Integer>(val: T, pad: usize) -> internal::NumFormatAdap
     internal::NumFormatAdapter { radix: 10, _pad: pad, value: val }
 }
 
+/// Writes a floating point number with a fixed number of digits after the decimal point.
+///
+/// ## Example
+/// ```
+/// use std::fmt::precision;
+///
+/// println!("{}", 3.14159.precision(2)); // prints '3.14'
+/// println!("{}", 2.0.precision(3)); // prints '2.000'
+/// println!("{}", 0.96.precision(1)); // prints '1.0'
+/// ```
 fn precision<T: builtins::FloatingPoint>(val: T, prec: u16) -> internal::FloatFormatAdapter<T> {
     internal::FloatFormatAdapter { precision: prec, value: val }
 }
@@ -815,6 +952,39 @@ mod tests {
         assert_eq!(fmt!("{}", 3.1415e100), "3.1415e100");
         assert_eq!(fmt!("{}", -3.1415f32), "-3.1415");
         assert_eq!(fmt!("{}", -3.1415e20f32), "-3.1415e20");
+    }
+
+    #[test]
+    fn test_format_float_fixed() {
+        macro check($val, $precision, $expected) {
+            let buf: [u8; 512];
+            assert_eq!(format_in!(&buf, "{}", $val.precision($precision)).unwrap(), $expected);
+        }
+
+        check!(3.14159, 2, "3.14");
+        check!(3.14159, 0, "3");
+        check!(-2.0, 3, "-2.000");
+        check!(0.0, 0, "0");
+        check!(0.0, 2, "0.00");
+        check!(-0.0, 1, "-0.0");
+        check!(0.96, 1, "1.0");
+        check!(999.999, 2, "1000.00");
+        // Exactly in the middle: to even
+        check!(0.5, 0, "0");
+        check!(1.5, 0, "2");
+        check!(0.125, 2, "0.12");
+        check!(0.375, 2, "0.38");
+        // Not exactly in the middle, although they look like it
+        check!(1.005, 2, "1.00");
+        check!(0.15, 1, "0.1");
+        check!(0.1, 20, "0.10000000000000000555");
+        check!(0.1f32, 10, "0.1000000015");
+        check!(1.0e22, 1, "10000000000000000000000.0");
+        check!(1.0e23, 0, "99999999999999991611392");
+        check!(5.0e-324, 3, "0.000");
+        check!(f64::infinity(), 2, "inf");
+        check!(f64::neg_infinity(), 2, "-inf");
+        check!(f64::nan(), 2, "NaN");
     }
 
     #[test]

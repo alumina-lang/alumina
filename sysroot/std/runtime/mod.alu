@@ -429,7 +429,7 @@ mod internal {
             } else when typing::matches::<arguments_of<UserMain>, ()>() {
                 func()
             } else {
-                compile_fail!("invalid signature for the main function")
+                compile_fail!("invalid signature for the main function: it takes nothing or the arguments, `&[&[u8]]`")
             };
 
 
@@ -439,8 +439,20 @@ mod internal {
                 libc::EXIT_SUCCESS
             } else when ret is builtins::Integer {
                 ret as libc::c_int
+            } else when ret is result::AnyResult {
+                if ret.is_err() {
+                    let err = ret.unwrap_err();
+                    when err is fmt::Formattable<typeof(err), io::BufferedWriter<io::StdioStream>> {
+                        eprintln!("error: {}", err);
+                    } else {
+                        eprintln!("error: {}", fmt::debug(err));
+                    }
+                    libc::EXIT_FAILURE
+                } else {
+                    libc::EXIT_SUCCESS
+                }
             } else {
-                compile_fail!("invalid signature for the main function")
+                compile_fail!("invalid signature for the main function: it returns nothing, an integer or a `Result`")
             }
         }
     }
