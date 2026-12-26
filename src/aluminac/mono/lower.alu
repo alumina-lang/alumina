@@ -460,6 +460,40 @@ impl Mono {
         (self.mk_let(id, value.ty, value), self.mk_local(id, value.ty))
     }
 
+    /// `place`, for use more than once: what it consists of is evaluated into
+    /// temporaries by `stmts`. (It is not just a pointer to the place, which
+    /// would not tell that it is in a packed struct.)
+    fn evaluated_once(self: &mut Mono, place: &IrExpr, stmts: &mut Vector<&IrExpr>) -> &IrExpr {
+        if place.tag == IrTag::Local || place.tag == IrTag::Param || place.tag == IrTag::GlobalRef {
+            return place;
+        }
+        if place.tag == IrTag::FieldAccess {
+            let base = place.lhs();
+            let result = *place;
+            result._data.field.lhs = if base.ty.tag == IrTyTag::Pointer {
+                let (bind, ptr) = self.temporary("_base", base);
+                stmts.push(bind);
+                ptr
+            } else {
+                self.evaluated_once(base, stmts)
+            };
+            return self.alloc(result);
+        }
+        if place.tag == IrTag::Index && place.lhs().ty.tag == IrTyTag::Array {
+            let array = self.evaluated_once(place.lhs(), stmts);
+            let index = place.rhs();
+            if index.tag != IrTag::IntLit {
+                let (bind, value) = self.temporary("_index", index);
+                stmts.push(bind);
+                index = value;
+            }
+            return self.mk_index(array, index, place.ty);
+        }
+        let (bind, ptr) = self.temporary("_place", self.mk_ref(place, false));
+        stmts.push(bind);
+        self.mk_deref(ptr, place.ty)
+    }
+
     fn mk_let_uninit(self: &mut Mono, id: Id, ty: &IrTy) -> &IrExpr {
         let e = IrExpr::void_expr(self.ctx.void_ty);
         e.tag = IrTag::Let;
@@ -1058,9 +1092,11 @@ impl Mono {
             // (An alias can be of itself.)
             self.alias_depth += 1;
             let result = self.ctx.void_ty;
-            if self.alias_depth <= MAX_ALIAS_DEPTH {
+            if self.ctx.diag.stopped {
+                // (Nor is the rest of its target resolved.)
+            } else if self.alias_depth <= MAX_ALIAS_DEPTH {
                 result = self.resolve_type(alias.target);
-            } else if !self.ctx.diag.stopped {
+            } else {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(alias.span, "the type alias is defined by itself"));
                 self.ctx.diag.stopped = true;
             }
@@ -3859,14 +3895,12 @@ impl Mono {
                         return self.mk_assign(ir_lhs, self.mk_binary(op, ir_lhs, ir_rhs, ir_lhs.ty));
                     }
                     // The place is evaluated once, before the right operand
-                    // (as alumina-boot's lang tests expect):
-                    //     { let p = &place; *p = *p op rhs }
-                    let (bind, ptr) = self.temporary("_place", self.mk_ref(ir_lhs, false));
-                    let place = self.mk_deref(ptr, ir_lhs.ty);
-                    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
-                    stmts[0] = bind;
-                    stmts[1] = self.mk_assign(place, self.mk_binary(op, place, ir_rhs, ir_lhs.ty));
-                    return self.mk_block(stmts);
+                    // (as alumina-boot's lang tests expect).
+                    let stmts: Vector<&IrExpr> = Vector::new();
+                    defer stmts.free();
+                    let place = self.evaluated_once(ir_lhs, &stmts);
+                    stmts.push(self.mk_assign(place, self.mk_binary(op, place, ir_rhs, ir_lhs.ty)));
+                    return self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()));
                 }
                 // Plain assignment: coerce and typecheck
                 let ir_rhs = if ir_lhs.ty.is_never() {
