@@ -42,6 +42,10 @@ struct Mono {
     // Compile-time constant replacements for static for loop variables.
     // When a local ID is in this map, lower_variable produces a literal instead of a Local ref.
     const_replacements: HashMap<usize, StaticForVariable>,
+    // While the type arguments of a method of a local type are inferred
+    // (see enter_type): what the generic parameters stand for in the call's
+    // arguments.
+    caller_type_map: Option<HashMap<usize, &IrTy>>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
     // Nested fns (`fn` declared inside another fn's body) mix this into their
@@ -114,6 +118,7 @@ struct FnState {
     recv_type: &IrTy,
     loop_contexts: Vector<LoopContext>,
     const_replacements: HashMap<usize, StaticForVariable>,
+    caller_type_map: Option<HashMap<usize, &IrTy>>,
     inference_incomplete: bool,
     fn_scope: bool,
     in_defer: bool,
@@ -158,6 +163,7 @@ impl Mono {
             resolving_protocols: Vector::new(),
             suppress_field_error: false,
             const_replacements: HashMap::new(),
+            caller_type_map: Option::none(),
             current_fn_idx: 0usize,
             bound_check_depth: 0usize,
             loop_contexts: Vector::new(),
@@ -189,6 +195,7 @@ impl Mono {
             recv_type: self.recv_type,
             loop_contexts: self.loop_contexts,
             const_replacements: self.const_replacements,
+            caller_type_map: self.caller_type_map,
             inference_incomplete: self.inference_incomplete,
             fn_scope: self.fn_scope,
             in_defer: self.in_defer,
@@ -205,6 +212,7 @@ impl Mono {
         self.yield_type = Option::none();
         self.loop_contexts = Vector::new();
         self.const_replacements = HashMap::new();
+        self.caller_type_map = Option::none();
         self.inference_incomplete = false;
         saved
     }
@@ -229,6 +237,7 @@ impl Mono {
         self.recv_type = saved.recv_type;
         self.loop_contexts = saved.loop_contexts;
         self.const_replacements = saved.const_replacements;
+        self.caller_type_map = saved.caller_type_map;
         self.inference_incomplete = saved.inference_incomplete;
         self.fn_scope = saved.fn_scope;
         self.in_defer = saved.in_defer;
@@ -604,11 +613,9 @@ impl Mono {
             }
             TyTag::Named => {
                 let item_ref = ItemRef { id: ty.id() };
-                let params = self.type_generic_params(ty.id());
-                if params.is_some() {
-                    self.check_generic_arity(params.unwrap(), &[], self.type_span);
-                }
-                self.resolve_named_type(item_ref, &[])
+                let params = self.type_generic_params(ty.id()).unwrap_or(&[]);
+                self.check_generic_arity(params, &[], self.type_span);
+                self.resolve_named_type(item_ref, self.default_type_args(params))
             }
             TyTag::Generic => {
                 let resolved_args = self.resolve_types(ty.elems());
@@ -745,6 +752,8 @@ impl Mono {
                         std::fmt::format!("unresolved item `{}`", ty.defered_name()).unwrap().as_slice()));
                     return self.ctx.void_ty;
                 }
+                let outer_type_map = self.enter_type(self.resolve_type(ty.inner()));
+                defer self.leave_type(outer_type_map);
                 self.resolve_named_type(ItemRef { id: def.unwrap().id }, &[])
             }
             TyTag::Unresolved => self.ctx.void_ty,
@@ -890,7 +899,7 @@ impl Mono {
         // Check if it's an enum
         let enum_def = self.ctx.enum_defs.get(&item_ref.id._value);
         if enum_def.is_some() {
-            return self.mono_enum(enum_def.unwrap(), type_args);
+            return self.mono_enum(enum_def.unwrap());
         }
 
         // Check if it's a type alias
@@ -1006,7 +1015,7 @@ impl Mono {
                                 let id_val = t.enum_ref().id._value;
                                 let ed = self.ctx.enum_defs.get(&id_val);
                                 if ed.is_some() {
-                                    return self.mono_enum(ed.unwrap(), args_ty.elems());
+                                    return t;
                                 }
                             }
                         }
@@ -1127,6 +1136,73 @@ impl Mono {
         inferred
     }
 
+    /// What the generic parameters `ids` are where the code being lowered is.
+    fn current_types(self: &mut Mono, ids: &[Id]) -> &[&IrTy] {
+        let types = self.ctx.arena.alloc_slice::<&IrTy>(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            types[i] = self.type_map.get(&id._value).unwrap_or(self.ctx.void_ty);
+        }
+        types
+    }
+
+    fn concat_types(self: &mut Mono, a: &[&IrTy], b: &[&IrTy]) -> &[&IrTy] {
+        if b.is_empty() {
+            return a;
+        }
+        let types = self.ctx.arena.alloc_slice::<&IrTy>(a.len() + b.len());
+        a.copy_to_nonoverlapping(&types[0]);
+        b.copy_to_nonoverlapping(&types[a.len()]);
+        types
+    }
+
+    /// Make the generic parameters of the function around a local type stand
+    /// for what they are in `ty`, in order to use a method of it, until
+    /// `leave_type`.
+    fn enter_type(self: &mut Mono, ty: &IrTy) -> Option<HashMap<usize, &IrTy>> {
+        let captured = ty.captured();
+        if captured.is_empty() {
+            return Option::none();
+        }
+        let ids = if ty.tag == IrTyTag::Struct {
+            self.ctx.struct_defs.get(&ty.struct_ref().id._value).unwrap().captures
+        } else {
+            self.ctx.enum_defs.get(&ty.enum_ref().id._value).unwrap().captures
+        };
+        let outer = self.type_map;
+        self.type_map = outer.clone();
+        for (i, id) in ids.iter().enumerate() {
+            self.type_map.insert(id._value, captured[i]);
+        }
+        Option::some(outer)
+    }
+
+    fn leave_type(self: &mut Mono, outer: Option<HashMap<usize, &IrTy>>) {
+        if outer.is_some() {
+            self.type_map.free();
+            self.type_map = outer.unwrap();
+        }
+    }
+
+    /// Make the generic parameters stand for what they do in the arguments of
+    /// the call being inferred, until `leave_caller`.
+    fn enter_caller(self: &mut Mono) -> Option<(HashMap<usize, &IrTy>, HashMap<usize, &IrTy>)> {
+        if self.caller_type_map.is_none() {
+            return Option::none();
+        }
+        let callee = (self.type_map, self.caller_type_map.unwrap());
+        self.type_map = callee.1.clone();
+        self.caller_type_map = Option::none();
+        Option::some(callee)
+    }
+
+    fn leave_caller(self: &mut Mono, callee: Option<(HashMap<usize, &IrTy>, HashMap<usize, &IrTy>)>) {
+        if callee.is_some() {
+            self.type_map.free();
+            self.type_map = callee.unwrap().0;
+            self.caller_type_map = Option::some(callee.unwrap().1);
+        }
+    }
+
     /// Make `params` stand for `type_args` in the types resolved from now on.
     fn bind_type_params(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) {
         for i in 0usize..std::cmp::min(params.len(), type_args.len()) {
@@ -1135,10 +1211,23 @@ impl Mono {
     }
 
     fn complete_type_args(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) -> &[&IrTy] {
-        if type_args.len() >= params.len()
-            || (type_args.len() == 0 && params.iter().any(|p: GenericParam| -> bool { p.default_ty.is_none() })) {
+        if type_args.len() == 0 || type_args.len() >= params.len() {
             return type_args;
         }
+        self.with_default_type_args(params, type_args)
+    }
+
+    /// The type arguments of an item named without any, if they all have
+    /// defaults.
+    fn default_type_args(self: &mut Mono, params: &[GenericParam]) -> &[&IrTy] {
+        if params.iter().all(|p: GenericParam| -> bool { p.default_ty.is_some() }) {
+            self.with_default_type_args(params, &[])
+        } else {
+            &[]
+        }
+    }
+
+    fn with_default_type_args(self: &mut Mono, params: &[GenericParam], type_args: &[&IrTy]) -> &[&IrTy] {
         let full = self.ctx.arena.alloc_slice::<&IrTy>(params.len());
         let outer_type_map = self.type_map;
         self.type_map = outer_type_map.clone();
@@ -1161,7 +1250,8 @@ impl Mono {
         let type_args = self.complete_type_args(def.generic_params, type_args);
 
         // Check cache
-        let cache_key = MonoKey::new(def.id, type_args);
+        let captured = self.current_types(def.captures);
+        let cache_key = MonoKey::new(def.id, self.concat_types(type_args, captured));
         let cached = self.ctx.struct_ty_cache.get(&cache_key);
         if cached.is_some() {
             if !self.tentative && self.ctx.struct_unreported.remove(&cache_key) {
@@ -1211,6 +1301,7 @@ impl Mono {
             scope_idx: scope_idx,
             // (A copy: callers can pass type arguments on the stack.)
             type_args: self.ctx.arena.alloc_slice_copy(type_args),
+            captured: captured,
             is_packed: is_packed,
             attributes: def.attributes,
             namespace: self.ctx.type_namespace(scope_idx),
@@ -1268,9 +1359,9 @@ impl Mono {
         result
     }
 
-    fn mono_enum(self: &mut Mono, def: &EnumDef, type_args: &[&IrTy]) -> &IrTy {
-        let type_args = self.complete_type_args(def.generic_params, type_args);
-        let cache_key = MonoKey::new(def.id, type_args);
+    fn mono_enum(self: &mut Mono, def: &EnumDef) -> &IrTy {
+        let captured = self.current_types(def.captures);
+        let cache_key = MonoKey::new(def.id, captured);
         let cached = self.ctx.enum_cache.get(&cache_key);
         if cached.is_some() {
             let idx = cached.unwrap();
@@ -1287,7 +1378,7 @@ impl Mono {
             underlying: self.ctx.intern_builtin_ty(BuiltinType::I32),
             variants: variants,
             scope_idx: def.scope_idx,
-            type_args: self.ctx.arena.alloc_slice_copy(type_args),
+            captured: captured,
             attributes: def.attributes,
             namespace: self.ctx.type_namespace(def.scope_idx),
         };
@@ -1301,14 +1392,6 @@ impl Mono {
         }
         let stored_key = cache_key.stored(self.ctx.arena);
         defer self.ctx.enums_in_progress.remove(&stored_key);
-
-        let outer_type_map = self.type_map;
-        self.type_map = outer_type_map.clone();
-        defer {
-            self.type_map.free();
-            self.type_map = outer_type_map;
-        };
-        self.bind_type_params(def.generic_params, type_args);
 
         // (Once for all uses: also if the first one is tentative.)
         let tentative = self.tentative;
@@ -1454,6 +1537,7 @@ impl Mono {
         if self.ctx.local_fn_ids.contains(&def.id._value) {
             cache_key.outer = self.enclosing_instance(def.id._value);
         }
+        cache_key.args = self.concat_types(type_args, self.current_types(def.captures));
         let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
         if proto_gp_ids_opt.is_some() {
             let pgp_ids = proto_gp_ids_opt.unwrap();
@@ -1520,6 +1604,9 @@ impl Mono {
         }
         for gi in type_args.len()..def.generic_params.len() {
             carried_ids.push(def.generic_params[gi].id._value);
+        }
+        for id in def.captures {
+            carried_ids.push(id._value);
         }
         for id in carried_ids {
             let bound = outer_type_map.get(&id);
@@ -1942,7 +2029,9 @@ impl Mono {
         let (saved, saved_incomplete) = (self.tentative, self.inference_incomplete);
         self.tentative = true;
         self.inference_incomplete = false;
+        let callee = self.enter_caller();
         let result = self.lower_expr(expr);
+        self.leave_caller(callee);
         self.tentative_incomplete = self.inference_incomplete;
         self.tentative = saved;
         self.inference_incomplete = saved_incomplete;
@@ -2535,7 +2624,9 @@ impl Mono {
             ExprTag::StaticRef => {
                 let sd = self.ctx.static_defs.get(&expr.id()._value);
                 if sd.is_some() {
-                    self.lower_static_ref(sd.unwrap(), &[])
+                    let params = sd.unwrap().generic_params;
+                    self.check_generic_arity(params, &[], expr.span);
+                    self.lower_static_ref(sd.unwrap(), self.default_type_args(params))
                 } else {
                     let r = IrExpr::void_expr(self.ctx.void_ty);
                     self.alloc(r)
@@ -2546,7 +2637,7 @@ impl Mono {
                 let enum_def = self.ctx.enum_defs.get(&expr.id()._value);
                 if enum_def.is_some() {
                     let def = enum_def.unwrap();
-                    let enum_ty = self.mono_enum(def, &[]);
+                    let enum_ty = self.mono_enum(def);
                     // Find variant value by matching variant id
                     let variant_val: u64 = 0;
                     for i in 0usize..def.variants.len() {
@@ -2693,6 +2784,9 @@ impl Mono {
 
     // Call a method on a type, monomorphizing it with the type's type args.
     fn call_method_on_type(self: &mut Mono, def: &FnDef, ty: &IrTy, ir_lhs: &IrExpr, ir_rhs: &IrExpr, ret_ty: &IrTy) -> &IrExpr {
+        let caller_type_map = self.enter_type(ty);
+        defer self.leave_type(caller_type_map);
+
         // The type's scope has the mixin info.
         let scope_idx = self.method_scope(ty);
 
@@ -2831,6 +2925,9 @@ impl Mono {
         let method_def = self.find_method_in_scope(concrete_ty, method_name);
         let def = method_def?;
 
+        let caller_type_map = self.enter_type(concrete_ty);
+        defer self.leave_type(caller_type_map);
+
         // Build type args from the concrete type's struct type args.
         // Only use them when the count matches the method's generic params,
         // indicating the method's generics correspond to the struct's type params
@@ -2877,7 +2974,9 @@ impl Mono {
                 }
             }
             let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+            self.caller_type_map = caller_type_map;
             mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
+            self.caller_type_map = Option::none();
             for (i, param) in def.generic_params.iter().enumerate() {
                 if !inf.found[i] && param.default_ty.is_none() {
                     return Option::some(self.type_hint_required(expr.span));
@@ -2917,6 +3016,8 @@ impl Mono {
 
         let fn_idx = self.mono_function(def, method_type_args);
         let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+        self.leave_type(caller_type_map);
+        caller_type_map = Option::none();
 
         // Lower call arguments, coercing to parameter types
         let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
@@ -2991,7 +3092,9 @@ impl Mono {
                 // compare returns Ordering enum (i8: -1=Less, 0=Equal, 1=Greater)
                 let type_args = self.ctx.arena.alloc_slice::<&IrTy>(1);
                 type_args[0] = ir_lhs.ty;
+                let caller_type_map = self.enter_type(ir_lhs.ty);
                 let fn_idx = self.mono_function(compare_def.unwrap(), type_args);
+                self.leave_type(caller_type_map);
                 let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
                 let ordering_ty = ir_fn.return_type;
 
@@ -3350,7 +3453,9 @@ impl Mono {
                 self.tentative = true;
                 let saved_incomplete = self.inference_incomplete;
                 self.inference_incomplete = false;
+                let callee = self.enter_caller();
                 let arg_ty = self.lower_expr_hinted(args[arg_idx.unwrap()], hint).ty;
+                self.leave_caller(callee);
                 let incomplete = self.inference_incomplete;
                 self.inference_incomplete = saved_incomplete;
                 self.tentative = saved;
@@ -4446,7 +4551,9 @@ impl Mono {
             self.type_map.remove(&collected_ids[k]);
         }
 
+        let caller_type_map = self.enter_type(self_ty);
         let result = self.mono_function(concrete_def_v, type_args);
+        self.leave_type(caller_type_map);
 
         // Restore the bindings the dispatcher had set, so the caller's
         // context isn't disturbed by the redirect.
@@ -4515,6 +4622,8 @@ impl Mono {
         }) {
             return Option::none();
         }
+        let outer_type_map = self.enter_type(ty);
+        defer self.leave_type(outer_type_map);
         for method in proto.methods.iter_ref() {
             let candidate = self.method_def(ty, method.name);
             if candidate.is_none() {
@@ -5060,6 +5169,9 @@ impl Mono {
 
         let fn_def = self.ctx.fn_defs.get(&fn_id._value);
         let def = fn_def?;
+
+        let caller_types = self.enter_type(resolved_ty);
+        defer self.leave_type(caller_types);
 
         // The protocol bindings are for instantiating this method only (see
         // try_lower_method_call).
@@ -5722,9 +5834,16 @@ impl Mono {
                 return Option::none();
             }
 
+            let outer_types = self.enter_type(impl_ty);
+            defer self.leave_type(outer_types);
             for proto_method in proto.methods.iter_ref() {
                 let fn_def = self.method_def(impl_ty, proto_method.name).unwrap();
-                let type_args = self.protocol_method_args(fn_def, proto_method, proto, proto_args).unwrap();
+                let matched = self.protocol_method_args(fn_def, proto_method, proto, proto_args);
+                if matched.is_err() {
+                    // (Already reported, by the conversion to the `dyn` type.)
+                    return Option::none();
+                }
+                let type_args = matched.unwrap();
                 let own = if fn_def.id._value == proto_method.id._value { 0usize } else { fn_def.generic_params.len() };
                 let method_type_args = type_args[..own];
                 self.bind_proto_generics(fn_def, type_args[own..]);
@@ -5733,7 +5852,6 @@ impl Mono {
                 // can name.
                 let (type_id, impl_args): (Option<Id>, &[&IrTy]) = switch impl_ty.tag {
                     IrTyTag::Struct => (Option::some(impl_ty.struct_ref().id), impl_ty.type_args()),
-                    IrTyTag::Enum => (Option::some(impl_ty.enum_ref().id), impl_ty.type_args()),
                     IrTyTag::Slice => (
                         self.ctx.get_lang_item("slice").map(|id: usize| -> Id { Id { _value: id } }),
                         self.ctx.arena.alloc_slice_copy::<&IrTy>(&[self.ctx.make_ptr_ty(impl_ty.inner(), impl_ty.is_const())])
@@ -6043,7 +6161,9 @@ impl Mono {
                 ta[0] = val.ty;
                 ta as &[&IrTy]
             };
+            let caller_type_map = self.enter_type(val.ty);
             let fn_idx = self.mono_function(def, type_args);
+            self.leave_type(caller_type_map);
             let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
             let args = self.ctx.arena.alloc_slice::<&IrExpr>(1);
             args[0] = self.mk_ref(val, true);
@@ -6226,19 +6346,6 @@ impl Mono {
                 if slice_lang.is_some() && param_ty.inner().id()._value == slice_lang.unwrap() {
                     let ptr_ty = self.ctx.make_ptr_ty(arg_ty.inner(), arg_ty.is_const());
                     self.unify_type_for_inference(param_ty.elems()[0], ptr_ty, inferred, found, generic_params);
-                }
-            }
-        } else if param_ty.tag == TyTag::Named {
-            // `W` declared in a function with a parameter `T` is a type for
-            // each `T` (see Pass2::with_enclosing_generic_params).
-            if (arg_ty.tag == IrTyTag::Struct && arg_ty.struct_ref().id._value == param_ty.id()._value)
-                || (arg_ty.tag == IrTyTag::Enum && arg_ty.enum_ref().id._value == param_ty.id()._value) {
-                let params = self.type_generic_params(param_ty.id()).unwrap_or(&[]);
-                let args = arg_ty.type_args();
-                for i in 0usize..std::cmp::min(args.len(), params.len()) {
-                    if params[i].default_ty.is_some() {
-                        self.unify_type_for_inference(params[i].default_ty.unwrap(), args[i], inferred, found, generic_params);
-                    }
                 }
             }
         } else if param_ty.tag == TyTag::Tuple && param_ty.elems().len() > 0 {
@@ -6669,10 +6776,6 @@ impl Mono {
         if struct_def.is_some() {
             return Option::some(struct_def.unwrap().generic_params);
         }
-        let enum_def = self.ctx.enum_defs.get(&id._value);
-        if enum_def.is_some() {
-            return Option::some(enum_def.unwrap().generic_params);
-        }
         let protocol = self.ctx.protocol_defs.get(&id._value);
         if protocol.is_some() {
             return Option::some(protocol.unwrap().generic_params);
@@ -6685,9 +6788,6 @@ impl Mono {
     /// Returns those of `args` that there are parameters for.
     fn check_generic_arity(self: &mut Mono, params: &[GenericParam], args: &[&IrTy], span: Span) -> &[&IrTy] {
         let given = args.len();
-        while !params.is_empty() && params[params.len() - 1].is_outer {
-            params = params[..params.len() - 1];
-        }
         let required = params.len();
         while required > 0 && params[required - 1].default_ty.is_some() {
             required -= 1;
@@ -6867,6 +6967,8 @@ impl Mono {
         let fn_def = self.ctx.fn_defs.get(&fn_id._value);
         let def = fn_def?;
 
+        let caller_types = self.enter_type(resolved_ty);
+
         // The protocol bindings below are for instantiating this method only:
         // they must not leak into the caller's context (e.g. an `IteratorExt`
         // `T` bound for an argument's `.map(...)` becoming the `T` of the
@@ -6959,8 +7061,10 @@ impl Mono {
                 inf.unify(self, self_param_ty, resolved_ty);
             }
             let implied = combined_type_args[0..std::cmp::min(method_type_args.len(), combined_type_args.len())];
+            self.caller_type_map = caller_types;
             let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
             mono::infer::infer_call(self, &inf, params, expr.args(), def.return_type, false, implied);
+            self.caller_type_map = Option::none();
 
             // A generic parameter that nothing determines needs a type hint.
             for (i, param) in def.generic_params.iter().enumerate() {
@@ -6988,6 +7092,7 @@ impl Mono {
         let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
         self.type_map.free();
         self.type_map = caller_type_map;
+        self.leave_type(caller_types);
 
         // Build args: &obj as first arg, then the call args
         let total_args = 1usize + expr.args().len();
@@ -7079,6 +7184,7 @@ impl Mono {
             is_zero_sized: is_closure_zst,
             scope_idx: 0,
             type_args: &[],
+            captured: &[],
             is_packed: false,
             attributes: &[],
             namespace: "",
@@ -7244,18 +7350,14 @@ impl Mono {
         mono::intrinsics::lower_intrinsic(self, name, type_args, ir_type_args, expr)
     }
 
-    // Instantiate a generic const at a turbofish-value site: `NAME::<T1, T2, ...>`.
-    // Binds the const's generic_params to the resolved type args, lowers the init
-    // expression with those bindings, and for consts inlines the const-evaluated
-    // value. Snapshot/restore mirrors mono_function's so nested instantiations
-    // don't leak bindings into the caller.
     /// A reference to a static or const item, instantiating a generic one
     /// with `type_args`. Every distinct instantiation is a single global,
     /// emitted on first use: its address is stable and, for statics, writes
     /// through one reference are seen through all others.
     fn lower_static_ref(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy]) -> &IrExpr {
         let type_args = self.complete_type_args(def.generic_params, type_args);
-        let cache_key = MonoKey::new(def.id, type_args);
+        let captured: &[&IrTy] = if def.is_const { self.current_types(def.captures) } else { &[] };
+        let cache_key = MonoKey::new(def.id, self.concat_types(type_args, captured));
         let cached = self.ctx.static_cache.get(&cache_key);
         let global_idx = if cached.is_some() {
             cached.unwrap()
@@ -7366,7 +7468,7 @@ impl Mono {
         });
 
         // Each instantiation of a generic item is its own global.
-        let id = if def.generic_params.is_empty() { def.id } else { self.ctx.id_gen.next_id() };
+        let id = if cache_key.args.is_empty() { def.id } else { self.ctx.id_gen.next_id() };
         let mangled = if link_name.is_some() {
             link_name.unwrap()
         } else if is_extern || keep_name {
@@ -7374,7 +7476,7 @@ impl Mono {
         } else {
             // (A static in a function body is one for all its instances.)
             let namespace = self.item_namespace(def.id._value, false);
-            self.ctx.mangle_path(namespace, def.name, type_args)
+            self.ctx.mangle_path(namespace, def.name, cache_key.args)
         };
         if (keep_name || link_name.is_some()) && !is_extern {
             self.check_exported_once(mangled, def.span);

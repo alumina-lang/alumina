@@ -144,11 +144,17 @@ impl IrTy {
     }
     fn enum_ref(self: &IrTy) -> IrEnumRef { self._data.enum_ref }
 
-    /// The type arguments of a struct or an enum.
+    /// The type arguments of a struct.
     fn type_args(self: &IrTy) -> &[&IrTy] {
+        if self.tag == IrTyTag::Struct { self.struct_ref().type_args } else { &[] }
+    }
+
+    /// The type arguments of the function around a local struct or enum that
+    /// it uses.
+    fn captured(self: &IrTy) -> &[&IrTy] {
         switch self.tag {
-            IrTyTag::Struct => self.struct_ref().type_args,
-            IrTyTag::Enum => self.enum_ref().type_args,
+            IrTyTag::Struct => self.struct_ref().captured,
+            IrTyTag::Enum => self.enum_ref().captured,
             _ => &[],
         }
     }
@@ -172,9 +178,10 @@ impl IrTy {
             IrTyTag::Tuple => same_types(self.elems(), other.elems()),
             IrTyTag::FnPointer => same_types(self.elems(), other.elems()) && self.ret_ty().same_as(other.ret_ty()),
             IrTyTag::Struct =>
-                self.struct_ref().id._value == other.struct_ref().id._value && same_types(self.type_args(), other.type_args()),
+                self.struct_ref().id._value == other.struct_ref().id._value && same_types(self.type_args(), other.type_args())
+                    && same_types(self.captured(), other.captured()),
             IrTyTag::Enum =>
-                self.enum_ref().id._value == other.enum_ref().id._value && same_types(self.type_args(), other.type_args()),
+                self.enum_ref().id._value == other.enum_ref().id._value && same_types(self.captured(), other.captured()),
             IrTyTag::Closure => self.closure_fn().mangled_name == other.closure_fn().mangled_name,
             IrTyTag::Fn => self.fn_item_ref().mangled_name == other.fn_item_ref().mangled_name,
             IrTyTag::Protocol =>
@@ -207,11 +214,12 @@ impl IrTy {
             IrTyTag::Struct => {
                 self.struct_ref().id._value.hash(hasher);
                 hash_types(self.type_args(), hasher);
+                hash_types(self.captured(), hasher);
             }
             IrTyTag::Closure => self.closure_fn().mangled_name.hash(hasher),
             IrTyTag::Enum => {
                 self.enum_ref().id._value.hash(hasher);
-                hash_types(self.type_args(), hasher);
+                hash_types(self.captured(), hasher);
             }
             IrTyTag::Fn => self.fn_item_ref().mangled_name.hash(hasher),
             IrTyTag::Protocol => {
@@ -310,6 +318,8 @@ struct IrStructRef {
     is_zero_sized: bool,
     scope_idx: u32,  // scope index for method resolution (0 = no methods)
     type_args: &[&IrTy],  // type args used to instantiate this struct (for method dispatch)
+    /// What the parameters in `StructDef::captures` are in it.
+    captured: &[&IrTy],
     is_packed: bool,
     attributes: &[Attribute],
     /// The module the type is in (see IrFunction::namespace).
@@ -319,7 +329,7 @@ struct IrStructRef {
 impl IrStructRef {
     fn empty() -> IrStructRef {
         IrStructRef { id: Id { _value: 0 }, name: "", fields: &[],
-                       is_union: false, is_zero_sized: true, scope_idx: 0, type_args: &[],
+                       is_union: false, is_zero_sized: true, scope_idx: 0, type_args: &[], captured: &[],
                        is_packed: false, attributes: &[], namespace: "" }
     }
 }
@@ -335,8 +345,8 @@ struct IrEnumRef {
     underlying: &IrTy,
     variants: &[IrEnumVariant],
     scope_idx: u32,
-    /// (An enum declared in a generic function has the function's.)
-    type_args: &[&IrTy],
+    /// What the parameters in `EnumDef::captures` are in it.
+    captured: &[&IrTy],
     attributes: &[Attribute],
     /// The module the type is in (see IrFunction::namespace).
     namespace: &[u8],
@@ -345,7 +355,7 @@ struct IrEnumRef {
 impl IrEnumRef {
     fn empty() -> IrEnumRef {
         IrEnumRef { id: Id { _value: 0 }, name: "",
-                     underlying: null, variants: &[], scope_idx: 0, type_args: &[], attributes: &[], namespace: "" }
+                     underlying: null, variants: &[], scope_idx: 0, captured: &[], attributes: &[], namespace: "" }
     }
 }
 
@@ -1179,9 +1189,14 @@ fn write_type_name(buf: &mut StringBuf, ty: &IrTy, qualified: bool) {
             } else {
                 write_path(buf, ty.enum_ref().namespace, ty.enum_ref().name, qualified);
             }
-            if !ty.type_args().is_empty() {
+            let (args, captured) = (ty.type_args(), ty.captured());
+            if !args.is_empty() || !captured.is_empty() {
                 buf.extend_from_slice("<");
-                write_type_list(buf, ty.type_args());
+                write_type_list(buf, args);
+                if !args.is_empty() && !captured.is_empty() {
+                    buf.extend_from_slice(", ");
+                }
+                write_type_list(buf, captured);
                 buf.extend_from_slice(">");
             }
         }

@@ -381,13 +381,12 @@ impl Pass2 {
                 let impl_node = pending.impl_decl.unwrap();
                 impl_gps = self.parse_generic_params(impl_node, pending.scope_idx);
             }
-            // (For an impl of a local struct, those of the function follow.)
-            let use_parsed = impl_gps.len() <= impl_count;
+            let use_parsed = impl_gps.len() == impl_count;
 
             let total = impl_count + fn_generic_params.len();
             let combined = self.ctx.arena.alloc_slice::<GenericParam>(total);
             for i in 0usize..impl_count {
-                if use_parsed && i < impl_gps.len() {
+                if use_parsed {
                     // Keep the per-impl id captured in pass1 (the parsed id
                     // also resolves to it post-rebind, but the captured one
                     // is authoritative for the multi-impl rebind machinery).
@@ -491,6 +490,7 @@ impl Pass2 {
             id: pending.id,
             name: pending.name,
             generic_params: generic_params,
+            captures: if pending.is_method && !is_protocol_fn { self.type_captures(parent.unwrap()) } else { &[] },
             params: params,
             return_type: return_type,
             body: body,
@@ -549,7 +549,6 @@ impl Pass2 {
                         negative_bounds: negative_bounds,
                         any_bounds: any_bounds,
                         default_ty: default_ty,
-                        is_outer: false,
                     });
                 }
             }
@@ -561,27 +560,138 @@ impl Pass2 {
         self.ctx.arena.alloc_slice_copy::<GenericParam>(params.as_slice())
     }
 
-    /// `own` and the generic parameters of the functions that the item with
-    /// them, declared in `scope_idx`, is in. A local struct (or const) can use
-    /// them, and is then another one for each instance of the function: they
-    /// are parameters of its own that nobody has to give, as they default to
-    /// what they are where it is used.
-    fn with_enclosing_generic_params(self: &mut Pass2, own: &[GenericParam], scope_idx: Option<u32>) -> &[GenericParam] {
+    /// The generic parameters of the functions around an item that it uses
+    /// (see `StructDef::captures`), itself or through others of its function.
+    /// `nodes` are what it consists of, and `scope_idx` is where it is
+    /// declared.
+    fn captures_of(self: &mut Pass2, nodes: &[Node], scope_idx: Option<u32>) -> &[Id] {
         let enclosing = self.ctx.scopes.enclosing_generic_params(scope_idx);
         defer enclosing.free();
         if enclosing.is_empty() {
-            return own;
+            return &[];
         }
-        let params: Vector<GenericParam> = Vector::from_slice(own);
-        defer params.free();
-        for param in enclosing {
-            if !own.iter().any(|=param, p: GenericParam| -> bool { p.id._value == param.id._value }) {
-                param.default_ty = Option::some(self.ctx.alloc_ty(Ty::placeholder(param.id)));
-                param.is_outer = true;
-                params.push(param);
+        let scope_idx = scope_idx.unwrap();
+        let used: HashSet<usize> = HashSet::new();
+        let visited: HashSet<usize> = HashSet::new();
+        let pending: Vector<Node> = Vector::from_slice(nodes);
+        defer {
+            used.free();
+            visited.free();
+            pending.free();
+        };
+        while !pending.is_empty() {
+            let node = pending.pop().unwrap();
+            let own = self.type_parameter_names(node);
+            defer own.free();
+            let names = Identifiers { text: self.ctx.node_text(node) };
+            for name in names {
+                if own.iter().any(|=name, n: &[u8]| -> bool { n == name }) {
+                    continue;
+                }
+                let param = enclosing.iter().find(|=name, p: (&[u8], Id)| -> bool { p.0 == name });
+                if param.is_some() {
+                    used.insert(param.unwrap().1._value);
+                    continue;
+                }
+                let item = self.ctx.scopes.resolve_local(scope_idx, name);
+                if item.is_some() && visited.insert(item.unwrap().kind.id()._value) {
+                    self.item_nodes(item.unwrap().kind, &pending);
+                }
             }
         }
-        self.ctx.arena.alloc_slice_copy::<GenericParam>(params.as_slice())
+        let captures = enclosing.iter()
+            .map(|p: (&[u8], Id)| -> Id { p.1 })
+            .filter(|&used, id: Id| -> bool { used.contains(&id._value) })
+            .to_vector();
+        defer captures.free();
+        self.ctx.arena.alloc_slice_copy::<Id>(captures.as_slice())
+    }
+
+    /// Those of the struct or enum with the scope `scope_idx`, of which its
+    /// `impl`s are parts.
+    fn type_captures(self: &mut Pass2, scope_idx: u32) -> &[Id] {
+        let known = self.ctx.type_captures.get(&scope_idx);
+        if known.is_some() {
+            return known.unwrap();
+        }
+        let nodes: Vector<Node> = Vector::new();
+        defer nodes.free();
+        self.type_nodes(scope_idx, &nodes);
+        let captures = self.captures_of(nodes.as_slice(), self.ctx.scopes.get(scope_idx).parent);
+        self.ctx.type_captures.insert(scope_idx, captures);
+        captures
+    }
+
+    /// Add the declaration of a type and its `impl`s to `nodes`.
+    fn type_nodes(self: &Pass2, scope_idx: u32, nodes: &mut Vector<Node>) {
+        for pending in self.ctx.pending_structs {
+            if pending.scope_idx == scope_idx { nodes.push(pending.node); }
+        }
+        for pending in self.ctx.pending_enums {
+            if pending.scope_idx == scope_idx { nodes.push(pending.node); }
+        }
+        for pending in self.ctx.pending_impls {
+            if pending.scope_idx == scope_idx { nodes.push(pending.node); }
+        }
+    }
+
+    /// Add what a local item consists of to `nodes`.
+    fn item_nodes(self: &Pass2, item: NamedItemKind, nodes: &mut Vector<Node>) {
+        let id = item.id()._value;
+        switch item.tag {
+            scope::NamedItemTag::Struct, scope::NamedItemTag::Enum => self.type_nodes(item.scope_idx, nodes),
+            scope::NamedItemTag::Function => for pending in self.ctx.pending_functions {
+                if pending.id._value == id { nodes.push(pending.node); }
+            },
+            scope::NamedItemTag::Static, scope::NamedItemTag::Const => for pending in self.ctx.pending_statics {
+                if pending.id._value == id { nodes.push(pending.node); }
+            },
+            scope::NamedItemTag::TypeAlias => for pending in self.ctx.pending_type_aliases {
+                if pending.id._value == id { nodes.push(pending.node); }
+            },
+            scope::NamedItemTag::Protocol => for pending in self.ctx.pending_protocols {
+                if pending.id._value == id { nodes.push(pending.node); }
+            },
+            scope::NamedItemTag::Macro => for pending in self.ctx.pending_macros {
+                if pending.id._value == id { nodes.push(pending.node); }
+            },
+            _ => {}
+        }
+    }
+
+    /// The names of the generic parameters that an item declares.
+    fn type_parameter_names(self: &Pass2, node: Node) -> Vector<&[u8]> {
+        let names: Vector<&[u8]> = Vector::new();
+        let type_args = child_by!(node, FieldKind::TypeArguments);
+        if type_args.is_some() {
+            let cursor = type_args.unwrap().walk();
+            defer cursor.free();
+            for arg in children_by!(type_args.unwrap(), FieldKind::Argument, &cursor) {
+                let placeholder = child_by!(arg, FieldKind::Placeholder);
+                if placeholder.is_some() {
+                    names.push(self.ctx.node_text(placeholder.unwrap()));
+                }
+            }
+        }
+        names
+    }
+
+    /// Take the generic parameters of the `impl`s of a type, which share its
+    /// scope, out of it, except those that the type (`node`) has as well: its
+    /// declaration cannot use them. Returns them, to be put back.
+    fn hide_impl_params(self: &mut Pass2, node: Node, scope_idx: u32) -> Vector<NamedItem> {
+        let own = self.type_parameter_names(node);
+        defer own.free();
+        let hidden: Vector<NamedItem> = Vector::new();
+        for (name, item) in self.ctx.scopes.get(scope_idx).items {
+            if item.kind.tag == scope::NamedItemTag::GenericParam && !own.iter().any(|=name, n: &[u8]| -> bool { n == name }) {
+                hidden.push(item);
+            }
+        }
+        for item in hidden {
+            self.ctx.scopes.get_mut(scope_idx).items.remove(&item.name);
+        }
+        hidden
     }
 
     /// The bounds of a generic parameter (`T: A + !B`, or `T: A | B`):
@@ -1158,8 +1268,14 @@ impl Pass2 {
     }
 
     fn build_struct(self: &mut Pass2, node: Node, pending: &PendingStruct) {
-        let generic_params = self.with_enclosing_generic_params(
-            self.parse_generic_params(node, pending.scope_idx), self.ctx.scopes.get(pending.scope_idx).parent);
+        let hidden = self.hide_impl_params(node, pending.scope_idx);
+        defer {
+            for item in hidden {
+                self.ctx.scopes.add_item(pending.scope_idx, item);
+            }
+            hidden.free();
+        };
+        let generic_params = self.parse_generic_params(node, pending.scope_idx);
 
         // Parse fields
         let fields: Vector<StructField> = Vector::new();
@@ -1210,6 +1326,7 @@ impl Pass2 {
             id: pending.id,
             name: pending.name,
             generic_params: generic_params,
+            captures: self.type_captures(pending.scope_idx),
             fields: fields_slice,
             attributes: pending.attributes,
             is_union: pending.is_union,
@@ -1231,6 +1348,13 @@ impl Pass2 {
     }
 
     fn build_enum(self: &mut Pass2, node: Node, pending: &PendingEnum) {
+        let hidden = self.hide_impl_params(node, pending.scope_idx);
+        defer {
+            for item in hidden {
+                self.ctx.scopes.add_item(pending.scope_idx, item);
+            }
+            hidden.free();
+        };
         let variants: Vector<EnumVariant> = Vector::new();
         defer variants.free();
 
@@ -1279,7 +1403,7 @@ impl Pass2 {
         item._data.enum_def = EnumDef {
             id: pending.id,
             name: pending.name,
-            generic_params: self.with_enclosing_generic_params(&[], self.ctx.scopes.get(pending.scope_idx).parent),
+            captures: self.type_captures(pending.scope_idx),
             underlying_type: underlying,
             variants: variants_slice,
             attributes: pending.attributes,
@@ -1361,6 +1485,7 @@ impl Pass2 {
                     id: fn_id,
                     name: fn_name,
                     generic_params: fn_generic_params,
+                    captures: &[],
                     params: fn_params,
                     return_type: fn_ret,
                     body: fn_body,
@@ -1556,15 +1681,38 @@ impl Pass2 {
             init: init,
             attributes: pending.attributes,
             is_const: pending.is_const,
-            // (A static is the same one in all instances of the function.)
-            generic_params: if pending.is_const {
-                self.with_enclosing_generic_params(generic_params, Option::some(pending.scope_idx))
-            } else {
-                generic_params
-            },
-            is_local: self.ctx.scopes.is_in_function(pending.scope_idx),
+            generic_params: generic_params,
+            captures: self.captures_of(&[node], Option::some(pending.scope_idx)),
             span: item.span,
         };
         self.ctx.items.push(item);
     }
+}
+
+/// The identifiers in a piece of source code (and in its comments and
+/// strings).
+struct Identifiers { text: &[u8] }
+
+impl Identifiers {
+    fn next(self: &mut Identifiers) -> Option<&[u8]> {
+        while !self.text.is_empty() && !Identifiers::is_part(self.text[0]) {
+            self.text = self.text[1..];
+        }
+        let len = 0usize;
+        while len < self.text.len() && Identifiers::is_part(self.text[len]) {
+            len += 1;
+        }
+        let word = self.text[..len];
+        self.text = self.text[len..];
+        if len == 0 { Option::none() } else { Option::some(word) }
+    }
+
+    fn is_part(c: u8) -> bool {
+        c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    }
+
+    fn size_hint(self: &Identifiers) -> Option<usize> { Option::none() }
+
+    mixin std::iter::Iterator<Identifiers, &[u8]>;
+    mixin std::iter::IteratorExt<Identifiers, &[u8]>;
 }

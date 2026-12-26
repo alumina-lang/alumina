@@ -684,19 +684,27 @@ impl ScopeArena {
         Option::none()
     }
 
-    fn is_in_function(self: &ScopeArena, scope_idx: u32) -> bool {
-        let scope = self.get(scope_idx);
-        while scope.kind != ScopeKind::Function && scope.parent.is_some() {
-            scope = self.get(scope.parent.unwrap());
+    /// What `name` is in the function that `scope_idx` is in, if it is
+    /// declared there.
+    fn resolve_local(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<NamedItem> {
+        loop {
+            let scope = self.get(scope_idx);
+            if scope.kind == ScopeKind::Module {
+                return Option::none();
+            }
+            let found = scope.items.get(&name);
+            if found.is_some() || scope.parent.is_none() {
+                return found;
+            }
+            scope_idx = scope.parent.unwrap();
         }
-        scope.kind == ScopeKind::Function
     }
 
     /// The generic parameters of the functions (and of the `impl`s and
     /// protocols of these) that `scope_idx` is in, innermost first; none for
     /// what is not in a function. Those that are shadowed are left out.
-    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<GenericParam> {
-        let result: Vector<GenericParam> = Vector::new();
+    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<(&[u8], Id)> {
+        let result: Vector<(&[u8], Id)> = Vector::new();
         let in_function = false;
         while scope_idx.is_some() {
             let scope = self.get(scope_idx.unwrap());
@@ -707,13 +715,13 @@ impl ScopeArena {
             let first = result.len();
             for (name, item) in scope.items {
                 if item.kind.tag == NamedItemTag::GenericParam
-                    && !result.iter().any(|=name, p: GenericParam| -> bool { p.name == name }) {
-                    result.push(GenericParam::plain(item.kind.id(), name));
+                    && !result.iter().any(|=name, p: (&[u8], Id)| -> bool { p.0 == name }) {
+                    result.push((name, item.kind.id()));
                 }
             }
             // (The items are not in order.)
-            std::cmp::sort_by(result[first..], |a: &GenericParam, b: &GenericParam| -> std::cmp::Ordering {
-                a.id._value.compare(&b.id._value)
+            std::cmp::sort_by(result[first..], |a: &(&[u8], Id), b: &(&[u8], Id)| -> std::cmp::Ordering {
+                a.1._value.compare(&b.1._value)
             });
             scope_idx = scope.parent;
         }
