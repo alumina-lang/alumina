@@ -172,11 +172,6 @@ impl Compiler {
         let source = result.unwrap();
         defer source.free();
 
-        // Empty files register no items; skip them (preserves prior behavior).
-        if source.as_slice().is_empty() {
-            return true;
-        }
-
         // Source text must outlive the StringBuf, so copy it into the arena.
         let contents = self.arena.alloc_slice_copy::<u8>(source.as_slice());
         self.add_source(path, in_sysroot, contents, module_path);
@@ -247,9 +242,7 @@ impl Compiler {
             if !is_directory && !is_source || in_sysroot && prefix.is_empty() && name == "test.alu" && !self.options.test_mode {
                 continue;
             }
-            // (A `-` cannot be in the name of a module.)
-            let stem = self.intern_formatted(
-                std::string::replace(if is_source { name[..name.len() - ".alu".len()] } else { name }, "-", "_"));
+            let stem = self.module_name(if is_source { name[..name.len() - ".alu".len()] } else { name });
             let module = if is_source && stem == "mod" {
                 prefix
             } else if prefix.is_empty() {
@@ -269,6 +262,11 @@ impl Compiler {
         true
     }
 
+    /// The module for a file or directory: a `-` cannot be in its name.
+    fn module_name(self: &mut Compiler, stem: &[u8]) -> &[u8] {
+        self.intern_formatted(std::string::replace(stem, "-", "_"))
+    }
+
     fn intern_formatted(self: &mut Compiler, text: StringBuf) -> &[u8] {
         defer text.free();
         self.intern_name(text[..])
@@ -278,9 +276,9 @@ impl Compiler {
     fn add_argument(self: &mut Compiler, arg: SourceArg) -> bool {
         let attributes = std::fs::FileAttr::from_path(Path::new(arg.path));
         if attributes.is_err() || attributes.unwrap().file_type() != FileType::Directory {
-            return self.add_file(arg.path, arg.module_path.unwrap_or_else(|=arg| -> &[u8] {
+            return self.add_file(arg.path, arg.module_path.unwrap_or_else(|=self, =arg| -> &[u8] {
                 // (As in alumina-boot, a module named after the file's stem.)
-                Path::new(arg.path).file_stem().unwrap_or(arg.path)
+                self.module_name(Path::new(arg.path).file_stem().unwrap_or(arg.path))
             }), false);
         }
         let before = self.source_files.len();

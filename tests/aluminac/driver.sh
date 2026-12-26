@@ -213,6 +213,8 @@ fn main(args: &[&[u8]]) {
 use std::option::Option;
 ALU
 "$ALUMINAC" --debug panics.alu -o panics
+echo 'fn main() { let x = 1; println!("{}", x / 0); }' > divides.alu
+"$ALUMINAC" --debug divides.alu -o divides
 check panic_array 134 "panics.alu:9:35: index out of bounds: the len is 3 but the index is 7" ./panics array
 check panic_assign 134 "panics.alu:10:21: index out of bounds: the len is 3 but the index is 7" ./panics assign
 check panic_slice 134 "panics.alu:11:35: index out of bounds: the len is 3 but the index is 7" ./panics slice
@@ -226,6 +228,7 @@ check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but 
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
 check panic_divide 134 "panics.alu:20:36: division by zero" ./panics divide
 check panic_remainder 134 "panics.alu:21:40: division by zero" ./panics remainder
+check panic_divide_literal 134 "division by zero" ./divides
 check panic_function 134 "panics.alu:22:38: called" ./panics function
 
 # Directories: the files in them are modules named after their path.
@@ -243,6 +246,11 @@ check directory 0 "42 7" compile_and_run_tree tree
 check directory_slash 0 "42 7" compile_and_run_tree tree/
 check directory_dot 0 "42 7" compile_and_run_tree tree/.
 check directory_in_module 0 "5" compile_and_run_tree lib=vendor uses_lib.alu
+echo 'use my_mod::f; fn main() { println!("{}", f()); }' > dash.alu
+echo 'fn f() -> i32 { 3 }' > my-mod.alu
+check dash_in_name 0 "3" compile_and_run_tree dash.alu my-mod.alu
+mkdir blank && : > blank/main.alu
+check directory_blank_file 1 "the program has no \`main\` function" "$ALUMINAC" blank
 check directory_empty 1 "there are no Alumina files (\`.alu\`) in \`empty\`" "$ALUMINAC" empty
 
 # --check: nothing is written, and code that is not used is checked too.
@@ -252,6 +260,14 @@ fn generic<T>(t: T) -> i32 { t.missing() }
 static UNUSED: i32 = "static";
 fn unused(_x: i32) -> i32 { "function" }
 fn main() {}
+protocol Nested<Self> {
+    fn id(self: &Self) -> i32;
+    fn d(self: &Self) -> i32 {
+        struct R { s: &Self }
+        impl R { fn w(self: &R) -> i32 { fn dd(s: &Self) -> i32 { s.id() } dd(self.s) } }
+        R { s: self }.w()
+    }
+}
 ALU
 rm -f a.out
 check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
@@ -315,6 +331,8 @@ check json_no_place 0 "error cannot read \`missing.alu\`" json_diagnostics missi
 check json_invalid_text 0 "error syntax error" json_diagnostics invalid.alu
 echo 'macro bad() { let _x: i32 = "a"; } fn main() { bad!(); }' > in_macro.alu
 check json_macro 1 "in this expansion of \`bad!\`" "$ALUMINAC" --check --diagnostics json in_macro.alu
+echo 'fn main() { let unused = 1; helper(); } fn helper() { std::compile_note!("hello"); }' > note.alu
+check json_note 0 "note hello note.alu" json_diagnostics note.alu
 check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
 
 # The same program is compiled to the same code each time.

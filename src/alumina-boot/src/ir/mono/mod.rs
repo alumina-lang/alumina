@@ -3920,7 +3920,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         let is_integer = matches!(rhs.ty, ir::Ty::Builtin(b) if b.is_integer());
         if !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
             || !is_integer
-            || matches!(rhs.kind, ir::ExprKind::Lit(_))
+            || matches!(rhs.kind, ir::ExprKind::Lit(v) if !v.is_zero())
             || self.ctx.ast.lang_item(Lang::Divisor).is_err()
         {
             return Ok(rhs);

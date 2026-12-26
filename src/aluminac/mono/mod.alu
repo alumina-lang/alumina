@@ -177,6 +177,8 @@ struct MonoCtx {
     /// The function each item declared in a function body (a function, a
     /// static or a const) is in: its id and name.
     local_parents: HashMap<usize, (usize, &[u8])>,
+    /// The function that a method's type is declared in (for `--check`).
+    method_parents: HashMap<usize, usize>,
     /// How many closures each function (by path) has named so far.
     closure_counts: HashMap<&[u8], usize>,
 }
@@ -278,6 +280,7 @@ impl MonoCtx {
             locations: HashMap::new(),
             local_fn_ids: HashSet::new(),
             local_parents: HashMap::new(),
+            method_parents: HashMap::new(),
             closure_counts: HashMap::new(),
         };
 
@@ -705,6 +708,7 @@ impl MonoCtx {
         self.fn_namespaces.free();
         self.fn_symbols.free();
         self.local_parents.free();
+        self.method_parents.free();
         self.closure_counts.free();
         self.fn_defs.free();
         self.struct_defs.free();
@@ -794,6 +798,24 @@ impl MonoCtx {
         }
     }
 
+    /// Record which functions the types of methods are declared in.
+    fn find_method_parents(self: &mut MonoCtx) {
+        for (i, scope) in self.scopes.scopes.iter_ref().enumerate() {
+            if scope.kind == ScopeKind::Block {
+                continue;
+            }
+            let parent = self.scopes.function_around_type(i as u32);
+            if parent.is_none() {
+                continue;
+            }
+            for (_name, item) in scope.items {
+                if item.kind.tag == NamedItemTag::Method {
+                    self.method_parents.insert(item.kind.id2()._value, parent.unwrap());
+                }
+            }
+        }
+    }
+
     /// Whether `--check` looks at an item even if the program does not use it.
     fn is_checked_alone(self: &MonoCtx, item: &Item) -> bool {
         if item.tag == ItemTag::Static {
@@ -809,11 +831,14 @@ impl MonoCtx {
             if self.proto_method_proto_gp_ids.contains(&id) {
                 return false;
             }
-            let parent = self.local_parents.get(&id);
+            let parent = self.local_parents.get(&id).map(|p: (usize, &[u8])| -> usize { p.0 });
+            if parent.is_none() {
+                parent = self.method_parents.get(&id);
+            }
             if parent.is_none() {
                 return true;
             }
-            id = parent.unwrap().0;
+            id = parent.unwrap();
         }
     }
 }
@@ -835,6 +860,9 @@ fn monomorphize(
 ) -> CompilationUnit {
     let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items, const_eval_limits);
     ctx.check_self_confusion();
+    if check_all {
+        ctx.find_method_parents();
+    }
 
     // Find all root items (exported functions, main, statics)
     // In test mode, also include #[test] functions

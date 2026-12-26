@@ -21,7 +21,7 @@ If you have used `alumina-boot`:
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::expect`; `HashMap::get_or_insert`, `keys` and `values`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::expect` and `Option::filter`; `HashMap::get_or_insert`, `keys` and `values`; `fs::rename` and `fs::exists`; `Duration::total_millis`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.

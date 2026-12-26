@@ -289,7 +289,7 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "as_str" => "as_slice",
         "contains_key" => "contains",
         "unwrap_or_default" => "unwrap_or",
-        "push_back", "add" => if slice.is_some() { "push" } else { "insert" },
+        "push_back", "add" => if m.find_method_in_scope(ty, "push").is_some() { "push" } else { "insert" },
         "pop_back" => "pop",
         "collect" => "to_vector",
         "to_uppercase" => "to_upper",
@@ -309,6 +309,10 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
     };
     if !method.is_empty() && m.find_method_in_scope(ty, method).is_some() {
         return Option::some(format!("it is `{}({})`", method, if call.args().is_empty() { "" } else { "..." }).unwrap().as_slice());
+    }
+    if !method.is_empty() && is_string(ty) && m.ctx.scopes.resolve_path(0, &["std", "string", method]).is_some() {
+        return Option::some(format!("it is `{0}({1})`, with `use std::string::{0};`", method, if call.args().is_empty() { "" } else { "..." })
+            .unwrap().as_slice());
     }
     let hint = switch name {
         "set", "put" => {

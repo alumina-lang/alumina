@@ -1087,6 +1087,14 @@ impl CodegenCtx {
                 let offset = if expr.bin_op() == BinOp::Add { rhs } else { LLVMConstNeg(rhs) };
                 return LLVMConstGEP2(self.llvm_type(expr.lhs().ty.inner()), lhs, &offset, 1);
             }
+            // (Those of floating point numbers are not folded here, and
+            // neither are products of addresses.)
+            let is_integer = LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMTypeKind::Integer && LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMTypeKind::Integer;
+            let is_additive = expr.bin_op() == BinOp::Add || expr.bin_op() == BinOp::Sub || expr.bin_op() == BinOp::BitXor;
+            if !is_integer || !is_additive && (LLVMIsAConstantInt(lhs) as &void == null || LLVMIsAConstantInt(rhs) as &void == null
+                || LLVMGetIntTypeWidth(LLVMTypeOf(lhs)) > 64) {
+                return std::mem::zeroed::<LLVMValueRef>();
+            }
             // LLVM 22 keeps add/sub/xor as constant expressions (needed for
             // relocatable pointer arithmetic) but dropped mul/and/or. The
             // mono const-eval pass already folds pure-integer arithmetic, so

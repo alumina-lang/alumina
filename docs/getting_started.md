@@ -217,7 +217,7 @@ clean:
 	rm -f wordcount wordcount-test
 ```
 
-In larger programs, put the files in a directory and give the compiler that: with `aluminac src -o program`, `src/main.alu` is the module `main`, `src/net/http.alu` is `net::http`, and `src/net/mod.alu` is `net` itself. (A `-` in a name becomes `_`.) A library is used in the same way, and can be put in a module: `aluminac src json=vendor/json -o program`. (Directories also work for `--test` and `--check`.)
+In larger programs, put the files in a directory and give the compiler that: with `aluminac src -o program`, `src/main.alu` is the module `main`, `src/net/http.alu` is `net::http`, and `src/net/mod.alu` is `net` itself. (A `-` in a name becomes `_`. Hidden directories and links to directories are left out.) A library is used in the same way, and can be put in a module: `aluminac src json=vendor/json -o program`. (Directories also work for `--test` and `--check`.)
 
 ## Use a C library
 

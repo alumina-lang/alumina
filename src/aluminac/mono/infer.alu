@@ -102,14 +102,22 @@ fn is_untyped_constant(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression says nothing about its type: `null`, `[]`, or an
+/// array of them.
+fn has_no_type(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::Ref => e.lhs().tag == ExprTag::ArrayLit && has_no_type(e.lhs()),
+        ExprTag::ArrayLit => e.args().iter().all(has_no_type),
+        _ => e.tag == ExprTag::NullLit,
+    }
+}
+
 /// Whether an expression has a type that is only a default: an untyped
 /// constant, or an array of them.
 fn has_default_type(e: &Expr) -> bool {
     switch e.tag {
         ExprTag::Ref => e.lhs().tag == ExprTag::ArrayLit && has_default_type(e.lhs()),
-        ExprTag::ArrayLit => !e.args().is_empty() && e.args().iter().all(|a: &Expr| -> bool {
-            a.tag == ExprTag::NullLit || has_default_type(a)
-        }),
+        ExprTag::ArrayLit => e.args().iter().all(|a: &Expr| -> bool { has_no_type(a) || has_default_type(a) }),
         _ => is_untyped_constant(e),
     }
 }
@@ -142,6 +150,8 @@ fn infer_call(
     m.inside_arg_inference = true;
     let literals: Vector<(usize, &IrTy)> = Vector::new();
     defer literals.free();
+    let untyped: Vector<(usize, &IrTy)> = Vector::new();
+    defer untyped.free();
     if tuple_args && params.len() == 1 {
         // (#[tuple_args]: the arguments are the elements of the parameter.)
         let arg_tys = m.ctx.arena.alloc_slice::<&IrTy>(args.len());
@@ -162,6 +172,10 @@ fn infer_call(
             let ty = m.lower_expr_tentative(arg).ty;
             // (An argument whose own inference was incomplete says nothing.)
             if m.tentative_incomplete {
+                continue;
+            }
+            if has_no_type(arg) {
+                untyped.push((i, ty));
                 continue;
             }
             if has_default_type(arg) {
@@ -194,6 +208,12 @@ fn infer_call(
         inf.unify(m, params[i].ty, ty);
     }
     from_bounds(m, inf, params, args);
+    if !untyped.is_empty() {
+        for (i, ty) in untyped {
+            inf.unify(m, params[i].ty, ty);
+        }
+        from_bounds(m, inf, params, args);
+    }
 }
 
 /// Infer from arguments already lowered (`params[i]` taking one of type

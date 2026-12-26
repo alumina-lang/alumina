@@ -2104,8 +2104,8 @@ impl Mono {
             } else {
                 Option::none()
             });
-            if !unit_note.is_empty() && (result_ty.is_void() || branch.ty.is_void()) {
-                self.emit_diag(diagnostics::CodeDiagnostic::generic_note(span, unit_note));
+            if !unit_note.is_empty() && (result_ty.is_void() || branch.ty.is_void()) && !self.tentative {
+                self.ctx.diag.attach(diagnostics::CodeDiagnostic::generic_note(span, unit_note));
             }
             // (An error, which the uses of the value need not repeat.)
             return self.ctx.never_ty;
@@ -3466,7 +3466,7 @@ impl Mono {
     /// The right operand of `op`, checked not to be zero if it is a division of
     /// integers and such checks are enabled.
     fn check_divisor(self: &mut Mono, op: BinOp, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
-        if op != BinOp::Div && op != BinOp::Rem || ir_rhs.tag == IrTag::IntLit
+        if op != BinOp::Div && op != BinOp::Rem || ir_rhs.tag == IrTag::IntLit && ir_rhs.int_val_u128() != 0
             || ir_rhs.ty.tag != IrTyTag::Builtin || !ir_rhs.ty.builtin().is_integer() {
             return ir_rhs;
         }
@@ -4270,7 +4270,7 @@ impl Mono {
             self.alloc(result)
         } else {
             // (Without a value, it is `()`.)
-            if !self.return_type.is_void() && !self.return_type.is_never() {
+            if !self.return_type.is_void() {
                 let is_result = self.return_type.tag == IrTyTag::Struct && self.return_type.struct_ref().name == "Result";
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(expr.span, self.ir_type_name(self.return_type), "()"),
                     if is_result { Option::some("return `Result::ok(...)`, or `Result::err(...)` for an error") } else { Option::none() });
@@ -4509,6 +4509,29 @@ impl Mono {
             evaluator.steps_remaining = 10000;
         }
         evaluator.outcome(expr)
+    }
+
+    /// The value of a static's initializer that is known when compiling. (Not
+    /// one with pointers, which are only known to the linker.)
+    fn arithmetic_result(self: &mut Mono, expr: &IrExpr) -> Option<ConstValue> {
+        self.evaluate(expr, false).value.filter(|v: ConstValue| -> bool { !v.contains_pointer() })
+    }
+
+    /// `expr` with the arithmetic in it done, as far as it is known when
+    /// compiling: the rest, such as addresses of globals, is for codegen.
+    fn with_arithmetic_done(self: &mut Mono, expr: &IrExpr) -> &IrExpr {
+        if !expr.has_arithmetic() {
+            return expr;
+        }
+        if expr.tag != IrTag::StructLit && expr.tag != IrTag::TupleLit && expr.tag != IrTag::ArrayLit {
+            let value = self.arithmetic_result(expr);
+            return if value.is_some() { self.constvalue_to_ir(value.unwrap(), expr.ty) } else { expr };
+        }
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(expr.items().len());
+        for (i, item) in expr.items().iter().enumerate() {
+            items[i] = self.with_arithmetic_done(item);
+        }
+        self.alloc(if expr.tag == IrTag::StructLit { IrExpr::struct_lit(expr.ty, items) } else { IrExpr::list(expr.tag, expr.ty, items) })
     }
 
     fn try_const_eval(self: &mut Mono, expr: &IrExpr) -> Option<ConstValue> {
@@ -6248,6 +6271,11 @@ impl Mono {
         if expected_ty.tag == IrTyTag::Slice && val.ty.tag == IrTyTag::Pointer && val.ty.inner().tag == IrTyTag::Array {
             let array_ty = val.ty.inner();
             let elem_ty = array_ty.inner();
+            // (An empty array may have elements of any type: `&[]`.)
+            let is_untyped = array_ty.array_size() == 0 && elem_ty.is_void();
+            if !is_untyped && !elem_ty.same_as(expected_ty.inner()) || val.ty.is_const() && !expected_ty.is_const() {
+                return Option::none();
+            }
             let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
             let data_ptr_ty = self.ctx.make_ptr_ty(elem_ty, false);
             let data_ptr_ref = self.mk_cast(val, data_ptr_ty);
@@ -6571,6 +6599,32 @@ impl Mono {
         // own fallbacks.
     }
 
+    /// For a parameter of the type `alias<args...>`: infer the alias's
+    /// parameters from what it stands for, and from them those in `args`.
+    /// Returns whether that said anything.
+    fn unify_alias_for_inference(self: &mut Mono, alias: &TypeAlias, args: &[&Ty], arg_ty: &IrTy, inferred: &mut [&IrTy], found: &mut [bool], generic_params: &[GenericParam]) -> bool {
+        if alias.opaque || self.alias_depth > MAX_ALIAS_DEPTH {
+            return false;
+        }
+        let types: Vector<&IrTy> = Vector::new();
+        defer types.free();
+        let known: Vector<bool> = Vector::new();
+        defer known.free();
+        for _p in alias.generic_params {
+            types.push(self.ctx.void_ty);
+            known.push(false);
+        }
+        self.alias_depth += 1;
+        self.unify_type_for_inference(alias.target, arg_ty, types.as_slice_mut(), known.as_slice_mut(), alias.generic_params);
+        self.alias_depth -= 1;
+        for i in 0usize..std::cmp::min(args.len(), types.len()) {
+            if known[i] {
+                self.unify_type_for_inference(args[i], types[i], inferred, found, generic_params);
+            }
+        }
+        known.iter().any(|k: bool| -> bool { k })
+    }
+
     fn unify_type_for_inference(
         self: &mut Mono,
         param_ty: &Ty,
@@ -6617,6 +6671,14 @@ impl Mono {
                 self.unify_type_for_inference(param_ty.inner(), arg_ty.inner().inner(), inferred, found, generic_params);
             }
         } else if param_ty.tag == TyTag::Generic && param_ty.elems().len() > 0 {
+            let alias = if param_ty.inner().tag == TyTag::Named {
+                self.ctx.type_aliases.get(&param_ty.inner().id()._value)
+            } else {
+                Option::none()
+            };
+            if alias.is_some() && self.unify_alias_for_inference(alias.unwrap(), param_ty.elems(), arg_ty, inferred, found, generic_params) {
+                return;
+            }
             // (Another generic type says nothing about the arguments.)
             if arg_ty.tag == IrTyTag::Struct && param_ty.inner().tag == TyTag::Named
                 && param_ty.inner().id()._value != arg_ty.struct_ref().id._value
@@ -7983,7 +8045,7 @@ impl Mono {
                         // the initializer is kept for codegen to fold (as
                         // addresses of globals, e.g. `&A[2]`).
                         self.ctx.ir_globals[idx].const_failure = Option::some(const_eval::ConstEvalFailure::pointer_to_local(span));
-                        init_ir
+                        self.with_arithmetic_done(init_ir)
                     }
                 } else if outcome.value.is_some() {
                     self.ctx.const_values.insert(id._value, outcome.value.unwrap());
@@ -7992,16 +8054,21 @@ impl Mono {
                     // Codegen may still fold it (e.g. addresses of globals);
                     // if not, it reports the failure.
                     self.ctx.ir_globals[idx].const_failure = outcome.failure;
-                    init_ir
+                    self.with_arithmetic_done(init_ir)
                 } else {
                     if outcome.panic_msg.is_empty() {
                         self.report_const_failure(outcome.failure, span, Option::none());
                     }
                     self.alloc(IrExpr::of(IrTag::Zeroed, ty))
                 }
-            } else if is_extern || init_ir.is_plain_constant()
-                || def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal }) {
+            } else if is_extern || init_ir.is_plain_constant() && !init_ir.has_arithmetic() {
                 init_ir
+            } else if init_ir.is_plain_constant() && self.arithmetic_result(init_ir).is_some() {
+                self.constvalue_to_ir(self.arithmetic_result(init_ir).unwrap(), ty)
+            } else if def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal }) {
+                // (Each thread's is initialized with a constant.)
+                let value = self.arithmetic_result(init_ir);
+                if value.is_some() { self.constvalue_to_ir(value.unwrap(), ty) } else { init_ir }
             } else {
                 // Any other static initializer runs at startup (as in
                 // alumina-boot), after those of the statics it uses, which
