@@ -30,6 +30,8 @@ aluminac hello.alu -o hello
 ./hello
 ```
 
+Or do both at once, without keeping the program: `aluminac --run hello.alu`. (Arguments for it go after `--`: `aluminac --run hello.alu -- one two`.)
+
 If you know Rust, most of the syntax will be familiar; the semantics are closer to C:
 
 - There is no borrow checker and there are no destructors. What is allocated is freed by hand, usually with `defer`.

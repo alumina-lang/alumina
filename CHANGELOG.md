@@ -31,6 +31,7 @@ If you have used `alumina-boot`:
 
 - Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
 - The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
+- `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.
 - The extension for Visual Studio Code shows them in the editor.
 - `install.sh` installs the latest release. There are archives and container images too.

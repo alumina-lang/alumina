@@ -283,6 +283,23 @@ check compile_valid 0 "18.0 4 4 4" sh -c '"$0" checked.alu -o checked && ./check
 echo 'const PID: i32 = libc::getpid(); fn main() { println!("{}", PID); }' > constant.alu
 check check_constant 1 "error: this expression is not evaluable at compile time" "$ALUMINAC" --check constant.alu
 
+# --run: the program is run and removed.
+cat > run.alu <<'ALU'
+fn main(args: &[&[u8]]) -> i32 {
+    println!("{}: {}", args.len() - 1, args[args.len() - 1]);
+    if args.len() > 3 { panic!("too many"); }
+    args.len() as i32
+}
+ALU
+mkdir run_tmp
+check run_arguments 3 "2: b c" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" -g --run run.alu -- --help "b c"
+check run_panic 134 "too many" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run run.alu -- 1 2 3
+check run_error 1 "cannot read" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run missing.alu
+check run_removed 0 "" rmdir run_tmp
+check run_kept 0 "1: x" sh -c '"$0" --run run.alu -o kept -- x; ./kept x | grep x' "$ALUMINAC"
+check run_object 1 "needs a program" "$ALUMINAC" -c --run run.alu
+check arguments_without_run 1 "only for the arguments of a program that is run" "$ALUMINAC" run.alu -- x
+
 # --diagnostics json: each error and warning on a line.
 printf 'fn main() {\n    let a = "\\t\\"\";\n    f(\"ü\", missing);\n}\nfn f(_a: &[u8], _b: i32) {}\n' > json.alu
 json_diagnostics() {

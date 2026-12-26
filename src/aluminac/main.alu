@@ -59,13 +59,16 @@ struct CompilerOptions {
     warnings: LintAction,
     /// Print diagnostics as JSON (see `DiagnosticContext::emit_json`).
     json: bool,
+    /// Run the program (`--run`), with the arguments after `--`.
+    run: bool,
+    program_args: &[&[u8]],
     const_eval_limits: const_eval::Limits,
 }
 
 impl CompilerOptions {
     fn default() -> CompilerOptions {
         CompilerOptions {
-            output_file: "a.out",
+            output_file: "",
             output_format: OutputFormat::Executable,
             optimize: OptLevel::O0,
             dump_ir: false,
@@ -79,6 +82,8 @@ impl CompilerOptions {
             extra_link_args: "",
             warnings: LintAction::Warn,
             json: false,
+            run: false,
+            program_args: &[],
             const_eval_limits: const_eval::Limits::default(),
         }
     }
@@ -767,6 +772,14 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "-c" => options.output_format = OutputFormat::Object,
             "--emit-llvm" => options.output_format = OutputFormat::LlvmIr,
             "--check" => options.output_format = OutputFormat::Check,
+            "--run" => options.run = true,
+            "--" => {
+                if !options.run {
+                    usage_error("only for the arguments of a program that is run (`--run`):", arg);
+                }
+                options.program_args = args[i + 1..];
+                break;
+            },
             "--diagnostics" => {
                 switch value!(arg) {
                     "json" => options.json = true,
@@ -909,6 +922,51 @@ impl ShellWord {
     }
 }
 
+/// A directory for what `--run` compiles.
+fn create_temporary_directory() -> Option<StringBuf> {
+    let parent = std::process::env().get("TMPDIR").unwrap_or("");
+    let path = std::fmt::format!("{}/aluminac.XXXXXX\0", if parent.is_empty() { "/tmp" } else { parent }).unwrap();
+    if libc::mkdtemp(&path[0] as &mut libc::c_char) == null {
+        path.free();
+        return Option::none();
+    }
+    path.pop();
+    Option::some(path)
+}
+
+fn remove_temporary_directory(path: &[u8]) {
+    // (With `-g`, there is a directory with debug information in it.)
+    let command = std::fmt::format!("rm -rf {}", ShellWord { word: path }).unwrap();
+    defer command.free();
+    run_shell(command[..]);
+}
+
+/// Run the compiled program; its exit code, as a shell would give it.
+fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
+    // An interrupt from the terminal is for the program; what it leaves behind
+    // is still to be removed. (Handlers, unlike ignored signals, are not
+    // inherited by programs.)
+    extern "C" fn ignore(_signal: libc::c_int) {}
+    let handler = ignore as fn(libc::c_int) as usize as libc::sighandler_t;
+    libc::signal(libc::SIGINT, handler);
+    libc::signal(libc::SIGQUIT, handler);
+
+    let status = std::process::Command::new(Path::new(program)).args(args).status();
+    if status.is_err() {
+        eprintln!("error: cannot run `{}`: {}", program, status.unwrap_err());
+        return 1;
+    }
+    let status = status.unwrap();
+    let signal = status.signal();
+    if signal.is_some() {
+        if signal.unwrap() != libc::SIGINT {
+            eprintln!("error: the program was ended by signal {}", signal.unwrap());
+        }
+        return 128 + signal.unwrap();
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Run a command through the shell; whether it succeeded.
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
@@ -924,6 +982,8 @@ const USAGE: &[u8] = std::concat!(
     "  -o <file>           Output file (default: a.out)\n",
     "  -c                  Emit an object file\n",
     "  -S                  Emit assembly\n",
+    "  --run               Run the program, with the arguments after `--`:\n",
+    "                      aluminac --run hello.alu -- argument\n",
     "  --check             Only show errors and warnings, also those of functions\n",
     "                      that the program does not use\n",
     "  --emit-llvm         Emit LLVM IR\n",
@@ -1022,6 +1082,38 @@ fn run(args: &[&[u8]]) -> i32 {
     target.add_cfgs(&options.cfg);
     options.cfg.add_default("output_type", "executable");
 
+    if options.run {
+        if options.output_format != OutputFormat::Executable {
+            eprintln!("error: `--run` needs a program, not another kind of output");
+            return 1i32;
+        }
+        if !target.is_host {
+            eprintln!("error: programs for `{}` do not run here", target);
+            return 1i32;
+        }
+    }
+    // (What is run is kept only if it was given a name.)
+    let temporary: Option<StringBuf> = Option::none();
+    defer {
+        if temporary.is_some() {
+            remove_temporary_directory(temporary.unwrap()[..]);
+        }
+    };
+    if options.output_file.is_empty() {
+        options.output_file = "a.out";
+        if options.run {
+            temporary = create_temporary_directory();
+            if temporary.is_none() {
+                eprintln!("error: cannot create a temporary directory");
+                return 1i32;
+            }
+            options.output_file = std::fmt::format!("{}/a.out", temporary.unwrap()).unwrap().as_slice();
+        }
+    } else if options.run && !std::string::contains(options.output_file, "/") {
+        // (Not looked for in PATH.)
+        options.output_file = std::fmt::format!("./{}", options.output_file).unwrap().as_slice();
+    }
+
     let compiler = Compiler::new(options, target);
     defer compiler.free();
 
@@ -1040,5 +1132,8 @@ fn run(args: &[&[u8]]) -> i32 {
         }
     }
 
-    if compiler.compile() { 0i32 } else { 1i32 }
+    if !compiler.compile() {
+        return 1i32;
+    }
+    if options.run { run_program(options.output_file, options.program_args) } else { 0i32 }
 }

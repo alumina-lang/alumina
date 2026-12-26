@@ -230,6 +230,8 @@ Of a directory, all files are used, and are modules named after their path in it
 
 `aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
+- `--run`: run the program too, without keeping it (`aluminac --run hello.alu -- argument`)
+- `--check`: only look for errors, also in functions that are not used
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
