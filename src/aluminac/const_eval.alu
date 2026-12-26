@@ -16,6 +16,10 @@ use std::fmt::write;
 const MAX_RECURSION_DEPTH: usize = 100;
 const MAX_ITERATIONS: usize = 1000000;
 
+fn is_union(ty: &IrTy) -> bool {
+    ty.tag == IrTyTag::Struct && ty.struct_ref().is_union
+}
+
 /// Why an evaluation stopped short of a value: a failure, or control flow
 /// passing through the evaluation of enclosing expressions (`break`,
 /// `continue`, `return`, the end of an iteration).
@@ -35,6 +39,7 @@ enum EvalError {
     UseAfterFree = 13i32,
     InvalidFree = 14i32,
     HeapInResult = 15i32,
+    LocalInResult = 16i32,
 }
 
 impl EvalError {
@@ -59,6 +64,7 @@ impl EvalError {
             EvalError::UseAfterFree => "dynamically allocated memory used after being freed",
             EvalError::InvalidFree => "invalid pointer used to free memory",
             EvalError::HeapInResult => "contains dynamically allocated memory during constant evaluation (hint: use std::runtime::bake to bake the value into rodata)",
+            EvalError::LocalInResult => "contains pointer to a local variable",
             _ => "not constant or unsupported expression",
         }
     }
@@ -84,6 +90,14 @@ struct ConstEvalFailure {
     calls: &[ConstEvalCall],
 }
 
+impl ConstEvalFailure {
+    /// For a value that cannot be a constant since it points to a local
+    /// variable (or a temporary).
+    fn pointer_to_local(span: Span) -> ConstEvalFailure {
+        ConstEvalFailure { code: EvalError::LocalInResult, span: span, what: "expression", function: "", calls: &[] }
+    }
+}
+
 /// A call made during a constant evaluation.
 struct ConstEvalCall {
     /// The call (its span is empty in synthesized code).
@@ -105,7 +119,7 @@ struct HeapAlloc {
 struct ConstEvalOutcome {
     value: Option<ConstValue>,
     /// The allocations the value may point to.
-    heap: &HashMap<usize, HeapAlloc>,
+    heap: &mut HashMap<usize, HeapAlloc>,
     panic_msg: &[u8],
     warning_msg: &[u8],
     note_msg: &[u8],
@@ -240,6 +254,7 @@ impl ConstEvaluator {
                 let v = self.variables.get(&self.var_id(Id { _value: lv.id()._value }));
                 Result::ok(v.unwrap_or(ConstValue::make_uninitialized()))
             }
+            CLVTag::ConstItem => self.eval_constant(lv.id()),
             CLVTag::Alloc => self.live_alloc(lv.id()).map(|a: HeapAlloc| -> ConstValue { a.value }),
             CLVTag::Field => {
                 let base = self.materialize_lvalue(lv.inner())?;
@@ -575,24 +590,33 @@ impl ConstEvaluator {
         }
     }
 
+    /// A constant, as a place. (A static's value is not its initial one.)
     fn eval_global_ref(self: &mut ConstEvaluator, expr: &IrExpr) -> Result<ConstValue, EvalError> {
-        let target_id = expr.global_ref().id._value;
-        // Check cached const values first
-        let cached = self.const_values.get(&target_id);
-        if cached.is_some() {
-            return Result::ok(cached.unwrap());
+        let id = expr.global_ref().id;
+        if !self.const_values.contains(&id._value) && self.constant_init(id).is_none() {
+            return Result::err(EvalError::Unsupported);
         }
-        // Fall back to evaluating the global's init expression (of a
-        // constant: a static's value is not its initial one)
-        for i in 0usize..self.ir_globals.len() {
-            if self.ir_globals[i].id._value == target_id {
-                if self.ir_globals[i].init.is_some() && self.ir_globals[i].is_const {
-                    return self.eval(self.ir_globals[i].init.unwrap());
-                }
-                break;
-            }
+        Result::ok(ConstValue::make_lvalue(self.arena.alloc(ConstLValue::constant(id))))
+    }
+
+    /// The initializer of a constant.
+    fn constant_init(self: &ConstEvaluator, id: Id) -> Option<&IrExpr> {
+        let global = std::option::try!(self.ir_globals.iter_ref().find(|=id, g: &IrGlobal| -> bool { g.id._value == id._value }));
+        if global.is_const { global.init } else { Option::none() }
+    }
+
+    fn eval_constant(self: &mut ConstEvaluator, id: Id) -> Result<ConstValue, EvalError> {
+        let known = self.const_values.get(&id._value).or_else(|=self, =id| -> Option<ConstValue> { self.variables.get(&id._value) });
+        if known.is_some() {
+            return Result::ok(known.unwrap());
         }
-        Result::err(EvalError::Unsupported)
+        let init = self.constant_init(id);
+        if init.is_none() {
+            return Result::err(EvalError::Unsupported);
+        }
+        let value = self.eval(init.unwrap())?;
+        self.variables.insert(id._value, value);
+        Result::ok(value)
     }
 
     fn irty_to_builtin(self: &ConstEvaluator, ty: &IrTy) -> BuiltinType {
@@ -993,11 +1017,14 @@ impl ConstEvaluator {
 
     fn eval_assign(self: &mut ConstEvaluator, expr: &IrExpr) -> Result<ConstValue, EvalError> {
         // lhs is the target (lvalue), rhs is the value
-        let target_r = self.eval_inner(expr.lhs())?;
+        let target = self.eval_inner(expr.lhs())?;
         let val_r = self.eval(expr.rhs())?;
 
-        let target = target_r;
         if target.tag == CValTag::Lvalue {
+            if target.lvalue().tag == CLVTag::Field && is_union(expr.lhs().lhs().ty) {
+                // (The union has no other value after this.)
+                return self.assign_to_lvalue(target.lvalue().inner(), self.make_union(target.lvalue().field_idx(), val_r));
+            }
             self.assign_to_lvalue(target.lvalue(), val_r)
         } else {
             Result::err(EvalError::Unsupported)
@@ -1176,6 +1203,9 @@ impl ConstEvaluator {
     }
 
     fn eval_struct_lit(self: &mut ConstEvaluator, expr: &IrExpr) -> Result<ConstValue, EvalError> {
+        if is_union(expr.ty) && expr.items().len() == 1 {
+            return Result::ok(self.make_union(expr._data.struct_lit.union_field, self.eval(expr.items()[0])?));
+        }
         // IrTag::StructLit: items are field value exprs, ordered by struct field position
         let fields = self.arena.alloc_slice::<ConstField>(expr.items().len());
         for i in 0usize..expr.items().len() {
@@ -1192,6 +1222,13 @@ impl ConstEvaluator {
             return Result::ok(ConstValue::make_tuple(elems));
         }
         Result::ok(ConstValue::make_struct(fields))
+    }
+
+    /// The value of a union: that of one of its fields.
+    fn make_union(self: &ConstEvaluator, field_idx: u32, value: ConstValue) -> ConstValue {
+        let fields = self.arena.alloc_slice::<ConstField>(1);
+        fields[0] = ConstField { field_idx: field_idx, value: value };
+        ConstValue::make_struct(fields)
     }
 
     // ========== Ref/Deref ==========
@@ -1551,7 +1588,7 @@ impl ConstEvaluator {
                 true
             }
             CValTag::Struct => {
-                if ty.tag != IrTyTag::Struct || ty.struct_ref().is_union { return false; }
+                if ty.tag != IrTyTag::Struct { return false; }
                 let offsets = self.field_offsets(ty);
                 for field in value.fields() {
                     let field_ty = ty.struct_ref().fields[field.field_idx as usize].ty;

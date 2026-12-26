@@ -432,7 +432,7 @@ struct _IrIfData {
 struct _IrRetData { opt_expr: Option<&IrExpr> }
 struct _IrBlockData { items: &[&IrExpr] }
 struct _IrLetData { id: Id, ir_ty: &IrTy, opt_expr: Option<&IrExpr> }
-struct _IrStructLitData { items: &[&IrExpr], ir_ty: &IrTy }
+struct _IrStructLitData { items: &[&IrExpr], ir_ty: &IrTy, union_field: u32 }
 struct _IrTypeOpData { ir_ty: &IrTy }
 struct _IrCodegenData { str_val: &[u8], items: &[&IrExpr] }
 struct _IrTypeLayoutData { query: &[u8], of: &IrTy }
@@ -486,7 +486,14 @@ impl IrExpr {
     /// A struct literal of `items` (a value for each field, in order).
     fn struct_lit(ty: &IrTy, items: &[&IrExpr]) -> IrExpr {
         let e = IrExpr::of(IrTag::StructLit, ty);
-        e._data.struct_lit = _IrStructLitData { items: items, ir_ty: ty };
+        e._data.struct_lit = _IrStructLitData { items: items, ir_ty: ty, union_field: 0 };
+        e
+    }
+
+    /// A union, with the value (the only item) of one of its fields.
+    fn union_lit(ty: &IrTy, field_idx: u32, items: &[&IrExpr]) -> IrExpr {
+        let e = IrExpr::struct_lit(ty, items);
+        e._data.struct_lit.union_field = field_idx;
         e
     }
 
@@ -868,7 +875,11 @@ impl ConstLValue {
     fn alloc(id: Id) -> ConstLValue {
         ConstLValue { tag: CLVTag::Alloc, _data: _ConstLValueData { id: id } }
     }
-    /// The variable or allocation the place is in.
+    /// A constant.
+    fn constant(id: Id) -> ConstLValue {
+        ConstLValue { tag: CLVTag::ConstItem, _data: _ConstLValueData { id: id } }
+    }
+    /// The variable, allocation or constant the place is in.
     fn root(self: &ConstLValue) -> &ConstLValue {
         switch self.tag {
             CLVTag::Field, CLVTag::Index, CLVTag::TupleIndex => self.inner().root(),

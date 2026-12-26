@@ -978,6 +978,14 @@ impl CodegenCtx {
             }
             self.gen_const_address(expr.lhs())
         }
+        IrTag::FieldAccess => {
+            // The pointer of a string.
+            if expr.lhs().tag == IrTag::StringLit && expr.field_idx() == 0 {
+                self.get_or_create_string(expr.lhs().str_val())
+            } else {
+                std::mem::zeroed::<LLVMValueRef>()
+            }
+        }
         IrTag::Cast => {
             let inner = self.gen_const_init(expr.lhs());
             if (inner as usize) == 0 { return std::mem::zeroed::<LLVMValueRef>(); }
@@ -1038,6 +1046,16 @@ impl CodegenCtx {
             // ArrayLit / TupleLit empty guards below.
             if expr.items().len() == 0usize {
                 return LLVMConstNull(self.llvm_type(expr.ty));
+            }
+            if const_eval::is_union(expr.ty) {
+                // Only its bytes (see `const_union`).
+                let bytes = self.gen_const_init(expr.items()[0]);
+                if (bytes as usize) == 0 || LLVMTypeOf(bytes) != LLVMStructGetTypeAtIndex(self.llvm_type(expr.ty), 0) {
+                    return std::mem::zeroed::<LLVMValueRef>();
+                }
+                let fields = self.arena.alloc_slice::<LLVMValueRef>(1);
+                fields[0] = bytes;
+                return self.const_aggregate(expr.ty, fields);
             }
             let fields = self.arena.alloc_slice::<LLVMValueRef>(expr.items().len());
             for (i, item) in expr.items().iter().enumerate() {
@@ -1548,8 +1566,9 @@ fn generate(
                 // evaluated.)
                 let failure = global_def.const_failure;
                 let span = if failure.is_some() && !failure.unwrap().span.is_empty() { failure.unwrap().span } else { init_expr.span };
+                let reason = if failure.is_some() { failure.unwrap().code } else { const_eval::EvalError::Unsupported }.reason();
                 ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
-                    span, "this expression is not evaluable at compile time (not constant or unsupported expression)"));
+                    span, std::fmt::format!("this expression is not evaluable at compile time ({})", reason).unwrap().as_slice()));
                 if failure.is_some() {
                     for call in failure.unwrap().calls {
                         if !call.span.is_empty() {
