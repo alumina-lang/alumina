@@ -50,6 +50,8 @@ struct CompilerOptions {
     cfg: CfgSet,
     /// Target triple given with `--target`; the host when absent.
     target_triple: Option<&[u8]>,
+    /// CPU given with `--target-cpu` (`native` for the host's).
+    target_cpu: Option<&[u8]>,
     extra_link_args: &[u8],
     /// What to do with warnings that no attribute is about.
     warnings: LintAction,
@@ -69,6 +71,7 @@ impl CompilerOptions {
             sysroot: Option::none(),
             cfg: CfgSet::new(),
             target_triple: Option::none(),
+            target_cpu: Option::none(),
             extra_link_args: "",
             warnings: LintAction::Warn,
             const_eval_limits: const_eval::Limits::default(),
@@ -483,6 +486,7 @@ impl Compiler {
             &unit,
             if self.main_file.is_empty() { "alumina_module" } else { self.main_file },
             &self.target,
+            self.options.target_cpu,
             self.options.test_mode,
             self.options.debug_info,
             self.options.optimize,
@@ -779,6 +783,7 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "--sysroot" => options.sysroot = Option::some(value!(arg)),
             "--no-sysroot" => options.sysroot = Option::some(""),
             "--target" => options.target_triple = Option::some(value!(arg)),
+            "--target-cpu" => options.target_cpu = Option::some(value!(arg)),
             "--cfg" => options.cfg.add_spec(value!(arg)),
             "--test" => {
                 // `--test` implies `--cfg test`, as in alumina-boot.
@@ -895,6 +900,8 @@ const USAGE: &[u8] = std::concat!(
     "                      or the one installed with aluminac)\n",
     "  --no-sysroot        Compile without the standard library\n",
     "  --target <triple>   Target triple (default: the host)\n",
+    "  --target-cpu <cpu>  CPU to compile for, `native` for the host's (default:\n",
+    "                      programs run on any CPU of the architecture)\n",
     "  --cfg <key[=value]> Set a conditional compilation key\n",
     "  --test              Build the unit test runner\n",
     "  --link-args <args>  Extra arguments for the linker\n",
@@ -969,6 +976,10 @@ fn run(args: &[&[u8]]) -> i32 {
         return 1i32;
     }
     let target = target_result.unwrap();
+    if options.target_cpu == Option::some("native") && !target.is_host {
+        eprintln!("error: `--target-cpu native` is for the host, not `{}`", target);
+        return 1i32;
+    }
 
     // Compiler-provided cfg keys, as in alumina-boot. Keys given with
     // `--cfg` take precedence.

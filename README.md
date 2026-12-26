@@ -31,6 +31,7 @@ The compiler, `aluminac`, is written in Alumina and compiles to native code with
 
 # Quick links
 
+- [Installation](#installation)
 - [Language guide](./docs/lang_guide.md)
 - [Library documentation](https://docs.alumina-lang.net)
 - [Online compiler playground](https://play.alumina-lang.net)
@@ -144,11 +145,31 @@ To be done:
 
 Full list of missing features, open questions, bugs and ideas for the future is in [MISSING.md](./MISSING.md) (and for `aluminac`, [ALUMINAC_FUTURE.md](./ALUMINAC_FUTURE.md)).
 
-# Try it out
+# Installation
 
 Don't want to install anything? Try https://play.alumina-lang.net, an online compiler playground.
 
-With Podman or Docker (the images are for Linux, x86_64 and aarch64):
+On Linux (x86_64 and aarch64, with glibc 2.35 or newer) and macOS 15 or newer (arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alumina-lang/alumina/master/install.sh | sh
+```
+
+downloads the [latest release](https://github.com/alumina-lang/alumina/releases) of `aluminac` into `~/.alumina` and links it in `~/.local/bin`. There is nothing else to install but a C compiler (GCC or Clang; `xcode-select --install` on macOS), which links the programs. The archives can also be unpacked anywhere by hand (on macOS, download them with `curl`: programs that a browser downloaded only run after `xattr -d com.apple.quarantine <file>`).
+
+Then:
+
+```bash
+echo 'fn main() { println!("Hello, world!"); }' > hello.alu
+aluminac hello.alu -o hello
+./hello
+```
+
+See [Using the compiler](#using-the-compiler) for more. [`tools/vscode-highlighting`](./tools/vscode-highlighting) has syntax highlighting for Visual Studio Code.
+
+## With Docker or Podman
+
+The images are for Linux, x86_64 and aarch64:
 
 ```bash
 # With Podman
@@ -162,9 +183,9 @@ aluminac examples/hello_world.alu -o hello
 
 The program is linked in the container (Ubuntu 24.04), so it runs on Linux with glibc 2.39 or newer. `ghcr.io/alumina-lang/alumina-boot` has `alumina-boot` (`alumina-boot hello_world=./examples/hello_world.alu -o hello.c`, then `cc hello.c -o hello`). The images are built from the [Dockerfile](./Dockerfile) (`docker build --target aluminac .`; `alumina-boot` is the default target).
 
-Otherwise, build it from source.
-
 # Building from source
+
+This is for working on the compiler, or for systems without releases (such as musl-based Linux distributions).
 
 ## Prerequisites
 
@@ -190,12 +211,14 @@ make
 
 builds `alumina-boot`, bootstraps `aluminac` with it and leaves `./aluminac` (a link to `build/debug/aluminac`). `make RELEASE=1` builds an optimized compiler (`build/release/aluminac`).
 
+`make dist` makes a release archive like the published ones: `aluminac` with LLVM linked statically, its standard library and `alumina-lldb`.
+
 `make install` installs `aluminac`, its standard library and `alumina-lldb` into `PREFIX` (`/usr/local` by default; `DESTDIR` is supported). `alumina-boot` alone can be built with `make boot` (and installed with `make install-boot`).
 
 ## Using the compiler
 
 ```bash
-./aluminac examples/hello_world.alu -o hello_world
+aluminac examples/hello_world.alu -o hello_world
 ./hello_world
 ```
 
@@ -204,6 +227,7 @@ A program with several modules is given as all of its files. A file is the modul
 `aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
+- `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
@@ -211,7 +235,7 @@ A program with several modules is given as all of its files. A file is the modul
 - `--cfg <key>[=<value>]`: conditional compilation (`#[cfg(...)]`)
 - `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly or an object file instead of a program
 
-`./aluminac --help` lists them all.
+`aluminac --help` lists them all.
 
 ## Debugging
 
