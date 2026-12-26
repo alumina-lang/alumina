@@ -681,6 +681,64 @@ impl CondVar {
     }
 }
 
+/// Something that is done only once, by whichever thread gets there first.
+///
+/// It can be used for initializing global state when it is first needed.
+///
+/// ## Example
+/// ```
+/// use std::sync::Once;
+///
+/// static once: Once = Once::new();
+/// static answer: i32;
+///
+/// fn get_answer() -> i32 {
+///     once.call_once(|| { answer = 42; });
+///     answer
+/// }
+///
+/// assert_eq!(get_answer(), 42);
+/// assert_eq!(get_answer(), 42);
+/// assert!(once.is_completed());
+/// ```
+struct Once {
+    _done: Atomic<bool>,
+    _mutex: Mutex,
+}
+
+impl Once {
+    /// Creates a new `Once`, for which nothing has been done yet.
+    fn new() -> Once {
+        Once {
+            _done: Atomic::new(false),
+            _mutex: Mutex::new(),
+        }
+    }
+
+    /// Calls the closure if this is the first call, and returns once it is done,
+    /// even if another thread is the one doing it.
+    ///
+    /// The closure must not call `call_once` on the same object.
+    fn call_once<F: Fn()>(self: &mut Once, f: F) {
+        if self.is_completed() {
+            return;
+        }
+
+        self._mutex.lock();
+        defer self._mutex.unlock();
+
+        if !self._done.load(Ordering::Relaxed) {
+            f();
+            self._done.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if the closure has been called and has returned.
+    fn is_completed(self: &Once) -> bool {
+        self._done.load(Ordering::Acquire)
+    }
+}
+
 /// A spinlock.
 ///
 /// Dangerous to use in userspace, do not use unless you know what you're doing. Can lead to priority
@@ -1246,6 +1304,33 @@ mod tests {
         chan.send(42);
         assert_eq!(t1.join().unwrap(), 43);
         assert_eq!(t2.join().unwrap(), 44);
+    }
+
+    #[test]
+    fn test_once() {
+        use thread::{spawn, yield_thread, JoinHandle};
+
+        let once = Once::new();
+        let calls = 0;
+        let work = |&once, &calls| -> i32 {
+            once.call_once(|&calls| {
+                yield_thread();
+                calls += 1;
+            });
+            calls
+        };
+
+        assert!(!once.is_completed());
+        let threads: [JoinHandle<i32>; 8];
+        for i in 0usize..threads.len() {
+            threads[i] = spawn(work);
+        }
+        for t in threads {
+            // Nobody returns before it is done.
+            assert_eq!(t.join().unwrap(), 1);
+        }
+        assert!(once.is_completed());
+        assert_eq!(calls, 1);
     }
 
     #[test]
