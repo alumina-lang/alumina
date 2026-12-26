@@ -145,6 +145,8 @@ struct ConstEvaluator {
     current_fn: &[u8],
     // The heap (shared across call frames).
     heap: &mut HashMap<usize, HeapAlloc>,
+    // The allocations baked into other constants, which can only be read.
+    baked: &HashMap<usize, HeapAlloc>,
     // Whether values are as at run time (`in_const_context()` is false),
     // for code that is decided when compiling (as alumina-boot's
     // `ConstEvaluator::for_codegen`).
@@ -159,6 +161,7 @@ impl ConstEvaluator {
         ir_functions: &[IrFunction],
         ir_globals: &[IrGlobal],
         const_values: &HashMap<usize, ConstValue>,
+        baked: &HashMap<usize, HeapAlloc>,
         pointer_size: usize,
     ) -> ConstEvaluator {
         ConstEvaluator {
@@ -180,6 +183,7 @@ impl ConstEvaluator {
             failure: Option::none(),
             current_fn: "",
             heap: arena.alloc(HashMap::new::<usize, HeapAlloc>()),
+            baked: baked,
             run_time: false,
         }
     }
@@ -218,7 +222,7 @@ impl ConstEvaluator {
 
     /// The live allocation `id`.
     fn live_alloc(self: &ConstEvaluator, id: Id) -> Result<HeapAlloc, EvalError> {
-        let alloc = self.heap.get(&id._value);
+        let alloc = self.heap.get(&id._value).or_else(|=self, =id| -> Option<HeapAlloc> { self.baked.get(&id._value) });
         if alloc.is_none() { return Result::err(EvalError::Unsupported); }
         if !alloc.unwrap().live { return Result::err(EvalError::UseAfterFree); }
         Result::ok(alloc.unwrap())
@@ -330,7 +334,7 @@ impl ConstEvaluator {
                 let root = val.lvalue().root();
                 if root.tag != CLVTag::Alloc { return false; }
                 let alloc = self.heap.get(&root.id()._value);
-                alloc.is_none() || !alloc.unwrap().baked
+                if alloc.is_none() { !self.baked.contains(&root.id()._value) } else { !alloc.unwrap().baked }
             }
             CValTag::Tuple, CValTag::Array => val.elems().iter().any(|=self, e: ConstValue| -> bool { self.reaches_unbaked(e) }),
             CValTag::Struct => val.fields().iter().any(|=self, f: ConstField| -> bool { self.reaches_unbaked(f.value) }),
@@ -1000,6 +1004,7 @@ impl ConstEvaluator {
                 return Result::ok(ConstValue::make_void());
             }
             CLVTag::Alloc => {
+                if self.baked.contains(&lv.id()._value) { return Result::err(EvalError::Unsupported); }
                 let live = self.live_alloc(lv.id());
                 if live.is_err() { return Result::err(live.unwrap_err()); }
                 let alloc = live.unwrap();
@@ -1341,6 +1346,7 @@ impl ConstEvaluator {
             failure: Option::none(),
             current_fn: f.name,
             heap: self.heap,
+            baked: self.baked,
             run_time: self.run_time,
         };
 
