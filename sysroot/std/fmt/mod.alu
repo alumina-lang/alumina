@@ -689,7 +689,23 @@ mod internal {
             };
 
             let ty = typing::Type::new::<T>();
-            when value is DebugFormattable<T, F> {
+            when value is AnyOf<Option<u8>> {
+                if value.is_some() {
+                    f.write_str("some(")?;
+                    DebugAdapter::write(value.unwrap(), f, &stack_guard)?;
+                    f.write_str(")")?;
+                } else {
+                    f.write_str("none")?;
+                }
+            } else when value is AnyOf<result::Result<u8, u8>> {
+                f.write_str(if value.is_ok() { "ok(" } else { "err(" })?;
+                if value.is_ok() {
+                    DebugAdapter::write(value.unwrap(), f, &stack_guard)?;
+                } else {
+                    DebugAdapter::write(value.unwrap_err(), f, &stack_guard)?;
+                }
+                f.write_str(")")?;
+            } else when value is DebugFormattable<T, F> {
                 value.debug_fmt(f)?;
             } else when ty.is_numeric() || value is bool {
                 value.fmt(f)?;
@@ -1149,6 +1165,11 @@ mod tests {
             "Node { id: 1, parent: null, children: [Node { id: 2, parent: <recursive>, children: [] }] }");
 
         // (Not recursive: the first field has the address of the struct.)
+        struct Linked { id: i32, next: Option<&Linked> }
+        let linked = Linked { id: 1, next: Option::none() };
+        linked.next = Option::some(&linked as &Linked);
+        assert_eq!(format_in!(&text, "{}", debug(&linked)).unwrap(), "Linked { id: 1, next: some(<recursive>) }");
+
         struct PointsToFirst { items: [i32; 2], first: &i32, all: &[i32] }
         let list = PointsToFirst { items: [1, 2], first: null, all: &[] };
         list.first = &list.items[0];

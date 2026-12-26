@@ -102,6 +102,18 @@ fn is_untyped_constant(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression has a type that is only a default: an untyped
+/// constant, or an array of them.
+fn has_default_type(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::Ref => e.lhs().tag == ExprTag::ArrayLit && has_default_type(e.lhs()),
+        ExprTag::ArrayLit => !e.args().is_empty() && e.args().iter().all(|a: &Expr| -> bool {
+            a.tag == ExprTag::NullLit || has_default_type(a)
+        }),
+        _ => is_untyped_constant(e),
+    }
+}
+
 /// Whether an untyped constant is a floating point one.
 fn is_float_constant(e: &Expr) -> bool {
     switch e.tag {
@@ -152,7 +164,7 @@ fn infer_call(
             if m.tentative_incomplete {
                 continue;
             }
-            if is_untyped_constant(arg) {
+            if has_default_type(arg) {
                 literals.push((i, ty));
                 continue;
             }
