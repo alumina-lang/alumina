@@ -71,6 +71,26 @@ fn is_untyped_literal(e: &Expr) -> bool {
     }
 }
 
+/// Whether an expression is made of untyped numeric literals only
+/// (`1.0 / 255.0`), so that its type is only a default too.
+fn is_untyped_constant(e: &Expr) -> bool {
+    if e.tag == ExprTag::Binary {
+        let op = e.bin_op();
+        !op.is_comparison() && !op.is_logical() && is_untyped_constant(e.lhs())
+            && (op.is_shift() || is_untyped_constant(e.rhs()))
+    } else {
+        is_untyped_literal(e)
+    }
+}
+
+/// Whether an untyped constant is a floating point one.
+fn is_float_constant(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::Binary, ExprTag::Unary => is_float_constant(e.lhs()),
+        _ => e.tag == ExprTag::FloatLit,
+    }
+}
+
 /// Infer from a call whose explicit type arguments (and receiver) are bound
 /// already: `params` are the parameters the `args` are for, `ret` the result
 /// type and `implied` the type arguments the receiver's type implies (void
@@ -112,7 +132,7 @@ fn infer_call(
                 || arg.tag == ExprTag::TurbofishValue || arg.tag == ExprTag::Defered)) {
                 continue;
             }
-            if is_untyped_literal(arg) {
+            if is_untyped_constant(arg) {
                 literals.push((i, ty));
             } else {
                 inf.unify(m, params[i].ty, ty);

@@ -3024,6 +3024,9 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         // but do not rethrow the error as the resolution might still succeed.
 
         let mut infer_pairs: Vec<(ast::TyP<'ast>, ir::TyP<'ir>)> = Vec::new();
+        // Untyped literals (`5`, `2.5`), whose types are only defaults: anything else is better
+        // evidence.
+        let mut literal_pairs: Vec<(ast::TyP<'ast>, ir::TyP<'ir>)> = Vec::new();
 
         let mut tentative_errors = Vec::new();
         let self_count = self_expr.iter().count();
@@ -3110,19 +3113,21 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                     );
                 }
                 self_slot = self_expr.map(|e| (fun.args[0].ty, e.ty));
-                infer_pairs.extend(
-                    fun.args
-                        .iter()
-                        .skip(self_count)
-                        .zip(arg_types)
-                        .filter_map(|(p, e)| Some(p.ty).zip(e)),
-                );
+                for (i, (p, e)) in fun.args.iter().skip(self_count).zip(arg_types).enumerate() {
+                    let Some(e) = e else { continue };
+                    if tentative_args.is_some_and(|args| args[i].is_untyped_constant()) {
+                        literal_pairs.push((p.ty, e));
+                    } else {
+                        infer_pairs.push((p.ty, e));
+                    }
+                }
             }
         }
 
         if let Some(return_type_hint) = return_type_hint {
             infer_pairs.push((fun.return_type, return_type_hint));
         }
+        infer_pairs.extend(literal_pairs);
 
         let mut type_inferer = TypeInferer::new(
             self.ctx.ast,
@@ -3851,6 +3856,41 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         self.call_lang_item(Lang::Operator(op), [ty], [lhs, rhs], ast_span)
     }
 
+    /// The type hint for the left operand of `op`: `hint`, unless the operand is an untyped
+    /// constant that it says nothing about. The type of one is only a default (`i32`, `f64`),
+    /// so it takes the type of the right one: `1.0 - x` is an `f32` if `x` is.
+    fn literal_operand_hint(
+        &mut self,
+        op: ast::BinOp,
+        lhs: ast::ExprP<'ast>,
+        rhs: ast::ExprP<'ast>,
+        hint: Option<ir::TyP<'ir>>,
+    ) -> Option<ir::TyP<'ir>> {
+        use ast::BinOp::*;
+
+        if matches!(op, And | Or | LShift | RShift)
+            || !lhs.is_untyped_constant()
+            || rhs.is_untyped_constant()
+        {
+            return hint;
+        }
+
+        let is_float = lhs.is_float_constant();
+        let fits = |ty: ir::TyP<'ir>| match ty {
+            ir::Ty::Builtin(kind) if is_float => kind.is_float(),
+            ir::Ty::Builtin(kind) => kind.is_integer(),
+            _ => false,
+        };
+        if hint.is_some_and(fits) {
+            return hint;
+        }
+
+        match self.fork(true).lower_expr(rhs, None) {
+            Ok(rhs) if fits(rhs.ty) => Some(rhs.ty),
+            _ => hint,
+        }
+    }
+
     fn lower_binary(
         &mut self,
         op: ast::BinOp,
@@ -3862,14 +3902,13 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         use ast::BinOp::*;
         use ir::Ty::*;
 
-        let lhs = self.lower_expr(
-            lhs,
-            match op {
-                Eq | Neq | GEq | LEq | Lt | Gt => None,
-                And | Or => Some(self.types.builtin(BuiltinType::Bool)),
-                _ => type_hint,
-            },
-        )?;
+        let lhs_hint = match op {
+            Eq | Neq | GEq | LEq | Lt | Gt => None,
+            And | Or => Some(self.types.builtin(BuiltinType::Bool)),
+            _ => type_hint,
+        };
+        let lhs_hint = self.literal_operand_hint(op, lhs, rhs, lhs_hint);
+        let lhs = self.lower_expr(lhs, lhs_hint)?;
 
         let rhs = self.lower_expr(
             rhs,

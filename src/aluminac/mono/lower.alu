@@ -2987,6 +2987,25 @@ impl Mono {
         }
     }
 
+    /// The type hint for the left operand of `op`: `hint`, unless the operand
+    /// is an untyped constant that it says nothing about. The type of one is
+    /// only a default (`i32`, `f64`), so it takes the type of the right one:
+    /// `1.0 - x` is an `f32` if `x` is.
+    fn literal_operand_hint(self: &mut Mono, op: BinOp, lhs: &Expr, rhs: &Expr, hint: &IrTy) -> &IrTy {
+        if op.is_shift() || op.is_logical() || !infer::is_untyped_constant(lhs) || infer::is_untyped_constant(rhs) {
+            return hint;
+        }
+        let is_float = infer::is_float_constant(lhs);
+        macro fits($ty) {
+            $ty.tag == IrTyTag::Builtin && (if is_float { $ty.builtin().is_float() } else { $ty.builtin().is_integer() })
+        }
+        if hint != self.ctx.no_hint && fits!(hint) {
+            return hint;
+        }
+        let ty = self.lower_expr_tentative(rhs).ty;
+        if !self.tentative_incomplete && fits!(ty) { ty } else { hint }
+    }
+
     /// The result type of a builtin binary operation (as alumina-boot's
     /// `typecheck_binary`), or none if the operands don't support it, in
     /// which case comparisons can still go through the operator protocols.
@@ -3279,6 +3298,7 @@ impl Mono {
                 } else {
                     self.expected_type
                 };
+                lhs_hint = self.literal_operand_hint(op, expr.lhs(), expr.rhs(), lhs_hint);
                 let ir_lhs = self.lower_expr_hinted(expr.lhs(), lhs_hint);
                 let ir_rhs = self.lower_expr_hinted(expr.rhs(), self.operand_hint(op, ir_lhs.ty));
                 let fallback_ty = if op.is_comparison() || op.is_logical() { self.ctx.bool_ty } else { ir_lhs.ty };

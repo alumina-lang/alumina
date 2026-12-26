@@ -1010,6 +1010,33 @@ pub struct Expr<'ast> {
 
 pub type ExprP<'ast> = &'ast Expr<'ast>;
 
+impl Expr<'_> {
+    /// Whether the expression is made of untyped numeric literals only (`5`, `-2.5`,
+    /// `1.0 / 255.0`), so that its type (`i32`, `f64`) is only a default.
+    pub fn is_untyped_constant(&self) -> bool {
+        use BinOp::*;
+        match self.kind {
+            ExprKind::Lit(Lit::Int(_, _, None) | Lit::Float(_, None)) => true,
+            ExprKind::Unary(UnOp::Neg, inner) => inner.is_untyped_constant(),
+            ExprKind::Binary(op, lhs, rhs) => match op {
+                And | Or | Eq | Neq | Lt | Gt | LEq | GEq => false,
+                LShift | RShift => lhs.is_untyped_constant(),
+                _ => lhs.is_untyped_constant() && rhs.is_untyped_constant(),
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether an untyped constant is a floating point one.
+    pub fn is_float_constant(&self) -> bool {
+        match self.kind {
+            ExprKind::Lit(Lit::Float(_, _)) => true,
+            ExprKind::Unary(_, inner) | ExprKind::Binary(_, inner, _) => inner.is_float_constant(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default, Copy, Clone)]
 pub struct MacroCtx {
     pub in_a_macro: bool,
