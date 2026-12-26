@@ -108,7 +108,7 @@ $(BOOT): $(BOOT_SOURCES)
 
 boot: $(BOOT)
 
-.PHONY: lint-boot test-boot test-boot-diag
+.PHONY: lint-boot test-boot test-boot-diag test-boot-std
 lint-boot:
 	cargo fmt -- --check
 	cargo clippy --all-targets
@@ -123,6 +123,13 @@ test-boot-diag: $(BOOT)
 	@printf '%s\n' $(BOOT_DIAG_TESTS) \
 		| xargs -P 8 -I '{}' python3 tools/diag.py '{}' $(BOOT) --sysroot $(SYSROOT)
 	@echo "$(words $(BOOT_DIAG_TESTS)) diagnostics tests passed"
+
+# The standard library's tests, compiled with alumina-boot.
+test-boot-std: $(BOOT)
+	@mkdir -p $(TESTS_DIR)
+	$(BOOT) --debug --cfg threading --cfg test --cfg test_std --sysroot $(SYSROOT) -o $(TESTS_DIR)/boot-std.c
+	$(CC) -w -o $(TESTS_DIR)/boot-std $(TESTS_DIR)/boot-std.c -lm -lpthread
+	$(TESTS_DIR)/boot-std $(TEST_FLAGS)
 
 ## ------------------------------ The grammar -------------------------------
 
@@ -336,7 +343,7 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 ## ---------------------------------- CI ------------------------------------
 
 .PHONY: check
-check: lint-boot test-boot test-boot-diag bootstrap check-node-kinds test examples
+check: lint-boot test-boot test-boot-diag test-boot-std bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 

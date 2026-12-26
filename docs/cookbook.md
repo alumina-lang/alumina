@@ -31,13 +31,14 @@ for word in "one  two\tthree".split_whitespace() {
 assert!("hello".starts_with("he") && "hello".contains("ll"));
 assert_eq!("hello".len(), 5);
 assert_eq!("hello"[1..3], "el");
+assert!("abc" == "abc" && "abc" < "abd");
 
 let shouted = "a-b-c".replace("-", "!");
 defer shouted.free();
-assert_eq!(shouted[..], "a!b!c");
+assert!(shouted[..] == "a!b!c");
 ```
 
-What makes a new string returns a [`StringBuf`](https://docs.alumina-lang.net/std/string/StringBuf.html), which owns its memory and can grow. `s[..]` is the slice of all of it, which the functions above take.
+What makes a new string returns a [`StringBuf`](https://docs.alumina-lang.net/std/string/StringBuf.html), which owns its memory and can grow. `s[..]` is the slice of all of it, which the functions above take, and which can be compared with other strings.
 
 ```rust
 use std::string::StringBuf;
@@ -98,7 +99,7 @@ println!("{}", u16::parse("http").unwrap_or(80)); // 80
 
 ## Align, pad and format numbers
 
-`{}` is the only placeholder. How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
+Each `{}` is replaced with the next value (`{0}` with the first one). How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
 
 ```rust
 use std::fmt::{debug, hex, pad_with, precision, repeat, zero_pad};
@@ -114,6 +115,8 @@ println!("{}", (1, "a").debug()); // (1, "a")
 # Input and output
 
 ## Read lines from the standard input
+
+(`lines` is also a function for strings, in `std::string`. Import only the one that is used, or call the other one as `std::string::lines(text)`.)
 
 ```rust,no_run
 use std::io::{BufferedReader, StdioStream, lines};

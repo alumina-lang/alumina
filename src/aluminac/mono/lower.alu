@@ -3018,8 +3018,16 @@ impl Mono {
             _ => "",
         };
         if !lang_name.is_empty() && self.ctx.get_lang_item(lang_name).is_some() {
-            // (As in alumina-boot, the right operand must coerce to the left's type.)
-            let rhs = self.check_and_coerce(ir_rhs, ir_lhs.ty, ir_rhs.span);
+            // The right operand must coerce to the left's type, except that a
+            // `&mut [T]` can be compared with a `&[T]` too.
+            if ir_lhs.ty.tag == IrTyTag::Slice && ir_rhs.ty.tag == IrTyTag::Slice && self.try_coerce(ir_rhs, ir_lhs.ty).is_none() {
+                ir_lhs = self.try_coerce(ir_lhs, ir_rhs.ty).unwrap_or(ir_lhs);
+            }
+            let rhs = if self.try_coerce(ir_rhs, ir_lhs.ty).is_some() {
+                self.check_and_coerce(ir_rhs, ir_lhs.ty, ir_rhs.span)
+            } else {
+                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs))
+            };
             return self.call_lang_fn(
                 lang_name,
                 &[ir_lhs.ty],
@@ -8017,8 +8025,17 @@ impl Mono {
                     recv_ty = recv_ty.inner();
                 }
                 let ty_name = self.ir_type_name(recv_ty);
-                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::unresolved_method(expr.span, expr.lhs().str_val(), ty_name),
-                    hints::method(self, expr, recv_ty));
+                let name = expr.lhs().str_val();
+                let error = if !hints::in_try(self, expr.span) {
+                    diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
+                } else if name == "is_ok" || name == "is_some" {
+                    diagnostics::CodeDiagnostic::generic_error(expr.span,
+                        std::fmt::format!("`?` cannot be used on `{}` here", ty_name).unwrap().as_slice())
+                } else {
+                    // (The first method that `?` calls was reported.)
+                    return self.mk_error();
+                };
+                self.emit_diag_with_hint(error, hints::method(self, expr, recv_ty));
             } else if ir_callee.ty.is_never() {
                 // (Reported, or the call is never made.)
                 return self.mk_never(ir_callee);

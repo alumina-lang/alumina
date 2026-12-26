@@ -262,7 +262,7 @@ fn main() { let s = StringBuf::new(); s.lines(); }
 use std::collections::Vector;
 fn main() { let v: Vector<i32> = Vector::new(); for (i, x) in v.enumerate() { println!("{} {}", i, x); } }
 
-> hint: search it with e.g. `v.iter().any(|x: i32| -> bool { x == 1 })`
+> hint: search it with `v.iter().any(|x: i32| -> bool { x == 1 })`
 use std::collections::Vector;
 fn main() { let v: Vector<i32> = Vector::new(); v.contains(1); }
 
@@ -369,3 +369,85 @@ fn main() { let _x = f(); }
 > error: type mismatch: expected '&mut main::C (of the instance for &[u8])', got '&mut main::C (of the instance for u8)'
 #[allow(unused_parameter)] fn f<T>(t: T) { struct C { t: T } static X: C; let _c: &mut C = &X; }
 fn main() { f(1u8); f("a"); }
+
+> error: `?` cannot be used on `Option<i32>` here
+> hint: the function returns a `Result`, and this is an `Option`: give the error, with `.ok_or(...)?`
+fn f() -> Result<i32, i32> { let x = i32::parse("5")?; Result::ok(x) }
+fn main() { let _x = f(); }
+
+> hint: the function returns a `Result`, and this is an `Option`: give the error, with `.ok_or(...)?` (and without `use std::option::try;`)
+use std::option::try;
+fn f() -> Result<i32, i32> { let x = i32::parse("5")?; Result::ok(x) }
+fn main() { let _x = f(); }
+
+> hint: `?` returns from the function if there is no value, so that has to return a `Result` (or an `Option`), not `()`
+fn main() { let _x = i32::parse("5")?; }
+
+> hint: here, `?` is that of `use std::option::try;`: for a `Result`, use it where that is not imported
+use std::option::try;
+fn f(a: Result<i32, i32>) -> Result<i32, i32> { let x = a?; Result::ok(x) }
+fn main() { let _x = f(Result::ok(1)); }
+
+> hint: `?` is for a `Result` (or an `Option`, with `use std::option::try;`)
+struct P { x: i32 }
+fn main() { let _x = P { x: 1 }?; }
+
+# ------------------- What methods are called elsewhere --------------------
+
+> hint: it is `len()`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); println!("{}", v.size()); }
+
+> hint: it is `extend_from_slice(...)`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::new(); s.push_str("a"); }
+
+> hint: it is `as_slice()`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::new(); println!("{}", s.as_str()); }
+
+> hint: it is `contains(...)`
+use std::collections::HashMap;
+fn main() { let m: HashMap<i32, i32> = HashMap::new(); println!("{}", m.contains_key(&1)); }
+
+> hint: it is `unwrap_or(...)`
+fn main() { println!("{}", Option::some(1).unwrap_or_default()); }
+
+> hint: a copy that can grow is `Vector::from_slice(x)`, or `StringBuf::from_slice(x)` for strings
+fn main() { let _s = "a".to_owned(); }
+
+# (Not for a type that does not have it.)
+> hint: did you mean `length_mm`?
+struct P { x: i32 }
+impl P { fn length_mm(self: &P) -> i32 { self.x } }
+fn main() { println!("{}", (P { x: 1 }).length_m()); }
+
+> error: could not resolve method 'size' on type 'P'
+struct P { x: i32 }
+fn main() { println!("{}", (P { x: 1 }).size()); }
+
+> hint: search it with `v.iter().any(|=y, x: &[u8]| -> bool { x == y })`
+use std::collections::Vector;
+fn main() { let v: Vector<&[u8]> = Vector::new(); let s: &[u8] = "a"; v.contains(s); }
+
+# ------------------------------ Comparisons -------------------------------
+
+> hint: compare a slice of it: `s[..]`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::from_slice("a"); println!("{}", s == "a"); }
+
+> hint: compare a slice of it: `s[..]`
+use std::string::StringBuf;
+fn main() { let s = StringBuf::from_slice("a"); println!("{}", "a" != s); }
+
+> hint: compare what the pointer points to: `*x`
+fn main() { let x = 1; let p = &x; println!("{}", p == 1); }
+
+# (Its `impl` is not that of the program.)
+> error: type `File` does not match `Equatable<File>` (missing method `equals`)
+use std::fs::File;
+fn f(a: &File, b: &File) -> bool { *a == *b }
+fn main() { println!("{}", f(null, null)); }
+
+> error: type mismatch: expected 'i64', got '&[u8]'
+fn main() { let _x: i64 = "5"; }

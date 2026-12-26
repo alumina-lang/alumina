@@ -34,6 +34,20 @@ fn std_macro(m: &Mono, span: Span) -> Option<&[u8]> {
     Option::some(expansions[span.expansion as usize - 1].macro_name)
 }
 
+/// Whether the code at `span` is that of `?`.
+fn in_try(m: &Mono, span: Span) -> bool {
+    std_macro(m, span).map(|name: &[u8]| -> bool { name == "try" }).unwrap_or(false)
+}
+
+/// For `?` in a function that does not return what it needs.
+fn try_return_type(m: &mut Mono) -> &[u8] {
+    if is_std_type(m.return_type, "Result") {
+        return "the function returns a `Result`, and this is an `Option`: give the error, with `.ok_or(...)?` (and without `use std::option::try;`)";
+    }
+    format!("`?` returns from the function if there is no value, so that has to return a `Result` (or an `Option`), not `{}`",
+        m.type_name(m.return_type)).unwrap().as_slice()
+}
+
 /// The type of the slice that a collection has as `as_slice()` (or an array
 /// is), if it is one.
 fn slice_type(m: &mut Mono, ty: &IrTy) -> Option<&IrTy> {
@@ -98,15 +112,20 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
             "to be formatted, a type needs a method `fmt` (see `std::fmt::Formattable`), which `{}` does not have",
             m.type_name(ty)).unwrap().as_slice());
     }
-    let in_try = std_macro(m, call.span).map(|name: &[u8]| -> bool { name == "try" }).unwrap_or(false);
-    if in_try {
-        return if name == "is_ok" && is_std_type(ty, "Option") {
-            Option::some("for `?` on an `Option`, add `use std::option::try;`")
+    if in_try(m, call.span) {
+        return Option::some(if name == "is_ok" && is_std_type(ty, "Option") {
+            if is_std_type(m.return_type, "Option") {
+                "for `?` on an `Option`, add `use std::option::try;`"
+            } else if is_std_type(m.return_type, "Result") {
+                "the function returns a `Result`, and this is an `Option`: give the error, with `.ok_or(...)?`"
+            } else {
+                try_return_type(m)
+            }
         } else if name == "is_some" && is_std_type(ty, "Result") {
-            Option::some("here, `?` is that of `use std::option::try;`: for a `Result`, use it where that is not imported")
+            "here, `?` is that of `use std::option::try;`: for a `Result`, use it where that is not imported"
         } else {
-            Option::some("`?` is for a `Result` (or an `Option`, with `use std::option::try;`)")
-        };
+            "`?` is for a `Result` (or an `Option`, with `use std::option::try;`)"
+        });
     }
 
     let receiver = code_at(m, call.lhs().lhs().span, "x");
@@ -161,7 +180,7 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
     if function.is_some() {
         return function;
     }
-    let foreign = foreign_method(ty, name, receiver, slice.is_some() || ty.tag == IrTyTag::Slice);
+    let foreign = foreign_method(m, call, ty, receiver, if ty.tag == IrTyTag::Slice { Option::some(ty) } else { slice });
     if foreign.is_some() {
         return foreign;
     }
@@ -202,8 +221,24 @@ fn is_iterator_method(m: &Mono, name: &[u8]) -> bool {
     false
 }
 
-/// For methods that other languages (Rust) have.
-fn foreign_method(ty: &IrTy, name: &[u8], receiver: &[u8], is_list: bool) -> Option<&[u8]> {
+/// For methods that other languages (Rust) have. `slice` is the type of slice
+/// that the value has or is, if any.
+fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: Option<&IrTy>) -> Option<&[u8]> {
+    let name = call.lhs().str_val();
+    // What it is called here, if the type has that.
+    let method: &[u8] = switch name {
+        "size", "length" => "len",
+        "push_str", "append" => "extend_from_slice",
+        "as_str" => "as_slice",
+        "contains_key" => "contains",
+        "unwrap_or_default" => "unwrap_or",
+        _ => "",
+    };
+    if !method.is_empty() {
+        m.find_method_in_scope(ty, method)?;
+        return Option::some(format!("it is `{}({})`", method, if method == "len" || method == "as_slice" { "" } else { "..." })
+            .unwrap().as_slice());
+    }
     let hint = switch name {
         "to_string" => format!("a value is formatted with `std::fmt::format!(\"{{}}\", {})`", receiver).unwrap().as_slice(),
         "parse" => {
@@ -212,27 +247,26 @@ fn foreign_method(ty: &IrTy, name: &[u8], receiver: &[u8], is_list: bool) -> Opt
             }
             format!("a number is parsed with the function of its type, e.g. `i32::parse({})`", receiver).unwrap().as_slice()
         }
-        "contains", "swap" => {
-            if !is_list {
-                return Option::none();
-            }
-            if name == "contains" {
-                format!("search it with e.g. `{}.iter().any(|x: i32| -> bool {{ x == 1 }})`", receiver).unwrap().as_slice()
+        "contains" => {
+            let elem = m.type_name(slice?.inner());
+            let is_literal = call.args().len() == 1 && (call.args()[0].tag == ExprTag::IntLit || call.args()[0].tag == ExprTag::StringLit);
+            if is_literal {
+                format!("search it with `{}.iter().any(|x: {}| -> bool {{ x == {} }})`", receiver, elem,
+                    code_at(m, call.args()[0].span, "...")).unwrap().as_slice()
             } else {
-                format!("swap two elements with `std::mem::swap(&{0}[i], &{0}[j])`", receiver).unwrap().as_slice()
+                format!("search it with `{}.iter().any(|=y, x: {}| -> bool {{ x == y }})`", receiver, elem).unwrap().as_slice()
             }
         }
-        "size", "length" => "it is `len()`",
+        "swap" => {
+            slice?;
+            format!("swap two elements with `std::mem::swap(&{0}[i], &{0}[j])`", receiver).unwrap().as_slice()
+        }
         "to_owned", "to_vec" => {
             if ty.tag != IrTyTag::Slice {
                 return Option::none();
             }
             "a copy that can grow is `Vector::from_slice(x)`, or `StringBuf::from_slice(x)` for strings"
         }
-        "push_str", "append" => "it is `extend_from_slice`",
-        "as_str" => "it is `as_slice()`, or `x[..]`",
-        "contains_key" => "it is `contains`",
-        "unwrap_or_default" => "give the value: `unwrap_or(...)`",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -257,7 +291,7 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
     if expr.tag == ExprTag::Assign && expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::Bool {
         return Option::some("`=` assigns, `==` compares");
     }
-    if is_string(ty) && expected.tag == IrTyTag::Builtin && expected.builtin().is_integer()
+    if is_string(ty) && expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::U8
         && expr.tag == ExprTag::StringLit && expr.str_val().len() == 1 {
         return Option::some("a byte is written with single quotes: `'a'`");
     }
@@ -266,8 +300,7 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
 
 /// For making a value of type `ty` (at `span`) one of the expected type.
 fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[u8]> {
-    let in_try = std_macro(m, span).map(|name: &[u8]| -> bool { name == "try" }).unwrap_or(false);
-    if in_try && is_std_type(ty, "Result") && is_std_type(expected, "Result") {
+    if in_try(m, span) && is_std_type(ty, "Result") && is_std_type(expected, "Result") {
         return Option::some("`?` returns the error as it is: convert it before, with `.map_err(...)?`");
     }
     if expected.tag == IrTyTag::Pointer && expected.inner().same_as(ty) {
@@ -310,9 +343,8 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
 /// For a call in a macro of the standard library whose type arguments do not
 /// follow, or any other.
 fn type_arguments(m: &mut Mono, span: Span) -> &[u8] {
-    if std_macro(m, span).map(|name: &[u8]| -> bool { name == "try" }).unwrap_or(false) {
-        return format!("`?` returns from the function if there is no value, so that has to return a `Result` (or an `Option`), not `{}`",
-            m.type_name(m.return_type)).unwrap().as_slice();
+    if in_try(m, span) {
+        return try_return_type(m);
     }
     "its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)"
 }
@@ -349,9 +381,29 @@ fn operator(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy) -> Option<&[u8]> {
     Option::none()
 }
 
+/// For a comparison of values of different types.
+fn comparison(m: &mut Mono, lhs: &IrExpr, rhs: &IrExpr) -> Option<&[u8]> {
+    for (value, other) in [(lhs, rhs), (rhs, lhs)] {
+        let slice = slice_type(m, value.ty);
+        if slice.is_some() && other.ty.tag == IrTyTag::Slice && slice.unwrap().inner().same_as(other.ty.inner()) {
+            return Option::some(format!("compare a slice of it: `{}[..]`", code_at(m, value.span, "x")).unwrap().as_slice());
+        }
+    }
+    Option::none()
+}
+
 /// For a protocol that a type does not match.
 fn protocol(m: &mut Mono, ty: &IrTy, proto: &IrTy) -> Option<&[u8]> {
-    if proto.tag != IrTyTag::Protocol || ty.tag != IrTyTag::Struct && ty.tag != IrTyTag::Enum {
+    if proto.tag != IrTyTag::Protocol {
+        return Option::none();
+    }
+    // (Only for types that the program can add it to.)
+    let is_own = switch ty.tag {
+        IrTyTag::Struct => !ty.struct_ref().is_union && !ty.struct_ref().namespace.starts_with("std"),
+        IrTyTag::Enum => true,
+        _ => false,
+    };
+    if !is_own {
         return Option::none();
     }
     let def = m.ctx.protocol_defs.get(&proto.proto_id())?;
