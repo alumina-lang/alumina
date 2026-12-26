@@ -711,28 +711,25 @@ impl ScopeArena {
 
     /// The generic parameters of the functions (and of the `impl`s and
     /// protocols of these) that `scope_idx` is in, innermost first; none for
-    /// what is not in a function. Those that are shadowed are left out.
-    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<(&[u8], Id)> {
-        let result: Vector<(&[u8], Id)> = Vector::new();
-        let in_function = false;
+    /// what is not in a function.
+    fn enclosing_generic_params(self: &ScopeArena, scope_idx: Option<u32>) -> Vector<Id> {
+        let result: Vector<Id> = Vector::new();
+        if scope_idx.is_none() || !self.is_in_function(scope_idx.unwrap()) {
+            return result;
+        }
         while scope_idx.is_some() {
             let scope = self.get(scope_idx.unwrap());
-            in_function = in_function || scope.kind == ScopeKind::Function;
             let first = result.len();
-            for (name, item) in scope.items {
-                if item.kind.tag == NamedItemTag::GenericParam
-                    && !result.iter().any(|=name, p: (&[u8], Id)| -> bool { p.0 == name }) {
-                    result.push((name, item.kind.id()));
+            for (_name, item) in scope.items {
+                if item.kind.tag == NamedItemTag::GenericParam {
+                    result.push(item.kind.id());
                 }
             }
             // (The items are not in order.)
-            std::cmp::sort_by(result[first..], |a: &(&[u8], Id), b: &(&[u8], Id)| -> std::cmp::Ordering {
-                a.1._value.compare(&b.1._value)
+            std::cmp::sort_by(result[first..], |a: &Id, b: &Id| -> std::cmp::Ordering {
+                a._value.compare(&b._value)
             });
             scope_idx = scope.parent;
-        }
-        if !in_function {
-            result.clear();
         }
         result
     }

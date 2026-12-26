@@ -258,7 +258,7 @@ fn add<T>(x: T, y: T) -> T {
 
 The body of generic function is not type-checked until the function is monomorphized with concrete types as arguments. See [protocols and mixins](#protocols-and-mixins) for a way to constrain the type arguments to only ones meaningful for the function.
 
-Function bodies can contain other item definitions (e.g. nested functions, constants, types, etc.) and they are local to the function. If the function is generic, they can use its generic parameters, but a `static` is the same one in all instances of the function.
+Function bodies can contain other item definitions (e.g. nested functions, constants, types, etc.) and they are local to the function.
 
 ```rust
 fn main() {
@@ -278,7 +278,7 @@ fn main() {
 }
 ```
 
-In a generic function, they can use its parameters. Structs and constants are then different ones for each instance of the function (with `aluminac`; `alumina-boot` does not support this), while there is only one of each `static`:
+If the function is generic, they can use its parameters. Types and constants that do are different ones for each instance of the function (`alumina-boot` supports this only for functions and protocols, not for the fields of types), but there is only one of each `static`:
 
 ```rust
 fn swapped<A, B>(a: A, b: B) -> usize {

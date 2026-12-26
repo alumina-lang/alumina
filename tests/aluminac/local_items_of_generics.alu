@@ -149,6 +149,40 @@ fn through<T>(v: T) -> usize {
     m.deep() * 100 + SIZE
 }
 
+// Names mean what they do where they are written, also if they are used
+// through another item from where they mean something else.
+fn shadowed_parameter<T>(_v: T) -> usize {
+    struct Value { t: T }
+    fn inner<T>() -> usize {
+        struct Other { t: T, v: Value }
+        size_of::<Other>()
+    }
+    inner::<u8>()
+}
+
+fn shadowed_item<T>(_v: T) -> usize {
+    struct Value { t: T }
+    struct Middle { v: Value }
+    fn inner() -> usize {
+        struct Value { u: u8 }
+        struct Other { m: Middle }
+        size_of::<Other>() * 10 + size_of::<Value>()
+    }
+    inner()
+}
+
+// A comment or the name of a field is not a use of a parameter called n.
+fn same_name<n>(_v: n, d: i32) -> i32 {
+    // (There would be no end of the instances.)
+    struct Level {
+        // the n of the level
+        n: i32
+    }
+    impl Level { fn get(self: &Level) -> i32 { self.n } }
+    let level = Level { n: d };
+    if level.get() == 0 { 0 } else { 1 + same_name(level, d - 1) }
+}
+
 fn main() -> i32 {
     let (size, size_of_v) = (Outer { k: 1u8 }).sizes(1u32);
     assert_eq!(size, 12);
@@ -180,6 +214,11 @@ fn main() -> i32 {
     assert_eq!(next_id("a"), 2);
     assert_eq!(through(1u8), 201);
     assert_eq!(through(1u64), 1608);
+    assert_eq!(shadowed_parameter(1u8), 2);
+    assert_eq!(shadowed_parameter(1u64), 16);
+    assert_eq!(shadowed_item(1u8), 11);
+    assert_eq!(shadowed_item(1u64), 81);
+    assert_eq!(same_name(1u8, 5), 5);
     assert_eq!(count::<u8>() + count::<u32>() + count::<u8>(), 6);
     0
 }

@@ -560,18 +560,20 @@ impl ExprParser {
     }
 
     /// Whether an item is a variable of a function around the closure that
-    /// this is in, which the closure does not bind.
+    /// this is in, which the closure does not bind, or around the item.
     fn is_unbound_variable(self: &ExprParser, item: scope::NamedItem, name: &[u8]) -> bool {
         switch item.kind.tag {
             scope::NamedItemTag::Local, scope::NamedItemTag::Param, scope::NamedItemTag::BoundValue =>
-                self.ctx.scopes.is_outside_closure(self.scope_idx, name),
+                self.ctx.is_outside_item(item, name) || self.ctx.scopes.is_outside_closure(self.scope_idx, name),
             _ => false,
         }
     }
 
     fn report_unbound(self: &ExprParser, node: Node, name: &[u8]) {
         self.ctx.error(node, std::fmt::format!("cannot reference `{}` in a nested function", name).unwrap().as_slice());
-        self.ctx.diag.hint(std::fmt::format!("bind it: `|={0}|` for its value, `|&{0}|` to refer to it", name).unwrap().as_slice());
+        if self.ctx.scopes.is_outside_closure(self.scope_idx, name) {
+            self.ctx.diag.hint(std::fmt::format!("bind it: `|={0}|` for its value, `|&{0}|` to refer to it", name).unwrap().as_slice());
+        }
     }
 
     /// Report a path that resolves to nothing (as alumina-boot words it).

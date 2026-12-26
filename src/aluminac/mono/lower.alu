@@ -44,7 +44,9 @@ struct Mono {
     const_replacements: HashMap<usize, StaticForVariable>,
     // While the type arguments of a method of a local type are inferred
     // (see enter_type): what the generic parameters stand for in the call's
-    // arguments.
+    // arguments. E.g. in `f<T>`, for `s.m(T::x())` where `s` is a local type
+    // of another instance of `f`, `m`'s parameters have the `T` of that
+    // instance, but `T::x()` has that of the one being lowered.
     caller_type_map: Option<HashMap<usize, &IrTy>>,
     // Index (plus one) in ir_functions of the function whose body we are
     // currently lowering, 0 if none.
@@ -1042,11 +1044,7 @@ impl Mono {
                                     return self.mono_struct(sd.unwrap(), args_ty.elems());
                                 }
                             } else if t.tag == IrTyTag::Enum {
-                                let id_val = t.enum_ref().id._value;
-                                let ed = self.ctx.enum_defs.get(&id_val);
-                                if ed.is_some() {
-                                    return t;
-                                }
+                                return t;
                             }
                         }
                     }
@@ -1564,7 +1562,8 @@ impl Mono {
         //    among `def.generic_params` (e.g. `sum<SliceIterator<i32>, i32>`
         //    vs `sum<SliceIterator<usize>, usize>`), so they are part of it.
         let cache_key = MonoKey::new(def.id, type_args);
-        if self.ctx.local_fn_ids.contains(&def.id._value) {
+        let is_exported = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Export });
+        if self.ctx.local_fn_ids.contains(&def.id._value) && !(is_exported && def.captures.is_empty()) {
             cache_key.outer = self.enclosing_instance(def.id._value);
         }
         cache_key.args = self.concat_types(type_args, self.current_types(def.captures));

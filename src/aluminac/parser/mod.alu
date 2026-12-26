@@ -63,6 +63,9 @@ struct ParseContext {
     pending_impls: Vector<PendingImpl>,
     pending_mixins: Vector<PendingMixin>,
     pending_macros: Vector<PendingMacro>,
+    /// The scope that the item being parsed is in, whose variables it cannot
+    /// use (see `is_outside_item`).
+    item_scope: Option<u32>,
     /// See `Pass2::type_captures`.
     type_captures: HashMap<u32, &[Id]>,
 
@@ -214,6 +217,7 @@ impl ParseContext {
             pending_impls: Vector::new(),
             pending_mixins: Vector::new(),
             pending_macros: Vector::new(),
+            item_scope: Option::none(),
             type_captures: HashMap::new(),
             macro_defs: HashMap::new(),
             macro_name_to_id: HashMap::new(),
@@ -442,6 +446,28 @@ impl ParseContext {
             lint: if lint == "warnings" { "" } else { lint },
             action: action,
         });
+    }
+
+    /// Parse an item that is declared in `scope_idx`, until `leave_item`.
+    fn enter_item(self: &mut ParseContext, scope_idx: u32) -> Option<u32> {
+        let outer = self.item_scope;
+        self.item_scope = Option::some(scope_idx);
+        outer
+    }
+
+    fn leave_item(self: &mut ParseContext, outer: Option<u32>) {
+        self.item_scope = outer;
+    }
+
+    /// Whether `variable`, called `name`, is one of the function around the
+    /// item being parsed.
+    fn is_outside_item(self: &ParseContext, variable: scope::NamedItem, name: &[u8]) -> bool {
+        if self.item_scope.is_none() {
+            return false;
+        }
+        let outer = self.scopes.resolve_local(self.item_scope.unwrap(), name);
+        outer.is_some() && outer.unwrap().kind.tag == variable.kind.tag
+            && outer.unwrap().kind.id()._value == variable.kind.id()._value
     }
 
     /// Report a path that resolves to nothing.
