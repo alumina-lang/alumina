@@ -458,6 +458,15 @@ fn find(self: &[u8], needle: &[u8]) -> Option<usize> {
         return Option::none();
     }
 
+    if runtime::in_const_context() {
+        for i in 0usize..self.len() {
+            if self[i..].starts_with(needle) {
+                return Option::some(i);
+            }
+        }
+        return Option::none();
+    }
+
     let ret = libc::memmem(
         &self[0] as &void,
         self.len(),
@@ -483,6 +492,15 @@ fn find(self: &[u8], needle: &[u8]) -> Option<usize> {
 /// ```
 fn find_char(self: &[u8], needle: u8) -> Option<usize> {
     if self.len() == 0 {
+        return Option::none();
+    }
+
+    if runtime::in_const_context() {
+        for i in 0usize..self.len() {
+            if self[i] == needle {
+                return Option::some(i);
+            }
+        }
         return Option::none();
     }
 
@@ -854,6 +872,18 @@ mod tests {
         assert!(!"".starts_with("world"));
         assert!(!"hello world".starts_with("world"));
         assert!(!"hello world".starts_with("hello world hello world"));
+    }
+
+    #[test]
+    fn find_in_constants() {
+        const FOUND = "hello world".find("wor");
+        const NOT_FOUND = "hello world".find("worlds");
+        const CHAR = "hello world".find_char('o');
+        const PARTS: usize = "a, b, c".split(", ").count();
+        assert_eq!(FOUND, Option::some(6usize));
+        assert_eq!(NOT_FOUND, Option::none());
+        assert_eq!(CHAR, Option::some(4usize));
+        assert_eq!(PARTS, 3);
     }
 
     #[test]
