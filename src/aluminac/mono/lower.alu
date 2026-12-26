@@ -347,7 +347,7 @@ impl Mono {
     fn alloc(self: &mut Mono, e: IrExpr) -> &IrExpr {
         // How many of its children are always evaluated.
         let operands = switch e.tag {
-            IrTag::Block, IrTag::Loop, IrTag::Defer, IrTag::Let => 0usize,
+            IrTag::Block, IrTag::Loop, IrTag::Defer => 0usize,
             IrTag::If, IrTag::While => 1usize,
             IrTag::Binary => if !e.bin_op().is_logical() {
                 2usize
@@ -1862,6 +1862,11 @@ impl Mono {
     /// `unit_note` explains where an implicit `()` branch comes from.
     fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: Span, unit_note: &[u8]) -> &IrTy {
         let result_ty = self.ctx.never_ty;
+        if !branches.iter().all(|b: &IrExpr| -> bool { b.ty.is_never() }) {
+            for b in branches.iter_mut() {
+                *b = self.mk_never(*b);
+            }
+        }
         for (i, branch) in branches.iter().enumerate() {
             if branch.ty.is_never() || branch.ty == result_ty {
                 continue;
@@ -3946,7 +3951,7 @@ impl Mono {
         let value = expr.opt_expr().unwrap();
         let ty = ctx.break_value_ty;
         let allows_value = ctx.allows_value;
-        let ir_val = if ctx.has_value {
+        let ir_val = if ctx.has_value && !ty.is_never() {
             self.lower_expr_coerced(value, ty)
         } else if !ty.is_void() {
             self.lower_expr_adapted(value, ty)
@@ -3965,7 +3970,7 @@ impl Mono {
         // the value may have grown the contexts.)
         ctx = &self.loop_contexts[ctx_idx];
         ctx.has_break = true;
-        if !ctx.has_value {
+        if !ctx.has_value || ctx.break_value_ty.is_never() {
             ctx.break_value_ty = ir_val.ty;
             ctx.has_value = true;
         }
@@ -6074,7 +6079,7 @@ impl Mono {
         if val.ty.same_as(expected_ty) { return Option::some(val); }
 
         // Bottom type matches anything
-        if val.ty.tag == IrTyTag::Never { return Option::some(val); }
+        if val.ty.tag == IrTyTag::Never { return Option::some(self.mk_never(val)); }
 
         // `()` is a type like any other.
         if val.ty.is_void() || expected_ty.is_void() { return Option::none(); }

@@ -193,7 +193,7 @@ This is for working on the compiler, or for systems without releases (such as mu
 - A C compiler (GCC or Clang) and Make
 - A Rust toolchain (`rustup install stable`), for `alumina-boot`
 - LLVM 22 (e.g. `apt install llvm-22-dev` from [apt.llvm.org](https://apt.llvm.org), or `brew install llvm`). If `llvm-config-22` is not on your `PATH`, pass `LLVM_CONFIG=/path/to/llvm-config` to `make`.
-- Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli` or `cargo install tree-sitter-cli`)
+- Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli@0.26.5` or `cargo install tree-sitter-cli --version 0.26.5`)
 - The Tree-sitter library:
   ```bash
   git clone https://github.com/tree-sitter/tree-sitter
