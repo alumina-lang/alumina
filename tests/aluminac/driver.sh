@@ -1,0 +1,110 @@
+#!/bin/bash
+# Tests of aluminac's command line: how it finds the standard library, and what
+# it says when something is wrong with the arguments or the files.
+#
+# Usage:
+#   ./tests/aluminac/driver.sh [path-to-aluminac]
+
+set -u
+
+ALUMINAC="$(realpath "${1:-build/debug/aluminac}")"
+SYSROOT="$(realpath "$(dirname "$0")/../../sysroot")"
+FAIL=0
+unset ALUMINA_SYSROOT
+
+DIR="$(mktemp -d)"
+trap 'rm -rf "$DIR"' EXIT
+cd "$DIR" || exit 1
+
+# check <name> <expected exit code> <expected part of the output> <command...>
+check() {
+    local name="$1" code="$2" expected="$3" output actual
+    shift 3
+    output="$("$@" 2>&1)"
+    actual=$?
+    if [ "$actual" -eq "$code" ] && [[ "$output" == *"$expected"* ]]; then
+        echo "test $name ... ok"
+    else
+        echo "test $name ... FAIL (exit code $actual, expected $code and \`$expected\`)"
+        echo "$output" | sed 's/^/    /'
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+# compile_and_run <aluminac> [options...]
+compile_and_run() {
+    rm -f hello
+    "$@" hello.alu -o hello && ./hello
+}
+
+cat > hello.alu <<'ALU'
+fn main() {
+    println!("Hello, world!");
+}
+ALU
+
+echo 'fn main() {}' > other.alu
+echo '#[export] fn helper() -> i32 { 1 }' > no_main.alu
+
+# (Neither the method nor the local function is the program's `main`.)
+cat > only_main.alu <<'ALU'
+struct Method {}
+impl Method {
+    fn main(self: &Method) -> i32 { 1 }
+}
+
+fn main() {
+    fn local() -> i32 {
+        fn main() -> i32 { 2 }
+        main()
+    }
+    println!("{} {}", Method {}.main(), local());
+}
+ALU
+
+echo '#[export] fn main(_argc: i32, _argv: &&u8) -> i32 { 7 }' > exported_main.alu
+echo 'mod inner { fn main() {} }' > inline_module_main.alu
+
+# An installation: the standard library is found next to the compiler, also
+# through a symbolic link to it.
+mkdir -p prefix/bin prefix/share links
+cp "$ALUMINAC" prefix/bin/aluminac
+cp -R "$SYSROOT" prefix/share/alumina
+ln -s ../prefix/bin/aluminac links/aluminac
+# A compiler on its own.
+cp "$ALUMINAC" alone
+
+check version 0 "aluminac " "$ALUMINAC" --version
+check help 0 "Usage: aluminac" "$ALUMINAC" --help
+check sysroot_in_repository 0 "Hello, world!" compile_and_run "$ALUMINAC"
+check sysroot_installed 0 "Hello, world!" compile_and_run prefix/bin/aluminac
+check sysroot_through_link 0 "Hello, world!" compile_and_run links/aluminac
+check sysroot_option 0 "Hello, world!" compile_and_run ./alone --sysroot "$SYSROOT"
+check sysroot_environment 0 "Hello, world!" compile_and_run env ALUMINA_SYSROOT="$SYSROOT" ./alone
+check no_sysroot 1 "could not resolve the path \`println\`" "$ALUMINAC" --no-sysroot hello.alu
+check no_sysroot_object 0 "" ./alone --no-sysroot -c no_main.alu -o no_main.o
+check sysroot_not_found 1 "cannot find the standard library" ./alone hello.alu
+check sysroot_wrong 1 "cannot read the standard library in \`nowhere\`" "$ALUMINAC" --sysroot nowhere hello.alu
+check no_source_files 1 "no source files" "$ALUMINAC"
+check no_main 1 "the program has no \`main\` function" "$ALUMINAC" no_main.alu
+check no_main_object 0 "" "$ALUMINAC" -c no_main.alu -o no_main.o
+compile_and_run_only_main() {
+    "$ALUMINAC" only_main.alu -o only_main && ./only_main
+}
+check other_functions_named_main 0 "1 2" compile_and_run_only_main
+compile_and_run_exported_main() {
+    "$ALUMINAC" exported_main.alu -o exported_main && ./exported_main
+}
+check exported_main 7 "" compile_and_run_exported_main
+check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" inline_module_main.alu
+check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
+check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
+check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
+check output_directory_missing 1 "cannot write \`nowhere/hello.o\`" "$ALUMINAC" hello.alu -o nowhere/hello
+check link_error 1 "linking failed" "$ALUMINAC" hello.alu -o hello --link-args -lno_such_library
+
+if [ "$FAIL" -ne 0 ]; then
+    echo "$FAIL failed"
+    exit 1
+fi
+echo "all passed"

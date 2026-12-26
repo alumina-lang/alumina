@@ -156,7 +156,7 @@ alias aluminac='podman run -v $(pwd):/workspace ghcr.io/alumina-lang/aluminac:la
 # With Docker
 alias aluminac='docker run -u $(id -u ${USER}):$(id -g ${USER}) -v $(pwd):/workspace ghcr.io/alumina-lang/aluminac:latest'
 
-aluminac hello_world=./examples/hello_world.alu -o hello
+aluminac examples/hello_world.alu -o hello
 ./hello
 ```
 
@@ -194,14 +194,14 @@ builds `alumina-boot`, bootstraps `aluminac` with it and leaves `./aluminac` (a 
 
 ## Using the compiler
 
-Source files are given as `<module path>=<file>` (e.g. `hello_world=./hello.alu`, `my::module=./my/module.alu`); the program's `main` is in one of them:
-
 ```bash
-./aluminac --sysroot ./sysroot hello_world=./examples/hello_world.alu -o hello_world
+./aluminac examples/hello_world.alu -o hello_world
 ./hello_world
 ```
 
-The standard library is found with `--sysroot`, or through `ALUMINA_SYSROOT` (e.g. `$PREFIX/share/alumina` when installed). Some useful options:
+A program with several modules is given as all of its files. A file is the module of the same name, or the one given as `<module path>=<file>` (e.g. `my::module=./my/module.alu`); the program's `main` is in one of them.
+
+`aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `-g`: debug information (see [Debugging](#debugging))

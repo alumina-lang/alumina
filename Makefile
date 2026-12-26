@@ -216,7 +216,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-diag test-debuginfo test-docs cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -233,6 +233,10 @@ test-unit: $(TESTS_DIR)/aluminac
 test-features: $(ALUMINAC) $(MINICORO)
 	./tests/aluminac/run_tests.sh $(ALUMINAC) $(TEST_FILTER)
 
+# aluminac's command line (how it finds the standard library, its errors).
+test-driver: $(ALUMINAC)
+	./tests/aluminac/driver.sh $(ALUMINAC)
+
 # The diagnostics tests (tests/diag): the errors and warnings on the lines
 # the annotations give.
 test-diag: $(ALUMINAC)
@@ -247,7 +251,7 @@ test-debuginfo: $(ALUMINAC)
 test-docs: $(BUILD_DIR)/doctest
 	$< $(TEST_FLAGS)
 
-test: test-unit test-features test-std test-lang test-libraries test-diag test-debuginfo test-docs
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
@@ -304,8 +308,8 @@ check: lint-boot test-boot bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 
-# aluminac finds the sysroot through ALUMINA_SYSROOT (or --sysroot); set it to
-# $(PREFIX)/share/alumina. (Build with RELEASE=1 for an optimized compiler.)
+# aluminac finds the sysroot in ../share/alumina, relative to itself. (Build
+# with RELEASE=1 for an optimized compiler.)
 # alumina-lldb is lldb with the formatters for Alumina's types.
 .PHONY: install install-boot
 install: $(ALUMINAC)

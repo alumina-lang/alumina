@@ -122,6 +122,46 @@ fn set_current_dir(path: fs::Path) -> Result<()> {
     Result::ok(())
 }
 
+/// Returns the path of the running program's executable.
+///
+/// The path is absolute, with symbolic links resolved. It is an error if the
+/// executable has been moved or removed since it was started.
+///
+/// ## Example
+/// ```
+/// let exe = std::process::current_exe().unwrap();
+/// defer exe.free();
+///
+/// assert!(exe.as_path().is_absolute());
+/// ```
+fn current_exe() -> Result<fs::PathBuf> {
+    use ffi::CString;
+
+    #[cfg(target_os = "macos")]
+    let path = {
+        // (With no room for the path, it sets the size that is needed.)
+        let size = 0u32;
+        internal::_NSGetExecutablePath(null, &size);
+
+        let buf = mem::slice::alloc::<libc::c_char>(size as usize);
+        internal::_NSGetExecutablePath(&buf[0], &size);
+        CString::from_raw(&buf[0])
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let path = CString::from_slice("/proc/self/exe");
+    defer path.free();
+
+    let resolved = libc::realpath(path.ptr, null);
+    if resolved == null {
+        return Result::err(Error::from_errno());
+    }
+    let resolved = CString::from_raw(resolved);
+    defer resolved.free();
+
+    Result::ok(fs::PathBuf::from_str(resolved[..]))
+}
+
 /// Describes the result of a process after it has terminated.
 struct ExitStatus {
     _wait_status: libc::c_int
@@ -584,6 +624,9 @@ mod internal {
 
     extern "C" static environ: &&libc::c_char;
 
+    #[cfg(target_os = "macos")]
+    extern "C" fn _NSGetExecutablePath(buf: &mut libc::c_char, size: &mut u32) -> libc::c_int;
+
     fn maybe_read_to_end<S1: Readable<S1>>(src: &mut S1, dst: &mut StringBuf) -> Result<bool> {
         let maybe_n = src.read_to_end(dst);
         if maybe_n.is_ok() {
@@ -847,6 +890,16 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout[..] as &[u8], "Hello, World!\n");
         assert_eq!(output.stderr[..] as &[u8], &[]);
+    }
+
+    #[test]
+    fn test_current_exe() {
+        let exe = current_exe().unwrap();
+        defer exe.free();
+
+        assert!(exe.as_path().is_absolute());
+        // The program can be found there.
+        fs::File::open(exe.as_path()).unwrap().close().unwrap();
     }
 
     #[test]

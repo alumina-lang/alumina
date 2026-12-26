@@ -60,7 +60,6 @@ RUN apt-get update && \
 
 COPY --from=builder /alumina/dist/ /
 
-ENV ALUMINA_SYSROOT=/usr/share/alumina
 WORKDIR /workspace
 
 # (The image works: aluminac compiles and links a program.)
