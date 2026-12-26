@@ -1,5 +1,7 @@
 # Alumina language guide <!-- omit from toc -->
 
+New to Alumina? [Getting started](./getting_started.md) goes through installing the compiler and writing a first program.
+
 This is a short guide of the notable features of the Alumina programming language. It is not a complete reference, but it should be enough to get you started. See also the [standard library documentation](https://docs.alumina-lang.net) and the examples in the [examples folder](../examples/).
 
 With regards to syntax, the language is very similar to Rust and in terms of semantics it is very similar to C. Generics are similar to C++ templates, except there is no overloading or template specialization. When in doubt, referring to those languages is the best way to go.
@@ -85,33 +87,33 @@ mod demo {
 }
 ```
 
-There is a convention that the directory structure follows the module structure, for example the above example could equivalently be split into multiple files. Currently the compiler does not enforce this and any file can represent a module at any location.
+There is a convention that the directory structure follows the module structure, for example the above example could equivalently be split into multiple files. The compiler does not enforce this: a file is a module of the same name, unless it is given another path on the command line (`aluminac math.alu math::regular=math/regular.alu math::indiana=math/indiana.alu demo.alu`).
 
 ```
 .
 ├── math/
 │     ├── regular.alu
 │     └── indiana.alu
-├─  math.alu
+├── math.alu
 └── demo.alu
 ```
 
-```rust
+```rust,ignore
 // math.alu
 const ZERO = 0;
 ```
 
-```rust
+```rust,ignore
 // regular.alu
 const PI = 3.14159;
 ```
 
-```rust
+```rust,ignore
 // indiana.alu
 const PI = 3.2;
 ```
 
-```rust
+```rust,ignore
 // demo.alu
 fn print() {
     println!("ZERO: {}", math::ZERO);
@@ -126,7 +128,7 @@ Alumina is a two-pass compiler, all items are collected first and all names are 
 
 Within the same non-linear scope names must be unique (even if they are of different kinds). In linear scopes a later definition of a name shadows the previous one.
 
-```rust
+```rust,compile_fail
 mod sample {
     struct Foo {}
     fn Foo() {} // error: duplicate name `Foo`
@@ -223,14 +225,14 @@ fn main() {
 }
 ```
 
-```rust
+```rust,exit=42
 fn main() -> i32 {
     42
 }
 ```
 
-```rust
-fn main(args: &[&[]]) -> i32 {
+```rust,exit=1
+fn main(args: &[&[u8]]) -> i32 {
     if args.len() > 1 {
         for arg in args[1..] {
             println!("{}", arg);
@@ -290,6 +292,9 @@ fn add(x: i32, y: i32) -> i32 {
 
 ```c
 // main.c
+#include <stdint.h>
+#include <stdio.h>
+
 extern int32_t add(int32_t x, int32_t y);
 
 int main() {
@@ -297,7 +302,12 @@ int main() {
 }
 ```
 
-Similarly, Alumina can use foreign functions with the `extern "ABI"` syntax. Only C ABI with standard calling convention for the target platform is supported art the moment.
+```bash
+aluminac -c lib.alu -o lib.o
+cc main.c lib.o -o main
+```
+
+Similarly, Alumina can use foreign functions with the `extern "ABI"` syntax. Only C ABI with standard calling convention for the target platform is supported at the moment.
 
 ```c
 // lib.c
@@ -306,7 +316,7 @@ int add(int x, int y) {
 }
 ```
 
-```rust
+```rust,ignore
 // main.alu
 extern "C" fn add(x: libc::c_int, y: libc::c_int) -> libc::c_int;
 
@@ -315,10 +325,17 @@ fn main() {
 }
 ```
 
+```bash
+cc -c lib.c -o lib.o
+aluminac main.alu --link-args lib.o -o main
+```
+
+`--link-args` has anything else that the linker needs, such as libraries (`--link-args "-lsqlite3"`).
+
 
 ## Coroutines
 
-Coroutines are a functions that can suspend their execution and resume later, while also sending and receiving values from the outside. They are defined using the `fn*` keyword. The return type of a coroutine is `Coroutine<YieldT, RecvT>`, where `YieldT` is the type of values that the coroutine can yield and `RecvT` is the type of values that the coroutine can receive.
+Coroutines are functions that can suspend their execution and resume later, while also sending and receiving values from the outside. They are defined using the `fn*` keyword. The return type of a coroutine is `Coroutine<YieldT, RecvT>`, where `YieldT` is the type of values that the coroutine can yield and `RecvT` is the type of values that the coroutine can receive.
 
 A special case of a coroutine is a so-called generator, which only yields values (`RecvT` is `()`). Generators can be used as iterators (e.g. in for loops) and are a convenient way to implement lazy sequences.
 
@@ -338,7 +355,7 @@ fn* fibonacci() -> Coroutine<i32> {
 
 Coroutine instance is created by simply calling the coroutine function.
 
-```rust
+```rust,ignore
 fn main() {
     let gen = fibonacci();
     defer gen.close();
@@ -371,7 +388,7 @@ For CPU-bound code, coroutines that context-switch often are roughly an order of
 - `#[cold]` marks the function as unlikely to be called. Any branch that leads to the function call is marked as unlikely to be taken. Usually used on error handling functions to to optimize for the happy path with regards to branch prediction.
 - `#[link_name("name")]` allows to specify the name of the function in the generated object file. This is useful for linking to C libraries that use non-standard naming conventions.
 - `#[location("file/name.alu", line)]` allows to override the location of the function in the debug information and compile errors. This is useful for functions that are generated by macros or other code generation tools.
-- `#[tuple_args]` allows to the function to receive its arguments as a tuple. When the function is generic, this is a way to implement variadic functions in Alumina. The function's calling convention is not affected by this attribute, so the function can still be called with a normal argument list even from foreign code. See also [`invoke method`](https://docs.alumina-lang.net/std/builtins/callable.html#item.invoke) for the converse (call any function with a tuple of arguments).
+- `#[tuple_args]` allows the function to receive its arguments as a tuple. When the function is generic, this is a way to implement variadic functions in Alumina. The function's calling convention is not affected by this attribute, so the function can still be called with a normal argument list even from foreign code. See also [`invoke method`](https://docs.alumina-lang.net/std/builtins/callable.html#item.invoke) for the converse (call any function with a tuple of arguments).
 
     ```rust
     use std::builtins::Tuple;
@@ -382,7 +399,7 @@ For CPU-bound code, coroutines that context-switch often are roughly an order of
         args.0 + args.1
     }
 
-    add(1, 2);
+    contrived_add(1, 2);
 
     #[tuple_args]
     fn quick_hash<T: Tuple>(args: T) -> u64 {
@@ -423,7 +440,7 @@ Constant evaluation supports many of the language features, including variable a
 
         let diff1 = &a[7] - &a[3]; // this is allowed
         let diff2 = &a[7] - &b[3]; // but this is not
-  }
+  };
   ```
 - converting between pointers and integers
 - all operations[^1] that would cause undefined behavior at runtime (out of bounds array access, signed overflow, division by zero, reaching `std::unreachable()`, etc.)
@@ -440,7 +457,7 @@ Constant evaluation supports many of the language features, including variable a
 
 Call to `std::runtime::in_const_context` function evaluates to `true` during constant evaluation and `false` during code generation. This can be used to make functions const-compatible (e.g. by using an implementation not relying on foreign functions).
 
-There are limits on how complex a constant expression can be. The compiler will reject constant expressions that are too complex to evaluate at compile time. The default limits are 10000000 steps and a maximum recursion depth of 100 per constant expression. These can be overridden with `-Z const-eval-max-iterations=N` and `-Z const-eval-max-depth=N` compiler flags or via the `ALUMINA_OPTIONS` environment variable (e.g. `ALUMINA_OPTIONS="const-eval-max-iterations=50000000"`).
+There are limits on how complex a constant expression can be. The compiler will reject constant expressions that are too complex to evaluate at compile time. The default limits are 10000000 steps and a maximum recursion depth of 100 per constant expression. These can be overridden with `-Z const-eval-max-iterations=N` and `-Z const-eval-max-depth=N` compiler flags or via the `ALUMINA_OPTIONS` environment variable, which has such options separated by spaces (e.g. `ALUMINA_OPTIONS="const-eval-max-iterations=50000000"`).
 
 [^1]: If you can produce UB during const-eval, please file a bug.
 
@@ -456,8 +473,8 @@ However, a constant expression cannot evaluate to a value that contains pointers
 use std::collections::HashMap;
 use std::runtime::const_bake;
 
-const LOOKUP: HashMap<u32, u32> = {
-    let m: HashMap<u32, u32> = HashMap::new();
+const LOOKUP: HashMap<i32, i32> = {
+    let m: HashMap<i32, i32> = HashMap::new();
     m.insert(1, 2);
     m.insert(3, 4);
 
@@ -467,14 +484,16 @@ const LOOKUP: HashMap<u32, u32> = {
 fn main() {
     // The hashmap was constructed at compile time and is embedded in rodata.
     // Lookups work normally, but modification would be undefined behavior.
-    assert_eq!(LOOKUP.get(&1).unwrap(), &2);
-    assert_eq!(LOOKUP.get(&3).unwrap(), &4);
+    assert_eq!(LOOKUP.get(&1).unwrap(), 2);
+    assert_eq!(LOOKUP.get(&3).unwrap(), 4);
 }
 ```
 
 This works with any type that uses dynamic allocation internally, including `Vector`, `HashMap`, and user-defined types. As a more involved example, regular expressions can be compiled at compile time:
 
 ```rust
+use std::runtime::const_bake;
+
 const REGEX: std::regex::Regex = std::regex::Regex::compile("(.*) => (.*)").unwrap().const_bake!();
 
 fn main() {
@@ -485,12 +504,16 @@ fn main() {
 
 If the return value of a constant expression contains pointers to dynamic allocations that were not baked, the compiler will report an error:
 
-```rust
+```rust,compile_fail
 const BAD: std::collections::Vector<i32> = {
     let v: std::collections::Vector<i32> = std::collections::Vector::new();
     v.push(1);
     v // error: contains dynamically allocated memory
 };
+
+fn main() {
+    println!("{}", BAD[0]);
+}
 ```
 
 Temporary allocations that are not part of the return value are fine:
@@ -521,7 +544,7 @@ static SUM_OF_FIRST_10_SQUARES: u64 = {
         sum += i * i;
     }
     sum
-}
+};
 ```
 
 Like functions, statics can be exported using the `#[export]`. The names of exported statics will not be mangled and can appear in any module in the program.
@@ -548,8 +571,8 @@ And for extern statics that are linked into the program
 int FOO = 1;
 ```
 
-```rust
-/// main.alu
+```rust,ignore
+// main.alu
 extern "C" static FOO: libc::c_int;
 
 fn main() {
@@ -602,7 +625,7 @@ fn main() {
     });
 
     t.join().unwrap();
-    println!("{}", FOO); // = 0
+    println!("{}", FOO); // 0
 }
 ```
 
@@ -653,7 +676,8 @@ fn print_ipv4_addr(addr: [u8; 4]) {
     // ...
 }
 
-fn print_ipv4_addr(a: u8, b: u8, c: u8, d: u8) {
+// (Passed the same way, on most platforms.)
+fn print_ipv4_octets(a: u8, b: u8, c: u8, d: u8) {
     // ...
 }
 ```
@@ -669,6 +693,8 @@ let t: (i32, f64, bool) = (1, 2.0, true);
 Tuples can be indexed using the dot syntax. The index can either be an integer literal or a constant expression (in which case it needs parentheses).
 
 ```rust
+let t: (i32, f64, bool) = (1, 2.0, true);
+
 let x = t.0;
 let y = t.1;
 let z = t.(1 + 1);
@@ -704,7 +730,10 @@ let x: Int32 = 1;
 Type aliases can be generic, for example:
 
 ```rust
-struct Set<T> {}
+struct Map<K, V> {
+    // ...
+}
+
 type Set<T> = Map<T, ()>;
 ```
 
@@ -720,14 +749,14 @@ struct Point3D {
 }
 
 union StringOrInt {
-    string: [u8; 100]
-    int: i32
+    string: [u8; 100],
+    int: i32,
 }
 ```
 
 Values of struct or union type can be created using a struct expression.
 
-```rust
+```rust,ignore
 let p = Point3D { x: 1.0, y: 2.0, z: 3.0 };
 let s = StringOrInt { int: 1337 };
 ```
@@ -842,7 +871,7 @@ let rotated = Point::rotate_180deg::<f64>(&point);
 
 If the method has the same name as a field, the field has precedence
 
-```rust
+```rust,compile_fail
 struct Foo {
     bar: i32
 }
@@ -856,7 +885,7 @@ impl Foo {
 let foo = Foo { bar: 42 };
 println!("{}", foo.bar()); // compile error - i32 is not callable
 
-// Method can be called explicitely using the associated function syntax
+// Method can be called explicitly using the associated function syntax
 println!("{}", Foo::bar(&foo));
 ```
 
@@ -975,17 +1004,17 @@ assert_eq!(align_of::<S2>(), 8);
 Alumina supports expression macros that are usually used to encapsulate code that affects the program flow on the caller side. They are invoked like functions, but with the `!` suffix.
 
 ```rust
-macro error_check!($cond) {
+macro error_check($cond) {
     let cond = $cond; // Prevent multiple evaluation
     if cond == -1 {
-        return *libc::__errno_location();
+        return -1;
     } else {
         cond
     }
 }
 
 fn open_and_close_file(filename: &libc::c_char) -> libc::c_int {
-    let fd = error_check!(libc::open("/dev/null", libc::O_RDONLY));
+    let fd = error_check!(libc::open(filename, libc::O_RDONLY));
 
     error_check!(libc::close(fd));
 
@@ -1038,7 +1067,7 @@ The placeholder during unpacking can also be in a subexpression.
 
 ```rust
 macro u128_tuple($a...) {
-    (($a as u128)$...)
+    (($a as u128)$...,)
 }
 
 assert_eq!(
@@ -1154,7 +1183,7 @@ let (x, y): (i32, i32) = (1, 2); // with type annotation
 
 The most basic loop is the unconditional (infinite) loop
 
-```rust
+```rust,no_run
 loop {
     println!("Hello, world!");
 }
@@ -1165,11 +1194,11 @@ Loop can be broken out of using a `break` expression. Break expressions can opti
 ```rust
 use std::random::thread_rng;
 let small_number = loop {
-    let val = thread_rng().next_float();
+    let val: f64 = thread_rng().next_float();
     if val < 0.001 {
-        break val
+        break val;
     }
-}
+};
 ```
 
 Other types of loops are the `while` loop and the `for` loop
@@ -1195,7 +1224,7 @@ for w in ["hello", "world"] {
 
 `for i in iterable { body; }` is syntactic sugar for the following loop:
 
-```rust
+```rust,ignore
 let tmp1 = iterable.iter();
 loop {
     let tmp2 = tmp1.next();
@@ -1232,9 +1261,9 @@ impl Foo {
 }
 
 let foo = Foo { bar: 10 };
-let foo_p = &foo;
-let foo_pp = &foo_p;
-let foo_ppp = &foo_pp;
+let foo_p: &Foo = &foo;
+let foo_pp: &&Foo = &foo_p;
+let foo_ppp: &&&Foo = &foo_pp;
 
 println!("{}", foo.bar);
 println!("{}", foo_p.bar);
@@ -1259,7 +1288,7 @@ let three = *one_ptr + *two_ptr;
 
 That allows the above example to work in the other direction too.
 
-```rust
+```rust,ignore
 /* ... */
 
 foo.by_value();
@@ -1305,15 +1334,22 @@ Try operator is a postfix operator that is used in order to short-circuit the cu
 Under the hood, it simply de-sugars to the `try` macro invocation. The following are equivalent:
 
 ```rust
-let a = Option::some(1);
+fn add(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    use std::option::try;
 
-a?;
-try!(a);
+    let a = a?;
+    let b = try!(b);
+
+    Option::some(a + b)
+}
+
+println!("{}", add(Option::some(1), Option::some(2)).unwrap()); // 3
+println!("{}", add(Option::some(1), Option::none()).is_none()); // true
 ```
 
-This works in any scope by default since `try` is an item in [the prelude](https://docs.alumina-lang.net/std/prelude). A custom `try` macro can also be provided which will work when `?` expression is used.
+The `try` that is in scope by default (from [the prelude](https://docs.alumina-lang.net/std/prelude)) is the one for `Result`. The one for `Option` is `std::option::try`, which has to be imported as above. A custom `try` macro can also be provided which will work when `?` expression is used.
 
-```rust
+```rust,panics
 macro try($a) {
     panic!("No. Try not. Do... or do not. There is no try.");
 }
@@ -1364,7 +1400,7 @@ fn main() {
 // prints "Hello, world!"
 ```
 
-`defer` expressions will execute in reverse order of declaration (not execution) and will execute only a single time (not safe to use in loops). They are primarily meant as a convenient way to clean up resources (e.g. free memory, close files) when a function returns can return early.
+`defer` expressions will execute in reverse order of declaration (not execution) and will execute only a single time (not safe to use in loops). They are primarily meant as a convenient way to clean up resources (e.g. free memory, close files) when a function can return early.
 
 
 ## Anonymous functions and closures
@@ -1433,6 +1469,8 @@ protocol Additive<Self> {
 There is no annotation needed on the types for them to satisfy a protocol. If they have the methods with appropriate signatures, they match. Items' generic type parameters can be constrained to those that implement the protocol.
 
 ```rust
+protocol Additive<Self> { /* as above */ }
+
 struct FancyInt {
     inner: i32
 }
@@ -1507,6 +1545,7 @@ Protocol methods are usually not generic themselves, the type parameters come fr
 There are a number of protocols that are built-in to the language. For the full list see [`std::builtins` module](https://docs.alumina-lang.net/std/builtins/). Multiple protocol bounds can be specified by separating them with `+` and negated with `!`.
 
 ```rust
+use std::mem::size_of;
 use std::builtins::{Primitive, ZeroSized};
 
 /// Return the number of elements that can fit into
@@ -1560,9 +1599,11 @@ Alumina has a built-in string formatting macro [`format_args!`](https://docs.alu
 - [`format!`](https://docs.alumina-lang.net/std/fmt/format.html) (allocating) and [`format_in!`](https://docs.alumina-lang.net/std/fmt/format_in.html) (non-allocating) for constructing string buffers
 
 ```rust
+use std::fmt::format;
+
 println!("Hello, {}! You are {} years old.", "Alice", 20);
-let s = format!("Hello, {}! You are {} years old.", "Bob", 35);
-defer s.free()
+let s = format!("Hello, {}! You are {} years old.", "Bob", 35).unwrap();
+defer s.free();
 
 eprintln!("{}", s);
 ```
@@ -1592,7 +1633,7 @@ println!("You are at {}", Point3D { x: 1, y: 2, z: 3 }); // "You are at (1, 2, 3
 ```rust
 use std::fmt::hex;
 
-println!("The number is {}", 0xdeadbeef.hex());
+println!("The number is {}", 0xdeadbeefu32.hex());
 ```
 
 There is a built-in adapter [debug](https://docs.alumina-lang.net/std/builtins/fmt.html#item.debug) that can print most values without them needing to implement the `Formattable` protocol. This is useful for debugging and logging, but may not always be the canonical or most user-friendly output.
@@ -1623,7 +1664,7 @@ Values of certain types can be coerced to other types without requiring an expli
 For example
 
 ```rust
-let a: [i32; 5] = [1,2,3,4,5]
+let a: [i32; 5] = [1, 2, 3, 4, 5];
 let b: &[i32] = &a;
 ```
 
@@ -1644,7 +1685,7 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn main() {
-    compile_fail!("Not yet :) Stay tuned!")
+    compile_fail!("Not yet :) Stay tuned!");
 }
 ```
 
@@ -1680,10 +1721,12 @@ fn fill_with_random_bytes(buf: &mut [u8]) {
 
 `#[cfg_attr(cond, ...)]` can be used to apply attributes to items based on the configuration.
 
-For example, to change the symbol name for the import on MacOS:
+For example, to change the symbol name for the import on macOS for x86_64:
 
 ```rust
-#[cfg_attr(target_os="macos", link_name("_opendir$INODE64"))]
+use libc::{c_char, DIR};
+
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), link_name("opendir$INODE64"))]
 extern "C" fn opendir(dirname: &c_char) -> &mut DIR;
 ```
 
@@ -1696,7 +1739,7 @@ fn double<T>(val: T) -> typeof(val + val) {
     val + val
 }
 
-let x = 1;
+let x: typeof(double(1u8)) = 2; // x is an `u8`
 ```
 
 `typeof` can be useful for specifying the return type of generic functions. The expression is type-checked, but not executed, so it is fine to use uninitialized variables and `null` pointers to express values of the desired type.
@@ -1740,19 +1783,19 @@ fn print_type<T>() {
 
 print_type::<u8>(); // "u8"
 print_type::<&&u16>(); // "pointer to pointer to some other unsigned type"
-print_type::<Option<i32>>(); // ""some sized type"
+print_type::<Option<i32>>(); // "some sized type"
 ```
 
 Similarly, a `when` type in type context to select the appropriate type
 
 ```rust
-use std::typing::pointer;
+use std::typing::is_pointer;
 
 type ensure_pointer_t<T> = when is_pointer::<T>() { T } else { &T };
 
 let x: ensure_pointer_t<u8> = &5;
-let y: ensure_pointer_t<&&u16> = &&5;
-let z: ensure_pointer_t<Option<i32>> = &Some(5);
+let y: ensure_pointer_t<&u16> = &5; // (already a pointer)
+let z: ensure_pointer_t<Option<i32>> = &Option::some(5);
 ```
 
 `for const` loops can be used to iterate over a range of values at compile time. The loop variable is a constant value, so it can be used in type context or e.g. as a tuple index.
@@ -1821,6 +1864,11 @@ The `when` expression is used to select the appropriate branch based on the actu
 After monomorphization, the loop is unrolled and the body is repeated for each field in the struct, so with optimizations the above example is mostly equivalent to hand-written:
 
 ```rust
+struct Foo {
+    bar: i32,
+    quux: bool,
+}
+
 fn set__i32(obj: &mut Foo, name: &[u8], value: i32) {
     if name == "bar" {
         obj.bar = value;
@@ -1845,8 +1893,8 @@ fn set__bool(obj: &mut Foo, name: &[u8], value: bool) {
 
 fn main() {
     let foo: Foo;
-    set__i32(&mut foo, "bar", 42);
-    set__bool(&mut foo, "quux", true);
+    set__i32(&foo, "bar", 42);
+    set__bool(&foo, "quux", true);
 }
 ```
 
@@ -2045,7 +2093,7 @@ Alumina follows similar naming and code formatting conventions for most items as
   - An exception to this are type operators, which are `snake_case` (e.g. [arguments_of](https://docs.alumina-lang.net/std/builtins/arguments_of.html))
 - Constants and statics are `SCREAMING_SNAKE_CASE`
 - Egyptian brackets are preferred for blocks
-    ```rust
+    ```rust,ignore
     if x == 5 {
         // ...
     }

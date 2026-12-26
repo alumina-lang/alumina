@@ -241,7 +241,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -277,7 +277,11 @@ test-debuginfo: $(ALUMINAC)
 test-docs: $(BUILD_DIR)/doctest
 	$< $(TEST_FLAGS)
 
-test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs
+# The programs in docs, run.
+test-guide: $(ALUMINAC)
+	python3 tests/aluminac/guide_check.py $(ALUMINAC) $(wildcard docs/*.md)
+
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
