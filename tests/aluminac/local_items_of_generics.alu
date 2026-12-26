@@ -89,6 +89,66 @@ fn count<T>() -> i32 {
     COUNT
 }
 
+// Its methods can be called on the type, and need nothing more than those of
+// other types to match a protocol.
+protocol Sized<Self> {
+    fn width() -> usize;
+}
+
+fn width_of<S: Sized<S>>() -> usize { S::width() }
+
+fn on_type<T>() -> usize {
+    struct Holder { value: std::option::Option<T> }
+    impl Holder {
+        fn empty() -> Holder { Holder { value: std::option::Option::none() } }
+        fn width() -> usize { size_of::<T>() }
+        mixin Sized<Holder>;
+    }
+    type Alias = Holder;
+    let h = Alias::empty();
+    size_of_value(&h) * 100 + width_of::<Holder>() * 10 + Alias::width()
+}
+
+// An `impl`'s parameters are its own: not those of the fields or of other
+// `impl`s. (`A` is the function's in the struct and in the second `impl`.)
+fn in_impls<A>(a: A) -> usize {
+    struct Pair<X> { x: X, a: A }
+    impl Pair<A> { fn first(self: &Pair<A>) -> usize { size_of::<A>() } }
+    impl Pair<Y> { fn second(self: &Pair<Y>) -> usize { size_of::<Y>() * 10 + size_of::<A>() } }
+    impl Pair { fn of<Z>(self: &Pair<Z>) -> usize { size_of::<Z>() } }
+    let p = Pair { x: 1u16, a: a };
+    size_of_value(&p) * 10000 + p.first() * 1000 + p.second() * 10 + p.of()
+}
+
+// What does not use the parameters is the same for all instances (here:
+// otherwise there would be no end of them).
+fn depth<T>(_v: T, n: i32) -> i32 {
+    struct Level { n: i32 }
+    if n == 0 { 0 } else { 1 + depth(Level { n: n }, n - 1) }
+}
+
+fn next_id<T>(_v: T) -> i32 {
+    struct Counter { n: i32 }
+    impl Counter { fn next(self: &mut Counter) -> i32 { self.n += 1; self.n } }
+    static IDS: Counter = Counter { n: 0 };
+    IDS.next()
+}
+
+// (They use them through another item, too.)
+fn through<T>(v: T) -> usize {
+    struct Inner { t: T }
+    struct Middle { inner: Inner }
+    impl Middle {
+        fn deep(self: &Middle) -> usize {
+            struct Deep { t: T, m: Middle }
+            size_of::<Deep>()
+        }
+    }
+    const SIZE: usize = size_of::<Middle>();
+    let m = Middle { inner: Inner { t: v } };
+    m.deep() * 100 + SIZE
+}
+
 fn main() -> i32 {
     let (size, size_of_v) = (Outer { k: 1u8 }).sizes(1u32);
     assert_eq!(size, 12);
@@ -111,6 +171,15 @@ fn main() -> i32 {
     assert_eq!(in_closure(5u8), 5);
     assert_eq!(in_closure("x"), "x");
     assert_eq!(in_union::<u8>() + in_union::<u64>(), 9);
+    assert_eq!(on_type::<u8>(), 211);
+    assert_eq!(on_type::<u64>(), 1688);
+    assert_eq!(in_impls(1u8), 42212);
+    assert_eq!(in_impls(1u64), 162282);
+    assert_eq!(depth(1u8, 5), 5);
+    assert_eq!(next_id(1u8), 1);
+    assert_eq!(next_id("a"), 2);
+    assert_eq!(through(1u8), 201);
+    assert_eq!(through(1u64), 1608);
     assert_eq!(count::<u8>() + count::<u32>() + count::<u8>(), 6);
     0
 }

@@ -258,7 +258,7 @@ fn add<T>(x: T, y: T) -> T {
 
 The body of generic function is not type-checked until the function is monomorphized with concrete types as arguments. See [protocols and mixins](#protocols-and-mixins) for a way to constrain the type arguments to only ones meaningful for the function.
 
-Function bodies can contain other item definitions (e.g. nested functions, constants, types, etc.) and they are local to the function.
+Function bodies can contain other item definitions (e.g. nested functions, constants, types, etc.) and they are local to the function. If the function is generic, they can use its generic parameters, but a `static` is the same one in all instances of the function.
 
 ```rust
 fn main() {

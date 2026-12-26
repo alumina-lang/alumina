@@ -437,11 +437,11 @@ impl Item<'_> {
             Item::StaticOrConst(StaticOrConst {
                 placeholders,
                 attributes,
-                is_local,
+                in_generic,
                 ..
             }) => {
-                // (Those in functions are compiled with the function.)
-                placeholders.is_empty() && !is_local && attributes.contains(&Attribute::Export)
+                // (Those in generic functions are compiled with the function.)
+                placeholders.is_empty() && !in_generic && attributes.contains(&Attribute::Export)
             }
             _ => false,
         }
@@ -765,7 +765,8 @@ pub struct StaticOrConst<'ast> {
     pub ty: Option<TyP<'ast>>,
     pub init: Option<ExprP<'ast>>,
     pub span: Option<Span>,
-    pub is_local: bool,
+    /// Declared in a generic function.
+    pub in_generic: bool,
     pub is_const: bool,
     pub r#extern: bool,
 }
