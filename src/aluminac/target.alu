@@ -145,6 +145,48 @@ impl TargetError {
     }
 }
 
+/// The triple of the host: LLVM's default one, except on macOS.
+///
+/// There LLVM's names the kernel (`arm64-apple-darwin27.3.0`), whose version
+/// it maps to one of macOS by a rule of its own. When that comes out newer
+/// than the system is, the linker warns about every object file. So the
+/// version is the system's, or `MACOSX_DEPLOYMENT_TARGET` as for clang.
+#[cfg(target_os = "macos")]
+fn host_triple() -> CString {
+    let triple = CString::from_raw(llvm::LLVMGetDefaultTargetTriple());
+    let end = std::string::find(triple.as_slice(), "darwin");
+    if end.is_none() {
+        return triple;
+    }
+    defer triple.free();
+
+    let version: [u8; 64];
+    let len = version.len();
+    let deployment_target = libc::getenv(std::ffi::c_str!("MACOSX_DEPLOYMENT_TARGET"));
+    let version = if deployment_target != null {
+        CString::from_raw(deployment_target).as_slice()
+    } else if libc::sysctlbyname(
+        std::ffi::c_str!("kern.osproductversion"),
+        &version[0] as &mut void,
+        &len as &mut libc::size_t,
+        null,
+        0,
+    ) == 0 && len > 0 {
+        version[..len - 1] as &[u8] // (without the terminating zero)
+    } else {
+        return CString::from_slice(triple.as_slice());
+    };
+
+    let result = std::fmt::format!("{}macosx{}", triple.as_slice()[..end.unwrap()], version).unwrap();
+    defer result.free();
+    CString::from_slice(result.as_slice())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_triple() -> CString {
+    CString::from_raw(llvm::LLVMGetDefaultTargetTriple())
+}
+
 struct Target {
     /// The triple as it is handed to LLVM.
     triple: CString,
@@ -186,7 +228,7 @@ impl Target {
         }
 
         let os = os.ok_or(TargetError::UnsupportedOs)?;
-        let host = CString::from_raw(llvm::LLVMGetDefaultTargetTriple());
+        let host = host_triple();
         defer host.free();
 
         Result::ok(Target {
@@ -200,7 +242,7 @@ impl Target {
 
     /// The target LLVM builds for by default: the host.
     fn host() -> Result<Target, TargetError> {
-        let triple = CString::from_raw(llvm::LLVMGetDefaultTargetTriple());
+        let triple = host_triple();
         defer triple.free();
         Target::parse(triple.as_slice())
     }
