@@ -1258,3 +1258,76 @@ fn test_untyped_constant_arguments() {
     assert_eq!(c, 2u8);
     assert!(max(1, 2) is i32);
 }
+
+macro types_in_macro_body($x) {
+    let local = $x;
+    let copy: typeof(local) = local;
+    let array: [u8; std::mem::size_of::<typeof(local)>()] = std::mem::zeroed();
+    (std::typing::Type::new::<typeof(copy)>().debug_name(), array.len(), local as typeof(copy) == copy)
+}
+
+#[test]
+fn test_types_in_macro_body() {
+    // The types in a macro mention its own variables and its arguments, which
+    // are others in each expansion.
+    let (a, b, c) = types_in_macro_body!(1u8);
+    assert_eq!(a, "u8");
+    assert_eq!(b, 1);
+    assert!(c);
+    let (a, b, c) = types_in_macro_body!(1.5);
+    assert_eq!(a, "f64");
+    assert_eq!(b, 8);
+    assert!(c);
+}
+
+fn unit_result() -> Result<(), i32> { Result::ok(()) }
+fn size_of_argument<T>(_v: T) -> usize { std::mem::size_of::<T>() }
+
+#[test]
+fn test_infer_from_unit_call() {
+    // `()` is a type like any other, also as the result of a call.
+    assert_eq!(size_of_argument(()), 0);
+    assert_eq!(size_of_argument(unit_result().unwrap()), 0);
+}
+
+fn defer_in_static_for(log: &mut std::string::StringBuf, stop: i32) -> bool {
+    for const i in 0..3 {
+        let name = '0' + i as u8;
+        defer { log.push(name); };
+        if i == stop {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn test_defer_in_static_for() {
+    // Each iteration of the unrolled loop defers something else.
+    let log = std::string::StringBuf::new();
+    defer log.free();
+    assert!(defer_in_static_for(&log, 5));
+    assert_eq!(log.as_slice(), "210");
+    assert!(!defer_in_static_for(&log, 1));
+    assert_eq!(log.as_slice(), "21010");
+}
+
+#[test]
+fn test_loop_in_static_for() {
+    let n = 0;
+    for const i in 0..3 {
+        let k = 0;
+        while true {
+            k += 1;
+            if k > i {
+                break;
+            }
+            if k == 2 {
+                continue;
+            }
+            n += 10;
+        }
+        n += 1;
+    }
+    assert_eq!(n, 23);
+}

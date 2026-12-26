@@ -2771,6 +2771,7 @@ impl ExprParser {
                 e._data.assign.rhs = self.expand_macro_expr(e._data.assign.rhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
             }
             ExprTag::Call, ExprTag::TurbofishValue => {
+                e._data.call.type_args = self.expand_macro_tys(e._data.call.type_args, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 if e._data.call.lhs as &void as usize != 0usize {
                     e._data.call.lhs = self.expand_macro_expr(e._data.call.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 }
@@ -2793,6 +2794,9 @@ impl ExprParser {
                 }
             }
             ExprTag::Ref, ExprTag::Deref, ExprTag::Cast, ExprTag::TypeCheck => {
+                if e.tag == ExprTag::Cast || e.tag == ExprTag::TypeCheck {
+                    e._data.typed.ty = self.expand_macro_ty(e._data.typed.ty, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+                }
                 e._data.typed.lhs = self.expand_macro_expr(e._data.typed.lhs, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
             }
             ExprTag::If, ExprTag::When => {
@@ -2839,11 +2843,15 @@ impl ExprParser {
                 }
             }
             ExprTag::Let => {
+                if e._data.let_expr.opt_ty.is_some() {
+                    e._data.let_expr.opt_ty = Option::some(self.expand_macro_ty(e._data.let_expr.opt_ty.unwrap(), param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map));
+                }
                 if e._data.let_expr.opt_expr.is_some() {
                     e._data.let_expr.opt_expr = Option::some(self.expand_macro_expr(e._data.let_expr.opt_expr.unwrap(), param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map));
                 }
             }
             ExprTag::StructLit => {
+                e._data.struct_lit.ty = self.expand_macro_ty(e._data.struct_lit.ty, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
                 if !e._data.struct_lit.field_inits.is_empty() {
                     let new_inits = self.ctx.arena.alloc_slice::<FieldInit>(e._data.struct_lit.field_inits.len());
                     for i in 0usize..e._data.struct_lit.field_inits.len() {
@@ -2877,10 +2885,102 @@ impl ExprParser {
             _ => {}
         }
 
-        // Expand lambda params (their types use Ty, not Expr - skip for now)
-        // Lambda bodies are in lhs, already handled above
+        // (Not the types of a lambda's parameters: they belong to the function
+        // it was made into at the definition site, as in alumina-boot.)
 
         self.ctx.alloc_expr(e)
+    }
+
+    /// Expand the expressions in a type: `typeof(...)`, array lengths, tuple
+    /// indices, conditions. Returns `ty` itself if there are none.
+    fn expand_macro_ty(
+        self: &ExprParser,
+        ty: &Ty,
+        param_args: &[&Expr],
+        variadic_args: &[&Expr],
+        variadic_param_idx: i32,
+        et_cetera_idx: i32,
+        id_map: &mut HashMap<usize, Id>,
+    ) -> &Ty {
+        if ty == null {
+            return ty;
+        }
+        let expand = |=self, =param_args, =variadic_args, =variadic_param_idx, =et_cetera_idx, =id_map, t: &Ty| -> &Ty {
+            self.expand_macro_ty(t, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map)
+        };
+        let expand_expr = |=self, =param_args, =variadic_args, =variadic_param_idx, =et_cetera_idx, =id_map, e: &Expr| -> &Expr {
+            self.expand_macro_expr(e, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map)
+        };
+        let expand_all = |=self, =param_args, =variadic_args, =variadic_param_idx, =et_cetera_idx, =id_map, t: &[&Ty]| -> &[&Ty] {
+            self.expand_macro_tys(t, param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map)
+        };
+
+        let r = *ty;
+        switch ty.tag {
+            TyTag::Pointer, TyTag::Slice, TyTag::EtCetera, TyTag::DerefOf, TyTag::Dyn => {
+                r._data.pointer.inner = expand(ty.inner());
+                if r._data.pointer.inner == ty.inner() { return ty; }
+            }
+            TyTag::Defered => {
+                r._data.defered.inner = expand(ty.inner());
+                if r._data.defered.inner == ty.inner() { return ty; }
+            }
+            TyTag::Array, TyTag::TupleIndexOf => {
+                r._data.when.inner = expand(ty.inner());
+                if ty.typeof_expr() != null {
+                    r._data.when.typeof_expr = expand_expr(ty.typeof_expr());
+                } else if r._data.when.inner == ty.inner() {
+                    return ty;
+                }
+            }
+            TyTag::Tuple => {
+                r._data.elems = expand_all(ty.elems());
+                if r._data.elems.as_ptr() == ty.elems().as_ptr() { return ty; }
+            }
+            TyTag::FnPointer => {
+                r._data.fn_ptr.elems = expand_all(ty.elems());
+                r._data.fn_ptr.ret_ty = expand(ty.ret_ty());
+                if r._data.fn_ptr.elems.as_ptr() == ty.elems().as_ptr() && r._data.fn_ptr.ret_ty == ty.ret_ty() { return ty; }
+            }
+            TyTag::Generic => {
+                r._data.generic.inner = expand(ty.inner());
+                r._data.generic.elems = expand_all(ty.elems());
+                if r._data.generic.elems.as_ptr() == ty.elems().as_ptr() && r._data.generic.inner == ty.inner() { return ty; }
+            }
+            TyTag::Typeof => {
+                r._data.typeof_expr = expand_expr(ty.typeof_expr());
+            }
+            TyTag::When => {
+                r._data.when.typeof_expr = expand_expr(ty.typeof_expr());
+                r._data.when.inner = expand(ty.inner());
+                r._data.when.ret_ty = expand(ty.ret_ty());
+            }
+            _ => return ty,
+        }
+        self.ctx.alloc_ty(r)
+    }
+
+    /// The same for each of some types; returns `tys` itself if none changes.
+    fn expand_macro_tys(
+        self: &ExprParser,
+        tys: &[&Ty],
+        param_args: &[&Expr],
+        variadic_args: &[&Expr],
+        variadic_param_idx: i32,
+        et_cetera_idx: i32,
+        id_map: &mut HashMap<usize, Id>,
+    ) -> &[&Ty] {
+        let result = tys;
+        for i in 0usize..tys.len() {
+            let t = self.expand_macro_ty(tys[i], param_args, variadic_args, variadic_param_idx, et_cetera_idx, id_map);
+            if t != tys[i] {
+                if result.as_ptr() == tys.as_ptr() {
+                    result = self.ctx.arena.alloc_slice_copy::<&Ty>(tys);
+                }
+                (result as &mut [&Ty])[i] = t;
+            }
+        }
+        result
     }
 
     // Expand an argument list, handling ExprTag::EtCetera by unrolling variadic args.

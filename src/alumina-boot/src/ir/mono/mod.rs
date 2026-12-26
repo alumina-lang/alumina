@@ -4293,11 +4293,11 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                 }
             }
 
-            let (body, local_defs) = {
+            let (body, local_defs, defer_context) = {
                 let mut child = self.fork(false);
                 let body = child.lower_expr(body, type_hint)?;
 
-                (body, child.local_defs)
+                (body, child.local_defs, child.defer_context)
             };
 
             let label_replacements: HashMap<_, _> = IdUsageCounter::count_labels(body)?
@@ -4325,24 +4325,46 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
                 })
                 .collect();
 
-            let body = Folder::fold(
-                body,
-                self.ctx.ir,
-                |expr| match expr.kind {
-                    ir::ExprKind::Local(id) => Ok(local_replacements
-                        .get(&id)
-                        .copied()
-                        .map(|id| self.exprs.local(id, expr.ty, expr.span))),
-                    _ => Ok(None),
-                },
-                |stmt| match stmt {
-                    ir::Statement::Label(id) => Ok(label_replacements
-                        .get(id)
-                        .copied()
-                        .map(ir::Statement::Label)),
-                    _ => Ok(None),
-                },
-            )?;
+            let ir = self.ctx.ir;
+            let exprs = ExpressionBuilder::new(ir);
+            let rename = |expr| {
+                Folder::fold(
+                    expr,
+                    ir,
+                    |expr| match expr.kind {
+                        ir::ExprKind::Local(id) => Ok(local_replacements
+                            .get(&id)
+                            .copied()
+                            .map(|id| exprs.local(id, expr.ty, expr.span))),
+                        ir::ExprKind::Goto(id) => Ok(label_replacements
+                            .get(&id)
+                            .copied()
+                            .map(|id| exprs.goto(id, expr.span))),
+                        _ => Ok(None),
+                    },
+                    |stmt| match stmt {
+                        ir::Statement::Label(id) => Ok(label_replacements
+                            .get(id)
+                            .copied()
+                            .map(ir::Statement::Label)),
+                        _ => Ok(None),
+                    },
+                )
+            };
+            let body = rename(body)?;
+
+            // What the iteration defers is run at the end of the function,
+            // like everything else.
+            if let Some(mut ctx) = defer_context {
+                let renamed = |id: ir::Id| local_replacements.get(&id).copied().unwrap_or(id);
+                let known = self.defer_context.as_ref().map_or(0, |c| c.defered.len());
+                ctx.return_local = renamed(ctx.return_local);
+                for (flag, inner) in ctx.defered.iter_mut().skip(known) {
+                    *flag = renamed(*flag);
+                    *inner = rename(inner)?;
+                }
+                self.defer_context = Some(ctx);
+            }
 
             stmts.push(body);
 
