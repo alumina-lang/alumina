@@ -53,6 +53,25 @@ const UNWRAPPED: i32 = Option::some(3).unwrap();
 const ELEMENT: i32 = { let a = [1, 2, 3]; let i = 1usize; a[i + 1] };
 static IN_STATIC: i32 = here();
 
+// What is evaluated at compile time has no caller yet: the location is its own.
+#[track_caller]
+fn at_compile_time() -> bool {
+    const LINE: i32 = line!();
+    let ok = when here() == LINE + 1 { true } else { false };
+    let array: [u8; here() as usize];
+    ok = ok && array.len() == LINE as usize + 2;
+    ok = ok && std::intrinsics::is_const_evaluable(here());
+    ok = ok && std::intrinsics::const_eval(here()) == LINE + 5;
+    enum E { A = 5, B = line!() }
+    ok = ok && E::B as i32 == LINE + 6;
+    let count = 0;
+    for const _i in 0..here() - LINE { count += 1; }
+    ok && count == 9 && (1, 2, 3).(here() as usize - LINE as usize - 9) == 2
+}
+
+#[track_caller]
+extern "C" fn from_c(a: i32) -> i32 { line!() * 0 + a }
+
 fn main() -> i32 {
     assert_eq!(here(), line!());
     assert_eq!(here() * 1000 + here(), line!() * 1001);
@@ -85,6 +104,8 @@ fn main() -> i32 {
     assert_eq!(IN_CONST, 51);
     assert_eq!(IN_STATIC, 54);
     assert_eq!(UNWRAPPED + ELEMENT, 6);
+    assert!(at_compile_time());
+    assert_eq!(from_c(3), 3);
     0
 }
 

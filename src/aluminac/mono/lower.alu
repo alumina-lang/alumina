@@ -566,13 +566,13 @@ impl Mono {
                 let inner_ty = self.resolve_type(ty.inner());
                 let size: usize = if ty.typeof_expr() as &void as usize != 0 {
                     let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-                    let ir_size = self.lower_expr_coerced(ty.typeof_expr(), usize_ty);
-                    let val = self.try_const_eval_u64(ir_size);
-                    if val.is_some() {
-                        val.unwrap() as usize
-                    } else {
-                        ty.array_size()
+                    let ir_size = self.lower_constant(ty.typeof_expr(), Option::some(usize_ty));
+                    let outcome = self.evaluate(ir_size, false);
+                    let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
+                    if value.is_none() && !ir_size.ty.is_never() {
+                        self.report_const_outcome(outcome, ty.typeof_expr().span);
                     }
+                    value.unwrap_or(0) as usize
                 } else {
                     ty.array_size()
                 };
@@ -662,7 +662,7 @@ impl Mono {
                     };
                 }
                 let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-                let idx = self.try_const_eval_u64(self.lower_expr_coerced(index, usize_ty));
+                let idx = self.try_const_eval_u64(self.lower_constant(index, Option::some(usize_ty)));
                 if idx.is_none() {
                     self.emit_diag(diagnostics::CodeDiagnostic::generic_error(index.span, "tuple index must be a constant"));
                     return self.ctx.void_ty;
@@ -726,7 +726,7 @@ impl Mono {
                 result.ty
             }
             TyTag::When => {
-                let cond_ir = self.lower_expr(ty.typeof_expr());
+                let cond_ir = self.lower_constant(ty.typeof_expr(), Option::none());
                 let cond_val = self.try_const_eval_bool(cond_ir);
                 if cond_val.is_some() && cond_val.unwrap() {
                     self.resolve_type(ty.inner())
@@ -1413,7 +1413,7 @@ impl Mono {
             if def.variants[i].value.is_some() {
                 let val_expr = def.variants[i].value.unwrap();
                 self.ctx.enums_in_progress.insert(stored_key, val_expr.span);
-                let ir_expr = self.lower_expr_coerced(val_expr, underlying);
+                let ir_expr = self.lower_constant(val_expr, Option::some(underlying));
                 let const_val = self.try_const_eval_u64(ir_expr);
                 if const_val.is_some() {
                     let v = const_val.unwrap();
@@ -1743,7 +1743,9 @@ impl Mono {
         // which takes the location too. This one is what is called where the
         // caller is not known, e.g. through a function pointer.
         let body_idx = idx;
-        if body_expr.is_some() && !keep_name && link_name.is_none() && !is_coroutine
+        // (Not those that are called from elsewhere, as they are declared.)
+        if body_expr.is_some() && !keep_name && link_name.is_none() && def.abi.is_none() && !is_coroutine
+            && !def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::StaticCtor })
             && def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TrackCaller }) {
             body_idx = idx + 1;
             placeholder.mangled_name = self.ctx.mangle_path(placeholder.namespace, "{untracked}", &[]);
@@ -2074,6 +2076,16 @@ impl Mono {
         self.tentative = saved;
         self.inference_incomplete = saved_incomplete;
         result
+    }
+
+    /// Lower an expression that is evaluated now, of type `ty` if there is one.
+    /// In a `#[track_caller]` function, where that is called from is not known
+    /// yet: the location is that of the expression.
+    fn lower_constant(self: &mut Mono, expr: &Expr, ty: Option<&IrTy>) -> &IrExpr {
+        let caller = self.caller_location;
+        self.caller_location = Option::none();
+        defer { self.caller_location = caller; };
+        if ty.is_some() { self.lower_expr_coerced(expr, ty.unwrap()) } else { self.lower_expr(expr) }
     }
 
     /// Lower an expression without a type hint.
@@ -4912,7 +4924,7 @@ impl Mono {
     // Lower "when" (static if) expression: evaluate condition at compile time
     fn lower_when(self: &mut Mono, expr: &Expr) -> &IrExpr {
         // Lower the condition expression
-        let ir_cond = self.lower_expr(expr.cond());
+        let ir_cond = self.lower_constant(expr.cond(), Option::none());
 
         // Try to const-evaluate the condition
         let cond_result = self.try_const_eval_bool(ir_cond);
@@ -4935,7 +4947,7 @@ impl Mono {
     // with the loop variable available as a compile-time constant.
     fn lower_static_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
         // 1. Lower the iterable
-        let iterable_ir = self.lower_expr(expr.lhs());
+        let iterable_ir = self.lower_constant(expr.lhs(), Option::none());
         let iterable_ty = iterable_ir.ty;
 
         if iterable_ty.is_never() {
@@ -5361,7 +5373,7 @@ impl Mono {
         // The index is a literal (`t.0`) or a constant expression (`t.(i)`).
         let idx: usize = if expr.opt_expr().is_some() {
             let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
-            let ir_idx = self.lower_expr_coerced(expr.opt_expr().unwrap(), usize_ty);
+            let ir_idx = self.lower_constant(expr.opt_expr().unwrap(), Option::some(usize_ty));
             let val = self.try_const_eval_u64(ir_idx);
             if val.is_none() {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
@@ -5625,7 +5637,7 @@ impl Mono {
     fn tuple_range_bounds(self: &mut Mono, range: &Expr, len: usize) -> Option<(usize, usize)> {
         let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
         let bound = |&self, =usize_ty, e: &Expr| -> Option<usize> {
-            let v = self.try_const_eval_u64(self.lower_expr_coerced(e, usize_ty));
+            let v = self.try_const_eval_u64(self.lower_constant(e, Option::some(usize_ty)));
             if v.is_none() {
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(e.span, "tuple slice bounds must be constants"));
             }
