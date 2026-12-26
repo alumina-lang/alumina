@@ -1447,6 +1447,65 @@ fn static_union_written_twice() -> StaticNumber {
 }
 const STATIC_WRITTEN_TWICE: StaticNumber = static_union_written_twice();
 
+#[packed]
+union StaticPacked {
+    int: u32,
+    bytes: [u8; 5],
+}
+
+#[packed(2)]
+union StaticPacked2 {
+    long: u64,
+    bytes: [u8; 10],
+}
+
+#[align(32)]
+union StaticAligned {
+    int: u32,
+    byte: u8,
+}
+
+const STATIC_PACKED: (u8, StaticPacked, u8) = (1, StaticPacked { int: 0x01020304 }, 2);
+static static_packed: [StaticPacked; 2] = [StaticPacked { int: 5 }, StaticPacked { bytes: [1, 2, 3, 4, 5] }];
+static static_packed_2: (u8, StaticPacked2, u8) = (1, StaticPacked2 { long: 7 }, 2);
+static static_aligned: (u8, StaticAligned, u8) = (1, StaticAligned { int: 7 }, 2);
+
+#[test]
+fn test_constant_union_alignment() {
+    assert_eq!(STATIC_PACKED.1.int, 0x01020304);
+    assert_eq!(STATIC_PACKED.0 + STATIC_PACKED.2, 3);
+    assert_eq!(static_packed[0].int, 5);
+    assert_eq!(static_packed[1].bytes[0], 1);
+    assert_eq!(static_packed[1].bytes[4], 5);
+    assert_eq!(static_packed_2.1.long, 7);
+    assert_eq!(static_packed_2.0 + static_packed_2.2, 3);
+    assert_eq!(static_aligned.1.int, 7);
+    assert_eq!(static_aligned.0 + static_aligned.2, 3);
+    assert_eq!(&static_aligned.1 as usize % 32, 0);
+}
+
+protocol StaticShape<Self> {
+    fn area(self: &Self) -> i32;
+}
+
+struct StaticSquare { side: i32 }
+
+impl StaticSquare {
+    fn area(self: &StaticSquare) -> i32 { self.side * self.side }
+}
+
+fn static_area(shape: &dyn StaticShape<Self>) -> i32 { shape.area() }
+fn static_square_area(side: i32) -> i32 {
+    let square = StaticSquare { side: side };
+    static_area(&square)
+}
+const STATIC_AREA: i32 = static_square_area(3);
+
+#[test]
+fn test_dyn_in_const_evaluation() {
+    assert_eq!(STATIC_AREA, 9);
+}
+
 #[test]
 fn test_constant_unions() {
     assert_eq!(*STATIC_POINTERS[0].pointer.pointer, 6);

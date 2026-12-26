@@ -533,14 +533,18 @@ impl CodegenCtx {
             return LLVMConstNull(self.llvm_type(ty));
         }
         let layout = layout_of(ty, self.pointer_size as usize);
-        let members = self.arena.alloc_slice::<LLVMValueRef>(3);
-        members[0] = self.gen_const_init(item);
-        if (members[0] as usize) == 0 {
-            return members[0];
+        let value = self.gen_const_init(item);
+        if (value as usize) == 0 {
+            return value;
         }
-        members[1] = LLVMConstNull(LLVMArrayType(self.i8_type, (layout.size - size) as u32));
-        members[2] = LLVMConstNull(self.alignment_member(layout.align));
-        LLVMConstStructInContext(self.context, &members[0], 3, 0i32)
+        // (Packed, for the alignment to be the union's, not the field's.)
+        let bytes = self.arena.alloc_slice::<LLVMValueRef>(2);
+        bytes[0] = value;
+        bytes[1] = LLVMConstNull(LLVMArrayType(self.i8_type, (layout.size - size) as u32));
+        let members = self.arena.alloc_slice::<LLVMValueRef>(2);
+        members[0] = LLVMConstStructInContext(self.context, &bytes[0], 2, 1i32);
+        members[1] = LLVMConstNull(self.alignment_member(layout.align));
+        LLVMConstStructInContext(self.context, &members[0], 2, 0i32)
     }
 
     /// A zero-sized aggregate member with the given alignment:

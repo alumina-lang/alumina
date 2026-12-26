@@ -692,6 +692,9 @@ impl ConstEvaluator {
             return self.bytes_bin_op(lhs, rhs, expr.bin_op());
         }
         if lhs.tag == CValTag::Pointer && rhs.tag == CValTag::Int {
+            if lhs.is_punned(expr.lhs().ty) {
+                return Result::err(EvalError::PunnedPointer);
+            }
             return self.pointer_int_bin_op(lhs, rhs, expr.bin_op());
         }
         // The difference of (and comparisons between) pointers to the same
@@ -809,9 +812,6 @@ impl ConstEvaluator {
     }
 
     fn pointer_int_bin_op(self: &ConstEvaluator, lhs: ConstValue, rhs: ConstValue, op: BinOp) -> Result<ConstValue, EvalError> {
-        if lhs.is_punned() {
-            return Result::err(EvalError::PunnedPointer);
-        }
         if lhs.lvalue().tag == CLVTag::Index {
             let offset = lhs.lvalue().index();
             let new_offset: usize = 0;
@@ -826,7 +826,7 @@ impl ConstEvaluator {
                 return Result::err(EvalError::Unsupported);
             }
             let new_lv = self.arena.alloc(ConstLValue::mk_index(lhs.lvalue().inner(), new_offset));
-            return Result::ok(ConstValue::make_pointer(new_lv, lhs.pointee_ty()));
+            return Result::ok(ConstValue::make_pointer(new_lv, lhs.place_ty()));
         }
         Result::err(EvalError::Unsupported)
     }
@@ -948,15 +948,14 @@ impl ConstEvaluator {
             }
             // A pointer to an array cast to a pointer to its elements (as in
             // an array-to-slice coercion) points to the first element.
-            let from = inner.pointee_ty();
-            if to_pointer && expr.ir_ty().tag == IrTyTag::Pointer && from.tag == IrTyTag::Array && !inner.is_punned()
+            let from = inner.place_ty();
+            if expr.ir_ty().tag == IrTyTag::Pointer && from.tag == IrTyTag::Array && !inner.is_punned(expr.lhs().ty)
                 && from.inner().same_as(expr.ir_ty().inner()) {
                 let first = self.arena.alloc(ConstLValue::mk_index(inner.lvalue(), 0));
                 return Result::ok(ConstValue::make_pointer(first, expr.ir_ty().inner()));
             }
-            // Otherwise, ptr -> ptr only changes the type.
-            let pointee = if expr.ir_ty().tag == IrTyTag::Pointer { expr.ir_ty().inner() } else { from };
-            return Result::ok(inner.cast_pointer(pointee));
+            // Otherwise, it is to the same place.
+            return Result::ok(inner);
         }
         if inner.tag == CValTag::FnPtr {
             return Result::ok(inner);
@@ -1187,7 +1186,7 @@ impl ConstEvaluator {
         }
         if base.tag == CValTag::Pointer {
             // `ptr[i]`: the element `i` places after the one `ptr` points to.
-            if base.is_punned() {
+            if base.is_punned(expr.lhs().ty) {
                 return Result::err(EvalError::PunnedPointer);
             }
             let lv = base.lvalue();
@@ -1274,7 +1273,7 @@ impl ConstEvaluator {
         let inner = self.eval(expr.lhs())?;
 
         if inner.tag == CValTag::Pointer {
-            if inner.is_punned() {
+            if inner.is_punned(expr.lhs().ty) {
                 return Result::err(EvalError::PunnedPointer);
             }
             return Result::ok(ConstValue::make_lvalue(inner.lvalue()));

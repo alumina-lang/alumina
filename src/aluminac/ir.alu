@@ -924,8 +924,7 @@ struct _CVBytesData {
 
 struct _CVPointerData {
     lvalue: &ConstLValue,
-    pointee_ty: &IrTy,
-    /// The type of the place, which a cast pointer's own can differ from.
+    /// The type of the place, whatever the type of the pointer.
     place_ty: &IrTy,
 }
 
@@ -969,7 +968,7 @@ impl ConstValue {
     fn fields(self: &ConstValue) -> &[ConstField] { self._data.fields }
     fn fn_ref(self: &ConstValue) -> IrFnRef { self._data.fn_ref }
     fn lvalue(self: &ConstValue) -> &ConstLValue { self._data.lvalue }
-    fn pointee_ty(self: &ConstValue) -> &IrTy { self._data.ptr_data.pointee_ty }
+    fn place_ty(self: &ConstValue) -> &IrTy { self._data.ptr_data.place_ty }
 
     fn make_void() -> ConstValue {
         ConstValue { tag: CValTag::Void, _data: _ConstValueData { int_data: _CVIntData { builtin_type: BuiltinType::Void, int_val: 0 } } }
@@ -1018,19 +1017,13 @@ impl ConstValue {
     }
 
     fn make_pointer(lv: &ConstLValue, ty: &IrTy) -> ConstValue {
-        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, pointee_ty: ty, place_ty: ty } } }
+        ConstValue { tag: CValTag::Pointer, _data: _ConstValueData { ptr_data: _CVPointerData { lvalue: lv, place_ty: ty } } }
     }
 
-    /// The pointer as one to another type, to the same place.
-    fn cast_pointer(self: &ConstValue, ty: &IrTy) -> ConstValue {
-        let result = *self;
-        result._data.ptr_data.pointee_ty = ty;
-        result
-    }
-
-    /// Whether a pointer is to a place of another type than its own.
-    fn is_punned(self: &ConstValue) -> bool {
-        !self._data.ptr_data.pointee_ty.same_as(self._data.ptr_data.place_ty)
+    /// Whether the value of a pointer of type `ptr_ty` is to a place of
+    /// another type (as a cast gives).
+    fn is_punned(self: &ConstValue, ptr_ty: &IrTy) -> bool {
+        !ptr_ty.inner().same_as(self.place_ty())
     }
 
     fn make_lvalue(lv: &ConstLValue) -> ConstValue {
