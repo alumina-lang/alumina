@@ -258,6 +258,22 @@ fn add<T>(x: T, y: T) -> T {
 
 The body of generic function is not type-checked until the function is monomorphized with concrete types as arguments. See [protocols and mixins](#protocols-and-mixins) for a way to constrain the type arguments to only ones meaningful for the function.
 
+The type arguments follow from the arguments and from what the result is used for, or are given with `::<...>`. With `aluminac`, they also follow from the protocols that others have to match:
+
+```rust
+use std::iter::Iterator;
+
+fn count<T, I: Iterator<I, T>>(iter: I) -> usize {
+    let n = 0usize;
+    for _ in iter { n += 1; }
+    n
+}
+
+fn main() {
+    assert_eq!(count("abc".iter()), 3); // T is u8
+}
+```
+
 Function bodies can contain other item definitions (e.g. nested functions, constants, types, etc.) and they are local to the function.
 
 ```rust
@@ -359,6 +375,34 @@ aluminac main.alu --link-args lib.o -o main
 
 `--link-args` has anything else that the linker needs, such as libraries (`--link-args "-lsqlite3"`).
 
+A function that C should call is passed as it is, and declared with `extern "C"` too. `...` stands for any further arguments of a C function (Alumina's own functions cannot have them; see [macros](#macros)). What went wrong in the C library is in `errno`, which `io::Error::from_errno` makes an error of:
+
+```rust
+use std::ffi::c_str;
+use libc::{c_char, c_int, c_void};
+
+extern "C" fn snprintf(buf: &mut c_char, size: usize, format: &c_char, ...) -> c_int;
+
+extern "C" fn ascending(a: &c_void, b: &c_void) -> c_int {
+    *(a as &i32) - *(b as &i32)
+}
+
+fn main() {
+    let numbers = [3, 1, 2];
+    libc::qsort(&numbers as &mut c_void, numbers.len(), 4, ascending);
+
+    let buf: [u8; 64];
+    let len = snprintf(&buf as &mut c_char, 64, c_str!("%d, %.2f"), numbers[0], 2.5);
+    println!("{}", buf[..len as usize]); // 1, 2.50
+
+    if libc::close(-1) != 0 {
+        println!("{}", std::io::Error::from_errno()); // os error: Bad file descriptor
+    }
+}
+```
+
+The fields of structs and unions have the same layout as in C.
+
 
 ## Coroutines
 
@@ -393,7 +437,7 @@ fn main() {
 
 Programs that use coroutines are compiled with `--cfg coroutines`, which links the runtime support for them.
 
-Coroutines allocate memory on the heap to store the state of the coroutine and need to be freed when they are no longer needed. See [Coroutine](https://docs.alumina-lang.net/std/runtime/Generator.html) for more details.
+Coroutines allocate memory on the heap to store the state of the coroutine and need to be freed when they are no longer needed. See [Coroutine](https://docs.alumina-lang.net/std/runtime/Coroutine.html) for more details.
 
 ### Implementation details
 
@@ -462,6 +506,14 @@ const BAR: u64 = 1;
 const QUUX: usize = (1 + BAR) as usize;
 
 let arr: [u32; QUUX];
+```
+
+A constant is evaluated where it is used. One that is called `_` is always evaluated, and there can be any number of them, which is a way to check something at compile time:
+
+```rust
+struct Header { magic: u32, size: u32 }
+
+const _: () = assert!(std::mem::size_of::<Header>() == 8);
 ```
 
 Constant evaluation supports many of the language features, including variable assignments, loops, conditionals, function calls, etc. Functions do not have to be specifically marked as `const` or `constexpr` in order to use them in constant expressions. The following are not supported:
@@ -734,6 +786,20 @@ while i < values.len() {
 }
 ```
 
+`as` converts between them. An integer that does not fit loses its upper bits, a floating point number loses its fraction and becomes the nearest number there is in the type (and NaN 0):
+
+```rust
+assert_eq!(300 as u8, 44);
+assert_eq!(-1 as u32, 4294967295);
+assert_eq!(2.9 as i32, 2);
+
+const TOO_LARGE: u8 = 300.5 as u8;
+assert_eq!(TOO_LARGE, 255);
+```
+
+Arithmetic wraps around when the result does not fit, also with signed integers. Methods such as [`wrapping_add` and `checked_add`](https://docs.alumina-lang.net/std/builtins/i32.html) say what is meant. (With `alumina-boot`, overflow of signed integers and floating point numbers that do not fit are undefined at run time, as they are in C.)
+
+Dividing by zero and shifting by at least the number of bits panic in debug mode. In constants they are errors, and so is overflow of signed integers.
 
 ## Fixed-size arrays
 
