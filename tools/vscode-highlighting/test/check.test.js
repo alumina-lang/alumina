@@ -3,39 +3,20 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { moduleOf, sourceArguments, parseOutput } = require("../check");
+const { sourceArguments, parseOutput } = require("../check");
 
-function withFiles(names, f) {
+test("a program is the files of a directory, or those that are set", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "alumina-"));
   try {
-    for (const name of names) {
-      fs.mkdirSync(path.dirname(path.join(directory, name)), { recursive: true });
+    for (const name of ["b.alu", "a.alu", "c.txt"]) {
       fs.writeFileSync(path.join(directory, name), "");
     }
-    f(directory);
+    const file = path.join(directory, "b.alu");
+    assert.deepEqual(sourceArguments([], file), [path.join(directory, "a.alu"), file]);
+    assert.deepEqual(sourceArguments(["src", "x::b=b.alu"], file), ["src", "x::b=b.alu"]);
   } finally {
     fs.rmSync(directory, { recursive: true });
   }
-}
-
-test("modules are named after files", () => {
-  assert.equal(moduleOf("main.alu"), "main");
-  assert.equal(moduleOf(path.join("net", "http.alu")), "net::http");
-  assert.equal(moduleOf(path.join("net", "mod.alu")), "net");
-  assert.equal(moduleOf("mod.alu"), "mod");
-});
-
-test("a program is the files of a directory, or those that are set", () => {
-  withFiles(["a.alu", "b.alu", "c.txt", "src/main.alu", "src/net/mod.alu", "src/net/http.alu", "src/.x/y.alu"], (d) => {
-    assert.deepEqual(sourceArguments([], d, path.join(d, "b.alu")), [path.join(d, "a.alu"), path.join(d, "b.alu")]);
-    assert.deepEqual(sourceArguments(["a.alu", "x::b=b.alu", "src"], d, path.join(d, "b.alu")), [
-      "a.alu",
-      "x::b=b.alu",
-      `main=${path.join(d, "src/main.alu")}`,
-      `net::http=${path.join(d, "src/net/http.alu")}`,
-      `net=${path.join(d, "src/net/mod.alu")}`,
-    ]);
-  });
 });
 
 test("places are converted, notes without one are part of the message", () => {

@@ -80,7 +80,7 @@ function check(document) {
 
   let sources;
   try {
-    sources = sourceArguments(files, cwd, file);
+    sources = sourceArguments(files, file);
   } catch (error) {
     output.appendLine(`${error}`);
     return;

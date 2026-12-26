@@ -224,6 +224,23 @@ check panic_remove 134 "panics.alu:18:36: index out of bounds: the len is 0 but 
 check panic_choice 134 "panics.alu:19:36: cannot choose from an empty slice" ./panics choice
 check panic_function 134 "panics.alu:20:38: called" ./panics function
 
+# Directories: the files in them are modules named after their path.
+mkdir -p tree/net/tls tree/.hidden tree/none empty
+echo 'use net::http::get; use net::VERSION; fn main() { println!("{} {}", get(), VERSION); }' > tree/main.alu
+echo 'const VERSION: i32 = 7;' > tree/net/mod.alu
+echo 'use net::tls::key::KEY; fn get() -> i32 { KEY + 1 }' > tree/net/http.alu
+echo 'const KEY: i32 = 41;' > tree/net/tls/key.alu
+echo 'not a program' > tree/.hidden/main.alu
+echo 'nor this' > tree/net/notes.txt
+echo 'use lib::net::http::get; fn main() { println!("{}", get()); }' > uses_lib.alu
+mkdir -p vendor/net && echo 'fn get() -> i32 { 5 }' > vendor/net/http.alu
+compile_and_run_tree() { rm -f tree.out; "$ALUMINAC" "$@" -o tree.out && ./tree.out; }
+check directory 0 "42 7" compile_and_run_tree tree
+check directory_slash 0 "42 7" compile_and_run_tree tree/
+check directory_dot 0 "42 7" compile_and_run_tree tree/.
+check directory_in_module 0 "5" compile_and_run_tree lib=vendor uses_lib.alu
+check directory_empty 1 "there are no Alumina files (\`.alu\`) in \`empty\`" "$ALUMINAC" empty
+
 # --check: nothing is written, and code that is not used is checked too.
 cat > unused.alu <<'ALU'
 protocol Named<Self> { fn name(self: &Self) -> &[u8]; fn shout(self: &Self) -> &[u8] { self.name() } }

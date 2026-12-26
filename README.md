@@ -226,6 +226,8 @@ aluminac examples/hello_world.alu -o hello_world
 
 A program with several modules is given as all of its files. A file is the module of the same name, or the one given as `<module path>=<file>` (e.g. `my::module=./my/module.alu`); the program's `main` is in one of them.
 
+Of a directory, all files are used, and are modules named after their path in it: with `aluminac src -o program`, `src/net/http.alu` is `net::http` and `src/net/mod.alu` is `net`. With `<module path>=<directory>`, they are in that module.
+
 `aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
 - `-O1`…`-O3`, `-Os`: optimization (none by default)

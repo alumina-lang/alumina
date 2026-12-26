@@ -3,43 +3,18 @@
 const fs = require("fs");
 const path = require("path");
 
-// The module of a file in a directory of modules: `net/http.alu` is
-// `net::http`, and `net/mod.alu` is `net`.
-function moduleOf(relativePath) {
-  const parts = relativePath.replace(/\.alu$/, "").split(path.sep);
-  if (parts.length > 1 && parts[parts.length - 1] === "mod") {
-    parts.pop();
+// The files of the program: those of the setting `alumina.check.files`, or all
+// in the directory of `file`.
+function sourceArguments(files, file) {
+  if (files.length > 0) {
+    return files;
   }
-  return parts.join("::");
-}
-
-function sourcesIn(directory, recursive) {
-  const files = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const file = path.join(directory, entry.name);
-    if (entry.isDirectory() && recursive && !entry.name.startsWith(".")) {
-      files.push(...sourcesIn(file, true));
-    } else if (entry.isFile() && entry.name.endsWith(".alu")) {
-      files.push(file);
-    }
-  }
-  return files.sort();
-}
-
-// The compiler's arguments for `files` (the setting: files, `module=file` or
-// directories of modules, in `folder`). Without any, a program is all files of
-// the directory that `file` is in.
-function sourceArguments(files, folder, file) {
-  if (files.length === 0) {
-    return sourcesIn(path.dirname(file), false);
-  }
-  return files.flatMap((name) => {
-    const full = path.resolve(folder, name);
-    if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
-      return sourcesIn(full, true).map((f) => `${moduleOf(path.relative(full, f))}=${f}`);
-    }
-    return [name];
-  });
+  const directory = path.dirname(file);
+  return fs
+    .readdirSync(directory)
+    .filter((name) => name.endsWith(".alu"))
+    .sort()
+    .map((name) => path.join(directory, name));
 }
 
 // The compiler counts columns in bytes, VS Code in UTF-16 units.
@@ -102,4 +77,4 @@ function parseOutput(output, folder, linesOf = readLines) {
   return { diagnostics, other };
 }
 
-module.exports = { moduleOf, sourceArguments, parseOutput };
+module.exports = { sourceArguments, parseOutput };
