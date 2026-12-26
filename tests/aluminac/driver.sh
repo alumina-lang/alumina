@@ -364,6 +364,16 @@ struct Node { next: &Node, value: i32 }
 mod inner {
     #[inline(never)] fn get<T>(_x: T, i: usize) -> i32 { let a = [1, 2]; a[i] }
 }
+// (Something is used after it is freed, and then an allocation fails.)
+#[inline(never)] fn corrupt() -> i32 {
+    let a = libc::malloc(3000) as &mut usize;
+    let _ = libc::malloc(16);
+    libc::free(a as &mut void);
+    *a = 0x41414141000;
+    *(a + 1) = 0x41414141000;
+    for _ in 0..10 { let _ = libc::malloc(20000); }
+    value(null)
+}
 #[inline(never)] fn value(n: &Node) -> i32 { n.value }
 #[inline(never)] fn deep(n: i32) -> i32 { let a: [i32; 100]; a[n as usize % 100] = n; deep(n + 1) + a[3] }
 fn main(args: &[&[u8]]) {
@@ -371,6 +381,7 @@ fn main(args: &[&[u8]]) {
         "index" => inner::get(1u8, 7),
         "null" => value(null),
         "deep" => deep(0),
+        "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join().unwrap(),
         "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
         "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
@@ -385,6 +396,8 @@ check backtrace_main 134 "> fails::main" fails index
 check null_pointer 139 "a null pointer was used" fails null
 check null_pointer_backtrace 139 "> fails::value" fails null
 check null_pointer_thread 139 "> fails::value" fails thread
+# (It must end, whichever way.)
+check thread_malloc 0 "ended" bash -c "(ulimit -t 10; ./fails thread_malloc > /dev/null 2>&1; code=\$?; [ \$code -ge 128 ] && [ \$code != 152 ] && echo ended)"
 check stack_overflow 139 "stack overflow: " fails deep
 check stack_overflow_backtrace 139 "> fails::deep (" fails deep
 check sent_signal 139 "" fails sent
