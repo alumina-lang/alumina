@@ -424,7 +424,8 @@ pub struct Mono<'a, 'ast, 'ir> {
 pub struct MonoKey<'ast, 'ir>(
     pub ast::ItemP<'ast>,
     pub &'ir [ir::TyP<'ir>],
-    pub Option<ir::Id>,
+    /// The item that uses it, for local functions and tentative instances.
+    pub Option<ir::ItemP<'ir>>,
     pub bool,
 );
 
@@ -432,7 +433,7 @@ impl<'ast, 'ir> MonoKey<'ast, 'ir> {
     fn new(
         item: ast::ItemP<'ast>,
         tys: &'ir [ir::TyP<'ir>],
-        index: Option<ir::Id>,
+        index: Option<ir::ItemP<'ir>>,
         tentative: bool,
     ) -> Self {
         MonoKey(item, tys, index, tentative)
@@ -1796,6 +1797,23 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         Ok(function_body)
     }
 
+    /// What an instance of the local function `item` is for: the current item, or,
+    /// if that is (in) an instance of the same function, what that one is for. A
+    /// recursive function would have infinitely many instances otherwise.
+    fn user_of_local_function(&self, item: ast::ItemP<'ast>) -> Option<ir::ItemP<'ir>> {
+        let mut current = self.current;
+        while let Some(MonoKey(ast_item, _, user, _)) =
+            current.and_then(|i| self.ctx.reverse_map.get(&i))
+        {
+            if *ast_item == item {
+                return *user;
+            }
+            current = *user;
+        }
+
+        self.current
+    }
+
     fn get_mono_key(
         &mut self,
         item: ast::ItemP<'ast>,
@@ -1805,13 +1823,13 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         let mut index = None;
 
         if tentative {
-            index = self.current.map(|i| i.id)
+            index = self.current;
         }
 
         let placeholders = match item.get() {
             ast::Item::Function(f) => {
                 if f.is_local {
-                    index = self.current.map(|i| i.id);
+                    index = self.user_of_local_function(item);
                 }
                 f.placeholders
             }

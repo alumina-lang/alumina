@@ -37,7 +37,7 @@ If you know Rust, most of the syntax will be familiar; the semantics are closer 
 - Assignment copies the bytes of a value. For a `Vector`, that is the pointer, the length and the capacity, not the elements.
 - All variables can be changed: it is `let`, and never `let mut`.
 - Strings are slices of bytes, `&[u8]`.
-- Generics are checked where they are used, like C++ templates.
+- Only code that is used is checked: a function that is never called may have type errors that nobody tells you about. Generic functions are checked for each type they are used with, like C++ templates.
 
 ```rust
 use std::collections::Vector;
@@ -178,14 +178,14 @@ aluminac --test main.alu words.alu -o wordcount-test
 ## Debug it
 
 - `--debug` compiles in more checks, in particular of indices and slices that are out of bounds. Without it, `v[10]` in a vector of 3 is undefined behavior, as in C. Use it during development.
-- `-g` adds debug information, for lldb and gdb. `alumina-lldb` comes with the compiler: it is lldb that also shows the standard library's types (such as `Vector` and `StringBuf`) by their contents.
+- `-g` adds debug information, for lldb and gdb. `alumina-lldb` comes with the compiler: it runs lldb (which has to be installed) and also shows the standard library's types (such as `Vector` and `StringBuf`) by their contents.
 
 ```bash
 aluminac -g --debug main.alu words.alu -o wordcount
 alumina-lldb ./wordcount main.alu
 ```
 
-Memory errors are C's too: `valgrind` works on Alumina programs.
+Memory errors are C's too: on Linux, `valgrind` works on Alumina programs.
 
 ## A Makefile
 
@@ -216,6 +216,7 @@ In larger programs, the files in directories are given as modules in modules: `n
 C functions are declared with `extern "C"` and called like any others. The types of C are in `libc`, which also has the declarations of the C standard library:
 
 ```rust,no_run
+// zlib.alu
 extern "C" fn zlibVersion() -> &libc::c_char;
 
 fn main() {
@@ -224,7 +225,7 @@ fn main() {
 }
 ```
 
-`--link-args` has what the linker needs:
+`--link-args` has what the linker needs (zlib comes with macOS; on Linux, install its development package, e.g. `zlib1g-dev`):
 
 ```bash
 aluminac zlib.alu --link-args "-lz" -o zlib

@@ -935,7 +935,28 @@ fn print_version() {
     }
 }
 
+/// The size of the compiler's stack. Lowering, code generation and constant
+/// evaluation are recursive, so that this is what limits how deep the program's
+/// expressions may nest, and the calls in its constants. (Only what is used
+/// takes memory.)
+const STACK_SIZE: usize = 1024 * 1024 * 1024;
+
 fn main(args: &[&[u8]]) -> i32 {
+    // The main thread's stack is as large as the environment says (8 MiB,
+    // usually).
+    let compiler = std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .catch_panic(false)
+        .spawn(|=args| -> i32 { run(args) });
+
+    // (If there is no address space for it, e.g. with `ulimit -v`.)
+    if compiler.is_err() {
+        return run(args);
+    }
+    compiler.unwrap().join().unwrap()
+}
+
+fn run(args: &[&[u8]]) -> i32 {
     let (options, files) = parse_args(args);
     defer files.free();
 

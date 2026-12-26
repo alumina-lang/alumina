@@ -1945,6 +1945,10 @@ impl ExprParser {
                 if resolved.is_some() && resolved.unwrap().kind.tag == scope::NamedItemTag::Macro {
                     macro_item_id = resolved.unwrap().kind.id()._value;
                 }
+                if macro_item_id == 0 {
+                    self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+                    return self.alloc_void(span);
+                }
             }
             let defining = self.ctx.defining_macro;
             if defining.is_some() && macro_item_id != 0 && macro_item_id == defining.unwrap().0 {
@@ -2363,12 +2367,12 @@ impl ExprParser {
         // here) is expanded with the macro, as `m!(obj, args)` is.
         if self.ctx.in_macro_body {
             let resolved = self.ctx.scopes.resolve(self.scope_idx, name);
+            if resolved.is_none() || resolved.unwrap().kind.tag != scope::NamedItemTag::Macro {
+                self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
+                return self.alloc_void(span);
+            }
             let e = self.make_expr(ExprTag::MacroInvocation, span);
-            e._data.macro_expr.macro_id = if resolved.is_some() && resolved.unwrap().kind.tag == scope::NamedItemTag::Macro {
-                resolved.unwrap().kind.id()._value
-            } else {
-                0usize
-            };
+            e._data.macro_expr.macro_id = resolved.unwrap().kind.id()._value;
             e._data.macro_expr.str_val = name;
             e._data.macro_expr.args = args_slice;
             e._data.macro_expr.flag = true;
