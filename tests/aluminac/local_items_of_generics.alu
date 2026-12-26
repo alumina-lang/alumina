@@ -179,6 +179,27 @@ fn tuple_index<T>(_v: T) -> i32 {
     (Holder { x: (10, 20) }).get()
 }
 
+// (As a `&dyn` of several protocols, for a type of another instance.)
+protocol First<Self> { fn first(self: &Self) -> usize; }
+protocol Second<Self> { fn second(self: &Self) -> usize; }
+
+fn as_dyn<T>(inner: Option<&dyn (First + Second)>) -> usize {
+    struct Holder { t: T }
+    impl Holder {
+        fn first(self: &Holder) -> usize { size_of::<T>() }
+        fn second(self: &Holder) -> usize { size_of::<Holder>() }
+        mixin First<Holder>;
+        mixin Second<Holder>;
+    }
+    let h: Holder;
+    let sizes = if inner.is_none() {
+        as_dyn::<(T, T)>(Option::some(&h as &dyn (First + Second)))
+    } else {
+        inner.unwrap().first() * 1000 + inner.unwrap().second() * 100
+    };
+    sizes + size_of::<T>()
+}
+
 // A comment or the name of a field is not a use of a parameter called n.
 fn same_name<n>(_v: n, d: i32) -> i32 {
     // (There would be no end of the instances.)

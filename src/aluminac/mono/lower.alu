@@ -3232,7 +3232,7 @@ impl Mono {
                 cond = if cond as &void == null { eq } else { self.mk_binary(BinOp::Or, cond, eq, self.ctx.bool_ty) };
             }
             chain = self.mk_if(cond, bodies[i], Option::some(chain));
-            (chain as &mut IrExpr).ty = result_ty;
+            if !chain.diverges() { (chain as &mut IrExpr).ty = result_ty; }
         }
 
         let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
@@ -3967,11 +3967,11 @@ impl Mono {
         let mk_break = |=self| -> &IrExpr { self.alloc(IrExpr::of(IrTag::Break, self.ctx.never_ty)) };
         if expr.opt_expr().is_none() {
             ctx.has_break = true;
-            if ctx.has_value && !ctx.break_value_ty.is_void() {
+            if ctx.has_value && !ctx.break_value_ty.is_void() && !ctx.break_value_ty.is_never() {
                 self.report_mismatch(self.ctx.void_ty, ctx.break_value_ty, expr.span, Option::none());
             }
             // (`()` is the type of the loop.)
-            if ctx.allows_value && !ctx.has_value {
+            if ctx.allows_value && (!ctx.has_value || ctx.break_value_ty.is_never()) {
                 ctx.break_value_ty = self.ctx.void_ty;
                 ctx.has_value = true;
             }
@@ -4407,7 +4407,6 @@ impl Mono {
                     items[i] = self.constvalue_to_ir(field_val, sr.fields[i].ty);
                 }
             }
-            let e = IrExpr::void_expr(ty);
             self.alloc(IrExpr::struct_lit(ty, items))
         } else if val.tag == CValTag::FnPtr {
             if ty.tag == IrTyTag::Fn {
@@ -5854,6 +5853,9 @@ impl Mono {
         // Opaque `fn()` element type for the vtable array.
         let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty);
 
+        let outer_types = self.enter_type(impl_ty);
+        defer self.leave_type(outer_types);
+
         // Collect a fn pointer for each method in each protocol of the tuple.
         let entries: Vector<&IrExpr> = Vector::new();
         defer entries.free();
@@ -5880,8 +5882,6 @@ impl Mono {
                 return Option::none();
             }
 
-            let outer_types = self.enter_type(impl_ty);
-            defer self.leave_type(outer_types);
             for proto_method in proto.methods.iter_ref() {
                 let fn_def = self.method_def(impl_ty, proto_method.name).unwrap();
                 let matched = self.protocol_method_args(fn_def, proto_method, proto, proto_args);
