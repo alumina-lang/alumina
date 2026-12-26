@@ -143,6 +143,16 @@ impl IrTy {
         if self.tag == IrTyTag::Closure { self._data.closure.struct_ref } else { self._data.struct_ref }
     }
     fn enum_ref(self: &IrTy) -> IrEnumRef { self._data.enum_ref }
+
+    /// The type arguments of a struct or an enum.
+    fn type_args(self: &IrTy) -> &[&IrTy] {
+        switch self.tag {
+            IrTyTag::Struct => self.struct_ref().type_args,
+            IrTyTag::Enum => self.enum_ref().type_args,
+            _ => &[],
+        }
+    }
+
     fn closure_fn(self: &IrTy) -> IrFnRef { self._data.closure.closure_fn }
 
     /// Whether two types are the same type (types are not all interned, so
@@ -161,12 +171,11 @@ impl IrTy {
             IrTyTag::Array => self.array_size() == other.array_size() && self.inner().same_as(other.inner()),
             IrTyTag::Tuple => same_types(self.elems(), other.elems()),
             IrTyTag::FnPointer => same_types(self.elems(), other.elems()) && self.ret_ty().same_as(other.ret_ty()),
-            IrTyTag::Struct => {
-                let (a, b) = (self.struct_ref(), other.struct_ref());
-                a.id._value == b.id._value && same_types(a.type_args, b.type_args)
-            }
+            IrTyTag::Struct =>
+                self.struct_ref().id._value == other.struct_ref().id._value && same_types(self.type_args(), other.type_args()),
+            IrTyTag::Enum =>
+                self.enum_ref().id._value == other.enum_ref().id._value && same_types(self.type_args(), other.type_args()),
             IrTyTag::Closure => self.closure_fn().mangled_name == other.closure_fn().mangled_name,
-            IrTyTag::Enum => self.enum_ref().id._value == other.enum_ref().id._value,
             IrTyTag::Fn => self.fn_item_ref().mangled_name == other.fn_item_ref().mangled_name,
             IrTyTag::Protocol =>
                 self.proto_id() == other.proto_id() && same_types(self.proto_type_args(), other.proto_type_args()),
@@ -197,10 +206,13 @@ impl IrTy {
             }
             IrTyTag::Struct => {
                 self.struct_ref().id._value.hash(hasher);
-                hash_types(self.struct_ref().type_args, hasher);
+                hash_types(self.type_args(), hasher);
             }
             IrTyTag::Closure => self.closure_fn().mangled_name.hash(hasher),
-            IrTyTag::Enum => self.enum_ref().id._value.hash(hasher),
+            IrTyTag::Enum => {
+                self.enum_ref().id._value.hash(hasher);
+                hash_types(self.type_args(), hasher);
+            }
             IrTyTag::Fn => self.fn_item_ref().mangled_name.hash(hasher),
             IrTyTag::Protocol => {
                 self.proto_id().hash(hasher);
@@ -323,6 +335,8 @@ struct IrEnumRef {
     underlying: &IrTy,
     variants: &[IrEnumVariant],
     scope_idx: u32,
+    /// (An enum declared in a generic function has the function's.)
+    type_args: &[&IrTy],
     attributes: &[Attribute],
     /// The module the type is in (see IrFunction::namespace).
     namespace: &[u8],
@@ -331,7 +345,7 @@ struct IrEnumRef {
 impl IrEnumRef {
     fn empty() -> IrEnumRef {
         IrEnumRef { id: Id { _value: 0 }, name: "",
-                     underlying: null, variants: &[], scope_idx: 0, attributes: &[], namespace: "" }
+                     underlying: null, variants: &[], scope_idx: 0, type_args: &[], attributes: &[], namespace: "" }
     }
 }
 
@@ -1159,16 +1173,18 @@ fn write_type_name(buf: &mut StringBuf, ty: &IrTy, qualified: bool) {
                 write_type_name(buf, ty.ret_ty(), true);
             }
         }
-        IrTyTag::Struct => {
-            write_path(buf, ty.struct_ref().namespace, ty.struct_ref().name, qualified);
-            let args = ty.struct_ref().type_args;
-            if !args.is_empty() {
+        IrTyTag::Struct, IrTyTag::Enum => {
+            if ty.tag == IrTyTag::Struct {
+                write_path(buf, ty.struct_ref().namespace, ty.struct_ref().name, qualified);
+            } else {
+                write_path(buf, ty.enum_ref().namespace, ty.enum_ref().name, qualified);
+            }
+            if !ty.type_args().is_empty() {
                 buf.extend_from_slice("<");
-                write_type_list(buf, args);
+                write_type_list(buf, ty.type_args());
                 buf.extend_from_slice(">");
             }
         }
-        IrTyTag::Enum => write_path(buf, ty.enum_ref().namespace, ty.enum_ref().name, qualified),
         // (A closure by its function's path, `main::f::{closure#0}`.)
         IrTyTag::Closure => write_symbol_name(buf, ty.closure_fn().mangled_name),
         IrTyTag::Fn => {
