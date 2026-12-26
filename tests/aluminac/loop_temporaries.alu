@@ -1,0 +1,23 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// expect: 0
+//
+// Temporaries (of literals, references to values, transmutes, slices, calls)
+// in a loop do not take more of the stack at each iteration.
+
+struct Big { bytes: [u8; 1024], n: usize }
+
+fn sum(big: &Big) -> usize { big.n + big.bytes[0] as usize }
+fn make(n: usize) -> Big { Big { bytes: std::mem::zeroed(), n: n } }
+
+fn main() -> i32 {
+    let total = 0usize;
+    for i in 0usize..100000 {
+        total += sum(&Big { bytes: std::mem::zeroed(), n: 1 });
+        total += sum(&make(1));
+        total += (i, make(0)).1.n;
+        total += [make(0), make(1)][1].n;
+        total += std::util::transmute::<[u32; 256], [f32; 256]>(std::mem::zeroed())[0] as usize;
+        total += make(0).bytes[..][0] as usize;
+    }
+    if total == 300000 { 0 } else { 1 }
+}
