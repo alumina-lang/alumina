@@ -3862,16 +3862,12 @@ impl Mono {
             }
             return mk_break();
         }
-        if !ctx.allows_value {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
-                expr.span, "`break` with a value is only allowed in `loop`"));
-        }
-
         // `break value;` is `{ _slot = value; break; }`: the loop's value is
         // read from the slot after it. The first value which has a type (not
         // `break return;`) decides what it is, with the loop's hint.
         let value = expr.opt_expr().unwrap();
         let ty = ctx.break_value_ty;
+        let allows_value = ctx.allows_value;
         let ir_val = if ctx.has_value {
             self.lower_expr_coerced(value, ty)
         } else if !ty.is_void() {
@@ -3881,6 +3877,11 @@ impl Mono {
         };
         if ir_val.ty.is_never() {
             return ir_val;
+        }
+        if !allows_value {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                expr.span, "`break` with a value is only allowed in `loop`"));
+            return self.mk_error();
         }
         // (Not before: `break return;` does not leave the loop here. Lowering
         // the value may have grown the contexts.)
@@ -7550,8 +7551,16 @@ impl Mono {
     fn enclosing_instance(self: &Mono, id: usize) -> usize {
         let parent = self.ctx.local_parents.get(&id).map(|p: (usize, &[u8])| -> usize { p.0 });
         let idx = self.current_fn_idx;
-        while idx > 0 && parent.is_some() {
+        while idx > 0 {
             let f = &self.ctx.ir_functions[idx - 1];
+            if f.id._value == id {
+                return f.outer;
+            }
+            if parent.is_none() {
+                // (In the initializer of a static or const.)
+                idx = f.outer;
+                continue;
+            }
             if f.id._value == parent.unwrap() {
                 return idx;
             }
