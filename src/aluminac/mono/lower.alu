@@ -4845,7 +4845,7 @@ impl Mono {
         switch lv.tag {
             CLVTag::ConstItem => {
                 let global = self.ctx.ir_globals.iter_ref().find(|=lv, g: &IrGlobal| -> bool { g.id._value == lv.id()._value })?;
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: global.is_thread_local() })))
             }
             CLVTag::Alloc => {
                 let idx = self.ctx.baked_globals.get(&lv.id()._value);
@@ -8247,6 +8247,10 @@ impl Mono {
             });
             if runtime_init.is_some() {
                 self.ctx.ir_globals[idx].init = Option::none();
+            } else if (def.is_const || self.ctx.ir_globals[idx].is_thread_local())
+                && self.ctx.ir_globals[idx].init.unwrap().has_thread_local_address() {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(init_expr.span,
+                    "the address of a #[thread_local] static is not a constant, as each thread has its own"));
             }
         } else {
             self.ctx.static_cache.insert(cache_key.stored(self.ctx.arena), idx);
