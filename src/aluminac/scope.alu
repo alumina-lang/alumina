@@ -598,10 +598,15 @@ impl ScopeArena {
         item.kind.tag == NamedItemTag::UseAlias && self.follow_use_alias(item).is_none()
     }
 
-    /// Whether it is an import such as `use json::json;`, which hides the module.
-    fn is_through_itself(self: &ScopeArena, item: NamedItem) -> bool {
+    /// Whether an import starts with the name of one next to it that hides a root
+    /// module (or with its own): `use json::json;`, `use json::{json, parse};`.
+    fn is_hidden_by_import(self: &ScopeArena, item: NamedItem) -> bool {
         let segments = item.kind.path_segments();
-        segments.len() > 1 && segments[0] == item.name && self.resolve_in_module(0u32, segments).is_some()
+        if segments.len() < 2 || self.resolve_in_module(0u32, segments).is_none() {
+            return false;
+        }
+        let first = self.get(item.kind.scope_idx).items.get(&segments[0]);
+        first.is_some() && first.unwrap().kind.tag == NamedItemTag::UseAlias
     }
 
     fn report_unresolved_alias(self: &ScopeArena, item: NamedItem, diag: &mut diagnostics::DiagnosticContext) {
@@ -609,8 +614,8 @@ impl ScopeArena {
         defer path.free();
         diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
             std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
-        let hint = if self.is_through_itself(item) {
-            Option::some(std::fmt::format!("the import is what `{}` is here, not the module: write `use ::{};`", item.name, path).unwrap().as_slice())
+        let hint = if self.is_hidden_by_import(item) {
+            Option::some(std::fmt::format!("the import is what `{}` is here, not the module: write `use ::{};`", item.kind.path_segments()[0], path).unwrap().as_slice())
         } else {
             suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value)
         };
@@ -637,7 +642,7 @@ impl ScopeArena {
                 }
                 ALIAS_CYCLE = false;
                 let target = self.follow_use_alias(item);
-                if ALIAS_CYCLE && !self.is_through_itself(item) {
+                if ALIAS_CYCLE && !self.is_hidden_by_import(item) {
                     if !cycle_reported {
                         diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span, "cycle detected while resolving aliases"));
                         cycle_reported = true;

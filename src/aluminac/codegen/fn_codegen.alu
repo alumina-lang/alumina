@@ -1896,20 +1896,37 @@ impl FnCodegen {
             };
             arg_vals.push(ret_buf);
         }
+        // (With those past the parameters, for the attributes of the call)
+        let passed = sig;
+        if args.len() > sig.params.len() {
+            let (params, originals) = (self.ctx.arena.alloc_slice::<codegen::abi::PassInfo>(args.len()),
+                self.ctx.arena.alloc_slice::<LLVMTypeRef>(args.len()));
+            for i in 0usize..sig.params.len() {
+                params[i] = sig.params[i];
+                originals[i] = sig.originals[i];
+            }
+            passed.params = params;
+            passed.originals = originals;
+        }
         for (i, arg) in args.iter().enumerate() {
             let value = self.gen_expr(arg);
             if i < sig.params.len() {
                 let v = self.exact_value("argument", value, sig.originals[i]);
                 arg_vals.push(self.to_abi(v, sig.params[i], sig.originals[i]));
             } else {
-                arg_vals.push(self.promoted(value, arg.ty));
+                let v = self.promoted(value, arg.ty);
+                let original = LLVMTypeOf(v);
+                let info = codegen::abi::classify_variadic(self.ctx, arg.ty, original, &passed.registers);
+                (passed.params as &mut [codegen::abi::PassInfo])[i] = info;
+                (passed.originals as &mut [LLVMTypeRef])[i] = original;
+                arg_vals.push(self.to_abi(v, info, original));
             }
         }
 
         let call_name = if sig.ret_void || sig.sret { self.empty_name() } else { self.temp_cname() };
         let call_val = LLVMBuildCall2(self.ctx.builder, sig.fn_type, callee,
             if arg_vals.is_empty() { null } else { &arg_vals[0] }, arg_vals.len() as u32, call_name);
-        self.ctx.add_abi_attributes(call_val, &sig, true);
+        self.ctx.add_abi_attributes(call_val, &passed, true);
 
         if sig.sret {
             LLVMBuildLoad2(self.ctx.builder, sig.ret_original, ret_buf, self.temp_cname())

@@ -41,7 +41,26 @@ extern "C" fn c_call_u8(f: fn(i32) -> u8) -> i32;
 extern "C" fn c_call_i16(f: fn(i32) -> i16) -> i32;
 extern "C" fn c_call_u16(f: fn(i32) -> u16) -> i32;
 
+#[align(16)] struct Aligned { a: i64, b: i64 }
+#[align(16)] struct Padded { a: i32 }
+extern "C" fn c_aligned(a: i32, s: Aligned, b: i32, p: Padded, c: i32) -> i64;
+extern "C" fn c_call_aligned(f: fn(i32, Aligned, i32, Padded, i32) -> i64) -> i64;
+extern "C" fn c_variadic(n: i32, ...) -> f64;
+extern "C" fn aligned(a: i32, s: Aligned, b: i32, p: Padded, c: i32) -> i64 { c_aligned(a, s, b, p, c) }
+
+fn test_aligned() {
+    assert_eq!(c_aligned(1, Aligned { a: 2, b: 3 }, 4, Padded { a: 5 }, 6), 123456i64);
+    assert_eq!(c_call_aligned(aligned), 123456i64);
+}
+
+fn test_variadic() {
+    let last = Vec3 { x: 5.0, y: 0.0, z: 0.0 };
+    assert_eq!(c_variadic(0, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 2i32, Pair { a: 0, b: 3 }, Vec2f { x: 0.0, y: 4.0 }, last, 6i32), 123456.0);
+}
+
 fn main() {
+    test_aligned();
+    test_variadic();
     let a = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
     let c = Vec3 { x: 7.0, y: 8.0, z: 9.0 };
     assert_eq!(c_vec3(a, a, c, 5.0), 789.5);

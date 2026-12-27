@@ -626,8 +626,10 @@ fn type_arguments(m: &mut Mono, span: Span) -> &[u8] {
         let path = code[..end.unwrap()];
         let name = path[std::string::rfind(path, "::").map(|i: usize| -> usize { i + 2 }).unwrap_or(0)..];
         for def in m.ctx.struct_defs.values() {
-            if def.name == name && !def.generic_params.is_empty() && !path.contains("<") {
-                let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(def.generic_params.len()));
+            // (Parameters with a default are left out.)
+            let needed = def.generic_params.iter().filter(|p: GenericParam| -> bool { p.default_ty.is_none() }).count();
+            if def.name == name && needed > 0 && !path.contains("<") {
+                let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(needed));
                 return format!("say what it is of, with the type of the variable, e.g. `let x: {}<{}> = {};`", path, args, code).unwrap().as_slice();
             }
         }

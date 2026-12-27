@@ -1,5 +1,6 @@
 // The C side of c_abi_registers.alu.
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 
 typedef struct { double x, y, z; } Vec3;
@@ -48,3 +49,27 @@ int c_call_i8(int8_t (*f)(int)) { return f(300); }
 int c_call_u8(uint8_t (*f)(int)) { return f(300); }
 int c_call_i16(int16_t (*f)(int)) { return f(70000); }
 int c_call_u16(uint16_t (*f)(int)) { return f(70000); }
+
+// (Its own alignment is not that of its members.)
+typedef struct __attribute__((aligned(16))) { int64_t a, b; } Aligned;
+typedef struct __attribute__((aligned(16))) { int32_t a; } Padded;
+int64_t c_aligned(int a, Aligned s, int b, Padded p, int c) {
+    return a * 100000 + s.a * 10000 + s.b * 1000 + b * 100 + p.a * 10 + c;
+}
+int64_t c_call_aligned(int64_t (*f)(int, Aligned, int, Padded, int)) {
+    Aligned s = {2, 3};
+    Padded p = {5};
+    return f(1, s, 4, p, 6);
+}
+double c_variadic(int n, ...) {
+    va_list args;
+    va_start(args, n);
+    Vec3 a = va_arg(args, Vec3);
+    int b = va_arg(args, int);
+    Pair c = va_arg(args, Pair);
+    Vec2f d = va_arg(args, Vec2f);
+    Vec3 e = va_arg(args, Vec3);
+    int f = va_arg(args, int);
+    va_end(args);
+    return a.z * 100000 + b * 10000 + c.b * 1000 + d.y * 100 + e.x * 10 + f;
+}

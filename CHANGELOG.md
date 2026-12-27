@@ -23,14 +23,14 @@ If you have used `alumina-boot`:
 - There can be any number of `const _`, which are always evaluated: `const _: () = assert!(...);` checks something at compile time.
 - Floating point numbers that do not fit into the integer that they are cast to become the nearest one.
 - `std::mem::zeroed` clears all of a union, also with `alumina-boot` and C compilers that only clear the member initialized last.
-- The type of an `if` or a `switch` does not depend on the order of its branches: `if a { Option::none() } else { Option::some(1u8) }` is an `Option<u8>` either way.
+- The type of an `if` or a `switch` does not depend on the order of its branches: `if a { 0 } else { n }` has the type of `n`, and `if a { Option::none() } else { Option::some(1u8) }` is an `Option<u8>`.
 - A `use` inside an `impl` is there for the methods too: `use std::string::trim;`, and then `text.trim()`.
 - A type whose size is needed to define it, and a constant with the address of a `#[thread_local]`, are errors. They used to end the compiler, or make programs that crash.
-- Structs are passed to and from C functions as C does it in all cases, such as when the registers for arguments run out, and so are integers of less than 32 bits.
+- Structs are passed to and from C functions as C does it also when the registers for arguments run out and to variadic functions, and so are integers of less than 32 bits.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of unsigned integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
 - `Regex::compile` says what is wrong with a pattern, and where. It accepted some that are not valid, such as `a)`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
@@ -48,6 +48,7 @@ If you have used `alumina-boot`:
 - Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables, or reads a variable that has no value yet.
 - An import that does not exist is an error in functions too, also if it is not used.
 - Errors and warnings are in the order of the source.
+- Optimized programs are faster, such as those with chains of iterators, and smaller. The compiler itself is a quarter smaller.
 - The compiler leaves other object files alone: `aluminac main.alu -o main` used to overwrite `main.o`.
 - The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.

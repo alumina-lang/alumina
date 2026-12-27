@@ -9,7 +9,6 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
 - On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
-- Passing or returning arrays of 100,000 elements and more by value takes minutes to compile (copying them does not)
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
 
