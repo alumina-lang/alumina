@@ -285,7 +285,14 @@ impl<'ast> AstItemMaker<'ast> {
     ) -> Result<(), AluminaError> {
         let mut members = Vec::new();
 
-        for (name, item) in scope.inner().all_items() {
+        // (A copy, as values with blocks add their variables to the scope.)
+        let items: Vec<_> = scope
+            .inner()
+            .all_items()
+            .map(|(name, item)| (name, item.clone()))
+            .collect();
+
+        for (name, item) in items {
             match item.kind {
                 NamedItemKind::EnumMember(_, id) => {
                     let node = item.node.unwrap();
