@@ -387,8 +387,11 @@ check backtrace_main 134 "> fails::main" fails index
 check null_pointer 139 "a null pointer was used" fails null
 check null_pointer_backtrace 139 "> fails::value" fails null
 check null_pointer_thread 139 "> fails::value" fails thread
-# (It must end, whichever way.)
-check thread_malloc 0 "ended" bash -c "(ulimit -t 10; ./fails thread_malloc > /dev/null 2>&1; code=\$?; [ \$code -ge 128 ] && [ \$code != 152 ] && echo ended)"
+# (It must end, whichever way: this fails if it takes longer.)
+check thread_malloc 0 "ended by a signal: True" python3 -c '
+import subprocess
+code = subprocess.run(["./fails", "thread_malloc"], capture_output=True, timeout=20).returncode
+print("ended by a signal:", code < 0)'
 check stack_overflow 139 "stack overflow: " fails deep
 check stack_overflow_backtrace 139 "> fails::deep (" fails deep
 check sent_signal 139 "" fails sent
