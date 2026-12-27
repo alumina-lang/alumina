@@ -1,0 +1,330 @@
+//! Casts, and values where one of another type is expected.
+
+use mono::*;
+use mono::lower::Mono;
+use mono::bounds::*;
+use mono::calls::*;
+use mono::types::*;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::option::Option;
+
+/// Lower an expression that must have a type: it is coerced to it, and an
+/// error is reported if it cannot be.
+fn lower_expr_coerced(self: &mut Mono, expr: &Expr, expected_ty: &IrTy) -> &IrExpr {
+    let val = self.lower_expr_adapted(expr, expected_ty);
+    let coerced = self.try_coerce(val, expected_ty);
+    if coerced.is_some() {
+        return coerced.unwrap();
+    }
+    self.report_mismatch(val.ty, expected_ty, expr.span, hints::mismatch(self, expr, val.ty, expected_ty))
+}
+
+/// Report that a value has a wrong type. Returns an expression of the
+/// expected one, to continue with.
+fn report_mismatch(self: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span, hint: Option<&[u8]>) -> &IrExpr {
+    // (What could not be lowered has the type `!`, and what follows from it is not wrong itself.)
+    if !self.tentative && self.ctx.diag.errors_found > 0 && (is_never_or_pointer_to_it(ty) || is_never_or_pointer_to_it(expected)) {
+        return self.alloc(IrExpr::void_expr(expected));
+    }
+    if ty.tag == IrTyTag::Closure && expected.tag == IrTyTag::FnPointer {
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span,
+            "anonymous functions that bind environment variables cannot be coerced to a function pointer"),
+            Option::some("a pointer to a function has no place for them: take any function with `<F: Fn(i32) -> i32>`, or have a `struct` with the variables and a method"));
+    } else {
+        // (Different types can have the same name.)
+        let (expected_name, name) = (self.ir_type_name(expected), self.ir_type_name(ty));
+        if expected_name == name {
+            expected_name = self.ir_type_path(expected);
+            name = self.ir_type_path(ty);
+        }
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(span, expected_name, name),
+            hint.or_else(|=self, =ty, =expected, =span| -> Option<&[u8]> { hints::conversion(self, ty, expected, span) }));
+    }
+    self.alloc(IrExpr::void_expr(expected))
+}
+
+/// Lower an expression where a type is only a hint: it is coerced to it if
+/// it can be, and has its own type otherwise.
+fn lower_expr_adapted(self: &mut Mono, expr: &Expr, expected_ty: &IrTy) -> &IrExpr {
+    // For unsuffixed integer literals, use the expected type directly
+    if expr.tag == ExprTag::IntLit && expr.type_suffix().is_none() && expected_ty.tag == IrTyTag::Builtin
+        && expected_ty.builtin().is_integer() {
+        return self.mk_checked_int_lit(expected_ty, expr.int_magnitude(), expr.is_negative(), expr.span);
+    }
+    // Unsuffixed float literal being coerced to f32: re-parse via strtof
+    // to avoid double-rounding (strtod-then-fptrunc gives a different
+    // bit pattern from strtof for some values, breaking ryu's shortest-
+    // decimal output). The raw text is stashed on the lit's str_val by
+    // parse_float_literal for exactly this case.
+    if expr.tag == ExprTag::FloatLit
+        && expr.type_suffix().is_none()
+        && expected_ty.tag == IrTyTag::Builtin
+        && expected_ty.builtin() == BuiltinType::F32
+        && expr.str_val().len() > 0
+    {
+        let v32 = aluminac::parser::parse_float_as_f32(expr.str_val());
+        let result = IrExpr::void_expr(expected_ty);
+        result.tag = IrTag::FloatLit;
+        result._data.lit.float_val = v32 as f64;
+        result.span = expr.span;
+        return self.alloc(result);
+    }
+    // For null literals, adopt the expected pointer type
+    if expr.tag == ExprTag::NullLit && expected_ty.tag == IrTyTag::Pointer {
+        let result = IrExpr::void_expr(expected_ty);
+        result.tag = IrTag::NullLit;
+        result.span = expr.span;
+        return self.alloc(result);
+    }
+    // Set expected_type hint for type inference in function calls.
+    // Also clear `inside_arg_inference`: this call site has an
+    // explicit, intentional hint (not leakage from an outer arg-walk),
+    // so the direct-Placeholder return-type-from-hint branch should
+    // fire normally inside. Without this, calls like
+    // `Option { _inner: mem::uninitialized() }` lowered through a
+    // struct-lit field would see the flag still true (the parent's
+    // arg-walk left it set) and refuse to bind mem::uninitialized's T
+    // from the field's type — instead it'd default to void.
+    let saved_in_arg_inf = self.inside_arg_inference;
+    self.inside_arg_inference = false;
+    let lowered = self.lower_expr_hinted(expr, expected_ty);
+    self.inside_arg_inference = saved_in_arg_inf;
+    let coerced = self.coerce_int(lowered, expected_ty);
+    self.coerce_to_type(coerced, expected_ty)
+}
+
+// Wrap an IR expression in an implicit cast if types differ
+fn coerce_int(self: &mut Mono, ir: &IrExpr, expected: &IrTy) -> &IrExpr {
+    // Coerce null literal to expected pointer type
+    if ir.tag == IrTag::NullLit && expected.tag == IrTyTag::Pointer && ir.ty != expected {
+        return self.alloc(IrExpr::of(IrTag::NullLit, expected));
+    }
+    ir
+}
+
+fn lower_cast(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let ir_inner = self.lower_expr(expr.lhs());
+    let ir_ty = self.resolve_type(expr.ty());
+    // A cast to the type the value has, written as that type (not
+    // through an alias or a generic parameter, which may be another
+    // type elsewhere).
+    if ir_inner.ty.same_as(ir_ty) && !ir_ty.is_never() && expr.ty().is_concrete()
+        && self.type_map.is_empty() && !self.tentative {
+        self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.span, "unnecessary_cast",
+            std::fmt::format!("unnecessary cast (value is already `{}`)", self.type_name(ir_ty)).unwrap().as_slice()));
+    }
+    self.cast_to(ir_inner, ir_ty, expr.span)
+}
+
+fn lower_type_check(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // `expr is Type` / `expr is Protocol`, decided at compile time.
+    let ir_val = self.lower_expr(expr.lhs());
+    self.mk_bool_lit(self.type_matches(ir_val.ty, expr.ty()))
+}
+
+/// `value as ty`, with alumina-boot's rules: anything that coerces;
+/// numeric to numeric, `bool` to numeric, enums to and from numeric;
+/// pointers (and fn pointers) to pointers and to and from `usize`; and
+/// const to mut for slices and `dyn` (plus `dyn` to its data pointer).
+fn cast_to(self: &mut Mono, value: &IrExpr, ty: &IrTy, span: Span) -> &IrExpr {
+    if value.ty.is_never() {
+        return value;
+    }
+    let coerced = self.try_coerce(value, ty);
+    if coerced.is_some() {
+        let c = coerced.unwrap();
+        return if c.ty.same_as(ty) { c } else { self.mk_cast(c, ty) };
+    }
+
+    let dyn_id = self.ctx.get_lang_item("dyn");
+    let is_dyn = |=dyn_id, t: &IrTy| -> bool {
+        t.tag == IrTyTag::Struct && dyn_id.is_some() && t.struct_ref().id._value == dyn_id.unwrap()
+    };
+    if is_dyn(value.ty) {
+        if is_dyn(ty) && ty.struct_ref().type_args[0].same_as(value.ty.struct_ref().type_args[0]) {
+            return self.rebuild_dyn(value, ty);
+        }
+        if ty.tag == IrTyTag::Pointer {
+            // Unchecked downcast: the data pointer.
+            let data_ptr_ty = value.ty.struct_ref().fields[0].ty;
+            return self.mk_cast(self.mk_field(value, 0u32, data_ptr_ty), ty);
+        }
+    }
+
+    let is_pointer = |t: &IrTy| -> bool { t.tag == IrTyTag::Pointer || t.tag == IrTyTag::FnPointer };
+    let is_numeric = |t: &IrTy| -> bool { t.tag == IrTyTag::Builtin && t.builtin().is_numeric() };
+    let is_usize = |t: &IrTy| -> bool { t.tag == IrTyTag::Builtin && t.builtin() == BuiltinType::USize };
+    let from = value.ty;
+    let valid = (is_numeric(from) && is_numeric(ty))
+        || (from.tag == IrTyTag::Builtin && from.builtin() == BuiltinType::Bool && is_numeric(ty))
+        || (from.tag == IrTyTag::Enum && is_numeric(ty))
+        || (is_numeric(from) && ty.tag == IrTyTag::Enum)
+        || (is_pointer(from) && is_pointer(ty))
+        || (is_usize(from) && is_pointer(ty))
+        || (is_pointer(from) && is_usize(ty))
+        || (from.tag == IrTyTag::Slice && ty.tag == IrTyTag::Slice
+            && from.inner().same_as(ty.inner()));
+    if !valid {
+        let is_integer = |=is_numeric, t: &IrTy| -> bool { is_numeric(t) && t.builtin().is_integer() };
+        let hint: Option<&[u8]> = if is_integer(from) && is_pointer(ty) || is_pointer(from) && is_integer(ty) {
+            Option::some(std::fmt::format!("an address is a `usize`: `x as usize as {}`", self.type_name(ty)).unwrap().as_slice())
+        } else {
+            Option::none()
+        };
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
+            span,
+            std::fmt::format!("cannot cast `{}` into `{}`", self.type_name(from), self.type_name(ty))
+                .unwrap().as_slice(),
+        ), hint);
+    }
+    self.mk_cast(value, ty)
+}
+
+/// `val` as a value of `expected_ty`, if it coerces to it (as in
+/// alumina-boot).
+fn try_coerce(self: &mut Mono, val: &IrExpr, expected_ty: &IrTy) -> Option<&IrExpr> {
+    if val.ty.same_as(expected_ty) { return Option::some(val); }
+
+    // Bottom type matches anything
+    if val.ty.tag == IrTyTag::Never { return Option::some(self.mk_never(val)); }
+
+    // `()` is a type like any other.
+    if val.ty.is_void() || expected_ty.is_void() { return Option::none(); }
+
+    // Distinct builtin types never convert implicitly (as in alumina-boot).
+    if val.ty.tag == IrTyTag::Builtin && expected_ty.tag == IrTyTag::Builtin {
+        return Option::none();
+    }
+
+    // Coerce &[T; N] to &[T] (pointer to array → slice fat pointer)
+    if expected_ty.tag == IrTyTag::Slice && val.ty.tag == IrTyTag::Pointer && val.ty.inner().tag == IrTyTag::Array {
+        let array_ty = val.ty.inner();
+        let elem_ty = array_ty.inner();
+        // (An empty array may have elements of any type: `&[]`.)
+        let is_untyped = array_ty.array_size() == 0 && elem_ty.is_void();
+        if !is_untyped && !elem_ty.same_as(expected_ty.inner()) || val.ty.is_const() && !expected_ty.is_const() {
+            return Option::none();
+        }
+        let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+        let data_ptr_ty = self.ctx.make_ptr_ty(elem_ty, false);
+        let data_ptr_ref = self.mk_cast(val, data_ptr_ty);
+        let len_ref = self.mk_int_lit(usize_ty, array_ty.array_size() as u64);
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        items[0] = data_ptr_ref;
+        items[1] = len_ref;
+        return Option::some(self.alloc(IrExpr::list(IrTag::TupleLit, expected_ty, items)));
+    }
+
+    // Coerce &mut T -> &T (mutable pointer to const pointer)
+    if expected_ty.tag == IrTyTag::Pointer && val.ty.tag == IrTyTag::Pointer
+        && expected_ty.is_const() && !val.ty.is_const()
+        && expected_ty.inner().same_as(val.ty.inner()) {
+        return Option::some(self.mk_cast(val, expected_ty));
+    }
+
+    // Coerce &mut [T] -> &[T] (mutable slice to const slice)
+    if expected_ty.tag == IrTyTag::Slice && val.ty.tag == IrTyTag::Slice {
+        let target_elem = expected_ty.inner();
+        let val_elem = val.ty.inner();
+        if target_elem.same_as(val_elem) && expected_ty.is_const() && !val.ty.is_const() {
+            return Option::some(self.mk_cast(val, expected_ty));
+        }
+    }
+
+    // Coerce `&mut dyn P` to `&dyn P` (the lang(dyn) struct over the
+    // protocols and the data pointer type).
+    let dyn_id = self.ctx.get_lang_item("dyn");
+    if dyn_id.is_some() && expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Struct
+        && expected_ty.struct_ref().id._value == dyn_id.unwrap()
+        && val.ty.struct_ref().id._value == dyn_id.unwrap() {
+        let (want, have) = (expected_ty.struct_ref().type_args, val.ty.struct_ref().type_args);
+        if want.len() == 2 && have.len() == 2 && want[0].same_as(have[0])
+            && want[1].is_const() && !have[1].is_const() {
+            return Option::some(self.rebuild_dyn(val, expected_ty));
+        }
+    }
+
+    // Coerce Fn (function item ZST) to fn pointer
+    if expected_ty.tag == IrTyTag::FnPointer && val.ty.tag == IrTyTag::Fn {
+        let fn_ref = val.ty.fn_item_ref();
+        let idx = self.ctx.fn_indices.get(&fn_ref.mangled_name);
+        if idx.is_some() {
+            let function = &self.ctx.ir_functions[idx.unwrap()];
+            let params = expected_ty.elems();
+            if params.len() != function.params.len() || !function.return_type.same_as(expected_ty.ret_ty()) {
+                return Option::none();
+            }
+            for (i, param) in params.iter().enumerate() {
+                if !function.params[i].ty.same_as(param) {
+                    return Option::none();
+                }
+            }
+        }
+        return Option::some(self.mk_after(val, self.alloc(IrExpr::of_fn(expected_ty, fn_ref))));
+    }
+
+    // Coerce a pointer to a `dyn` (the lang(dyn) struct over the protocols
+    // and the data pointer type): the pointer, and the vtable of its type.
+    if expected_ty.tag == IrTyTag::Struct && val.ty.tag == IrTyTag::Pointer
+        && self.ctx.is_lang_item(expected_ty.struct_ref().id._value, "dyn") {
+        let args = expected_ty.type_args();
+        if args.len() != 2 || (val.ty.is_const() && !args[1].is_const()) {
+            return Option::none();
+        }
+        // (Without one if the type does not have the protocols, which is
+        // reported.)
+        let vtable_ty = self.ctx.make_ptr_ty(self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty), true);
+        let vtable = self.build_dyn_vtable_ref(val.ty.inner(), args[0])
+            .unwrap_or(self.alloc(IrExpr::of(IrTag::NullLit, vtable_ty)));
+
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        items[0] = self.mk_cast(val, args[1]);
+        items[1] = vtable;
+        return Option::some(self.alloc(IrExpr::struct_lit(expected_ty, items)));
+    }
+
+    Option::none()
+}
+
+/// Coerce `val` to `expected_ty`, emitting a diagnostic on type mismatch.
+/// On failure, returns an expression with the expected type (to allow continued compilation).
+fn check_and_coerce(self: &mut Mono, val: &IrExpr, expected_ty: &IrTy, span: Span) -> &IrExpr {
+    let result = self.try_coerce(val, expected_ty);
+    if result.is_some() {
+        return result.unwrap();
+    }
+    self.report_mismatch(val.ty, expected_ty, span, Option::none())
+}
+
+/// Coerce without error reporting (for contexts where mismatch is not an error).
+fn coerce_to_type(self: &mut Mono, val: &IrExpr, target_ty: &IrTy) -> &IrExpr {
+    self.try_coerce(val, target_ty).unwrap_or(val)
+}
+
+// Lower block-like expressions: ExprTag::Block, ExprTag::Let, ExprTag::Defer
+/// The lints for a type given to a value: one that is a protocol, a
+/// const or a static rather than a type of values (as alumina-boot's).
+fn check_value_type(self: &mut Mono, ty: &IrTy, span: Span) {
+    if self.tentative {
+        return;
+    }
+    if ty.tag == IrTyTag::Protocol {
+        let name = self.ctx.protocol_defs.get(&ty.proto_id()).map(|p: &ProtocolDef| -> &[u8] { p.name }).unwrap_or("");
+        self.emit_diag(diagnostics::CodeDiagnostic::lint(span, "protocols_are_special_mkay",
+            std::fmt::format!("protocol is used as a concrete type (did you mean to use `&dyn {}`?)", name).unwrap().as_slice()));
+    } else if ty.tag == IrTyTag::ItemRef {
+        let what: &[u8] = if ty.item_ref_is_const() { "named constants" } else { "statics" };
+        self.emit_diag(diagnostics::CodeDiagnostic::lint(span, "invalid_type_for_value",
+            std::fmt::format!("{} used as a concrete type, this is probably not what you want", what).unwrap().as_slice()));
+    }
+}
+
+/// Whether a type is `!`, or that of a pointer to one.
+fn is_never_or_pointer_to_it(ty: &IrTy) -> bool {
+    while ty.tag == IrTyTag::Pointer {
+        ty = ty.inner();
+    }
+    ty.is_never()
+}

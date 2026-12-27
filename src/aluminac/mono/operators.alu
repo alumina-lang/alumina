@@ -1,0 +1,789 @@
+//! Operators, with those that are overloaded; indexes and ranges.
+
+use mono::*;
+use mono::lower::Mono;
+use mono::calls::*;
+use mono::coercions::*;
+use mono::constants::*;
+use mono::types::*;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::collections::Vector;
+use std::option::{Option, try};
+
+fn try_operator_overload(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr) -> Option<&IrExpr> {
+    // As in alumina-boot: a comparison of values that are not natively
+    // comparable is a call to the sysroot's `#[lang(operator_*)]` fn,
+    // e.g. `operator_eq<T: Equatable<T>>(&lhs, &rhs)` (whose bound is
+    // checked when it is instantiated).
+    let lang_name: &[u8] = switch op {
+        BinOp::Eq => "operator_eq",
+        BinOp::Ne => "operator_neq",
+        BinOp::Lt => "operator_lt",
+        BinOp::Le => "operator_lte",
+        BinOp::Gt => "operator_gt",
+        BinOp::Ge => "operator_gte",
+        _ => "",
+    };
+    if !lang_name.is_empty() && self.ctx.get_lang_item(lang_name).is_some() {
+        // The right operand must coerce to the left's type, except that a
+        // `&mut [T]` can be compared with a `&[T]` too.
+        let coerced = self.try_coerce(ir_rhs, ir_lhs.ty);
+        if coerced.is_none() && ir_lhs.ty.tag == IrTyTag::Slice && ir_rhs.ty.tag == IrTyTag::Slice {
+            let lhs = self.try_coerce(ir_lhs, ir_rhs.ty);
+            if lhs.is_some() {
+                ir_lhs = lhs.unwrap();
+                coerced = Option::some(ir_rhs);
+            }
+        }
+        if coerced.is_none() {
+            self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs));
+            return Option::some(self.mk_error());
+        }
+        let rhs = coerced.unwrap();
+        return self.call_lang_fn(
+            lang_name,
+            &[ir_lhs.ty],
+            &[self.mk_ref(ir_lhs, true), self.mk_ref(rhs, true)],
+            ir_lhs.span,
+        );
+    }
+
+    // Without a sysroot: call the type's methods directly.
+    let method_name = op.method_name();
+    if method_name.len() > 0 {
+        let direct_def = self.find_method_in_scope(ir_lhs.ty, method_name);
+        if direct_def.is_some() {
+            let result = self.call_method_on_type(direct_def.unwrap(), ir_lhs.ty, ir_lhs, ir_rhs, self.ctx.bool_ty);
+            return Option::some(result);
+        }
+    }
+
+    // For != (not_equals): fall back to negating equals
+    if op == BinOp::Ne {
+        let equals_def = self.find_method_in_scope(ir_lhs.ty, "equals");
+        if equals_def.is_some() {
+            let eq_result = self.call_method_on_type(equals_def.unwrap(), ir_lhs.ty, ir_lhs, ir_rhs, self.ctx.bool_ty);
+            // Negate: !equals(lhs, rhs)
+            let not_expr = IrExpr::void_expr(self.ctx.bool_ty);
+            not_expr.tag = IrTag::Unary;
+            not_expr._data.un.un_op = UnOp::Not;
+            not_expr._data.un.lhs = eq_result;
+            return Option::some(self.alloc(not_expr));
+        }
+    }
+
+    // For <, <=, >, >=: fall back to calling compare and comparing the Ordering result
+    if op == BinOp::Lt || op == BinOp::Le || op == BinOp::Gt || op == BinOp::Ge {
+        let compare_def = self.find_method_in_scope(ir_lhs.ty, "compare");
+        if compare_def.is_some() {
+            // compare returns Ordering enum (i8: -1=Less, 0=Equal, 1=Greater)
+            let type_args = self.ctx.arena.alloc_slice::<&IrTy>(1);
+            type_args[0] = ir_lhs.ty;
+            let caller_type_map = self.enter_type(ir_lhs.ty);
+            let fn_idx = self.mono_function(compare_def.unwrap(), type_args);
+            self.leave_type(caller_type_map);
+            let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+            let ordering_ty = ir_fn.return_type;
+
+            let args = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+            args[0] = self.mk_ref(ir_lhs, true);
+            args[1] = self.mk_ref(ir_rhs, true);
+            let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+            let ordering_val = self.mk_call(fn_ref, args, ordering_ty);
+
+            // Compare the ordering value with the appropriate variant
+            let cmp_variant: u64 = switch op {
+                BinOp::Lt => (-1i8) as u64,     // compare with Less
+                BinOp::Gt => 1u64,              // compare with Greater
+                BinOp::Le => 1u64,              // compare with Greater (then !=)
+                BinOp::Ge => (-1i8) as u64,     // compare with Less (then !=)
+                _ => 0u64,
+            };
+            let cmp_op = if op == BinOp::Le || op == BinOp::Ge {
+                BinOp::Ne
+            } else {
+                BinOp::Eq
+            };
+            let variant_val = self.mk_int_lit(ordering_ty, cmp_variant);
+            return Option::some(self.mk_binary(cmp_op, ordering_val, variant_val, self.ctx.bool_ty));
+        }
+    }
+
+    // No overload found - fall through to default comparison
+    Option::none()
+}
+
+/// The right operand of `op`, checked not to be zero if it is a division of
+/// integers, and to be less than the bits there are if it is a shift, if such
+/// checks are enabled.
+fn checked_operand(self: &mut Mono, op: BinOp, lhs_ty: &IrTy, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+    if op == BinOp::Shl || op == BinOp::Shr {
+        if lhs_ty.tag != IrTyTag::Builtin || ir_rhs.ty.tag != IrTyTag::Builtin {
+            return ir_rhs;
+        }
+        if ir_rhs.tag == IrTag::IntLit {
+            let bits = lhs_ty.builtin().bit_width();
+            if ir_rhs.int_val_u128() < bits as u128 {
+                return ir_rhs;
+            }
+            if !self.tentative {
+                let is_negative = ir_rhs.ty.builtin().is_signed() && ir_rhs.signed_literal() < 0;
+                self.emit_diag(diagnostics::CodeDiagnostic::lint(self.ctx.diag.written_span(span), "shift_overflow",
+                    if is_negative {
+                        std::fmt::format!("a shift by {}, which is negative", ir_rhs.signed_literal()).unwrap().as_slice()
+                    } else {
+                        std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()
+                    }));
+            }
+        }
+        return self.call_lang_fn("shift_amount", &[lhs_ty, ir_rhs.ty], &[ir_rhs], span).unwrap_or(ir_rhs);
+    }
+    if op != BinOp::Div && op != BinOp::Rem || ir_rhs.tag == IrTag::IntLit && ir_rhs.int_val_u128() != 0
+        || ir_rhs.ty.tag != IrTyTag::Builtin || !ir_rhs.ty.builtin().is_integer() {
+        return ir_rhs;
+    }
+    self.call_lang_fn("divisor", &[ir_rhs.ty], &[ir_rhs], span).unwrap_or(ir_rhs)
+}
+
+/// Apply a binary operator (but not an assigning one) to its operands.
+/// `operands` is how they are written, if they are.
+fn lower_binary_op(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr, span: Span, operands: Option<(&Expr, &Expr)>) -> &IrExpr {
+    let fallback_ty = if op.is_comparison() || op.is_logical() { self.ctx.bool_ty } else { ir_lhs.ty };
+    if ir_lhs.ty.is_never() || ir_rhs.ty.is_never() {
+        return self.mk_binary(op, self.mk_never(ir_lhs), self.mk_never(ir_rhs), fallback_ty);
+    }
+
+    let result_ty = self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, span);
+    if result_ty.is_some() {
+        return self.mk_binary(op, ir_lhs, self.checked_operand(op, ir_lhs.ty, ir_rhs, span), result_ty.unwrap());
+    }
+    // Comparisons of other types go through the operator protocols
+    // (`Equatable`, `Comparable`), those of arrays as slices.
+    let lhs_tag = ir_lhs.ty.tag;
+    if op.is_equality() && lhs_tag == IrTyTag::Array && ir_lhs.ty == ir_rhs.ty {
+        let slice_ty = self.ctx.make_slice_ty(ir_lhs.ty.inner(), true);
+        let lhs = self.try_coerce(self.mk_ref(ir_lhs, true), slice_ty);
+        let rhs = self.try_coerce(self.mk_ref(ir_rhs, true), slice_ty);
+        if lhs.is_some() && rhs.is_some() {
+            let overload = self.try_operator_overload(op, lhs.unwrap(), rhs.unwrap());
+            if overload.is_some() {
+                return overload.unwrap();
+            }
+        }
+    }
+    if op.is_comparison() && (lhs_tag == IrTyTag::Struct || lhs_tag == IrTyTag::Slice || lhs_tag == IrTyTag::Tuple || lhs_tag == IrTyTag::Enum) {
+        let overload = self.try_operator_overload(op, ir_lhs, ir_rhs);
+        if overload.is_some() {
+            return overload.unwrap();
+        }
+    }
+    // Otherwise, arrays and tuples compare element-wise.
+    if (lhs_tag == IrTyTag::Array || lhs_tag == IrTyTag::Tuple) && op.is_equality() && ir_lhs.ty == ir_rhs.ty {
+        return self.mk_binary(op, ir_lhs, ir_rhs, self.ctx.bool_ty);
+    }
+    self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, span, operands);
+    self.mk_error()
+}
+
+/// The type hint for the right operand of `op` (as in alumina-boot).
+fn operand_hint(self: &mut Mono, op: BinOp, lhs_ty: &IrTy) -> &IrTy {
+    if op.is_shift() {
+        self.ctx.intern_builtin_ty(BuiltinType::USize)
+    } else if (op == BinOp::Add || op == BinOp::Sub) && lhs_ty.tag == IrTyTag::Pointer {
+        self.ctx.intern_builtin_ty(BuiltinType::ISize)
+    } else {
+        lhs_ty
+    }
+}
+
+/// The type hint for the left operand of `op`: `hint`, unless the operand
+/// is an untyped constant that it says nothing about. The type of one is
+/// only a default (`i32`, `f64`), so it takes the type of the right one:
+/// `1.0 - x` is an `f32` if `x` is.
+fn literal_operand_hint(self: &mut Mono, op: BinOp, lhs: &Expr, rhs: &Expr, hint: &IrTy) -> &IrTy {
+    if op.is_shift() || op.is_logical() || !infer::is_untyped_constant(lhs) || infer::is_untyped_constant(rhs) {
+        return hint;
+    }
+    let is_float = infer::is_float_constant(lhs);
+    macro fits($ty) {
+        $ty.tag == IrTyTag::Builtin && (if is_float { $ty.builtin().is_float() } else { $ty.builtin().is_integer() })
+    }
+    if hint != self.ctx.no_hint && fits!(hint) {
+        return hint;
+    }
+    let ty = self.lower_expr_tentative(rhs).ty;
+    if !self.tentative_incomplete && fits!(ty) { ty } else { hint }
+}
+
+/// The result type of a builtin binary operation (as alumina-boot's
+/// `typecheck_binary`), or none if the operands don't support it, in
+/// which case comparisons can still go through the operator protocols.
+/// There are no implicit conversions: integer and float operands have
+/// the same type, except for shift amounts.
+fn binary_result_ty(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span) -> Option<&IrTy> {
+    let result = if op.is_comparison() { self.ctx.bool_ty } else { lhs };
+    switch lhs.tag {
+        IrTyTag::Builtin => {
+            if rhs.tag != IrTyTag::Builtin { return Option::none(); }
+            let (l, r) = (lhs.builtin(), rhs.builtin());
+            if op.is_shift() {
+                return if l.is_integer() && r.is_integer() { Option::some(lhs) } else { Option::none() };
+            }
+            if l != r {
+                return Option::none();
+            }
+            let valid = if l.is_integer() {
+                !op.is_logical()
+            } else if l.is_float() {
+                op.is_comparison() || op == BinOp::Add || op == BinOp::Sub || op == BinOp::Mul || op == BinOp::Div
+            } else if l == BuiltinType::Bool {
+                op.is_logical() || op.is_equality() || op == BinOp::BitXor
+            } else {
+                false
+            };
+            if valid { Option::some(result) } else { Option::none() }
+        }
+        IrTyTag::Pointer => {
+            if rhs.tag == IrTyTag::Pointer {
+                if lhs.inner() != rhs.inner() {
+                    Option::none()
+                } else if op.is_comparison() {
+                    Option::some(result)
+                } else if op == BinOp::Sub && lhs.is_const() == rhs.is_const() {
+                    if lhs.inner().is_zero_sized() {
+                        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                            span, "pointer difference on zero-sized types is meaningless"));
+                    }
+                    Option::some(self.ctx.intern_builtin_ty(BuiltinType::ISize))
+                } else {
+                    Option::none()
+                }
+            } else if (op == BinOp::Add || op == BinOp::Sub) && rhs.tag == IrTyTag::Builtin
+                && (rhs.builtin() == BuiltinType::ISize || rhs.builtin() == BuiltinType::USize) {
+                if lhs.inner().is_zero_sized() {
+                    self.emit_diag(diagnostics::CodeDiagnostic::lint(
+                        span, "zst_pointer_offset", "pointer offset on zero-sized types is a no-op"));
+                }
+                Option::some(lhs)
+            } else {
+                Option::none()
+            }
+        }
+        // Enums, function pointers and unit values compare for equality.
+        IrTyTag::Enum => {
+            if lhs.same_as(rhs) && op.is_equality() { Option::some(result) } else { Option::none() }
+        }
+        IrTyTag::FnPointer, IrTyTag::Void => {
+            if lhs == rhs && op.is_equality() { Option::some(result) } else { Option::none() }
+        }
+        _ => Option::none(),
+    }
+}
+
+fn report_invalid_binop(self: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, span: Span, operands: Option<(&Expr, &Expr)>) {
+    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
+        span,
+        std::fmt::format!(
+            "cannot apply `{}` to `{}` and `{}`",
+            op.symbol(),
+            self.type_name(lhs),
+            self.type_name(rhs),
+        ).unwrap().as_slice(),
+    ), hints::operands(self, op, lhs, rhs, operands).or_else(|=self, =op, =lhs, =rhs| -> Option<&[u8]> { hints::operator(self, op, lhs, rhs) }));
+}
+
+// Lower binary/unary/assignment ops: ExprTag::Binary, ExprTag::Unary, ExprTag::Assign, EXPR_COMPOUND_ASSIGN
+fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    switch expr.tag {
+        ExprTag::Binary => {
+            let op = expr.bin_op();
+            // Hints as in alumina-boot: arithmetic operands have the result's
+            // type, comparison operands have no expected type, and the right
+            // operand has the left one's type (except for shift amounts and
+            // pointer offsets).
+            let lhs_hint = if op.is_comparison() {
+                self.ctx.no_hint
+            } else if op.is_logical() {
+                self.ctx.bool_ty
+            } else {
+                self.expected_type
+            };
+            lhs_hint = self.literal_operand_hint(op, expr.lhs(), expr.rhs(), lhs_hint);
+            let ir_lhs = self.lower_expr_hinted(expr.lhs(), lhs_hint);
+            let ir_rhs = self.lower_expr_hinted(expr.rhs(), self.operand_hint(op, ir_lhs.ty));
+            self.lower_binary_op(op, ir_lhs, ir_rhs, expr.span, Option::some((expr.lhs(), expr.rhs())))
+        }
+        ExprTag::Unary => {
+            // A negated integer literal is a negative literal (as in
+            // alumina-boot): `-128i8` is in range although `128i8` is not.
+            if expr.un_op() == UnOp::Neg && expr.lhs().tag == ExprTag::IntLit && !expr.lhs().is_negative() {
+                let lit = expr.lhs();
+                let ty = if lit.type_suffix().is_some() {
+                    self.ctx.intern_builtin_ty(lit.type_suffix().unwrap())
+                } else if self.expected_type.tag == IrTyTag::Builtin && self.expected_type.builtin().is_integer() {
+                    self.expected_type
+                } else {
+                    self.ctx.intern_builtin_ty(BuiltinType::I32)
+                };
+                return self.mk_checked_int_lit(ty, lit.int_val_u128(), true, expr.span);
+            }
+            let op = expr.un_op();
+            let hint = if op == UnOp::Not { self.ctx.bool_ty } else { self.expected_type };
+            let ir_operand = self.lower_expr_hinted(expr.lhs(), hint);
+            let ty = ir_operand.ty;
+            let valid = ty.is_never() || (ty.tag == IrTyTag::Builtin && switch op {
+                UnOp::Not => ty.builtin() == BuiltinType::Bool,
+                UnOp::BitNot => ty.builtin().is_integer(),
+                UnOp::Neg => (ty.builtin().is_integer() && ty.builtin().is_signed()) || ty.builtin().is_float(),
+                _ => false,
+            });
+            if !valid {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                    expr.span,
+                    std::fmt::format!("cannot apply unary `{}` to `{}`", op.symbol(), self.type_name(ty))
+                        .unwrap().as_slice(),
+                ));
+            }
+            let result_ty = ty;
+            let result = IrExpr::void_expr(result_ty);
+            result.tag = IrTag::Unary;
+            result._data.un.un_op = expr.un_op();
+            result._data.un.lhs = ir_operand;
+            self.alloc(result)
+        }
+        ExprTag::Assign => {
+            let ir_lhs = self.lower_expr(expr.lhs());
+            // The target must be a mutable place (as in alumina-boot).
+            if !ir_lhs.ty.is_never() {
+                if !ir_lhs.is_place() {
+                    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to rvalue"),
+                        if expr.lhs().tag == ExprTag::Defer {
+                            Option::some("`defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`")
+                        } else {
+                            Option::none()
+                        });
+                } else if self.is_const_place(ir_lhs) {
+                    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to const"),
+                        Option::some(hints::const_place(ir_lhs)));
+                }
+            }
+            // Compound assignment: typechecked as the binary operation
+            // (as alumina-boot's `lower_assign_op`).
+            let compound = expr.assign_op().bin_op();
+            if compound.is_some() {
+                let op = compound.unwrap();
+                let ir_rhs = self.lower_expr_hinted(expr.rhs(), self.operand_hint(op, ir_lhs.ty));
+                if !ir_lhs.ty.is_never() && !ir_rhs.ty.is_never()
+                    && self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, expr.span).is_none() {
+                    self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, expr.span, Option::some((expr.lhs(), expr.rhs())));
+                }
+                ir_rhs = self.checked_operand(op, ir_lhs.ty, ir_rhs, expr.span);
+                if ir_lhs.is_simple_place() {
+                    return self.mk_assign(ir_lhs, self.mk_binary(op, ir_lhs, ir_rhs, ir_lhs.ty));
+                }
+                // The place is evaluated once, before the right operand
+                // (as alumina-boot's lang tests expect).
+                let stmts: Vector<&IrExpr> = Vector::new();
+                defer stmts.free();
+                let place = self.evaluated_once(ir_lhs, &stmts);
+                stmts.push(self.mk_assign(place, self.mk_binary(op, place, ir_rhs, ir_lhs.ty)));
+                return self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()));
+            }
+            // Plain assignment: coerce and typecheck
+            let ir_rhs = if ir_lhs.ty.is_never() {
+                self.lower_expr(expr.rhs())
+            } else {
+                self.lower_assigned(expr, ir_lhs.ty)
+            };
+            self.mk_assign(ir_lhs, ir_rhs)
+        }
+        _ => self.unexpected(expr.span),
+    }
+}
+
+/// The value that is assigned to a place of a type.
+fn lower_assigned(self: &mut Mono, assignment: &Expr, ty: &IrTy) -> &IrExpr {
+    let val = self.lower_expr_adapted(assignment.rhs(), ty);
+    let coerced = self.try_coerce(val, ty);
+    if coerced.is_some() {
+        return coerced.unwrap();
+    }
+    // (Either can be a variable whose type is only a default.)
+    let hint = hints::untyped_variable(self, assignment.rhs(), ty);
+    if hint.is_none() {
+        hint = hints::untyped_variable(self, assignment.lhs(), val.ty);
+    }
+    self.report_mismatch(val.ty, ty, assignment.rhs().span,
+        if hint.is_some() { hint } else { hints::mismatch(self, assignment.rhs(), val.ty, ty) })
+}
+
+/// The bounds of a range literal (null where absent) and their type:
+/// the context's, else the typed bound's, else the lower bound's, else
+/// (`..`) i32.
+fn lower_range_bounds(self: &mut Mono, expr: &Expr) -> (&IrExpr, &IrExpr, &IrTy) {
+    let has_lower = expr.lhs() as &void as usize != 0;
+    let has_upper = expr.rhs() as &void as usize != 0;
+    // The bounds' type, when the context dictates it: usize when
+    // indexing a slice, or `T` when a `Range<T>` (etc.) is expected
+    // (as in alumina-boot).
+    let bound_hint = self.range_bound_hint;
+    self.range_bound_hint = Option::none();
+    if bound_hint.is_none() && self.is_range_ty(self.expected_type)
+        && self.expected_type.struct_ref().type_args.len() > 0 {
+        bound_hint = Option::some(self.expected_type.struct_ref().type_args[0]);
+    }
+    // The bounds have one type: the context's, else the typed
+    // bound's (`0..n` with `n: usize` is a `Range<usize>`, where
+    // alumina-boot types the untyped literal first and reports a
+    // mismatch), else the lower bound's.
+    let lower_follows = bound_hint.is_none() && has_lower && has_upper
+        && mono::infer::is_untyped_literal(expr.lhs()) && !mono::infer::is_untyped_literal(expr.rhs());
+    let raw_lower: &IrExpr = null as &IrExpr;
+    let raw_upper: &IrExpr = null as &IrExpr;
+    if lower_follows {
+        raw_upper = self.lower_expr(expr.rhs());
+        raw_lower = self.lower_expr_coerced(expr.lhs(), raw_upper.ty);
+    } else {
+        if has_lower {
+            raw_lower = if bound_hint.is_some() {
+                self.lower_expr_adapted(expr.lhs(), bound_hint.unwrap())
+            } else {
+                self.lower_expr(expr.lhs())
+            };
+        }
+        if has_upper {
+            raw_upper = if has_lower && !raw_lower.ty.is_never() {
+                self.lower_expr_coerced(expr.rhs(), raw_lower.ty)
+            } else if bound_hint.is_some() {
+                self.lower_expr_adapted(expr.rhs(), bound_hint.unwrap())
+            } else {
+                self.lower_expr(expr.rhs())
+            };
+        }
+    }
+
+    // (The bounds have been given one type.)
+    let elem_ty: &IrTy = if has_lower {
+        raw_lower.ty
+    } else if has_upper {
+        raw_upper.ty
+    } else if bound_hint.is_some() {
+        bound_hint.unwrap()
+    } else {
+        self.ctx.intern_builtin_ty(BuiltinType::I32)
+    };
+    (raw_lower, raw_upper, elem_ty)
+}
+
+fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let ir_base = self.lower_expr(expr.lhs());
+    let rhs = expr.rhs();
+    let negated = if rhs.tag == ExprTag::Unary && rhs.un_op() == UnOp::Neg { rhs.lhs() } else { rhs };
+    if negated.tag == ExprTag::IntLit && (negated != rhs || rhs.is_negative()) && negated.int_val_u128() != 0 {
+        let value = hints::code_at(self, expr.lhs().span, "v");
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(rhs.span, "an index cannot be negative"),
+            Option::some(std::fmt::format!("the last element is `{0}[{0}.len() - 1]`", value).unwrap().as_slice()));
+        return self.mk_error();
+    }
+
+    // Auto-deref through pointer layers to find the underlying type.
+    // Pointers cannot be directly indexed in Alumina (use *(ptr + i) instead).
+    let derefed = ir_base;
+    while derefed.ty.tag == IrTyTag::Pointer {
+        derefed = self.mk_deref(derefed, derefed.ty.inner());
+    }
+    if derefed.ty.is_never() {
+        return self.mk_never(derefed);
+    }
+    // (Other than slices and arrays, only collections, which are
+    // indexed as slices, are indexable.)
+    if derefed.ty.tag != IrTyTag::Slice && derefed.ty.tag != IrTyTag::Array
+        && (derefed.ty.tag != IrTyTag::Struct || self.find_method_in_scope(derefed.ty, "as_slice").is_none()) {
+        self.lower_expr(expr.rhs());
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span,
+            std::fmt::format!("cannot index into a value of type `{}`", self.type_name(derefed.ty)).unwrap().as_slice()),
+            hints::index(self, derefed.ty, expr.lhs()));
+        return self.mk_error();
+    }
+
+    // Lower the index expression and determine whether it's a range
+    // (sub-slicing) or a scalar (element access). Either way the
+    // index is a usize (for a range, its bounds are), as in
+    // alumina-boot.
+    let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+    let ir_index = if expr.rhs().tag == ExprTag::Range {
+        self.range_bound_hint = Option::some(usize_ty);
+        self.lower_expr(expr.rhs())
+    } else {
+        self.lower_expr_coerced(expr.rhs(), usize_ty)
+    };
+
+    // Coerce to indexable type (slice/array) via as_slice() if needed
+    // (an array is indexed by ranges as a slice, as in alumina-boot).
+    let indexee = if derefed.ty.tag == IrTyTag::Array && self.is_range_ty(ir_index.ty) {
+        self.slicify(derefed).unwrap_or(derefed)
+    } else {
+        self.coerce_to_indexable(derefed)
+    };
+
+    // Slices are indexed through the sysroot's `slice_index` /
+    // `slice_range_index` lang functions, which carry the bounds
+    // checks (enabled in debug mode). Arrays are indexed directly.
+    if indexee.ty.tag == IrTyTag::Slice {
+        let ptr_ty = self.ctx.make_ptr_ty(indexee.ty.inner(), indexee.ty.is_const());
+        let lowered: Option<&IrExpr> = if self.is_range_ty(ir_index.ty) {
+            self.call_lang_fn("slice_range_index", &[ptr_ty, ir_index.ty], &[indexee, ir_index], expr.span)
+        } else {
+            self.call_lang_fn("slice_index", &[ptr_ty], &[indexee, ir_index], expr.span)
+                .map(|=self, ptr: &IrExpr| -> &IrExpr { self.mk_deref(ptr, ptr.ty.inner()) })
+        };
+        if lowered.is_some() {
+            return lowered.unwrap();
+        }
+    }
+
+    if self.is_range_ty(ir_index.ty) {
+        // Range indexing (sub-slicing) without the sysroot's functions:
+        // the bounds from the fields of each range variant (the slice and
+        // the range evaluated once, in order).
+        let stmts: Vector<&IrExpr> = Vector::new();
+        defer stmts.free();
+        let indexee = indexee;
+        if indexee.ty.tag == IrTyTag::Slice && !indexee.is_pure() {
+            let (bind, value) = self.temporary("_slice", indexee);
+            stmts.push(bind);
+            indexee = value;
+        }
+        let (bind, range) = self.temporary("_range", ir_index);
+        stmts.push(bind);
+        let ir_index = range;
+        let range_struct_id = ir_index.ty.struct_ref().id._value;
+        let len_expr = self.get_indexee_len(indexee);
+        let zero_lit = self.mk_int_lit(usize_ty, 0u64);
+
+        let ir_start: &IrExpr = zero_lit;
+        let ir_end: &IrExpr = len_expr;
+
+        if self.ctx.is_lang_item(range_struct_id, "range_full") {
+            // .. — full slice. start = 0, end = len.
+        } else if self.ctx.is_lang_item(range_struct_id, "range_from") {
+            // a.. — start = lower, end = len.
+            ir_start = self.mk_cast(self.mk_field(ir_index, 0u32, ir_index.ty.struct_ref().fields[0].ty), usize_ty);
+        } else if self.ctx.is_lang_item(range_struct_id, "range_to") {
+            // ..b — start = 0, end = upper.
+            ir_end = self.mk_cast(self.mk_field(ir_index, 0u32, ir_index.ty.struct_ref().fields[0].ty), usize_ty);
+        } else if self.ctx.is_lang_item(range_struct_id, "range_to_inclusive") {
+            // ..=b — start = 0, end = upper + 1.
+            let upper = self.mk_cast(self.mk_field(ir_index, 0u32, ir_index.ty.struct_ref().fields[0].ty), usize_ty);
+            let one_lit = self.mk_int_lit(usize_ty, 1u64);
+            ir_end = self.mk_binary(BinOp::Add, upper, one_lit, usize_ty);
+        } else if self.ctx.is_lang_item(range_struct_id, "range_inclusive") {
+            // a..=b — start = lower, end = upper + 1.
+            ir_start = self.mk_cast(self.mk_field(ir_index, 0u32, ir_index.ty.struct_ref().fields[0].ty), usize_ty);
+            let upper = self.mk_cast(self.mk_field(ir_index, 1u32, ir_index.ty.struct_ref().fields[1].ty), usize_ty);
+            let one_lit = self.mk_int_lit(usize_ty, 1u64);
+            ir_end = self.mk_binary(BinOp::Add, upper, one_lit, usize_ty);
+        } else {
+            // a..b — start = lower, end = upper.
+            ir_start = self.mk_cast(self.mk_field(ir_index, 0u32, ir_index.ty.struct_ref().fields[0].ty), usize_ty);
+            ir_end = self.mk_cast(self.mk_field(ir_index, 1u32, ir_index.ty.struct_ref().fields[1].ty), usize_ty);
+        }
+        stmts.push(self.lower_subslice_ir(indexee, ir_start, ir_end));
+        return self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()));
+    }
+
+    if indexee.ty.tag == IrTyTag::Slice {
+        let elem_ty = indexee.ty.inner();
+        let data_ptr_ty = self.ctx.make_ptr_ty(elem_ty, false);
+        let data_ptr_ref = self.mk_field(indexee, SLICE_DATA_FIELD, data_ptr_ty);
+        return self.mk_index(data_ptr_ref, ir_index, elem_ty);
+    }
+
+    if indexee.ty.tag == IrTyTag::Array {
+        // (The bounds check, if they are enabled.)
+        let len = indexee.ty.array_size() as u64;
+        // (`t[0]` of an empty array is what generic code writes to name the
+        // type of its elements.)
+        if ir_index.tag == IrTag::IntLit && ir_index.int_val() >= len && len > 0 {
+            self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.rhs().span, "index_out_of_bounds",
+                std::fmt::format!("the index is out of bounds: the length of the array is {}", len).unwrap().as_slice()));
+        }
+        if (ir_index.tag != IrTag::IntLit || ir_index.int_val() >= len) && !ir_index.ty.is_never() {
+            ir_index = self.call_lang_fn("array_index", &[], &[self.mk_int_lit(usize_ty, len), ir_index], expr.span)
+                .unwrap_or(ir_index);
+        }
+        return self.mk_index(indexee, ir_index, indexee.ty.inner());
+    }
+
+    self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot index into this type"));
+    self.alloc(IrExpr::of(IrTag::Undef, self.ctx.void_ty))
+}
+
+/// The (constant) bounds of a tuple slice `.(a..b)` over `len` elements.
+fn tuple_range_bounds(self: &mut Mono, range: &Expr, len: usize) -> Option<(usize, usize)> {
+    let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+    let bound = |&self, =usize_ty, e: &Expr| -> Option<usize> {
+        let v = self.try_const_eval_u64(self.lower_constant(e, Option::some(usize_ty)));
+        if v.is_none() {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(e.span, "tuple slice bounds must be constants"));
+        }
+        v.map(|v: u64| -> usize { v as usize })
+    };
+    let lower = if range.lhs() as &void != null { bound(range.lhs())? } else { 0 };
+    let upper = if range.rhs() as &void == null {
+        len
+    } else {
+        let b = bound(range.rhs())?;
+        if range.flag() { b + 1 } else { b }
+    };
+    if lower > upper || upper > len {
+        self.emit_diag(diagnostics::CodeDiagnostic::tuple_index_oob(range.span));
+        return Option::none();
+    }
+    Option::some((lower, upper))
+}
+
+/// `t.(a..b)`: the tuple of `t`'s elements in the (constant) range.
+fn lower_tuple_slice(self: &mut Mono, tuple: &IrExpr, range: &Expr, span: Span) -> &IrExpr {
+    if tuple.ty.tag != IrTyTag::Tuple && !tuple.ty.is_void() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span, "only tuples can be sliced with `.(range)`"));
+        return self.mk_error();
+    }
+    let elems: &[&IrTy] = if tuple.ty.tag == IrTyTag::Tuple { tuple.ty.elems() } else { &[] };
+    let bounds = self.tuple_range_bounds(range, elems.len());
+    if bounds.is_none() {
+        return self.mk_void();
+    }
+    let (lower, upper) = bounds.unwrap();
+
+    // { let tmp = t; (tmp.lower, ..., tmp.(upper - 1)) }
+    let tmp_id = self.ctx.id_gen.next_id();
+    self.local_defs.push(IrLocalDef { id: tmp_id, ty: tuple.ty, name: "_tuple", span: span });
+    let items = self.ctx.arena.alloc_slice::<&IrExpr>(upper - lower);
+    for i in lower..upper {
+        items[i - lower] = self.mk_field(self.mk_local(tmp_id, tuple.ty), i as u32, elems[i]);
+    }
+    let result = IrExpr::void_expr(self.ctx.make_tuple_ty(elems[lower..upper]));
+    result.tag = IrTag::TupleLit;
+    result._data.block.items = items;
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    stmts[0] = self.mk_let(tmp_id, tuple.ty, tuple);
+    stmts[1] = self.alloc(result);
+    self.mk_block(stmts)
+}
+
+// Check if a type is a range (std::range::Range*, etc.)
+fn is_range_ty(self: &Mono, ty: &IrTy) -> bool {
+    if ty.tag != IrTyTag::Struct { return false; }
+    let id = ty.struct_ref().id._value;
+    self.ctx.is_lang_item(id, "range")
+        || self.ctx.is_lang_item(id, "range_inclusive")
+        || self.ctx.is_lang_item(id, "range_full")
+        || self.ctx.is_lang_item(id, "range_from")
+        || self.ctx.is_lang_item(id, "range_to")
+        || self.ctx.is_lang_item(id, "range_to_inclusive")
+        || {
+            // Fallback to name-based check for range types not yet lang-item'd
+            let name = ty.struct_ref().name;
+            name == "RangeFrom" || name == "RangeTo" || name == "RangeToInclusive" || name == "RangeFull"
+        }
+}
+
+/// Coerce a value to an indexable type (slice or array).
+/// If already a slice or array, returns as-is.
+/// Otherwise, tries to call as_slice() on the type.
+/// `val` as a slice, through the sysroot's `slice_slicify` (a `&mut`
+/// slice if `val` is a mutable place).
+fn slicify(self: &mut Mono, val: &IrExpr) -> Option<&IrExpr> {
+    let ptr = self.mk_ref(val, self.is_const_place(val));
+    self.call_lang_fn("slice_slicify", &[val.ty, ptr.ty], &[ptr], val.span)
+}
+
+fn coerce_to_indexable(self: &mut Mono, val: &IrExpr) -> &IrExpr {
+    if val.ty.tag == IrTyTag::Slice || val.ty.tag == IrTyTag::Array {
+        return val;
+    }
+    // As in alumina-boot: a collection is indexed as the slice that
+    // the sysroot's `slice_slicify` gives for a pointer to it (a `&mut`
+    // slice if the collection is a mutable place with `as_slice_mut`).
+    let slicified = self.slicify(val);
+    if slicified.is_some() {
+        return slicified.unwrap();
+    }
+    // Try to find as_slice() method on this type
+    let as_slice_def = self.find_method_in_scope(val.ty, "as_slice");
+    if as_slice_def.is_some() {
+        let def = as_slice_def.unwrap();
+        let type_args: &[&IrTy] = if val.ty.tag == IrTyTag::Struct && val.ty.struct_ref().type_args.len() > 0 && def.generic_params.len() == val.ty.struct_ref().type_args.len() {
+            val.ty.struct_ref().type_args
+        } else {
+            let ta = self.ctx.arena.alloc_slice::<&IrTy>(1);
+            ta[0] = val.ty;
+            ta as &[&IrTy]
+        };
+        let caller_type_map = self.enter_type(val.ty);
+        let fn_idx = self.mono_function(def, type_args);
+        self.leave_type(caller_type_map);
+        let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+        let args = self.ctx.arena.alloc_slice::<&IrExpr>(1);
+        args[0] = self.mk_ref(val, true);
+        let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+        return self.mk_call(fn_ref, args, ir_fn.return_type);
+    }
+    val
+}
+
+// Lower sub-slice indexing: data[a..b], data[n..], data[..m]
+// Lower ptr[a..b] on a raw pointer - creates a new slice {ptr+a, b-a}
+/// Get the length of an indexee (slice or array) as an IR expression.
+fn get_indexee_len(self: &mut Mono, base: &IrExpr) -> &IrExpr {
+    let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+    switch base.ty.tag {
+        IrTyTag::Slice => self.mk_field(base, SLICE_LEN_FIELD, usize_ty),
+        IrTyTag::Array => self.mk_int_lit(usize_ty, base.ty.array_size() as u64),
+        _ => self.mk_int_lit(usize_ty, 0u64),
+    }
+}
+
+/// Subslice: base[start..end] → new slice {ptr+start, end-start}
+/// Works for both slice and array bases. start/end are already-lowered IR usize expressions.
+fn lower_subslice_ir(self: &mut Mono, base: &IrExpr, ir_start: &IrExpr, ir_end: &IrExpr) -> &IrExpr {
+    let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
+
+    if base.ty.tag == IrTyTag::Array {
+        let elem_ty = base.ty.inner();
+        let elem_ptr_ty = self.ctx.make_ptr_ty(elem_ty, false);
+        let slice_ty = self.ctx.make_slice_ty(elem_ty, false);
+
+        let arr_ref = self.mk_ref(base, false);
+        let elem_ptr = self.mk_cast(arr_ref, elem_ptr_ty);
+
+        let ir_new_ptr_idx = self.mk_index(elem_ptr, ir_start, elem_ty);
+        let ir_new_ptr = self.mk_ref(ir_new_ptr_idx, false);
+        let ir_new_len = self.mk_binary(BinOp::Sub, ir_end, ir_start, usize_ty);
+
+        let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        items[0] = ir_new_ptr;
+        items[1] = ir_new_len;
+        return self.alloc(IrExpr::list(IrTag::TupleLit, slice_ty, items));
+    }
+
+    if base.ty.tag != IrTyTag::Slice {
+        return self.mk_void();
+    }
+
+    let elem_ty = base.ty.inner();
+    let data_ptr_ty = self.ctx.make_ptr_ty(elem_ty, false);
+    let ir_data_ptr = self.mk_field(base, SLICE_DATA_FIELD, data_ptr_ty);
+
+    let ir_new_ptr_idx = self.mk_index(ir_data_ptr, ir_start, data_ptr_ty.inner());
+    let ir_new_ptr = self.mk_ref(ir_new_ptr_idx, data_ptr_ty.is_const());
+    let ir_new_len = self.mk_binary(BinOp::Sub, ir_end, ir_start, usize_ty);
+
+    let elems = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    elems[0] = ir_new_ptr;
+    elems[1] = ir_new_len;
+    self.alloc(IrExpr::list(IrTag::TupleLit, base.ty, elems))
+}
