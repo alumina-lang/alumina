@@ -388,6 +388,7 @@ fn main(args: &[&[u8]]) {
             println!("panicked: {}", result.is_err());
             result.unwrap()
         }
+        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join().unwrap(),
         "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
         "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
@@ -409,6 +410,8 @@ code = subprocess.run(["./fails", "thread_malloc"], capture_output=True, timeout
 print("ended by a signal:", code < 0)'
 check thread_coroutine 134 "panicked: true" fails thread_coroutine
 check stack_overflow 139 "stack overflow: " fails deep
+# (macOS has another signal for it in threads.)
+check stack_overflow_thread "$([ "$(uname)" = Darwin ] && echo 138 || echo 139)" "stack overflow: " fails thread_deep
 check stack_overflow_backtrace 139 "> fails::deep (" fails deep
 check sent_signal 139 "" fails sent
 "$ALUMINAC" --debug --cfg threading --cfg coroutines --cfg no_backtrace fails.alu -o fails

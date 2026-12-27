@@ -414,7 +414,7 @@ fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, 
 
     let (instruction, frame, stack_pointer) = registers(context);
 
-    let stack = StackBounds::main();
+    let stack = if THREAD_STACK.end != 0 { THREAD_STACK } else { StackBounds::main() };
     // (Large variables may be far below its end.)
     let overflow = StackBounds { start: stack.start - cmp::min(stack.start, 16usize << 20), end: stack.end };
 
@@ -440,19 +440,37 @@ fn init() {
     install_handler();
 }
 
-/// To be called at the start of each other thread.
-fn init_thread() {
+/// To be called at the start of each other thread. Returns where its signals are handled, for
+/// [end_thread].
+fn init_thread() -> &mut void {
     THREAD_STACK = StackBounds::current();
+    let stack = libc::mmap(null, SIGNAL_STACK.len(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+    if stack as usize == usize::max_value() || !handle_signals_on(stack) {
+        return null;
+    }
+    stack
+}
+
+/// To be called at the end of a thread that [init_thread] was called in.
+fn end_thread(signal_stack: &mut void) {
+    if signal_stack != null {
+        let none: libc::stack_t = mem::zeroed();
+        none.ss_flags = libc::SS_DISABLE;
+        none.ss_size = SIGNAL_STACK.len();
+        libc::sigaltstack(&none, null);
+        libc::munmap(signal_stack, SIGNAL_STACK.len());
+    }
+}
+
+/// Handle the signals of this thread on another stack (of the size of `SIGNAL_STACK`).
+fn handle_signals_on(stack: &mut void) -> bool {
+    let stack = libc::stack_t { ss_sp: stack, ss_size: SIGNAL_STACK.len(), ss_flags: 0 };
+    libc::sigaltstack(&stack, null) == 0
 }
 
 #[inline(never)]
 fn install_handler() {
-    let stack = libc::stack_t {
-        ss_sp: &SIGNAL_STACK as &mut void,
-        ss_size: SIGNAL_STACK.len(),
-        ss_flags: 0
-    };
-    if libc::sigaltstack(&stack, null) != 0 {
+    if !handle_signals_on(&SIGNAL_STACK as &mut void) {
         return;
     }
 
