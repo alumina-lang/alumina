@@ -6,7 +6,7 @@ use scope::{NamedItem, NamedItemTag, ScopeArena, ScopeKind};
 use std::collections::Vector;
 use std::fmt::{format, write};
 use std::option::{Option, try};
-use std::string::{StringBuf, starts_with, is_digit, is_whitespace};
+use std::string::{StringBuf, ends_with, find, starts_with, is_digit, is_whitespace};
 
 /// The kind of item a name is to be.
 enum Wanted {
@@ -74,6 +74,23 @@ fn edit_distance(a: &[u8], b: &[u8]) -> usize {
         }
     }
     rows[a.len() % 3 * width + b.len()]
+}
+
+/// For `Heap::new`: a type there with a longer name, `BinaryHeap`, that has the rest of the path.
+fn longer_name_hint(scopes: &ScopeArena, module: u32, segments: &[&[u8]], failing: usize) -> Option<&[u8]> {
+    for (name, item) in scopes.get(module).items {
+        if !(name.ends_with(segments[failing]) || name.starts_with(segments[failing])) || !ScopeArena::is_scope_bearing(item) {
+            continue;
+        }
+        let path: Vector<&[u8]> = Vector::from_slice(segments[failing..]);
+        path[0] = name;
+        let is_there = scopes.resolve_in_module(module, path[..]).is_some();
+        path.free();
+        if is_there {
+            return Option::some(format!("it is `{}`", name).unwrap().as_slice());
+        }
+    }
+    Option::none()
 }
 
 /// A hint for a path that does not resolve in a scope.
@@ -193,6 +210,15 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             .unwrap().as_slice());
     }
     let similar = best.best?;
+    if failing < last && module.is_some() {
+        // (Only if there is what the rest of the path names, too.)
+        let corrected: Vector<&[u8]> = Vector::from_slice(segments[failing..]);
+        defer corrected.free();
+        corrected[0] = similar;
+        if scopes.resolve_in_module(module.unwrap(), corrected[..]).is_none() {
+            return longer_name_hint(scopes, module.unwrap(), segments, failing);
+        }
+    }
     let path = StringBuf::new();
     for (i, segment) in segments.iter().enumerate() {
         if i > 0 {
@@ -424,6 +450,7 @@ fn foreign_type_hint(name: &[u8]) -> Option<&[u8]> {
         "double" => "a `double` is an `f64`",
         "char", "byte" => "a byte is a `u8`",
         "void" => "that is `()`, or `&void` for an untyped pointer",
+        "Box", "unique_ptr" => "a value on the heap is a pointer: `let p = std::mem::alloc::<T>(); *p = ...;`, and `std::mem::free(p)`",
         "_" => "types have no `_`: give all type arguments, or none if they follow from the use",
         _ => return Option::none(),
     };
@@ -624,6 +651,37 @@ impl SyntaxErrorPlace {
         false
     }
 
+    /// The bracket that it is directly in, or 0 (with those of type parameters).
+    fn enclosing_bracket(self: &SyntaxErrorPlace) -> usize {
+        let depth = 0;
+        let i = self.start;
+        while i > 0 {
+            i -= 1;
+            switch self.source[i] {
+                ')', ']', '}', '>' => depth += 1,
+                '(', '[', '{', '<' => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                }
+                ';' => break,
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn is_in_type_parameters(self: &SyntaxErrorPlace) -> bool {
+        self.source[self.enclosing_bracket()] == '<'
+    }
+
+    /// Whether it is in the brackets of `a[...]`.
+    fn is_in_index(self: &SyntaxErrorPlace) -> bool {
+        let bracket = self.enclosing_bracket();
+        bracket > 0 && self.source[bracket] == '[' && SyntaxErrorPlace::is_word(self.source[bracket - 1])
+    }
+
     /// The first word of the item or statement the error is in.
     fn statement_word(self: &SyntaxErrorPlace) -> &[u8] {
         let i = self.start;
@@ -730,6 +788,25 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     if word == "b" && end <= start + text.len() && start + 1 < source.len() && (source[start + 1] == '\'' || source[start + 1] == '"') {
         return Option::some(if source[start + 1] == '"' { "strings are bytes already: `\"...\"`" } else { "a byte is written without the `b`: `'a'`" });
+    }
+    if text == "r" && start + 1 < source.len() && source[start + 1] == '"' {
+        return Option::some("there are no raw strings: a `\\` in a string is written `\\\\`");
+    }
+    if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
+        return Option::some("there is no `?:`: `if x { a } else { b }`");
+    }
+    let part = text[..text.find(";").unwrap_or(text.len())];
+    if std::string::contains(part, " if ") && std::string::contains(part, " else ") && !std::string::contains(part, "{") {
+        return Option::some("the value of an `if` is that of its branches, which are blocks: `if x { a } else { b }`");
+    }
+    if before == "do" && text[0] == '{' {
+        return Option::some("there is no `do ... while`: `loop { ...; if !x { break; } }`");
+    }
+    if before == "const" && char_after == ':' && place.is_in_type_parameters() {
+        return Option::some("there are no constant parameters: the type of an array can be one, `struct S<A> { items: A }` with `S<[i32; 4]>`");
+    }
+    if text[0] == ':' && source[start - 1] != ':' && place.is_in_index() {
+        return Option::some("a part of a slice is written with `..`: `a[1..2]`");
     }
     if text[0] == '<' && before == "impl" {
         return Option::some("the type parameters follow the name of the type: `impl S<T> { ... }`");
@@ -867,9 +944,6 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     if text[0] == ':' && char_before == ')' && place.statement_word() == "fn" {
         return Option::some("the return type of a function follows `->`: `fn f() -> i32 { ... }`");
-    }
-    if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
-        return Option::some("there is no `?:`: `if x { a } else { b }`");
     }
     if std::string::contains(text, "=>") && char_before == '{' && text[text.len() - 1] == ';' || word == "_" && char_before == ';' {
         return Option::some("the cases of a `switch` are separated by `,`");

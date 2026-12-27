@@ -221,7 +221,7 @@ fn print() {
 }
 ```
 
-The entrypoint to the program is the `main` function, which can appear in any module in the program. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1 (and whose value, if it is an integer, is the exit code otherwise). The following examples are all valid:
+The entrypoint to the program is the `main` function, which is in one of the files, outside of any `mod { ... }`. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1 (and whose value, if it is an integer, is the exit code otherwise). The following examples are all valid:
 
 ```rust
 fn main() {
@@ -498,7 +498,9 @@ Coroutines allocate memory on the heap to store the state of the coroutine and n
 
 ### Implementation details
 
-Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB.
+Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB (and 4 times the size of what it receives and yields, if that is more than 1 KB).
+
+The first `send` only starts the coroutine: there is no `yield` yet that would receive the value, so it is dropped. A coroutine that is closed before it was started does not run at all.
 
 For CPU-bound code, coroutines that context-switch often are roughly an order of magnitude slower than hand-crafted iterators, but they can be significantly faster than using an external thread (which offers similar ergonomics). The following table shows the results of a simple benchmark that calculates the sum of 10 million random numbers with a fixed seed (numbers are generated in the iterator/coroutine/thread, and summed outside of it).
 
@@ -855,6 +857,8 @@ assert_eq!(TOO_LARGE, 255);
 ```
 
 Arithmetic wraps around when the result does not fit, also with signed integers. Methods such as [`wrapping_add`, `checked_add` and `saturating_add`](https://docs.alumina-lang.net/std/builtins/i32.html) say what is meant. (With `alumina-boot`, overflow of signed integers and floating point numbers that do not fit are undefined at run time, as they are in C.)
+
+As in Rust, and unlike in C, `&`, `^` and `|` come before comparisons: `flags & MASK == 0` is `(flags & MASK) == 0`.
 
 Dividing by zero and shifting by at least the number of bits panic in debug mode. In constants they are errors, and so is overflow of signed integers.
 
@@ -1255,7 +1259,7 @@ fn open_and_close_file(filename: &libc::c_char) -> libc::c_int {
 }
 ```
 
-Macros are hygienic, meaning that they cannot refer to items not accessible in the scope of the macro definition or declare new named items that would be accessible outside the macro. They can however, for example, access local variables if they are defined in a linear scope after the appropriate `let` binding.
+Macros are hygienic, meaning that they cannot refer to items not accessible in the scope of the macro definition or declare items (functions, types, statics). They can however, for example, access local variables if they are defined in a linear scope after the appropriate `let` binding.
 
 ```rust
 fn main() {
@@ -1543,7 +1547,22 @@ let two_ptr = &(2 + 2);
 let three = *one_ptr + *two_ptr;
 ```
 
-Such a variable is gone when the function returns. That matters for iterators: `xs.iter().rev()` has a pointer to the iterator `xs.iter()`, so a function can use it, or pass it on, but not return it.
+In the initializer of a static or a constant, arrays, structs and tuples that are pointed to last as long as it does:
+
+```rust
+struct Command { name: &[u8], aliases: &[&[u8]] }
+
+static COMMANDS: &[Command] = &[
+    Command { name: "remove", aliases: &["rm", "delete"] },
+    Command { name: "list", aliases: &["ls"] },
+];
+
+assert_eq!(COMMANDS[0].aliases[1], "delete");
+```
+
+(With `alumina-boot`, each needs a static of its own.)
+
+In a function, such a variable is gone when the function returns. That matters for iterators: `xs.iter().rev()` has a pointer to the iterator `xs.iter()`, so a function can use it, or pass it on, but not return it.
 
 That allows the above example to work in the other direction too.
 
@@ -2259,6 +2278,8 @@ mod tests {
 }
 ```
 
+`#[test::ignore]` skips a test, for example `#[cfg_attr(not(target_os = "linux"), test::ignore)]` where it cannot work.
+
 ## Dyn pointers
 
 The common way to achieve polymorphism in Alumina is using generics (static polymorphism). This is preferred as it usually leads to better performance (e.g. since monomorphized functions can be inlined), but can also lead to an explosion of program size.
@@ -2330,7 +2351,7 @@ dynamic.hello(); // "Hello!"
 dynamic.goodbye(); // "Goodbye!"
 ```
 
-Dyn pointers cannot currently be used with builtin protocols, such as `Fn(Args) -> Ret`.
+Dyn pointers cannot currently be used with builtin protocols, such as `Fn(Args) -> Ret`. To store functions, use function pointers, `fn(Args) -> Ret`, or for functions that capture variables, a protocol with a method for the call.
 
 
 ## Operator overloading

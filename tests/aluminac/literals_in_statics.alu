@@ -1,0 +1,69 @@
+// ALUMINAC_FLAGS: --sysroot sysroot -O2
+// BOOT_DIVERGES: what they point to is gone in alumina-boot
+//! What a static or constant points to in its initializer lasts as long as it does.
+
+use std::collections::Vector;
+
+struct Command { name: &[u8], codes: &[i32], next: &Command }
+
+struct Range { low: &i32, limits: &(i32, i32) }
+
+static LEVELS: &mut [i32] = &[10, 20, 30];
+static NAMES: &[&[u8]] = &["one", "two"];
+static NESTED: &[&[u8]] = &[&[1, 2], &[3]];
+static COMMANDS: &[Command] = &[
+    Command { name: "add", codes: &[1, 2], next: &Command { name: "last", codes: &[], next: null } },
+    Command { name: "remove", codes: &[3], next: null },
+];
+static LIMITS: Range = Range { low: &LEVELS[1], limits: &(4, 5) };
+
+const PRIMES: &[i32] = &[2, 3, 5];
+const TABLE: &[&[i32]] = &[&[1], &[2, 3], PRIMES];
+const LENGTH: usize = TABLE[1].len() + (PRIMES[2] as usize);
+
+fn read(i: i32) -> i32 { std::mem::read_volatile(&i) }
+
+// (Not known when compiling.)
+static AT_STARTUP: &mut [i32] = &[read(7), read(8)];
+static COPIED: Vector<i32> = Vector::from_slice(&[read(1), 2, 3]);
+
+fn total(values: &[i32]) -> i32 { values.iter().sum() }
+
+static SUMMED: i32 = total(&[1, read(2)]);
+
+static GENERIC<T>: &[T] = &[1 as T, 2 as T];
+
+fn use_stack(n: i32) -> i32 {
+    let values: [i32; 64];
+    for i in 0usize..64 { values[i] = read(n); }
+    values[..].iter().sum()
+}
+
+fn main() {
+    let _ = use_stack(9);
+    assert_eq!(total(LEVELS), 60);
+    assert_eq!(NAMES[1], "two");
+    assert_eq!(NESTED[0][1], 2);
+    assert_eq!(COMMANDS[0].next.name, "last");
+    assert_eq!(COMMANDS[0].next.codes.len(), 0);
+    assert_eq!(total(COMMANDS[1].codes), 3);
+    assert_eq!(*LIMITS.low, 20);
+    assert_eq!(LIMITS.limits.1, 5);
+
+    assert_eq!(LENGTH, 7);
+    assert_eq!(total(TABLE[2]), 10);
+    let lengths: [i32; PRIMES.len()];
+    assert_eq!(lengths.len(), 3);
+
+    assert_eq!(total(AT_STARTUP), 15);
+    assert_eq!(total(COPIED[..]), 6);
+    assert_eq!(SUMMED, 3);
+
+    // A static can be changed, and so can what it points to.
+    LEVELS[0] = 11;
+    AT_STARTUP[0] = 0;
+    assert_eq!(total(LEVELS) + total(AT_STARTUP), 69);
+
+    assert_eq!(GENERIC::<u8>[1], 2);
+    assert_eq!(GENERIC::<i64>[0], 1);
+}

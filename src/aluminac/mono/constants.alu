@@ -317,6 +317,73 @@ fn adopt_baked(self: &mut Mono, heap: &HashMap<usize, const_eval::HeapAlloc>) {
     }
 }
 
+/// Find the references to literals in a static's initializer that are evaluated once.
+fn find_refs_in_static(self: &mut Mono, expr: &Expr) {
+    switch expr.tag {
+        ExprTag::Ref => {
+            let tag = expr.lhs().tag;
+            if tag == ExprTag::ArrayLit || tag == ExprTag::StructLit || tag == ExprTag::TupleLit {
+                self.ctx.refs_in_statics.insert(expr as usize);
+            }
+            self.find_refs_in_static(expr.lhs());
+        }
+        ExprTag::ArrayLit, ExprTag::TupleLit => {
+            for item in expr.args() { self.find_refs_in_static(item); }
+        }
+        ExprTag::StructLit => {
+            for field in expr.field_inits() { self.find_refs_in_static(field.value); }
+        }
+        ExprTag::Call => {
+            self.find_refs_in_static(expr.lhs());
+            for arg in expr.args() { self.find_refs_in_static(arg); }
+        }
+        ExprTag::FieldAccess, ExprTag::Cast => self.find_refs_in_static(expr.lhs()),
+        ExprTag::Block => {
+            if !expr.args().is_empty() { self.find_refs_in_static(expr.args()[expr.args().len() - 1]); }
+        }
+        _ => {}
+    }
+}
+
+/// A pointer to a literal in the initializer of a static, as a global of its own: a temporary
+/// would be gone when the static is used. None if that cannot be done.
+fn place_in_static(self: &mut Mono, literal: &IrExpr) -> Option<&IrExpr> {
+    let of = self.ctx.ir_globals[self.ctx.statics_in_progress[self.ctx.statics_in_progress.len() - 1]];
+    if literal.ty.is_never() || literal.ty.is_zero_sized() {
+        return Option::none();
+    }
+    if of.is_const {
+        let outcome = self.evaluate(literal, false);
+        let value = outcome.value?;
+        self.adopt_baked(outcome.heap);
+        if !self.only_constant_pointers(value) {
+            return Option::none();
+        }
+        let place = self.mk_const_global("_literal", literal.ty, self.constvalue_to_ir(value, literal.ty));
+        self.ctx.const_values.insert(place._data.global_ref.id._value, value);
+        return Option::some(self.mk_ref(place, true));
+    }
+
+    let value = if literal.is_plain_constant() { self.with_arithmetic_done(literal) } else { literal };
+    let is_linkable = literal.is_plain_constant() && value.is_known_to_linker() && !value.has_packed_address();
+    if !is_linkable && of.is_thread_local() {
+        return Option::none();
+    }
+    let place = self.mk_const_global("_literal", literal.ty, value);
+    let global = &self.ctx.ir_globals[self.ctx.ir_globals.len() - 1];
+    global.is_const = false;
+    let pointer = self.mk_ref(place, false);
+    if is_linkable {
+        return Option::some(pointer);
+    }
+    // (The static is initialized at startup, and this with it.)
+    global.init = Option::none();
+    let steps = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    steps[0] = self.mk_assign(place, literal);
+    steps[1] = pointer;
+    Option::some(self.alloc(IrExpr::list(IrTag::Block, pointer.ty, steps)))
+}
+
 /// A new constant of the program, that is not one of the source.
 fn mk_const_global(self: &mut Mono, name: &[u8], ty: &IrTy, init: &IrExpr) -> &IrExpr {
     let global = IrGlobal {
@@ -455,6 +522,7 @@ fn emit_static(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy], cache_key:
     if def.init.is_some() {
         let init_expr = def.init.unwrap();
         self.ctx.statics_in_progress.push(idx);
+        self.find_refs_in_static(init_expr);
         let init_ir = if ty.is_void() {
             self.lower_expr(init_expr)
         } else {

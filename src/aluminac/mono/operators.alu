@@ -340,11 +340,15 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                 _ => false,
             });
             if !valid {
-                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
                     expr.span,
                     std::fmt::format!("cannot apply unary `{}` to `{}`", op.symbol(), self.type_name(ty))
                         .unwrap().as_slice(),
-                ));
+                ), if op == UnOp::Not && hints::is_number(ty) && !ty.builtin().is_float() {
+                    Option::some("compare the number, `x == 0`, or for the inverted bits, use `~`")
+                } else {
+                    Option::none()
+                });
             }
             let result_ty = ty;
             let result = IrExpr::void_expr(result_ty);
@@ -361,6 +365,8 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                     self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to rvalue"),
                         if expr.lhs().tag == ExprTag::Defer {
                             Option::some("`defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`")
+                        } else if expr.lhs().tag == ExprTag::TupleLit {
+                            Option::some("assign to each of them, `a = x; b = y;`; two are exchanged with `std::mem::swap(&a, &b)`")
                         } else {
                             Option::none()
                         });

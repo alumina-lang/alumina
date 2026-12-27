@@ -192,6 +192,8 @@ if exists(path) {
 }
 ```
 
+To add to the end of a file, open it with `OpenOptions::new().append(true).create(true).open(path)`.
+
 Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end. (To that, it is a `fmt::Result`: `writeln!(&writer, ...).map_err(Error::from_fmt)?`.)
 
 ## List, create and remove directories

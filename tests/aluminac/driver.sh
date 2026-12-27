@@ -356,6 +356,7 @@ check test_runner 0 "" "$ALUMINAC" --test tests.alu -o tests
 check test_runner_all 0 "running 2 tests (0 filtered out)" ./tests
 check test_runner_filter 0 "running 1 tests (1 filtered out)" ./tests --filter two
 check test_runner_name 0 "running 1 tests (1 filtered out)" ./tests one
+check test_runner_path 0 "running 1 tests (1 filtered out)" ./tests tests::test_one
 check test_runner_unknown 1 "usage: ./tests" ./tests --unknown
 
 # Debug builds say where a program failed.

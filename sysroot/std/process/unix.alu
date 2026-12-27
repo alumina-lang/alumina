@@ -394,8 +394,8 @@ impl Child {
 /// Builder for creating a forked process.
 struct Forked {
     _stdin: Stdio,
-    _stdout: Stdio,
-    _stderr: Stdio
+    _stdout: Option<Stdio>,
+    _stderr: Option<Stdio>
 }
 
 impl Forked {
@@ -404,8 +404,8 @@ impl Forked {
     fn new() -> Forked {
         Forked {
             _stdin: Stdio::Inherit,
-            _stdout: Stdio::Inherit,
-            _stderr: Stdio::Inherit
+            _stdout: Option::none(),
+            _stderr: Option::none()
         }
     }
 
@@ -417,13 +417,13 @@ impl Forked {
 
     /// Set the stdout redirection type
     fn stdout(self: &mut Forked, stdout: Stdio) -> &mut Forked {
-        self._stdout = stdout;
+        self._stdout = Option::some(stdout);
         self
     }
 
     /// Set the stderr redirection type
     fn stderr(self: &mut Forked, stderr: Stdio) -> &mut Forked {
-        self._stderr = stderr;
+        self._stderr = Option::some(stderr);
         self
     }
 
@@ -435,10 +435,10 @@ impl Forked {
         let stdin = ChildStdio::new(true, self._stdin)?;
         defer stdin.close();
 
-        let stdout = ChildStdio::new(false, self._stdout)?;
+        let stdout = ChildStdio::new(false, self._stdout.unwrap_or(Stdio::Inherit))?;
         defer stdout.close();
 
-        let stderr = ChildStdio::new(false, self._stderr)?;
+        let stderr = ChildStdio::new(false, self._stderr.unwrap_or(Stdio::Inherit))?;
         defer stderr.close();
 
         let pid = errno_try!(libc::fork());
@@ -494,8 +494,8 @@ struct Command {
     _environ: Option<&[(&[u8], &[u8])]>,
     _directory: Option<fs::Path>,
     _stdin: Stdio,
-    _stdout: Stdio,
-    _stderr: Stdio
+    _stdout: Option<Stdio>,
+    _stderr: Option<Stdio>
 }
 
 impl Command {
@@ -512,8 +512,8 @@ impl Command {
             _environ: Option::none(),
             _directory: Option::none(),
             _stdin: Stdio::Inherit,
-            _stdout: Stdio::Inherit,
-            _stderr: Stdio::Inherit
+            _stdout: Option::none(),
+            _stderr: Option::none()
         }
     }
 
@@ -560,13 +560,13 @@ impl Command {
 
     /// Set the stdout redirection type
     fn stdout(self: &mut Command, stdout: Stdio) -> &mut Command {
-        self._stdout = stdout;
+        self._stdout = Option::some(stdout);
         self
     }
 
     /// Set the stderr redirection type
     fn stderr(self: &mut Command, stderr: Stdio) -> &mut Command {
-        self._stderr = stderr;
+        self._stderr = Option::some(stderr);
         self
     }
 
@@ -581,10 +581,10 @@ impl Command {
         let stdin = ChildStdio::new(true, self._stdin)?;
         defer stdin.close();
 
-        let stdout = ChildStdio::new(false, self._stdout)?;
+        let stdout = ChildStdio::new(false, self._stdout.unwrap_or(Stdio::Inherit))?;
         defer stdout.close();
 
-        let stderr = ChildStdio::new(false, self._stderr)?;
+        let stderr = ChildStdio::new(false, self._stderr.unwrap_or(Stdio::Inherit))?;
         defer stderr.close();
 
         let (fail_rx, fail_tx) = Pipe::anonymous()?;
@@ -648,8 +648,8 @@ impl Command {
         self.spawn()?.wait()
     }
 
-    /// Run a process and collect what it writes to its standard output and standard error, which
-    /// do not have to be set to [Stdio::Piped] for this.
+    /// Run a process and collect what it writes to its standard output and standard error, unless
+    /// they were set to something other than [Stdio::Piped].
     ///
     /// ## Example
     /// ```
@@ -667,8 +667,8 @@ impl Command {
     /// ```
     fn output(self: &Command) -> Result<Output> {
         let command = *self;
-        command._stdout = Stdio::Piped;
-        command._stderr = Stdio::Piped;
+        command._stdout = Option::some(self._stdout.unwrap_or(Stdio::Piped));
+        command._stderr = Option::some(self._stderr.unwrap_or(Stdio::Piped));
         command.spawn()?.wait_with_output()
     }
 }

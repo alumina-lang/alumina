@@ -120,6 +120,8 @@ impl Coroutine<YieldT, RecvT> {
     /// This method can be used to gracefully stop the coroutine early, allowing any `defer` statements
     /// in it to run. If the coroutine already ran to completion, this method has no effect.
     ///
+    /// If it has not been started, it completes without running any of its body.
+    ///
     /// It is still necessary to call [free] to free the coroutine's resources after it has been closed.
     ///
     /// See [close] for an example of usage.
@@ -157,7 +159,7 @@ impl Coroutine<YieldT, RecvT> {
     ///
     /// This method can be used to send a value to the coroutine and resume its execution. The coroutine
     /// will continue executing from the point where it last yielded, or from the beginning if it has
-    /// not been started yet (the value is not received by any `yield` then).
+    /// not been started yet: there is no `yield` then that would receive the value, so it is dropped.
     ///
     /// If the coroutine runs to completion after the value is sent, this method will return `Option::none()`.
     /// If the coroutine yields a value, this method will return `Option::some(value)`.
@@ -313,7 +315,16 @@ mod internal {
 
         _ensure_coroutines!();
 
-        fn _coroutine_entry<Fun, Args>(coro: &mut mco_coro) {
+        fn _coroutine_entry<Fun, Args, RecvT>(coro: &mut mco_coro) {
+            // (Cancelled before it was started.)
+            if coro.user_data == std::mem::dangling() {
+                return;
+            }
+            // The value it was started with is on top of the arguments.
+            when !typing::is_zero_sized::<RecvT>() {
+                let first: RecvT;
+                mco_pop(coro, &first as &mut (), size_of::<RecvT>()).chk!();
+            }
             let f = std::util::unit::<Fun>();
             let args: Args;
             when !typing::is_zero_sized::<Args>() {
@@ -322,11 +333,20 @@ mod internal {
             f.invoke(args);
         }
 
+        let desc = mco_desc_init(_coroutine_entry::<Func, Args, RecvT>, 0);
+        // What is passed between the coroutine and its caller goes through a buffer of 1 KiB, or
+        // as much as there is to pass (and the stack is larger too then).
+        let needed = cmp::max(size_of::<Args>() + size_of::<RecvT>(), size_of::<YieldT>());
+        if needed > desc.storage_size {
+            let default_size = desc.storage_size;
+            needed = (needed + 15) / 16 * 16;
+            desc = mco_desc_init(desc.func, desc.stack_size + 4 * needed);
+            desc.storage_size = needed;
+            desc.coro_size += needed - default_size;
+        }
+
         let coro: &mut mco_coro;
-        mco_create(&coro, &mco_desc_init(
-            _coroutine_entry::<Func, Args>,
-            0
-        )).chk!();
+        mco_create(&coro, &desc).chk!();
 
         when !typing::is_zero_sized::<Args>() {
             mco_push(coro, &args as &(), size_of::<Args>()).chk!();
@@ -522,6 +542,64 @@ mod tests {
         gen.cancel();
         assert_eq!(gen.next(), Option::none());
         assert!(flag);
+    }
+
+    #[test]
+    #[cfg(coroutines)]
+    fn test_send_first() {
+        fn* add_to(start: i32, step: i32, names: &[&[u8]]) -> Coroutine<i32, i64> {
+            let total = start + names[1].len() as i32;
+            loop {
+                total += (yield total) as i32 * step;
+            }
+        }
+
+        // (There is no `yield` yet to receive the first value.)
+        let names: &[&[u8]] = &["one", "three"];
+        let gen = add_to(100, 2, names);
+        defer gen.close();
+        assert_eq!(gen.send(7), Option::some(105));
+        assert_eq!(gen.send(5), Option::some(115));
+    }
+
+    #[test]
+    #[cfg(coroutines)]
+    fn test_close_not_started() {
+        fn* gen(started: &mut bool) -> Coroutine<i32> {
+            *started = true;
+            yield 1;
+        }
+
+        let started = false;
+        let gen = gen(&started);
+        gen.cancel();
+        assert!(gen.is_complete());
+        gen.close();
+        assert!(!started);
+    }
+
+    #[test]
+    #[cfg(coroutines)]
+    fn test_large_values() {
+        fn* gen(table: [u64; 1000]) -> Coroutine<[u64; 5000], [u64; 3000]> {
+            let ret: [u64; 5000];
+            ret[..].fill(table[999]);
+            loop {
+                let received = yield ret;
+                ret[4999] += received[2999];
+            }
+        }
+
+        let table: [u64; 1000];
+        table[..].fill(3);
+        let step: [u64; 3000];
+        step[..].fill(4);
+
+        let gen = gen(table);
+        defer gen.close();
+        assert_eq!(gen.send(step).unwrap()[4999], 3);
+        assert_eq!(gen.send(step).unwrap()[4999], 7);
+        assert_eq!(gen.send(step).unwrap()[4999], 11);
     }
 
     #[cfg(all(coroutines, debug))]

@@ -122,26 +122,29 @@ impl ThreadPool {
     }
 
     /// Spawns a new task on the thread pool, returning a handle that can be used to wait for the result.
+    ///
+    /// A panic in a task ends the program, as one in the main thread does.
     fn spawn<T, F: Fn() -> T>(self: &ThreadPool, f: F) -> Result<TaskHandle<T>, ChannelError> {
         let (task, handle) = internal::Task::new_joinable(f);
-        if self.inner.is_bounded {
-            self.inner.work_queue.bounded.send(task)?;
-        } else {
-            self.inner.work_queue.unbounded.send(task)?;
+        let sent = self.inner.send(task);
+        if sent.is_err() {
+            mem::free(task.data);
         }
-        Result::ok(handle)
+        sent.map(|=handle, _sent: ()| -> TaskHandle<T> { handle })
     }
 
     /// Spawns a new task on the thread pool.
     ///
     /// This is similar to [spawn], but there is no completion handle.
     fn spawn_detached<F: Fn()>(self: &ThreadPool, f: F) -> Result<(), ChannelError>  {
-        if self.inner.is_bounded {
-            self.inner.work_queue.bounded.send(internal::Task::new(f))?;
-        } else {
-            self.inner.work_queue.unbounded.send(internal::Task::new(f))?;
+        let task = internal::Task::new(f);
+        let sent = self.inner.send(task);
+        when !(typing::is_named_function::<F>() || typing::is_function_pointer::<F>()) {
+            if sent.is_err() {
+                mem::free(task.data);
+            }
         }
-        Result::ok(())
+        sent
     }
 
     /// Completes the task queue, preventing new tasks to be spawned.
@@ -261,6 +264,14 @@ mod internal {
     }
 
     impl ThreadPoolInner {
+        fn send(self: &mut ThreadPoolInner, task: Task) -> Result<(), sync::channel::ChannelError> {
+            if self.is_bounded {
+                self.work_queue.bounded.send(task)
+            } else {
+                self.work_queue.unbounded.send(task)
+            }
+        }
+
         fn free(self: &mut ThreadPoolInner) {
             self.threads.free();
             if self.is_bounded {
@@ -291,6 +302,29 @@ mod tests {
         let ret = task.unwrap().wait();
         assert_eq!(ret, 499500);
 
+        pool.join();
+    }
+
+    #[test]
+    fn test_bounded_many() {
+        let pool = ThreadPool::bounded(8, 2);
+        let counter = sync::Atomic::new(0);
+        for _ in 0..5000 {
+            pool.spawn_detached(|&counter| {
+                counter.fetch_add(1, sync::Ordering::Relaxed);
+            }).unwrap();
+        }
+        pool.join();
+        assert_eq!(counter.load(sync::Ordering::Relaxed), 5000);
+    }
+
+    #[test]
+    fn test_spawn_closed() {
+        let pool = ThreadPool::bounded(2, 2);
+        pool.close();
+        let x = 1;
+        assert_eq!(pool.spawn(|=x| -> i32 { x }).unwrap_err(), sync::channel::ChannelError::Closed);
+        assert_eq!(pool.spawn_detached(|=x| { let _ = x; }).unwrap_err(), sync::channel::ChannelError::Closed);
         pool.join();
     }
 

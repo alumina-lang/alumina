@@ -1312,6 +1312,10 @@ impl Mono {
         let result = if body.tag == ExprTag::Block && !value.ty.is_void() { body.args()[body.args().len() - 1] } else { body };
         let hint = if self.return_type.is_void() {
             hints::no_return_type(self, value.ty)
+        } else if value.ty.is_void() && result.tag == ExprTag::Block && !result.args().is_empty()
+            && result.args()[result.args().len() - 1].tag == ExprTag::If
+            && result.args()[result.args().len() - 1].opt_expr().is_none() {
+            Option::some("the `if` has no `else`: the function also needs a value for when the condition is false")
         } else if value.ty.is_void() {
             Option::some("a function returns its last expression, which has no `;` after it")
         } else {
@@ -1690,6 +1694,12 @@ impl Mono {
             _ => self.ctx.void_ty,
         };
         let ir_inner = self.lower_expr_hinted(expr.lhs(), inner_hint);
+        if !self.tentative && self.ctx.refs_in_statics.contains(&(expr as usize)) {
+            let place = self.place_in_static(ir_inner);
+            if place.is_some() {
+                return place.unwrap();
+            }
+        }
         self.mk_ref(ir_inner, self.is_const_place(ir_inner))
     }
 

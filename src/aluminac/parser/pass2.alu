@@ -154,6 +154,13 @@ impl Pass2 {
                                 kind: mk,
                                 span: Span { file_id: 0u32, start: 0u32, end: 0u32, expansion: 0 },
                             });
+                            if self.ctx.scopes.get(impl_scope_idx).kind != ScopeKind::Protocol {
+                                self.ctx.scopes.mixed_in.push(scope::MixedInMethod {
+                                    fn_id: fn_id_val._value,
+                                    protocol_id: proto_id_val,
+                                    span: self.ctx.make_span(node),
+                                });
+                            }
                             // Store mixin type args so mono can substitute protocol generics
                             if mixin_ty_args.len() > 0 {
                                 self.ctx.scopes.set_mixin_info(impl_scope_idx, fn_id_val._value, proto_id_val, mixin_ty_args, pending.impl_generic_param_ids);
@@ -949,6 +956,12 @@ impl Pass2 {
                 // Path didn't resolve to anything (or resolved to an item kind
                 // that can't appear in a type position).
                 let text = self.ctx.node_text(node);
+                let value = self.ctx.scopes.resolve_path(scope_idx, segments[..]);
+                if value.is_some() && value.unwrap().kind.tag == scope::NamedItemTag::EnumVariant {
+                    self.ctx.error(node, std::fmt::format!("`{}` is a value, not a type", text).unwrap().as_slice());
+                    self.ctx.diag.hint(std::fmt::format!("values are compared with `==`: `x == {}`", text).unwrap().as_slice());
+                    return self.ctx.alloc_ty(Ty::unresolved());
+                }
                 let buf = self.ctx.arena.alloc_slice::<u8>("unresolved type path: ".len() + text.len());
                 let msg = std::fmt::format_in!(buf, "unresolved type path: {}", text).unwrap();
                 self.ctx.error(node, msg);

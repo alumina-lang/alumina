@@ -30,12 +30,19 @@ If you have used `alumina-boot`:
 - Functions with `extern "C"` and a body can be in generic functions and use their parameters, and have the same name as another one or as one of the C library. `#[export]` gives them their name for C.
 - `==` of structs with `DefaultEquatable`, and `as_ptr` of their fields, work in constants.
 - `#[allow(...)]` takes several lints.
+- `use module::*;` also works for a module that is declared later, imports this one, or has star imports itself, and is an error if there is no such module. `alumina-boot` took forever when a few modules imported each other.
+- `static X: &[i32] = &[1, 2, 3];` and the like: arrays, structs and tuples that are pointed to in the initializer of a static or a constant last as long as it does. The pointers used to be invalid.
+- A `mixin` is an error if the type lacks a method that the protocol requires. The linker used to find that out.
+- Negative values of an `enum` stay negative in casts, and the smallest integer divided by -1 is itself, also in optimized programs.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of unsigned integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of unsigned integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `OpenOptions::open`; `windows` of slices; `splitn` for strings; `product` and `partition` of iterators; `Command::current_dir`, and `Command::output`, which collects what a program writes; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- `Channel` and `ThreadPool::bounded` do not get stuck when several threads wait.
+- A coroutine keeps its arguments when the first `send` has a value, does not run if it is closed before it was started, and can receive and yield values of more than 1 KB.
 - `Regex::compile` says what is wrong with a pattern, and where. It accepted some that are not valid, such as `a)`.
 - Regular expressions find the leftmost match, and the longest of those that begin there; `^` and `$` can be anywhere in a pattern, `\d` and the like in `[...]`, and groups are those of the match. A number of patterns matched something else.
+- Regular expressions that would need a very large table are matched without one.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.

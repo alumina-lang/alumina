@@ -170,7 +170,8 @@ fn resolve_type(self: &mut Mono, ty: &Ty) -> &IrTy {
             };
             for proto_ast in proto_asts {
                 if !self.check_dyn_protocol(self.resolve_type(proto_ast)) {
-                    return self.ctx.void_ty;
+                    // (An error, which the uses need not repeat.)
+                    return self.ctx.never_ty;
                 }
             }
             if inner_ast.tag == TyTag::Tuple {
@@ -243,8 +244,13 @@ fn check_dyn_protocol(self: &mut Mono, proto: &IrTy) -> bool {
     let def = self.ctx.protocol_defs.get(&proto.proto_id()).unwrap();
     for attr in def.attributes {
         if attr.tag == AttrTag::Lang && attr.str_val().len() > 6 && attr.str_val()[..6] == "proto_" {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(self.type_span,
-                "builtin protocols cannot be used with `dyn`"));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(self.type_span,
+                "builtin protocols cannot be used with `dyn`"),
+                if def.name == "Callable" {
+                    Option::some("use a pointer to a function, `fn(i32) -> i32`, or for one that captures variables, a protocol of your own with a method for the call")
+                } else {
+                    Option::none()
+                });
             return false;
         }
     }
