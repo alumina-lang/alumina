@@ -426,6 +426,9 @@ cc -c answer.c -o answer.o
 echo 'extern "C" fn answer() -> i32; fn main() { println!("{}", answer()); }' > uses_object.alu
 echo 'struct json {}' > json.alu
 echo 'use json::json; fn main() { let _j: json; }' > uses_json.alu
+echo 'struct json {} struct other {}' > json.alu
+echo 'use json::{json, other}; fn main() { let _j: json; let _o: other; }' > uses_both.alu
+check import_next_to_same_name 1 'write `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu
 check import_of_same_name 1 'write `use ::json::json;`' "$ALUMINAC" --check uses_json.alu json.alu
 check object_file_of_same_name 0 "42" bash -c "'$ALUMINAC' uses_object.alu --link-args answer.o -o answer && ./answer && ls answer.o"
 check no_object_file_left 1 "" bash -c 'ls | grep "aluminac\.o"'

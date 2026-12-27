@@ -97,6 +97,9 @@ struct Signature {
     ret_void: bool,
     /// Whether the first parameter is the result's buffer.
     sret: bool,
+    /// The registers left for the arguments of a variadic function that are not
+    /// parameters.
+    registers: Registers,
     fn_type: LLVMTypeRef,
 }
 
@@ -155,8 +158,24 @@ fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bo
         ret_original: ret_original,
         ret_void: ret_void,
         sret: sret,
+        registers: registers,
         fn_type: fn_type,
     }
+}
+
+/// How C passes an argument of a variadic function that is not one of its
+/// parameters. (Scalars are promoted before, to a value of LLVM type `ty`.)
+fn classify_variadic(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, registers: &mut Registers) -> PassInfo {
+    let kind = LLVMGetTypeKind(ty);
+    if kind != LLVMTypeKind::Struct && kind != LLVMTypeKind::Array {
+        classify_scalar(ctx, ty, registers);
+        return PassInfo::new(Pass::Direct, ty);
+    }
+    if ctx.target.arch == Arch::AArch64 && ctx.target.os == Os::MacOs {
+        // (All on the stack.)
+        *registers = Registers { ints: 0, floats: 0 };
+    }
+    classify(ctx, ir_ty, ty, registers)
 }
 
 /// How C passes a value of type `ir_ty` (as an argument or a result), whose LLVM
@@ -180,7 +199,7 @@ fn classify(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, registers: &mut
     if size <= 32 {
         shape.add(ctx, ir_ty, 0);
     }
-    if is_aarch64 { classify_aarch64(ctx, ty, &shape, registers) } else { classify_x86_64(ctx, ty, &shape, registers) }
+    if is_aarch64 { classify_aarch64(ctx, ir_ty, ty, &shape, registers) } else { classify_x86_64(ctx, ty, &shape, registers) }
 }
 
 /// Take the registers of a value that is no aggregate. (LLVM passes those as C
@@ -240,7 +259,28 @@ fn extension_of(ctx: &CodegenCtx, ty: &IrTy) -> Extension {
     }
 }
 
-fn classify_aarch64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registers: &mut Registers) -> PassInfo {
+/// The largest alignment of the members of an aggregate.
+fn member_alignment(ctx: &CodegenCtx, ty: &IrTy) -> usize {
+    let pointer_size = ctx.pointer_size as usize;
+    let result = 1usize;
+    switch ty.tag {
+        IrTyTag::Struct, IrTyTag::Closure => {
+            for field in ty.struct_ref().fields {
+                result = std::cmp::max(result, layout_of(field.ty, pointer_size).align);
+            }
+        }
+        IrTyTag::Tuple => {
+            for elem in ty.elems() {
+                result = std::cmp::max(result, layout_of(elem, pointer_size).align);
+            }
+        }
+        IrTyTag::Array => result = member_alignment(ctx, ty.inner()),
+        _ => result = layout_of(ty, pointer_size).align,
+    }
+    result
+}
+
+fn classify_aarch64(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, shape: &Shape, registers: &mut Registers) -> PassInfo {
     let size = shape.size;
     let floats = shape.homogeneous_floats(ctx);
     if floats > 0 {
@@ -265,7 +305,10 @@ fn classify_aarch64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, regist
         let _ = registers.take(1, 0);
         return if shape.is_words(ctx) { PassInfo::new(Pass::Direct, ty) } else { PassInfo::new(Pass::Coerce, ctx.i64_type) };
     }
-    let is_aligned = LLVMABIAlignmentOfType(ctx.target_data, ty) == 16;
+    // (The alignment of the members counts, not an `#[align]` of the whole, except on
+    // Apple's.)
+    let is_aligned = LLVMABIAlignmentOfType(ctx.target_data, ty) == 16
+        && (ctx.target.os == Os::MacOs || member_alignment(ctx, ir_ty) == 16);
     let fits = take_pair(ctx, is_aligned, registers);
     if is_aligned {
         PassInfo::new(Pass::Coerce, ctx.i128_type)
@@ -287,6 +330,12 @@ fn classify_x86_64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registe
         return indirect;
     }
     let chunks = ((size + 7) / 8) as usize;
+    // (Eight bytes of padding at the end, from an `#[align]`, are not passed.)
+    if chunks == 2 && !shape.leaves.iter().any(|&ctx, l: (u64, LLVMTypeRef)| -> bool {
+        l.0 + LLVMABISizeOfType(ctx.target_data, l.1) > 8
+    }) {
+        chunks = 1;
+    }
     let parts = ctx.arena.alloc_slice::<LLVMTypeRef>(chunks);
     let (ints, floating) = (0u32, 0u32);
     for c in 0usize..chunks {
@@ -321,7 +370,7 @@ fn classify_x86_64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registe
         }
     }
     if !registers.take(ints, floating) {
-        if chunks > 1 {
+        if size > 8 {
             return indirect;
         }
         // (The same bytes on the stack. A vector would take 16 there.)
