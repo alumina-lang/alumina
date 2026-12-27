@@ -39,8 +39,52 @@ fn use_stack(n: i32) -> i32 {
     values[..].iter().sum()
 }
 
+// Anything else that is only a value, and what is in the parts of an expression.
+fn five() -> i32 { read(5) }
+static BY_VALUE: (&i32, &f64, &bool, &&[u8], &i32) = (&71, &1.5, &true, &"abc", &(2 * read(3)));
+static RETURNED: &i32 = &five();
+static CHOSEN: &[i32] = if read(1) == 1 { &[11, 12] } else { &[13] };
+static SWITCHED: &[i32] = switch read(2) { 1 => &[41], _ => &[43, 44] };
+static SLICED: &[i32] = (&[31, 32, 33] as &[i32])[1..];
+static IN_BLOCK: &[i32] = { let values: &[i32] = &[21, 22]; values };
+static PART: &i32 = &(1, (2, 3)).1.0;
+static ELEMENT: &i32 = &[61, 62][1];
+// (Not a part of the literal, but of what a pointer in it points to.)
+static THROUGH: &i32 = &[&LIMITS, &LIMITS][0].limits.0;
+
+// What is evaluated when compiling can be changed then.
+fn double(values: &mut [i32]) -> i32 { for v in values.iter_mut() { *v *= 2; } total(values) }
+struct Pair { a: i32, b: i32 }
+impl Pair { fn swap(self: &mut Pair) -> i32 { let a = self.a; self.a = self.b; self.b = a; self.a } }
+const DOUBLED: i32 = double(&[1, 2, 3]);
+const SWAPPED: i32 = (&Pair { a: 1, b: 2 }).swap() + Pair::swap(&Pair { a: 5, b: 6 });
+#[thread_local] static PER_THREAD: i32 = total(&[4, 5, 6]);
+#[thread_local] static POINTED: &[i32] = &[7, 8];
+
+// (Its initializer is looked at for its type again.)
+static WITHOUT_TYPE = &Pair { a: 5, b: 6 };
+
 fn main() {
     let _ = use_stack(9);
+    assert_eq!(*BY_VALUE.0 + *BY_VALUE.4, 77);
+    assert_eq!(*BY_VALUE.1, 1.5);
+    assert!(*BY_VALUE.2);
+    assert_eq!(*BY_VALUE.3, "abc");
+    assert_eq!(*RETURNED, 5);
+    assert_eq!(total(CHOSEN), 23);
+    assert_eq!(total(SWITCHED), 87);
+    assert_eq!(total(SLICED), 65);
+    assert_eq!(total(IN_BLOCK), 43);
+    assert_eq!(*PART, 2);
+    assert_eq!(*ELEMENT, 62);
+    assert!(THROUGH == &LIMITS.limits.0);
+    assert_eq!(DOUBLED, 12);
+    assert_eq!(SWAPPED, 8);
+    assert_eq!(PER_THREAD, 15);
+    assert_eq!(total(POINTED), 15);
+    assert_eq!(WITHOUT_TYPE.b, 6);
+    let same: std::builtins::underlying_type_of<WITHOUT_TYPE> = WITHOUT_TYPE;
+    assert_eq!(same.a, 5);
     assert_eq!(total(LEVELS), 60);
     assert_eq!(NAMES[1], "two");
     assert_eq!(NESTED[0][1], 2);

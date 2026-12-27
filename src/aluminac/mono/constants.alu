@@ -317,42 +317,88 @@ fn adopt_baked(self: &mut Mono, heap: &HashMap<usize, const_eval::HeapAlloc>) {
     }
 }
 
-/// Find the references to literals in a static's initializer that are evaluated once.
-fn find_refs_in_static(self: &mut Mono, expr: &Expr) {
+/// Whether a reference in the static whose initializer is being lowered is one of those found by
+/// `find_refs_in_static`.
+fn is_ref_in_static(self: &Mono, expr: &Expr) -> bool {
+    let in_progress = self.ctx.statics_in_progress.as_slice();
+    !in_progress.is_empty() && self.ctx.refs_in_statics.contains(&(in_progress[in_progress.len() - 1], expr as usize))
+}
+
+/// Find the references to literals in a static's initializer that are evaluated once at most.
+fn find_refs_in_static(self: &mut Mono, idx: usize, expr: &Expr) {
     switch expr.tag {
         ExprTag::Ref => {
-            let tag = expr.lhs().tag;
-            if tag == ExprTag::ArrayLit || tag == ExprTag::StructLit || tag == ExprTag::TupleLit {
-                self.ctx.refs_in_statics.insert(expr as usize);
+            let of = expr.lhs();
+            while of.tag == ExprTag::FieldAccess || of.tag == ExprTag::TupleIndex || of.tag == ExprTag::Index {
+                of = of.lhs();
             }
-            self.find_refs_in_static(expr.lhs());
+            let is_temporary = switch of.tag {
+                ExprTag::ArrayLit, ExprTag::StructLit, ExprTag::TupleLit => true,
+                ExprTag::IntLit, ExprTag::FloatLit, ExprTag::BoolLit, ExprTag::StringLit, ExprTag::Binary, ExprTag::Unary, ExprTag::Cast, ExprTag::Call =>
+                    of == expr.lhs(),
+                _ => false,
+            };
+            if is_temporary {
+                self.ctx.refs_in_statics.insert((idx, expr as usize));
+            }
+            self.find_refs_in_static(idx, expr.lhs());
         }
-        ExprTag::ArrayLit, ExprTag::TupleLit => {
-            for item in expr.args() { self.find_refs_in_static(item); }
+        ExprTag::ArrayLit, ExprTag::TupleLit, ExprTag::Block => {
+            for item in expr.args() { self.find_refs_in_static(idx, item); }
         }
         ExprTag::StructLit => {
-            for field in expr.field_inits() { self.find_refs_in_static(field.value); }
+            for field in expr.field_inits() { self.find_refs_in_static(idx, field.value); }
         }
         ExprTag::Call => {
-            self.find_refs_in_static(expr.lhs());
-            for arg in expr.args() { self.find_refs_in_static(arg); }
+            let function = expr.lhs();
+            let of = self.ctx.ir_globals[idx];
+            if function.tag == ExprTag::FieldAccess && function.lhs().tag == ExprTag::Ref && (of.is_const || of.is_thread_local()) {
+                // (A method can change what it is called on, see `place_in_static`.)
+                self.find_refs_in_static(idx, function.lhs().lhs());
+            } else {
+                self.find_refs_in_static(idx, function);
+            }
+            for arg in expr.args() { self.find_refs_in_static(idx, arg); }
         }
-        ExprTag::FieldAccess, ExprTag::Cast => self.find_refs_in_static(expr.lhs()),
-        ExprTag::Block => {
-            if !expr.args().is_empty() { self.find_refs_in_static(expr.args()[expr.args().len() - 1]); }
+        ExprTag::If => {
+            self.find_refs_in_static(idx, expr.lhs());
+            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap()); }
         }
+        ExprTag::Switch => {
+            for arm in expr.switch_arms() { self.find_refs_in_static(idx, arm.body); }
+        }
+        ExprTag::Let => {
+            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap()); }
+        }
+        ExprTag::FieldAccess, ExprTag::TupleIndex, ExprTag::Index, ExprTag::Cast => self.find_refs_in_static(idx, expr.lhs()),
         _ => {}
     }
 }
 
 /// A pointer to a literal in the initializer of a static, as a global of its own: a temporary
-/// would be gone when the static is used. None if that cannot be done.
-fn place_in_static(self: &mut Mono, literal: &IrExpr) -> Option<&IrExpr> {
+/// would be gone when the static is used. None if that cannot be done, as for what is evaluated
+/// when compiling and may be changed then (`is_mut`).
+fn place_in_static(self: &mut Mono, literal: &IrExpr, is_mut: bool) -> Option<&IrExpr> {
     let of = self.ctx.ir_globals[self.ctx.statics_in_progress[self.ctx.statics_in_progress.len() - 1]];
     if literal.ty.is_never() || literal.ty.is_zero_sized() {
         return Option::none();
     }
-    if of.is_const {
+    // (A part of a literal can also be what a pointer in it points to.)
+    let whole = literal;
+    while whole.tag == IrTag::FieldAccess || whole.tag == IrTag::Index {
+        whole = whole.lhs();
+        if whole.ty.tag == IrTyTag::Pointer || whole.ty.tag == IrTyTag::Slice {
+            return Option::none();
+        }
+    }
+    if whole.tag == IrTag::Deref {
+        return Option::none();
+    }
+    // (A `#[thread_local]` is evaluated when compiling too.)
+    if of.is_const || of.is_thread_local() {
+        if is_mut {
+            return Option::none();
+        }
         let outcome = self.evaluate(literal, false);
         let value = outcome.value?;
         self.adopt_baked(outcome.heap);
@@ -366,9 +412,6 @@ fn place_in_static(self: &mut Mono, literal: &IrExpr) -> Option<&IrExpr> {
 
     let value = if literal.is_plain_constant() { self.with_arithmetic_done(literal) } else { literal };
     let is_linkable = literal.is_plain_constant() && value.is_known_to_linker() && !value.has_packed_address();
-    if !is_linkable && of.is_thread_local() {
-        return Option::none();
-    }
     let place = self.mk_const_global("_literal", literal.ty, value);
     let global = &self.ctx.ir_globals[self.ctx.ir_globals.len() - 1];
     global.is_const = false;
@@ -522,7 +565,7 @@ fn emit_static(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy], cache_key:
     if def.init.is_some() {
         let init_expr = def.init.unwrap();
         self.ctx.statics_in_progress.push(idx);
-        self.find_refs_in_static(init_expr);
+        self.find_refs_in_static(idx, init_expr);
         let init_ir = if ty.is_void() {
             self.lower_expr(init_expr)
         } else {
