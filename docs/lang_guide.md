@@ -2434,6 +2434,7 @@ Common lints:
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported in a function but not used.
+ - `unresolved_import` - There is no module `m` for a `use m::*;`.
 
 ## Style conventions
 
