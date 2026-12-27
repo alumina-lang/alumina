@@ -317,15 +317,19 @@ fn adopt_baked(self: &mut Mono, heap: &HashMap<usize, const_eval::HeapAlloc>) {
     }
 }
 
-/// Whether a reference in the static whose initializer is being lowered is one of those found by
-/// `find_refs_in_static`.
-fn is_ref_in_static(self: &Mono, expr: &Expr) -> bool {
+/// For a reference in the static whose initializer is being lowered: whether it is in the static's
+/// value. None if it is not one of those found by `find_refs_in_static`.
+fn ref_in_static(self: &Mono, expr: &Expr) -> Option<bool> {
     let in_progress = self.ctx.statics_in_progress.as_slice();
-    !in_progress.is_empty() && self.ctx.refs_in_statics.contains(&(in_progress[in_progress.len() - 1], expr as usize))
+    if in_progress.is_empty() {
+        return Option::none();
+    }
+    self.ctx.refs_in_statics.get(&(in_progress[in_progress.len() - 1], expr as usize))
 }
 
-/// Find the references to literals in a static's initializer that are evaluated once at most.
-fn find_refs_in_static(self: &mut Mono, idx: usize, expr: &Expr) {
+/// Find the references to literals in a static's initializer that are evaluated once at most:
+/// in `expr`, which is (a part of) the static's value (`is_value`), or used to make it.
+fn find_refs_in_static(self: &mut Mono, idx: usize, expr: &Expr, is_value: bool) {
     switch expr.tag {
         ExprTag::Ref => {
             let of = expr.lhs();
@@ -339,38 +343,37 @@ fn find_refs_in_static(self: &mut Mono, idx: usize, expr: &Expr) {
                 _ => false,
             };
             if is_temporary {
-                self.ctx.refs_in_statics.insert((idx, expr as usize));
+                self.ctx.refs_in_statics.insert((idx, expr as usize), is_value);
             }
-            self.find_refs_in_static(idx, expr.lhs());
+            self.find_refs_in_static(idx, expr.lhs(), is_value);
         }
-        ExprTag::ArrayLit, ExprTag::TupleLit, ExprTag::Block => {
-            for item in expr.args() { self.find_refs_in_static(idx, item); }
+        ExprTag::ArrayLit, ExprTag::TupleLit => {
+            for item in expr.args() { self.find_refs_in_static(idx, item, is_value); }
         }
         ExprTag::StructLit => {
-            for field in expr.field_inits() { self.find_refs_in_static(idx, field.value); }
+            for field in expr.field_inits() { self.find_refs_in_static(idx, field.value, is_value); }
         }
-        ExprTag::Call => {
-            let function = expr.lhs();
-            let of = self.ctx.ir_globals[idx];
-            if function.tag == ExprTag::FieldAccess && function.lhs().tag == ExprTag::Ref && (of.is_const || of.is_thread_local()) {
-                // (A method can change what it is called on, see `place_in_static`.)
-                self.find_refs_in_static(idx, function.lhs().lhs());
-            } else {
-                self.find_refs_in_static(idx, function);
+        ExprTag::Block => {
+            for (i, item) in expr.args().iter().enumerate() {
+                self.find_refs_in_static(idx, item, is_value && i + 1 == expr.args().len());
             }
-            for arg in expr.args() { self.find_refs_in_static(idx, arg); }
         }
         ExprTag::If => {
-            self.find_refs_in_static(idx, expr.lhs());
-            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap()); }
+            self.find_refs_in_static(idx, expr.lhs(), is_value);
+            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap(), is_value); }
         }
         ExprTag::Switch => {
-            for arm in expr.switch_arms() { self.find_refs_in_static(idx, arm.body); }
+            for arm in expr.switch_arms() { self.find_refs_in_static(idx, arm.body, is_value); }
+        }
+        ExprTag::Cast => self.find_refs_in_static(idx, expr.lhs(), is_value),
+        ExprTag::Call => {
+            self.find_refs_in_static(idx, expr.lhs(), false);
+            for arg in expr.args() { self.find_refs_in_static(idx, arg, false); }
         }
         ExprTag::Let => {
-            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap()); }
+            if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap(), false); }
         }
-        ExprTag::FieldAccess, ExprTag::TupleIndex, ExprTag::Index, ExprTag::Cast => self.find_refs_in_static(idx, expr.lhs()),
+        ExprTag::FieldAccess, ExprTag::TupleIndex, ExprTag::Index => self.find_refs_in_static(idx, expr.lhs(), false),
         _ => {}
     }
 }
@@ -565,7 +568,7 @@ fn emit_static(self: &mut Mono, def: &StaticDef, type_args: &[&IrTy], cache_key:
     if def.init.is_some() {
         let init_expr = def.init.unwrap();
         self.ctx.statics_in_progress.push(idx);
-        self.find_refs_in_static(idx, init_expr);
+        self.find_refs_in_static(idx, init_expr, true);
         let init_ir = if ty.is_void() {
             self.lower_expr(init_expr)
         } else {

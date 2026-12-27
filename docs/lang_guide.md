@@ -1549,7 +1549,7 @@ let two_ptr = &(2 + 2);
 let three = *one_ptr + *two_ptr;
 ```
 
-In the initializer of a static or a constant, the values that are pointed to last as long as it does:
+In the initializer of a static or a constant, literals and other values that `&` is applied to last as long as it does:
 
 ```rust
 struct Command { name: &[u8], aliases: &[&[u8]] }
