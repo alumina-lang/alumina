@@ -194,6 +194,18 @@ fn defered_target(self: &mut Mono, defered: &Expr) -> Option<&IrTy> {
     Option::some(concrete_ty)
 }
 
+/// The type argument that a type alias has for the `i`-th generic parameter of `def`, a method of
+/// the alias's target: `Ints::new()` with `type Ints = Vector<i32>;`. None if there is none that
+/// does not depend on the alias's own parameters.
+fn alias_argument(self: &mut Mono, defered: &Expr, def: &FnDef, i: usize) -> Option<&IrTy> {
+    let alias = self.ctx.type_aliases.get(&defered.id()._value)?;
+    if !alias.generic_params.is_empty() {
+        return Option::none();
+    }
+    let args = self.resolve_type(alias.target).type_args();
+    if args.len() == def.generic_params.len() { Option::some(args[i]) } else { Option::none() }
+}
+
 /// `T::f` as a value: a path to the associated function.
 fn lower_defered_value(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let target = self.defered_target(expr);
@@ -272,6 +284,11 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         self.caller_type_map = Option::none();
         for (i, param) in def.generic_params.iter().enumerate() {
             if !inf.found[i] && param.default_ty.is_none() {
+                let implied = self.alias_argument(defered, def, i);
+                if implied.is_some() {
+                    inf.bind(i, implied.unwrap());
+                    continue;
+                }
                 return Option::some(self.uninferred_call(def, expr, 0));
             }
         }

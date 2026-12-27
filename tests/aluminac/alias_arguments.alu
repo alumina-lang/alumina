@@ -1,0 +1,37 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// BOOT_DIVERGES: alumina-boot does not use the arguments of a type alias in a call
+//! The type arguments of an alias are used in a call through it, if nothing else gives them.
+
+use std::collections::{Vector, HashMap};
+
+type Ints = Vector<i32>;
+type SameInts = Ints;
+type Names = HashMap<&[u8], u8>;
+type Table<V> = HashMap<&[u8], V>;
+type Result<T> = std::result::Result<T, u8>;
+
+struct Pair<A, B> { a: A, b: B }
+
+impl Pair<A, B> {
+    fn size() -> usize { std::mem::size_of::<A>() + std::mem::size_of::<B>() }
+}
+
+type SmallPair = Pair<u8, u8>;
+
+fn main() {
+    let ints = Ints::new();
+    defer ints.free();
+    ints.push(1);
+    assert_eq!(SameInts::with_capacity(3).as_slice().len(), 0);
+    assert_eq!(Names::new().len(), 0);
+    assert_eq!(SmallPair::size(), 2);
+
+    let table: Table<i32> = Table::new();
+    defer table.free();
+    table.insert("a", 2);
+    assert_eq!(table.len(), 1);
+
+    // What the use says has precedence, as before.
+    let other: std::result::Result<i32, bool> = Result::err(true);
+    assert!(other.unwrap_err());
+}
