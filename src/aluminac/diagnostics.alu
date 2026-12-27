@@ -652,7 +652,46 @@ impl DiagnosticContext {
                 shown.push(i);
             }
         }
-        shown
+        defer shown.free();
+        self.in_source_order(shown[..])
+    }
+
+    /// The diagnostics (their indexes), each with its notes, in the order of the
+    /// places in the program that they are about. Those without one come last.
+    fn in_source_order(self: &DiagnosticContext, shown: &[usize]) -> std::collections::Vector<usize> {
+        // The place, and from where to where its diagnostic and the notes are in `shown`
+        let groups: std::collections::Vector<(u64, usize, usize)> = std::collections::Vector::new();
+        defer groups.free();
+        for (i, index) in shown.iter().enumerate() {
+            let place = self.program_place(self.errors[index].span);
+            if !self.errors[index].attached || groups.is_empty() {
+                groups.push((place, i, i + 1));
+                continue;
+            }
+            let group = &groups[groups.len() - 1];
+            group.2 = i + 1;
+            // (An error in the standard library is at the first place that leads to it.)
+            if group.0 == u64::max_value() {
+                group.0 = place;
+            }
+        }
+        std::cmp::sort_by_key(groups[..], |group: &(u64, usize, usize)| -> (u64, usize) { (group.0, group.1) });
+
+        let result = std::collections::Vector::with_capacity(shown.len());
+        for (_place, start, end) in groups {
+            result.extend_from_slice(shown[start..end]);
+        }
+        result
+    }
+
+    /// A number that orders the places in the program, and is the largest one for
+    /// all others.
+    fn program_place(self: &DiagnosticContext, span: Span) -> u64 {
+        let span = self.shown_span(span);
+        if span.is_empty() || span.file_id >= self.files.len() as u32 || self.files[span.file_id as usize].in_sysroot {
+            return u64::max_value();
+        }
+        ((span.file_id as u64) << 32) | (span.start as u64)
     }
 
     /// An error that is not about a place in the program.
