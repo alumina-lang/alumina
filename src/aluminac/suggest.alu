@@ -805,7 +805,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if before == "const" && char_after == ':' && place.is_in_type_parameters() {
         return Option::some("there are no constant parameters: the type of an array can be one, `struct S<A> { items: A }` with `S<[i32; 4]>`");
     }
-    if text[0] == ':' && source[start - 1] != ':' && place.is_in_index() {
+    if text[0] == ':' && place.is_in_index() && source[start - 1] != ':' {
         return Option::some("a part of a slice is written with `..`: `a[1..2]`");
     }
     if text[0] == '<' && before == "impl" {
@@ -1015,6 +1015,13 @@ mod tests {
         assert!(syntax_hint(source, one_at, one_at + 1).unwrap().starts_with("there may be a `;`"));
         assert!(syntax_hint(source, 0, 2).is_none());
         assert!(syntax_hint("", 0, 0).is_none());
+        // (At the start of the file.)
+        for text in [": a", "[", "\"", "'", "r\"", "= 1", "?", "$x", "|", "-", "<", "{", "1_"] {
+            for i in 1usize..=text.len() {
+                let _ = syntax_hint(text, 0, i);
+                let _ = syntax_hint(text, i - 1, i);
+            }
+        }
     }
 
     #[test]
