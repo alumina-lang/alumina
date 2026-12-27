@@ -256,27 +256,13 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         method_type_args = extra;
     }
 
-    // Pad method_type_args with void if shorter than needed, so inference
-    // can fill in the missing generic params.
-    if method_type_args.len() < def.generic_params.len() {
-        let padded = self.ctx.arena.alloc_slice::<&IrTy>(def.generic_params.len());
-        for i in 0usize..method_type_args.len() {
-            padded[i] = method_type_args[i];
-        }
-        for i in method_type_args.len()..def.generic_params.len() {
-            padded[i] = self.ctx.void_ty;
-        }
-        method_type_args = padded as &[&IrTy];
-    }
-
-    // The rest are inferred from the call (those the type implies and
-    // those given explicitly bound first).
-    if method_type_args.iter().any(|e: &IrTy| -> bool { e.is_void() }) {
+    // The rest are inferred from the call (those the type implies and those
+    // given explicitly bound first; any of them can be `()`).
+    let given = method_type_args.len();
+    if given < def.generic_params.len() {
         let inf = mono::infer::Inference::new(self, def.generic_params);
         for (i, ty) in method_type_args.iter().enumerate() {
-            if !ty.is_void() {
-                inf.bind(i, ty);
-            }
+            inf.bind(i, ty);
         }
         let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
         self.caller_type_map = caller_type_map;
@@ -289,7 +275,7 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         // defaults, and of what was only inferred from the arguments (a `1` is any integer).
         if (0usize..def.generic_params.len()).any(|=is_missing, &inf, i: usize| -> bool { is_missing(i, &inf) }) {
             for i in 0usize..def.generic_params.len() {
-                let implied = if method_type_args[i].is_void() { self.alias_argument(defered, def, i) } else { Option::none() };
+                let implied = if i >= given { self.alias_argument(defered, def, i) } else { Option::none() };
                 if implied.is_some() {
                     inf.found[i] = false;
                     inf.bind(i, implied.unwrap());
