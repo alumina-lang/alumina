@@ -39,7 +39,7 @@ macro print($fmt_str, $arg...) {
         let buf = fmt::format!($fmt_str, $arg$...).unwrap();
         intrinsics::const_note(buf[..]);
         buf.free();
-    } else when macros::count!($arg$...) == 0 {
+    } else when macros::count!($arg$...) == 0 && !internal::has_braces($fmt_str) {
         StdioStream::stdout().write_all($fmt_str).unwrap();
     } else {
         let buf: [u8; cmp::max(FMT_BUF_SIZE, $fmt_str.len() + FMT_BUF_SIZE)];
@@ -74,7 +74,7 @@ macro eprint($fmt_str, $arg...) {
         let buf = fmt::format!($fmt_str, $arg$...).unwrap();
         intrinsics::const_warning(buf[..]);
         buf.free();
-    } else when macros::count!($arg$...) == 0 {
+    } else when macros::count!($arg$...) == 0 && !internal::has_braces($fmt_str) {
         StdioStream::stderr().write_all($fmt_str).unwrap();
     } else {
         let buf: [u8; cmp::max(FMT_BUF_SIZE, $fmt_str.len() + FMT_BUF_SIZE)];
@@ -937,6 +937,16 @@ fn lines<R: BufferedReadable<R>>(reader: &mut R) -> LineIterator<R> {
 
 #[docs(no_index)]
 mod internal {
+    /// Whether a format string is something else than what it prints (`{{`).
+    fn has_braces(fmt_str: &[u8]) -> bool {
+        for c in fmt_str {
+            if c == '{' || c == '}' {
+                return true;
+            }
+        }
+        false
+    }
+
     fn default_read_exact<T: Readable<T>>(self: &mut T, buf: &mut [u8]) -> Result<()> {
         while buf.len() > 0 {
             let read_bytes = self.read(buf)?;
