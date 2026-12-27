@@ -141,7 +141,9 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             _ => "",
         };
         if !other.is_empty() && scopes.resolve_in_module(module.unwrap(), &[other]).is_some() {
-            return Option::some(format!("it is `{}::{}`", std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
+            let is_ordered = name.starts_with("BTree") || name.starts_with("Tree");
+            return Option::some(format!("{} `{}::{}`", if is_ordered { "there is no ordered one, only" } else { "it is" },
+                std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
         }
     }
 
@@ -422,6 +424,7 @@ fn foreign_type_hint(name: &[u8]) -> Option<&[u8]> {
         "double" => "a `double` is an `f64`",
         "char", "byte" => "a byte is a `u8`",
         "void" => "that is `()`, or `&void` for an untyped pointer",
+        "_" => "types have no `_`: give all type arguments, or none if they follow from the use",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -630,6 +633,31 @@ impl SyntaxErrorPlace {
         self.word_at(SyntaxErrorPlace { source: self.source, start: i, end: i }.after())
     }
 
+    /// Whether the word (or operator) is in the statement before the error.
+    fn is_after_word(self: &SyntaxErrorPlace, word: &[u8]) -> bool {
+        let i = self.start;
+        while i > 0 && !std::string::contains(";{}", self.source[i - 1..i]) {
+            i -= 1;
+        }
+        for part in std::string::split(self.source[i..self.start], " ") {
+            if part == word {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether it follows the `{` after the name of a type, in the head of an
+    /// `if` or a loop.
+    fn is_after_type_name(self: &SyntaxErrorPlace) -> bool {
+        let brace = SyntaxErrorPlace { source: self.source, start: self.before().unwrap(), end: self.end };
+        let name = brace.word_before();
+        !name.is_empty() && name[0] >= 'A' && name[0] <= 'Z' && switch brace.statement_word() {
+            "if", "while", "for", "switch", "else" => true,
+            _ => false,
+        }
+    }
+
     /// Whether there is a new line between what is before the error and it.
     fn is_first_in_line(self: &SyntaxErrorPlace) -> bool {
         self.before().map(|=self, i: usize| -> bool { std::string::contains(self.source[i..self.start], "\n") }).unwrap_or(false)
@@ -715,6 +743,16 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if start > 0 && source[start - 1] == '\'' && (before == "break" || before == "continue" || before.is_empty() && char_before == '\'') {
         return Option::some("loops have no labels: use a variable, or a function to `return` from");
     }
+    if char_before == '(' || char_before == ',' {
+        let statement = place.statement_word();
+        if text[0] == '(' && (statement == "for" || statement == "let") && !place.is_after_word("in") && !place.is_after_word("=") {
+            return Option::some("tuples in a tuple are taken apart one by one: `(i, pair)`, then `let (a, b) = pair;`");
+        }
+    }
+    if char_before == '{' && std::string::contains(text, ":") && !word.is_empty() && place.is_after_type_name() {
+        // (`if p == P { x: 1 } {`)
+        return Option::some("in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`");
+    }
     if text[0] == ':' && start + 1 < source.len() && source[start + 1] == '=' {
         return Option::some("variables are declared with `let x = ...;`");
     }
@@ -740,6 +778,13 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
     if item == "enum" && text[0] == '(' {
         return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
+    }
+    if item == "impl" {
+        switch word {
+            "struct", "union", "enum", "protocol", "type", "mod", "impl" =>
+                return Option::some(format!("a `{}` is declared outside of the `impl`", word).unwrap().as_slice()),
+            _ => {}
+        }
     }
     if (word == "struct" || word == "union") && std::string::contains(text, "(") {
         return Option::some("the fields of a `struct` have names: `struct S { x: i32 }`");
@@ -785,7 +830,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         return Option::some(if text.len() > 1 && std::string::contains(text[1..], "\"") {
             "there may be a `,` or an operator missing before the string"
         } else {
-            "the string is not closed"
+            "the string is not closed on its line: write `\\n` for a new line, and join parts with `std::concat!(\"...\", \"...\")`"
         });
     }
     if text[0] == '\'' {

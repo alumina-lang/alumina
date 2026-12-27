@@ -1997,7 +1997,7 @@ impl Mono {
     /// (`coroutine_yield` is true when the coroutine is being cancelled).
     fn lower_yield(self: &mut Mono, expr: &Expr) -> &IrExpr {
         if self.in_defer {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot yield inside a defered expression"));
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot yield inside a deferred expression"));
             return self.mk_error();
         }
         if self.yield_type.is_none() {
@@ -6055,11 +6055,17 @@ impl Mono {
             || (from.tag == IrTyTag::Slice && ty.tag == IrTyTag::Slice
                 && from.inner().same_as(ty.inner()));
         if !valid {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            let is_integer = |=is_numeric, t: &IrTy| -> bool { is_numeric(t) && t.builtin().is_integer() };
+            let hint: Option<&[u8]> = if is_integer(from) && is_pointer(ty) || is_pointer(from) && is_integer(ty) {
+                Option::some(std::fmt::format!("an address is a `usize`: `x as usize as {}`", self.type_name(ty)).unwrap().as_slice())
+            } else {
+                Option::none()
+            };
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
                 span,
                 std::fmt::format!("cannot cast `{}` into `{}`", self.type_name(from), self.type_name(ty))
                     .unwrap().as_slice(),
-            ));
+            ), hint);
         }
         self.mk_cast(value, ty)
     }
@@ -9044,12 +9050,13 @@ impl Mono {
             return self.mk_error();
         }
         if self.in_defer {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot defer inside a defered expression"));
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot defer inside a deferred expression"));
             return self.mk_error();
         }
         if !self.loop_contexts.is_empty() && !self.tentative {
-            self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
-                "defer inside a loop: this defered statement will only be executed once"));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
+                "defer inside a loop: this deferred statement will only be executed once"),
+                Option::some("it runs when the function returns: move the body of the loop to a function of its own"));
         }
         self.in_defer = true;
         let ir_inner = self.lower_expr(expr.lhs());

@@ -203,6 +203,10 @@ mod foo {
 
 There are a small number of items from the standard library that are available in every module, such as `Option` and `assert`. See [std::prelude](https://docs.alumina-lang.net/std/prelude) for the full list. If they are shadowed by a local definition, they are still accessible using the fully qualified path (e.g. `::assert`)
 
+A path that starts with `::` starts at the root module, whatever has the same name nearby: `use ::json::json;` imports the struct `json` from the module `json`.
+
+Others, such as `std::debug_assert!`, which only checks in debug mode, have to be imported, or written with their path.
+
 # Functions
 
 Functions are defined using the `fn` keyword. The return type can be omitted if the return type is `()`.
@@ -402,6 +406,30 @@ fn main() {
 ```
 
 The fields of structs and unions have the same layout as in C.
+
+Usual things in C headers, and what they are in Alumina:
+
+| C | Alumina |
+| --- | --- |
+| `typedef struct db db;` (only used by pointer) | `struct db {}` and `&mut db` |
+| `int open(const char *name, db **out);` | `extern "C" fn open(name: &c_char, out: &mut &mut db) -> c_int;` |
+| `void (*callback)(int, void *)` | `callback: fn(c_int, &mut c_void)` |
+| `(void *)-1` | `-1isize as usize as &mut c_void` |
+| `NULL` | `null` |
+
+An argument that the function writes to is a pointer to a variable, which does not need a value before:
+
+```rust
+use libc::{c_char, c_int, c_long};
+use std::ffi::c_str;
+
+extern "C" fn strtol(text: &c_char, end: &mut &c_char, base: c_int) -> c_long;
+
+let text = c_str!("42 apples");
+let end: &c_char;
+assert_eq!(strtol(text, &end, 10), 42);
+assert_eq!(end as usize - text as usize, 2);
+```
 
 
 ## Coroutines
@@ -809,6 +837,13 @@ let b: [i32; 0] = [];
 let b: [(); 2] = [(), ()];
 ```
 
+There is no short form for an array with the same value many times. Declare it without a value, and fill it:
+
+```rust
+let a: [u8; 1024];
+a[..].fill(1);
+```
+
 Unlike in C, fixed-size arrays do not decay to pointers and can be passed by value like any other type. Depending on ABI, this can also mean that small arrays can be passed in registers, so do not hesitate to use them where it makes sense.
 
 ```rust
@@ -1076,6 +1111,20 @@ v[0] = v[4];
 
 Alumina does not have a native string type. String literals in the source code are converted to const slices of bytes (`&[u8]`). They are not guaranteed to be zero-terminated. See [`ffi` module](https://docs.alumina-lang.net/std/ffi/) for utilities needed when interacting with C APIs.
 
+In a literal, `\n`, `\r`, `\t`, `\0`, `\\`, `\"` and `\'` have their usual meaning, and `\x41` is any byte. A literal ends on the line where it starts. [`std::concat!`](https://docs.alumina-lang.net/std/concat.html) joins several into one, and [`std::include_bytes!`](https://docs.alumina-lang.net/std/include_bytes.html) is the content of a file, when the program is compiled:
+
+```rust
+use std::concat;
+
+const USAGE: &[u8] = concat!(
+    "Usage: greet [OPTIONS] NAME\n",
+    "  -l  loudly\n",
+);
+assert_eq!(USAGE.len(), 41);
+```
+
+A character in single quotes, such as `'a'` or `'\n'`, is a `u8`.
+
 [Standard string functions](https://docs.alumina-lang.net/std/string) are generally not Unicode-aware, unless explicitly marked as such. However, if the source code contains non-ASCII characters in string literals, they will be represented as UTF-8 bytes. String literals are not required to be valid UTF-8 (such strings have to use character escapes though, as the source code itself has to be valid UTF-8).
 
 
@@ -1333,6 +1382,15 @@ let (x, y) = (1, 2);
 let (x, y): (i32, i32) = (1, 2); // with type annotation
 ```
 
+This works in `for` loops too, but only for one level: a tuple in a tuple needs a `let` of its own.
+
+```rust
+for (i, pair) in [("a", 1), ("b", 2)].iter().enumerate() {
+    let (name, value) = pair;
+    println!("{}: {} = {}", i, name, value);
+}
+```
+
 ## Loops
 
 The most basic loop is the unconditional (infinite) loop
@@ -1492,6 +1550,8 @@ let a = cast::<i32, i64>(1);
 let b: i64 = cast(1); // Turbofish not necessary as the types are inferred
 ```
 
+Either all of the type arguments are given or none. There is no `_` for the ones that should be inferred.
+
 ## Try expression
 
 Try operator is a postfix operator that is used in order to short-circuit the current function if the expression represents an error or a missing value in some sense. It is most commonly used with the [Result](https://docs.alumina-lang.net/std/result/) and [Option](https://docs.alumina-lang.net/std/option) types.
@@ -1569,6 +1629,23 @@ fn main() {
 ```
 
 `defer` expressions will execute in reverse order of declaration (not execution) and will execute only a single time (not safe to use in loops). They are primarily meant as a convenient way to clean up resources (e.g. free memory, close files) when a function can return early.
+
+To clean up after each iteration of a loop, move the body of the loop to a function of its own:
+
+```rust
+use std::string::StringBuf;
+
+fn greet(name: &[u8]) {
+    let greeting = StringBuf::from_slice("Hello, ");
+    defer greeting.free();
+    greeting.extend_from_slice(name);
+    println!("{}", greeting);
+}
+
+for name in ["Ana", "Bor"] {
+    greet(name);
+}
+```
 
 
 ## Anonymous functions and closures
@@ -1795,6 +1872,8 @@ impl Point3D {
 
 println!("You are at {}", Point3D { x: 1, y: 2, z: 3 }); // "You are at (1, 2, 3)"
 ```
+
+Floating point numbers are printed with as many digits as it takes to read the same number again, and at least one after the point: `1.0`, `0.1`. [`precision`](https://docs.alumina-lang.net/std/fmt/precision.html) prints a given number of them.
 
 `{}` is the only placeholder that is supported. The standard way to customize the display of an argument is with wrapper/adapter types, for example to format the number as hexadecimal:
 
@@ -2036,6 +2115,16 @@ println!("bar = {}", foo.bar);
 println!("quux = {}", foo.quux);
 ```
 
+[`is_same_base_as`](https://docs.alumina-lang.net/std/typing/is_same_base_as.html) tells whether a type is some `Vector`, or some `Option`, whatever it is of:
+
+```rust
+use std::collections::Vector;
+use std::typing::is_same_base_as;
+
+assert!(is_same_base_as::<Vector<u8>, Vector<()>>());
+assert!(!is_same_base_as::<Option<u8>, Vector<()>>());
+```
+
 The `when` expression is used to select the appropriate branch based on the actual type of the field. Most reflection operations are at zero runtime cost, though they may increase the binary size to include various type metadata, such as field names and attributes.
 
 After monomorphization, the loop is unrolled and the body is repeated for each field in the struct, so with optimizations the above example is mostly equivalent to hand-written:
@@ -2262,7 +2351,7 @@ Common lints:
  - `shift_overflow` - An integer is shifted by a constant that is not less than the bits it has.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
- - `unused_import` - An item is imported but not used.
+ - `unused_import` - An item is imported in a function but not used.
 
 ## Style conventions
 

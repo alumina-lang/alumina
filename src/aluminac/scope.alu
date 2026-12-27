@@ -222,6 +222,10 @@ impl ScopeArena {
                     || !reported.insert(ScopeArena::span_key(item.span)) {
                     continue;
                 }
+                if self.is_unresolved_alias(item) {
+                    self.report_unresolved_alias(item, diag);
+                    continue;
+                }
                 let (lint, what) = switch item.kind.tag {
                     NamedItemTag::Local => ("unused_variable", "unused variable"),
                     NamedItemTag::Param => {
@@ -594,12 +598,22 @@ impl ScopeArena {
         item.kind.tag == NamedItemTag::UseAlias && self.follow_use_alias(item).is_none()
     }
 
+    /// Whether it is an import such as `use json::json;`, which hides the module.
+    fn is_through_itself(self: &ScopeArena, item: NamedItem) -> bool {
+        let segments = item.kind.path_segments();
+        segments.len() > 1 && segments[0] == item.name && self.resolve_in_module(0u32, segments).is_some()
+    }
+
     fn report_unresolved_alias(self: &ScopeArena, item: NamedItem, diag: &mut diagnostics::DiagnosticContext) {
         let path = std::string::join("::", &item.kind.path_segments().iter());
         defer path.free();
         diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span,
             std::fmt::format!("could not resolve the path `{}`", path).unwrap().as_slice()));
-        let hint = suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value);
+        let hint = if self.is_through_itself(item) {
+            Option::some(std::fmt::format!("the import is what `{}` is here, not the module: write `use ::{};`", item.name, path).unwrap().as_slice())
+        } else {
+            suggest::path_hint(self, item.kind.scope_idx, item.kind.path_segments(), suggest::Wanted::Value)
+        };
         if hint.is_some() {
             diag.hint(hint.unwrap());
         }
@@ -623,7 +637,7 @@ impl ScopeArena {
                 }
                 ALIAS_CYCLE = false;
                 let target = self.follow_use_alias(item);
-                if ALIAS_CYCLE {
+                if ALIAS_CYCLE && !self.is_through_itself(item) {
                     if !cycle_reported {
                         diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span, "cycle detected while resolving aliases"));
                         cycle_reported = true;

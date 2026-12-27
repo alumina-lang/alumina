@@ -110,7 +110,7 @@ fn main() { let _x = 1_000; }
 fn f(p: *mut i32) {}
 fn main() {}
 
-> hint: the string is not closed
+> hint: the string is not closed on its line: write `\n` for a new line, and join parts with `std::concat!("...", "...")`
 fn main() { let s = "abc; }
 
 > hint: only `{}` and `{0}` stand for arguments, which follow the string (e.g. `"{}", x`); other formats are functions, e.g. `std::fmt::hex(x)`, and a brace itself is `{{` or `}}`
@@ -121,7 +121,7 @@ fn main() { let x = 1; println!("{x}"); }
 > hint: bind it: `|=y|` for its value, `|&y|` to refer to it
 fn main() { let y = 5; let h = || -> i32 { y }; println!("{}", h()); }
 
-> hint: its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)
+> hint: say what it is of, with the type of the variable, e.g. `let x: Option<i32> = Option::none();`
 fn main() { let _o = Option::none(); }
 
 > hint: `defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`
@@ -1006,3 +1006,49 @@ fn main() { f(count); }
 > hint: it is a function: `count()` calls it
 fn count() -> i32 { 3 }
 fn main() { if count == 3 {} }
+
+# --------------------------- From larger programs ---------------------------
+
+> hint: it runs when the function returns: move the body of the loop to a function of its own
+fn main() { for i in 0..3 { defer println!("{}", i); } }
+
+> hint: what is in a slice is added with `extend_from_slice("abc")`
+fn main() { let s = std::string::StringBuf::new(); s.extend("abc"); }
+
+> hint: an address is a `usize`: `x as usize as &i32`
+fn main() { let _p = -1isize as &i32; }
+
+> hint: tuples in a tuple are taken apart one by one: `(i, pair)`, then `let (a, b) = pair;`
+fn main() { for (i, (a, b)) in [(1, 2)].iter().enumerate() { println!("{} {} {}", i, a, b); } }
+
+> hint: tuples in a tuple are taken apart one by one: `(i, pair)`, then `let (a, b) = pair;`
+fn main() { let ((a, b), c) = ((1, 2), 3); println!("{} {} {}", a, b, c); }
+
+> hint: in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`
+struct P { x: i32 }
+fn main() { let p = P { x: 1 }; if p == P { x: 1 } { println!("same"); } }
+
+> hint: a `struct` is declared outside of the `impl`
+struct A {}
+impl A { struct B { x: i32 } }
+fn main() {}
+
+> hint: the function returns an `Option`, and this is a `Result`: make it one, with `.get()?` (and `use std::option::try;`)
+fn a() -> Result<i32, i32> { Result::err(1) }
+fn b() -> Option<i32> { let x = a()?; Option::some(x) }
+fn main() { println!("{}", b()); }
+
+> hint: there is no ordered one, only `std::collections::HashMap`
+use std::collections::BTreeMap;
+fn main() {}
+
+> error: could not resolve the path `std::nonsense::Thing`
+fn main() { use std::nonsense::Thing; }
+
+> hint: say what it is of, with the type of the variable, e.g. `let x: Vector<i32> = Vector::new();`
+use std::collections::Vector;
+fn main() { let v = Vector::new(); v.push(1); }
+
+> hint: types have no `_`: give all type arguments, or none if they follow from the use
+use std::collections::Vector;
+fn main() { let _v: Vector<_> = Vector::from_slice(&[1]); }

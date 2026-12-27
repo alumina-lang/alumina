@@ -194,9 +194,9 @@ pub enum CodeDiagnostic {
     UserDefined(String),
     #[error("{}", .0)]
     ConstMessage(String),
-    #[error("cannot defer inside a defered expression")]
+    #[error("cannot defer inside a deferred expression")]
     DeferInDefer,
-    #[error("cannot yield inside a defered expression")]
+    #[error("cannot yield inside a deferred expression")]
     YieldInDefer,
     #[error("`$...` expressions can only be used in macros")]
     MacroEtCeteraOutsideOfMacro,
@@ -340,7 +340,7 @@ pub enum CodeDiagnostic {
     ProtocolsAreSpecialMkay(String),
     #[error("{} used as a concrete type, this is probably not what you want", .0)]
     InvalidTypeForValue(&'static str),
-    #[error("defer inside a loop: this defered statement will only be executed once")]
+    #[error("defer inside a loop: this deferred statement will only be executed once")]
     DeferInALoop,
     #[error("duplicate function name {:?} (this function will shadow a previous one)", .0)]
     DuplicateNameShadow(String),

@@ -95,6 +95,9 @@ fn try_return_type(m: &mut Mono) -> &[u8] {
     if is_std_type(m.return_type, "Result") {
         return "the function returns a `Result`, and this is an `Option`: give the error, with `.ok_or(...)?` (and without `use std::option::try;`)";
     }
+    if is_std_type(m.return_type, "Option") {
+        return "the function returns an `Option`, and this is a `Result`: make it one, with `.get()?` (and `use std::option::try;`)";
+    }
     format!("`?` returns from the function if there is no value, so that has to return a `Result` (or an `Option`), not `{}`",
         m.type_name(m.return_type)).unwrap().as_slice()
 }
@@ -455,6 +458,9 @@ fn argument(m: &mut Mono, call: &Expr, def: &FnDef, arg: &Expr, ty: &IrTy, expec
             return Option::some(format!("a key can be given as a slice with `{}({})`", borrowing, code_at(m, arg.span, "...")).unwrap().as_slice());
         }
     }
+    if def.name == "extend" && ty.tag == IrTyTag::Slice {
+        return Option::some(format!("what is in a slice is added with `extend_from_slice({})`", code_at(m, arg.span, "...")).unwrap().as_slice());
+    }
     if def.name == "contains" && namespace == "std::string" && ty.tag == IrTyTag::Builtin && ty.builtin() == BuiltinType::U8 {
         return Option::some(format!("a byte is found with `find_char({}).is_some()` (with `use std::string::find_char;`)", code_at(m, arg.span, "...")).unwrap().as_slice());
     }
@@ -612,6 +618,19 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
 fn type_arguments(m: &mut Mono, span: Span) -> &[u8] {
     if in_try(m, span) {
         return try_return_type(m);
+    }
+    let code = code_at(m, span, "");
+    let end = std::string::rfind(code, "::");
+    if end.is_some() {
+        // (`let v = Vector::new();`)
+        let path = code[..end.unwrap()];
+        let name = path[std::string::rfind(path, "::").map(|i: usize| -> usize { i + 2 }).unwrap_or(0)..];
+        for def in m.ctx.struct_defs.values() {
+            if def.name == name && !def.generic_params.is_empty() && !path.contains("<") {
+                let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(def.generic_params.len()));
+                return format!("say what it is of, with the type of the variable, e.g. `let x: {}<{}> = {};`", path, args, code).unwrap().as_slice();
+            }
+        }
     }
     "its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)"
 }

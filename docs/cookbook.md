@@ -194,6 +194,30 @@ if exists(path) {
 
 Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end. (To that, it is a `fmt::Result`: `writeln!(&writer, ...).map_err(Error::from_fmt)?`.)
 
+## List, create and remove directories
+
+```rust
+use std::fs::{DirBuilder, FileAttr, FileType, Path, read_directory, remove_directory};
+
+let path = Path::new("cookbook_example/nested");
+DirBuilder::new().recursive(true).create(path).unwrap(); // (like `mkdir -p`)
+
+let entries = read_directory(Path::new("cookbook_example")).unwrap();
+defer entries.close();
+for entry in entries {
+    let entry = entry.unwrap();
+    if entry.name() != "." && entry.name() != ".." {
+        println!("{} {}", entry.name(), entry.file_type() == FileType::Directory); // nested true
+    }
+}
+
+let attributes = FileAttr::from_path(path).unwrap();
+println!("{} {}", attributes.size(), attributes.modified().total_secs());
+
+remove_directory(path).unwrap(); // (It has to be empty.)
+remove_directory(Path::new("cookbook_example")).unwrap();
+```
+
 ## Use the command line's arguments
 
 `main` can have a parameter for them. The first one is the program itself:
@@ -438,7 +462,27 @@ for i in countdown {
 }
 ```
 
-A collection has a method `iter` that returns such an iterator.
+A collection has a method `iter` that returns such an iterator. By convention, `iter_ref` returns one over `&T` and `iter_mut` one over `&mut T`, to change the elements in place. If what a collection contains is in a slice, that one's iterators do:
+
+```rust
+use std::iter::{DoubleEndedIterator, DoubleEndedIteratorExt, Iterator, IteratorExt};
+use std::mem::SliceIterator;
+
+struct Hand { cards: [i32; 5], count: usize }
+
+impl Hand {
+    fn iter(self: &Hand) -> SliceIterator<&i32> {
+        self.cards[..self.count].iter()
+    }
+}
+
+let hand = Hand { cards: [7, 2, 9, 0, 0], count: 3 };
+for card in hand.iter().rev() {
+    println!("{}", card); // 9
+}
+```
+
+An iterator that can also go backwards has a method `next_back`, and `mixin DoubleEndedIterator<...>;` and `mixin DoubleEndedIteratorExt<...>;` for `rev`.
 
 # Memory
 
@@ -612,6 +656,19 @@ println!("{}", output.status.success()); // true
 
 `Command::new(...).args(...).status()` only runs it and waits. Anything with pipes or `*` in it is for a shell: `Command::new(Path::new("sh")).args(&["-c", "ls *.txt | wc -l"])`.
 
+## Read environment variables
+
+```rust
+use std::process::env;
+
+let home = env().get("HOME").unwrap_or("/");
+println!("{}", home);
+
+for (name, value) in env() {
+    println!("{}={}", name, value);
+}
+```
+
 ## Measure time, wait, and pick random numbers
 
 ```rust
@@ -667,7 +724,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`TcpStream::connect(&address)` is the other side. [`NameLookup::resolve("example.com", 80)`](https://docs.alumina-lang.net/std/net/NameLookup.html) has the addresses of a name.
+`TcpStream::connect(&address)` is the other side. Reading waits until something arrives, or as long as `socket.set_read_timeout(Option::some(Duration::from_secs(5)))` says. [`NameLookup::resolve("example.com", 80)`](https://docs.alumina-lang.net/std/net/NameLookup.html) has the addresses of a name.
 
 # Threads
 
@@ -736,4 +793,24 @@ defer sender.join().unwrap();
 for value in channel {
     println!("{}", value); // 1
 }
+```
+
+## Spread many small tasks over a few threads
+
+```rust
+use std::thread::pool::ThreadPool;
+
+let pool = ThreadPool::unbounded(4);
+let task = pool.spawn(|| -> i32 { 6 * 7 }).unwrap();
+println!("{}", task.wait()); // 42
+
+let numbers = [1, 2, 3, 4];
+let squares: [i32; 4];
+for i in 0usize..numbers.len() {
+    pool.spawn_detached(|=i, &numbers, &squares| {
+        squares[i] = numbers[i] * numbers[i];
+    }).unwrap();
+}
+pool.join(); // (Waits for all of them.)
+println!("{}", squares[3]); // 16
 ```
