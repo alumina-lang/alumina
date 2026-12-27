@@ -484,7 +484,14 @@ fn lower_range_bounds(self: &mut Mono, expr: &Expr) -> (&IrExpr, &IrExpr, &IrTy)
 }
 
 fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let expected = self.expected_type;
     let ir_base = self.lower_expr(expr.lhs());
+    let in_static: Option<bool> = if self.tentative { Option::none() } else { self.ref_in_static(expr.lhs()) };
+    if in_static.is_some() {
+        // (A slice of an array literal in the initializer of a static.)
+        let is_const = if expected.tag == IrTyTag::Slice { expected.is_const() } else { in_static.unwrap() };
+        ir_base = self.place_in_static(ir_base, !is_const).unwrap_or(ir_base);
+    }
     let rhs = expr.rhs();
     let negated = if rhs.tag == ExprTag::Unary && rhs.un_op() == UnOp::Neg { rhs.lhs() } else { rhs };
     if negated.tag == ExprTag::IntLit && (negated != rhs || rhs.is_negative()) && negated.int_val_u128() != 0 {

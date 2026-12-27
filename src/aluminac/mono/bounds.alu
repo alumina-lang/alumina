@@ -390,7 +390,7 @@ fn protocol_mismatch(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args
         }
         let candidate = candidate.unwrap();
         if proto_args.len() == proto.generic_params.len() && method.generic_params.is_empty() {
-            let type_args = self.protocol_method_args(candidate, method, proto, proto_args);
+            let type_args = self.protocol_method_args(ty, candidate, method, proto, proto_args);
             if type_args.is_err() {
                 return Option::some(("", method.name, type_args.unwrap_err()));
             }
@@ -434,12 +434,12 @@ fn infer_from_pointer_bounds(self: &mut Mono, params: &[GenericParam], inferred:
     }
 }
 
-/// The type arguments with which `candidate` (a method of a type) has the
+/// The type arguments with which `candidate` (a method of the type `ty`) has the
 /// signature of the protocol's `method`, or why it has not. As in
 /// alumina-boot, they are inferred from the protocol's signature (with
 /// `Self` and the protocol's parameters bound). They are followed by those
 /// of the protocol that `candidate` is from, if it is mixed in.
-fn protocol_method_args(self: &mut Mono, candidate: &FnDef, method: &FnDef, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Result<&[&IrTy], &[u8]> {
+fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &FnDef, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Result<&[&IrTy], &[u8]> {
     if candidate.id._value == method.id._value {
         return Result::ok(proto_args);
     }
@@ -491,6 +491,24 @@ fn protocol_method_args(self: &mut Mono, candidate: &FnDef, method: &FnDef, prot
     }
     self.unify_type_for_inference(candidate.return_type, expected_ret, inferred, found, params.as_slice());
     self.infer_from_pointer_bounds(params.as_slice(), inferred, found);
+    // Those of the protocol it is from can also be only in the `mixin`.
+    let scope_idx = self.method_scope(ty);
+    let mixin_args = self.ctx.scopes.get_mixin_type_args(scope_idx, candidate.id._value);
+    if mixin_args.is_some() {
+        let impl_params = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, candidate.id._value).unwrap_or(&[]);
+        for i in 0usize..std::cmp::min(impl_params.len(), ty.type_args().len()) {
+            self.type_map.insert(impl_params[i]._value, ty.type_args()[i]);
+        }
+        for (k, arg) in mixin_args.unwrap().iter().enumerate() {
+            let i = candidate.generic_params.len() + k;
+            // (`mixin<Q> P<S, Q>;` does not say what `Q` is.)
+            let is_known = !arg.any_part(|&self, t: &Ty| -> bool { t.tag == TyTag::Placeholder && !self.type_map.contains(&t.id()._value) });
+            if i < n && !found[i] && is_known {
+                inferred[i] = self.resolve_type(arg);
+                found[i] = true;
+            }
+        }
+    }
     for i in 0usize..n {
         if !found[i] {
             return Result::err(" would need a type hint");

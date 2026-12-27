@@ -664,64 +664,9 @@ impl FnCodegen {
                 self.from_abi(LLVMGetParam(self.llvm_fn, self.sig.param_index(i)), self.sig.params[i], self.sig.originals[i])
             }
         }
-        IrTag::FnRef => {
-            if expr.ty.tag == IrTyTag::Fn {
-                // Fn type is a ZST - no runtime value
-                LLVMGetUndef(self.ctx.void_type)
-            } else {
-                let key = expr.fn_ref().mangled_name;
-                let existing = self.ctx.fn_decls.get(&key);
-                if existing.is_some() {
-                    // Bitcast function pointer to i8* for uniform pointer representation
-                    LLVMBuildBitCast(self.ctx.builder, existing.unwrap(), self.ctx.ptr_type, self.temp_cname())
-                } else {
-                    self.internal_error(diagnostics::CodeDiagnostic::codegen_missing_function(expr.span, expr.fn_ref().mangled_name));
-                    LLVMGetUndef(self.ctx.ptr_type)
-                }
-            }
-        }
-        IrTag::GlobalRef => {
-            let key = expr.global_ref().mangled_name;
-            let existing = self.ctx.global_decls.get(&key);
-            if existing.is_some() {
-                let ptr = existing.unwrap();
-                let ty = self.ctx.llvm_type(expr.ty);
-                if self.is_void_type(ty) {
-                    return LLVMGetUndef(self.ctx.void_type);
-                }
-                LLVMBuildLoad2(self.ctx.builder, ty, ptr, self.temp_cname())
-            } else {
-                self.internal_error(diagnostics::CodeDiagnostic::codegen_missing_global(expr.span, expr.global_ref().mangled_name));
-                LLVMGetUndef(self.ctx.llvm_type(expr.ty))
-            }
-        }
-        IrTag::Block => {
-            let entered = self.enter_di_block(expr.span);
-            let result = LLVMGetUndef(self.ctx.void_type);
-            let place = self.take_result_place();
-            let ty = self.ctx.llvm_type(expr.ty);
-            let items = expr.items();
-            for (i, item) in items.iter().enumerate() {
-                // Check if current block is terminated
-                let current_bb = LLVMGetInsertBlock(self.ctx.builder);
-                let term = LLVMGetBasicBlockTerminator(current_bb);
-                if (term as usize) != 0 {
-                    break; // Block already terminated, skip rest
-                }
-                let is_last: bool = i + 1 == items.len();
-                result = self.gen_expr_to(item, if is_last { place } else { null }, ty);
-            }
-            if entered {
-                self.di_scopes.pop();
-            }
-            // (What has the type `!` may complete all the same, e.g. a generic
-            // function that returns an uninitialized value of it.)
-            let end = LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(self.ctx.builder));
-            if expr.diverges() && end as usize == 0 {
-                self.gen_expr(&IrExpr::of(IrTag::Trap, expr.ty));
-            }
-            result
-        }
+        IrTag::FnRef => self.gen_fn_ref(expr),
+        IrTag::GlobalRef => self.gen_global_ref(expr),
+        IrTag::Block => self.gen_block(expr),
         IrTag::Binary => {
             self.gen_binary(expr.bin_op(), expr.lhs(), expr.rhs(), expr.ty)
         }
@@ -741,111 +686,8 @@ impl FnCodegen {
         IrTag::Call => {
             self.gen_call(expr.call_target(), expr.items(), expr.ty)
         }
-        IrTag::FieldAccess => {
-            // Mono inserts explicit Deref nodes, so LHS is always a struct/tuple value
-            let lhs_ir_ty = expr.lhs().ty;
-            let obj_ty = self.ctx.llvm_type(lhs_ir_ty);
-            let result_ty = self.ctx.llvm_type(expr.ty);
-
-            if self.is_void_type(result_ty) || expr.ty.is_zero_sized() {
-                // The field is zero-sized (e.g. `(K, ()).1`, or a field of
-                // an empty struct type, whose container may have no LLVM
-                // members at all), so it has no
-                // runtime value — but the base expression may still have
-                // side effects or control flow (calls, an early `return`
-                // nested in a block-expr, etc.). Evaluate it for effect
-                // before discarding, exactly as the non-void path does via
-                // gen_lvalue. Skipping this dropped the entire base
-                // computation — surfaced as `HashMap<K, ()>::get`
-                // (`Option::some(self._get_slot(..)?.item.1)`) eliding the
-                // `?` early-return and false-positiving on absent keys,
-                // which hangs HashSet-using code (mono_enum's dedup loop).
-                self.gen_lvalue(expr.lhs());
-                return LLVMGetUndef(self.ctx.value_type(result_ty));
-            }
-
-            let obj_ptr = self.gen_lvalue(expr.lhs());
-
-            // Union: bitcast pointer instead of GEP
-            if lhs_ir_ty.tag == IrTyTag::Struct && lhs_ir_ty.struct_ref().is_union {
-                let field_ptr_ty = LLVMPointerType(result_ty, 0);
-                let field_ptr = LLVMBuildBitCast(self.ctx.builder, obj_ptr, field_ptr_ty, self.temp_cname());
-                return self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()));
-            }
-
-            let num_fields = LLVMCountStructElementTypes(obj_ty);
-            let member = self.ctx.llvm_field_index(lhs_ir_ty, expr.field_idx());
-            if member >= num_fields {
-                self.internal_error(diagnostics::CodeDiagnostic::codegen_field_oob(expr.span));
-                return LLVMGetUndef(result_ty);
-            }
-            let field_ptr = LLVMBuildStructGEP2(
-                self.ctx.builder, obj_ty, obj_ptr, member,
-                self.temp_cname()
-            );
-            self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()))
-        }
-        IrTag::Index => {
-            // The base (once; an array in memory), then the index.
-            let lhs_ty = expr.lhs().ty;
-            let base_val = if lhs_ty.tag == IrTyTag::Array { self.gen_lvalue(expr.lhs()) } else { self.gen_expr(expr.lhs()) };
-            let index_val = self.gen_expr(expr.rhs());
-            let elem_ty = self.ctx.llvm_type(expr.ty);
-
-            // Safety: void or opaque/unsized types can't be used in GEP/load
-            if self.is_void_type(elem_ty) {
-                return LLVMGetUndef(self.ctx.zst_member_type());
-            }
-            if LLVMGetTypeKind(elem_ty) == LLVMTypeKind::Struct && LLVMIsOpaqueStruct(elem_ty) != 0i32 {
-                return LLVMGetUndef(self.ctx.ptr_type);
-            }
-
-            switch lhs_ty.tag {
-                IrTyTag::Array => {
-                    let arr_ty = self.ctx.llvm_type(lhs_ty);
-                    let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);
-                    indices[0] = LLVMConstInt(self.ctx.i64_type, 0u64, 0i32);
-                    indices[1] = index_val;
-                    let elem_ptr = LLVMBuildInBoundsGEP2(
-                        self.ctx.builder, arr_ty, base_val,
-                        &indices[0], 2, self.temp_cname()
-                    );
-                    self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname()))
-                }
-                IrTyTag::Pointer => {
-                    // Bitcast i8* to elem_ty* for correct GEP
-                    let typed_ptr = LLVMBuildBitCast(
-                        self.ctx.builder, base_val,
-                        LLVMPointerType(elem_ty, 0),
-                        self.temp_cname()
-                    );
-                    let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
-                    indices[0] = index_val;
-                    let elem_ptr = LLVMBuildInBoundsGEP2(
-                        self.ctx.builder, elem_ty, typed_ptr,
-                        &indices[0], 1, self.temp_cname()
-                    );
-                    LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
-                }
-                IrTyTag::Slice => {
-                    // Slice indexing: extract data pointer, then GEP
-                    let data_ptr = LLVMBuildExtractValue(self.ctx.builder, base_val, SLICE_DATA_FIELD, self.temp_cname());
-                    let typed_ptr = LLVMBuildBitCast(
-                        self.ctx.builder, data_ptr,
-                        LLVMPointerType(elem_ty, 0),
-                        self.temp_cname()
-                    );
-                    let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
-                    indices[0] = index_val;
-                    let elem_ptr = LLVMBuildInBoundsGEP2(
-                        self.ctx.builder, elem_ty, typed_ptr,
-                        &indices[0], 1, self.temp_cname()
-                    );
-                    LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
-                }
-                _ => LLVMGetUndef(elem_ty),
-            }
-        }
+        IrTag::FieldAccess => self.gen_field(expr),
+        IrTag::Index => self.gen_index(expr),
         IrTag::Ref => {
             // A reference to a zero-sized value is a dangling pointer, the
             // address being the type's alignment (as in alumina-boot); the
@@ -914,139 +756,10 @@ impl FnCodegen {
             self.gen_return(ret_val);
             LLVMGetUndef(self.ctx.void_type)
         }
-        IrTag::Let => {
-            // Alloca should already be created; just store init value
-            // Use expr.ir_ty() (the variable type stored on the LET node) instead of
-            // init_expr.ty, because field accesses on locals from unwrap() are broken
-            // in the bootstrap binary.
-            if expr.opt_expr().is_some() {
-                let var_ty = self.ctx.llvm_type(expr.ir_ty());
-                // (In a loop, there can be pointers to the variable of the last iteration.)
-                let place: LLVMValueRef = if self.continue_bb.is_none() {
-                    self.locals.get(&expr.id()._value).unwrap_or(null)
-                } else {
-                    null
-                };
-                let init_val = self.gen_expr_to(expr.opt_expr().unwrap(), place, var_ty);
-                if !self.is_void_type(var_ty) {
-                    let alloca = self.locals.get(&expr.id()._value);
-                    if alloca.is_some() {
-                        self.safe_store(init_val, alloca.unwrap());
-                    }
-                }
-            }
-            let alloca = self.locals.get(&expr.id()._value);
-            if alloca.is_some() {
-                self.declare_local(expr.id()._value, alloca.unwrap());
-            }
-            LLVMGetUndef(self.ctx.void_type)
-        }
-        IrTag::StructLit => {
-            let llvm_ty = self.ctx.llvm_type(expr.ir_ty());
-            if self.is_void_type(llvm_ty) {
-                return self.gen_for_effect(expr.items());
-            }
-
-            // Create an alloca, store fields, load result
-            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
-
-            if expr.ir_ty().tag == IrTyTag::Struct && expr.ir_ty().struct_ref().is_union {
-                // Union: store the single initialized field via bitcast
-                if expr.items().len() == 1 {
-                    let field_val = self.gen_expr(expr.items()[0]);
-                    let fv_ty = LLVMTypeOf(field_val);
-                    if !self.is_void_type(fv_ty) {
-                        let field_ptr_ty = LLVMPointerType(fv_ty, 0);
-                        let field_ptr = LLVMBuildBitCast(self.ctx.builder, alloca, field_ptr_ty, self.temp_cname());
-                        self.safe_store(field_val, field_ptr);
-                    }
-                }
-            } else {
-                let llvm_field_count = LLVMCountStructElementTypes(llvm_ty);
-                let max_align = field_alignment_limit(expr.ir_ty());
-                for (i, field_expr) in expr.items().iter().enumerate() {
-                    let field_val = self.gen_expr(field_expr);
-                    let fv_ty = LLVMTypeOf(field_val);
-                    if !self.is_void_type(fv_ty) {
-                        // Defensive: if AST items index exceeds LLVM struct
-                        // fields (can happen when a generic struct mono'd in
-                        // a recursive context has its body lowered before its
-                        // LLVM type fully synced), skip rather than crash
-                        // inside LLVMStructGetTypeAtIndex.
-                        if (i as u32) >= llvm_field_count {
-                            continue;
-                        }
-                        // Coerce value to expected field type (e.g. i32 -> i64 for usize fields)
-                        let member = self.ctx.llvm_field_index(expr.ty, i as u32);
-                        let expected_ty = LLVMStructGetTypeAtIndex(llvm_ty, member);
-                        let coerced = self.exact_value("struct field", field_val, expected_ty);
-                        let field_ptr = LLVMBuildStructGEP2(
-                            self.ctx.builder, llvm_ty, alloca, member,
-                            self.temp_cname()
-                        );
-                        self.safe_store_aligned(coerced, field_ptr, max_align);
-                    }
-                }
-            }
-
-            LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
-        }
-        IrTag::TupleLit => {
-            if expr.items().len() == 0 {
-                return LLVMGetUndef(self.ctx.void_type);
-            }
-
-            let llvm_ty = self.ctx.llvm_type(expr.ty);
-            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
-
-            for (i, elem_expr) in expr.items().iter().enumerate() {
-                let elem_val = self.gen_expr(elem_expr);
-                let ev_ty = LLVMTypeOf(elem_val);
-                if !self.is_void_type(ev_ty) {
-                    // Coerce value to expected field type (e.g. i32 -> i64 for usize fields)
-                    let member = self.ctx.llvm_field_index(expr.ty, i as u32);
-                    let expected_ty = LLVMStructGetTypeAtIndex(llvm_ty, member);
-                    let coerced = self.exact_value("tuple element", elem_val, expected_ty);
-                    let elem_ptr = LLVMBuildStructGEP2(
-                        self.ctx.builder, llvm_ty, alloca, member,
-                        self.temp_cname()
-                    );
-                    self.safe_store(coerced, elem_ptr);
-                }
-            }
-
-            LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
-        }
-        IrTag::ArrayLit => {
-            let llvm_ty = self.ctx.llvm_type(expr.ty);
-            if self.is_void_type(llvm_ty) {
-                return self.gen_for_effect(expr.items());
-            }
-            // For empty arrays, return undef - avoids crashes with recursive element types
-            if expr.items().len() == 0usize {
-                return LLVMGetUndef(llvm_ty);
-            }
-            let alloca = self.entry_alloca(llvm_ty, llvm_ty);
-
-            for (i, elem_expr) in expr.items().iter().enumerate() {
-                let elem_val = self.gen_expr(elem_expr);
-                let elem_val_ty = LLVMTypeOf(elem_val);
-                if LLVMGetTypeKind(elem_val_ty) == LLVMTypeKind::Void {
-                    // Skip storing void values
-                } else {
-                    let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);
-                    indices[0] = LLVMConstInt(self.ctx.i64_type, 0u64, 0i32);
-                    indices[1] = LLVMConstInt(self.ctx.i64_type, i as u64, 0i32);
-                    let elem_ptr = LLVMBuildInBoundsGEP2(
-                        self.ctx.builder, llvm_ty, alloca,
-                        &indices[0], 2, self.temp_cname()
-                    );
-                    self.safe_store(elem_val, elem_ptr);
-                }
-            }
-
-            LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
-        }
+        IrTag::Let => self.gen_let(expr),
+        IrTag::StructLit => self.gen_struct_lit(expr),
+        IrTag::TupleLit => self.gen_tuple_lit(expr),
+        IrTag::ArrayLit => self.gen_array_lit(expr),
         IrTag::Defer => {
             // (It runs at the function's exit, see gen_cleanup.)
             for (deferred, flag) in self.defers {
@@ -1077,22 +790,7 @@ impl FnCodegen {
             // At runtime we're definitely not in a const context.
             LLVMConstInt(self.ctx.i8_type, 0u64, 0i32)
         }
-        IrTag::Trap => {
-            // Call llvm.trap intrinsic
-            let trap_fn_lookup = LLVMGetNamedFunction(self.ctx.module, &"llvm.trap\0"[0] as &libc::c_char);
-            let trap_fn = if (trap_fn_lookup as usize) == 0 {
-                let trap_void_ty = LLVMVoidTypeInContext(self.ctx.context);
-                let trap_fn_ty = LLVMFunctionType(trap_void_ty, null, 0u32, 0i32);
-                LLVMAddFunction(self.ctx.module, &"llvm.trap\0"[0] as &libc::c_char, trap_fn_ty)
-            } else {
-                trap_fn_lookup
-            };
-            let trap_call_void_ty = LLVMVoidTypeInContext(self.ctx.context);
-            let trap_call_ty = LLVMFunctionType(trap_call_void_ty, null, 0u32, 0i32);
-            LLVMBuildCall2(self.ctx.builder, trap_call_ty, trap_fn, null, 0u32, &"\0"[0] as &libc::c_char);
-            LLVMBuildUnreachable(self.ctx.builder);
-            LLVMGetUndef(self.ctx.void_type)
-        }
+        IrTag::Trap => self.gen_trap(),
         IrTag::Undef => {
             let llvm_ty = self.ctx.llvm_type(expr.ty);
             LLVMGetUndef(llvm_ty)
@@ -1105,222 +803,12 @@ impl FnCodegen {
             LLVMBuildBitCast(self.ctx.builder, alloca, self.ctx.llvm_type(expr.ty), self.temp_cname())
         }
 
-        IrTag::TypeLayout => {
-            let data = expr._data.type_layout;
-            let of = self.ctx.llvm_type(data.of);
-            // (A zero-sized type can have no sized LLVM representation.)
-            let sized = LLVMGetTypeKind(of) != LLVMTypeKind::Void && LLVMTypeIsSized(of) != 0;
-            let value: u64 = if !sized {
-                if data.query == "sizeof" { 0 } else { 1 }
-            } else if data.query == "sizeof" {
-                LLVMABISizeOfType(self.ctx.target_data, of)
-            } else {
-                self.ctx.alignment_of(data.of) as u64
-            };
-            LLVMConstInt(self.ctx.llvm_type(expr.ty), value, 0i32)
-        }
-        IrTag::LlvmIntrinsic => {
-            let intrinsic_name = expr.str_val();
-            let items = expr.items();
+        IrTag::TypeLayout => self.gen_type_layout(expr),
+        IrTag::LlvmIntrinsic => self.gen_llvm_intrinsic(expr),
 
-            // Generate code for each argument and collect LLVM types
-            let arg_vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(items.len());
-            let arg_types = self.ctx.arena.alloc_slice::<LLVMTypeRef>(items.len());
-            for (i, item) in items.iter().enumerate() {
-                arg_vals[i] = self.gen_expr(item);
-                arg_types[i] = LLVMTypeOf(arg_vals[i]);
-            }
+        IrTag::AtomicOp => self.gen_atomic(expr),
 
-            // llvm.expect.i1 takes i1 args but aluminac stores bools as i8.
-            // Trunc each arg to i1 here so the call matches the intrinsic signature;
-            // the i1 result is widened back to i8 by the trailing coerce_value call.
-            let is_expect_i1 = intrinsic_name == "llvm.expect.i1";
-            if is_expect_i1 {
-                for i in 0usize..items.len() {
-                    if arg_types[i] == self.ctx.i8_type {
-                        arg_vals[i] = LLVMBuildTrunc(self.ctx.builder, arg_vals[i], self.ctx.i1_type, self.temp_cname());
-                        arg_types[i] = self.ctx.i1_type;
-                    }
-                }
-            }
-
-            // llvm.ctlz / llvm.cttz: signature is (iN, i1 is_zero_undef) where iN is
-            // the lone overload type. Aluminac's bool is i8, so trunc the flag arg
-            // to i1; we also force a single-element overload list (just the iN) so
-            // the intrinsic lookup doesn't include the i1 in the suffix.
-            let is_ctlz_cttz = intrinsic_name == "llvm.ctlz" || intrinsic_name == "llvm.cttz";
-            if is_ctlz_cttz && items.len() == 2 {
-                if arg_types[1] == self.ctx.i8_type {
-                    arg_vals[1] = LLVMBuildTrunc(self.ctx.builder, arg_vals[1], self.ctx.i1_type, self.temp_cname());
-                    arg_types[1] = self.ctx.i1_type;
-                }
-            }
-
-            // Deduplicate arg types to get overload types.
-            // LLVM intrinsics are parameterized by unique "any" types, not all arg types.
-            // e.g. llvm.uadd.with.overflow(i64, i64) has overload types [i64], not [i64, i64].
-            let overload_types = self.ctx.arena.alloc_slice::<LLVMTypeRef>(items.len());
-            let overload_count: usize = 0;
-            if is_ctlz_cttz {
-                // Single iN overload; the i1 flag is fixed and not part of the suffix.
-                if items.len() > 0 {
-                    overload_types[0] = arg_types[0];
-                    overload_count = 1;
-                }
-            } else if intrinsic_name == "llvm.frameaddress" {
-                // That of the result.
-                overload_types[0] = self.ctx.ptr_type;
-                overload_count = 1;
-            } else {
-                for i in 0usize..items.len() {
-                    let ty = arg_types[i];
-                    let found = overload_types[0usize..overload_count].iter().any(|=ty, e: LLVMTypeRef| -> bool { e == ty });
-                    if !found {
-                        overload_types[overload_count] = ty;
-                        overload_count = overload_count + 1;
-                    }
-                }
-            }
-
-            // Look up and declare the intrinsic
-            let intrinsic_id = LLVMLookupIntrinsicID(
-                &intrinsic_name[0] as &libc::c_char,
-                intrinsic_name.len()
-            );
-            let intrinsic_fn = LLVMGetIntrinsicDeclaration(
-                self.ctx.module, intrinsic_id,
-                &overload_types[0], overload_count
-            );
-            let intrinsic_fn_ty = LLVMIntrinsicGetType(
-                self.ctx.context, intrinsic_id,
-                &overload_types[0], overload_count
-            );
-
-            // Call the intrinsic
-            let call_result = LLVMBuildCall2(self.ctx.builder, intrinsic_fn_ty, intrinsic_fn,
-                &arg_vals[0], items.len() as u32, self.temp_cname());
-
-            // Check if LLVM returns a struct (e.g. {iN, i1} for overflow intrinsics)
-            let llvm_ret_ty = LLVMGetReturnType(intrinsic_fn_ty);
-            let expected_ty = self.ctx.llvm_type(expr.ty);
-
-            if LLVMGetTypeKind(llvm_ret_ty) == LLVMTypeKind::Struct {
-                // Struct return: decompose into fields, coerce each, and build Alumina tuple
-                let llvm_field_count = LLVMCountStructElementTypes(llvm_ret_ty);
-                let expected_kind = LLVMGetTypeKind(expected_ty);
-                let alumina_field_count = if expected_kind == LLVMTypeKind::Struct {
-                    LLVMCountStructElementTypes(expected_ty)
-                } else {
-                    0u32
-                };
-
-                if expected_kind == LLVMTypeKind::Struct && llvm_field_count == alumina_field_count {
-                    // Build a tuple by extracting each field and coercing
-                    let alloca = self.entry_alloca(expected_ty, expected_ty);
-                    for i in 0u32..llvm_field_count {
-                        let field_val = LLVMBuildExtractValue(self.ctx.builder, call_result, i, self.temp_cname());
-                        let expected_field_ty = LLVMStructGetTypeAtIndex(expected_ty, i);
-                        let coerced = self.coerce_value(field_val, expected_field_ty);
-                        let field_ptr = LLVMBuildStructGEP2(self.ctx.builder, expected_ty, alloca, i, self.temp_cname());
-                        LLVMBuildStore(self.ctx.builder, coerced, field_ptr);
-                    }
-                    LLVMBuildLoad2(self.ctx.builder, expected_ty, alloca, self.temp_cname())
-                } else {
-                    // Field count mismatch - emit diagnostic and return undef
-                    self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
-                        expr.span,
-                        "LLVM intrinsic return type field count does not match Alumina type"
-                    ));
-                    LLVMGetUndef(expected_ty)
-                }
-            } else {
-                // Scalar return: coerce to expected type
-                self.coerce_value(call_result, expected_ty)
-            }
-        }
-
-        IrTag::AtomicOp => {
-            let op = expr.str_val();
-            let items = expr.items();
-            if op == "fence" {
-                let ord = self.atomic_ord(items[0]);
-                // fence produces void — LLVM forbids naming a void instr.
-                LLVMBuildFence(self.ctx.builder, ord, 0i32, "\0".as_ptr() as &libc::c_char);
-                LLVMGetUndef(self.ctx.void_type)
-            } else if op == "load" {
-                // load(ptr, ordering) -> T
-                let ptr = self.gen_expr(items[0]);
-                let ord = self.atomic_ord(items[1]);
-                let ty = self.ctx.llvm_type(expr.ty);
-                let inst = LLVMBuildLoad2(self.ctx.builder, ty, ptr, self.temp_cname());
-                LLVMSetOrdering(inst, ord);
-                LLVMSetAlignment(inst, compute_type_size(expr.ty, self.ctx.pointer_size as usize) as u32);
-                inst
-            } else if op == "store" {
-                // store(ptr, value, ordering)
-                let ptr = self.gen_expr(items[0]);
-                let val = self.gen_expr(items[1]);
-                let ord = self.atomic_ord(items[2]);
-                let inst = LLVMBuildStore(self.ctx.builder, val, ptr);
-                LLVMSetOrdering(inst, ord);
-                LLVMSetAlignment(inst, compute_type_size(items[1].ty, self.ctx.pointer_size as usize) as u32);
-                LLVMGetUndef(self.ctx.void_type)
-            } else if op == "cmpxchg" {
-                // cmpxchg(ptr, &mut expected, desired, weak, succ, fail) -> bool
-                // Always strong (a valid substitute for weak — weak may fail
-                // spuriously, strong never does). Failure ordering clamped to
-                // LLVM-valid (not Release/AcqRel, ≤ success). Writes the
-                // actual prior value back through `expected` (C
-                // __atomic_compare_exchange_n in/out semantics).
-                let ptr = self.gen_expr(items[0]);
-                let exp_ptr = self.gen_expr(items[1]);  // &mut expected
-                let exp_ty = self.ctx.llvm_type(items[2].ty);
-                let exp = LLVMBuildLoad2(self.ctx.builder, exp_ty, exp_ptr, self.temp_cname());
-                let des = self.gen_expr(items[2]);
-                let succ = self.atomic_ord(items[4]);
-                let fail = self.atomic_clamp_fail_ord(succ);
-                let cx = LLVMBuildAtomicCmpXchg(self.ctx.builder, ptr, exp, des, succ, fail, 0i32);
-                // cmpxchg yields { T_actual, i1_success }.
-                let actual = LLVMBuildExtractValue(self.ctx.builder, cx, 0u32, self.temp_cname());
-                let okbit = LLVMBuildExtractValue(self.ctx.builder, cx, 1u32, self.temp_cname());
-                LLVMBuildStore(self.ctx.builder, actual, exp_ptr);
-                self.coerce_value(okbit, self.ctx.i8_type)
-            } else {
-                // "rmw:<op>" — op is encoded in the name (compile-time;
-                // aluminac doesn't inline the sync helpers so a runtime op
-                // arg wouldn't be a constant). rmw(ptr, value, ordering)->T
-                let rmwop = if op == "rmw:xchg" { LLVMAtomicRMWBinOp::Xchg }
-                    else if op == "rmw:add" { LLVMAtomicRMWBinOp::Add }
-                    else if op == "rmw:sub" { LLVMAtomicRMWBinOp::Sub }
-                    else if op == "rmw:and" { LLVMAtomicRMWBinOp::And }
-                    else if op == "rmw:nand" { LLVMAtomicRMWBinOp::Nand }
-                    else if op == "rmw:or" { LLVMAtomicRMWBinOp::Or }
-                    else { LLVMAtomicRMWBinOp::Xor };
-                let ptr = self.gen_expr(items[0]);
-                let val = self.gen_expr(items[1]);
-                let ord = self.atomic_ord(items[2]);
-                LLVMBuildAtomicRMW(self.ctx.builder, rmwop, ptr, val, ord, 0i32)
-            }
-        }
-
-        IrTag::InlineAsm => {
-            let asm_str = expr.str_val();
-            let asm_cstr = self.ctx.null_terminate(asm_str);
-            let void_ty = LLVMVoidTypeInContext(self.ctx.context);
-            let fn_ty = LLVMFunctionType(void_ty, null, 0u32, 0i32);
-            let inline_asm = LLVMGetInlineAsm(
-                fn_ty,
-                &asm_cstr[0] as &libc::c_char, asm_str.len(),
-                &"\0"[0] as &libc::c_char, 0usize,
-                1i32, // has side effects
-                0i32, // not align stack
-                LLVMInlineAsmDialect::ATT,
-                0i32  // can throw = false
-            );
-            LLVMBuildCall2(self.ctx.builder, fn_ty, inline_asm,
-                null, 0u32, &"\0"[0] as &libc::c_char);
-            LLVMGetUndef(self.ctx.void_type)
-        }
+        IrTag::InlineAsm => self.gen_inline_asm(expr),
         IrTag::Transmute => {
             let val = self.gen_expr(expr.lhs());
             let target_ty = self.ctx.llvm_type(expr.ty);
@@ -1346,6 +834,552 @@ impl FnCodegen {
             result = LLVMBuildZExt(self.ctx.builder, result, self.ctx.i8_type, self.temp_cname());
         }
         result
+    }
+
+    fn gen_fn_ref(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        if expr.ty.tag == IrTyTag::Fn {
+            // Fn type is a ZST - no runtime value
+            LLVMGetUndef(self.ctx.void_type)
+        } else {
+            let key = expr.fn_ref().mangled_name;
+            let existing = self.ctx.fn_decls.get(&key);
+            if existing.is_some() {
+                // Bitcast function pointer to i8* for uniform pointer representation
+                LLVMBuildBitCast(self.ctx.builder, existing.unwrap(), self.ctx.ptr_type, self.temp_cname())
+            } else {
+                self.internal_error(diagnostics::CodeDiagnostic::codegen_missing_function(expr.span, expr.fn_ref().mangled_name));
+                LLVMGetUndef(self.ctx.ptr_type)
+            }
+        }
+    }
+
+    fn gen_global_ref(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let key = expr.global_ref().mangled_name;
+        let existing = self.ctx.global_decls.get(&key);
+        if existing.is_some() {
+            let ptr = existing.unwrap();
+            let ty = self.ctx.llvm_type(expr.ty);
+            if self.is_void_type(ty) {
+                return LLVMGetUndef(self.ctx.void_type);
+            }
+            LLVMBuildLoad2(self.ctx.builder, ty, ptr, self.temp_cname())
+        } else {
+            self.internal_error(diagnostics::CodeDiagnostic::codegen_missing_global(expr.span, expr.global_ref().mangled_name));
+            LLVMGetUndef(self.ctx.llvm_type(expr.ty))
+        }
+    }
+
+    fn gen_block(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let entered = self.enter_di_block(expr.span);
+        let result = LLVMGetUndef(self.ctx.void_type);
+        let place = self.take_result_place();
+        let ty = self.ctx.llvm_type(expr.ty);
+        let items = expr.items();
+        for (i, item) in items.iter().enumerate() {
+            // Check if current block is terminated
+            let current_bb = LLVMGetInsertBlock(self.ctx.builder);
+            let term = LLVMGetBasicBlockTerminator(current_bb);
+            if (term as usize) != 0 {
+                break; // Block already terminated, skip rest
+            }
+            let is_last: bool = i + 1 == items.len();
+            result = self.gen_expr_to(item, if is_last { place } else { null }, ty);
+        }
+        if entered {
+            self.di_scopes.pop();
+        }
+        // (What has the type `!` may complete all the same, e.g. a generic
+        // function that returns an uninitialized value of it.)
+        let end = LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(self.ctx.builder));
+        if expr.diverges() && end as usize == 0 {
+            self.gen_expr(&IrExpr::of(IrTag::Trap, expr.ty));
+        }
+        result
+    }
+
+    /// The value of a field of a struct, union or tuple.
+    fn gen_field(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        // Mono inserts explicit Deref nodes, so LHS is always a struct/tuple value
+        let lhs_ir_ty = expr.lhs().ty;
+        let obj_ty = self.ctx.llvm_type(lhs_ir_ty);
+        let result_ty = self.ctx.llvm_type(expr.ty);
+
+        if self.is_void_type(result_ty) || expr.ty.is_zero_sized() {
+            // The field is zero-sized (e.g. `(K, ()).1`, or a field of
+            // an empty struct type, whose container may have no LLVM
+            // members at all), so it has no
+            // runtime value — but the base expression may still have
+            // side effects or control flow (calls, an early `return`
+            // nested in a block-expr, etc.). Evaluate it for effect
+            // before discarding, exactly as the non-void path does via
+            // gen_lvalue. Skipping this dropped the entire base
+            // computation — surfaced as `HashMap<K, ()>::get`
+            // (`Option::some(self._get_slot(..)?.item.1)`) eliding the
+            // `?` early-return and false-positiving on absent keys,
+            // which hangs HashSet-using code (mono_enum's dedup loop).
+            self.gen_lvalue(expr.lhs());
+            return LLVMGetUndef(self.ctx.value_type(result_ty));
+        }
+
+        let obj_ptr = self.gen_lvalue(expr.lhs());
+
+        // Union: bitcast pointer instead of GEP
+        if lhs_ir_ty.tag == IrTyTag::Struct && lhs_ir_ty.struct_ref().is_union {
+            let field_ptr_ty = LLVMPointerType(result_ty, 0);
+            let field_ptr = LLVMBuildBitCast(self.ctx.builder, obj_ptr, field_ptr_ty, self.temp_cname());
+            return self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()));
+        }
+
+        let num_fields = LLVMCountStructElementTypes(obj_ty);
+        let member = self.ctx.llvm_field_index(lhs_ir_ty, expr.field_idx());
+        if member >= num_fields {
+            self.internal_error(diagnostics::CodeDiagnostic::codegen_field_oob(expr.span));
+            return LLVMGetUndef(result_ty);
+        }
+        let field_ptr = LLVMBuildStructGEP2(
+            self.ctx.builder, obj_ty, obj_ptr, member,
+            self.temp_cname()
+        );
+        self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()))
+    }
+
+    /// An element of an array, or of what a pointer or a slice points to.
+    fn gen_index(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        // The base (once; an array in memory), then the index.
+        let lhs_ty = expr.lhs().ty;
+        let base_val = if lhs_ty.tag == IrTyTag::Array { self.gen_lvalue(expr.lhs()) } else { self.gen_expr(expr.lhs()) };
+        let index_val = self.gen_expr(expr.rhs());
+        let elem_ty = self.ctx.llvm_type(expr.ty);
+
+        // Safety: void or opaque/unsized types can't be used in GEP/load
+        if self.is_void_type(elem_ty) {
+            return LLVMGetUndef(self.ctx.zst_member_type());
+        }
+        if LLVMGetTypeKind(elem_ty) == LLVMTypeKind::Struct && LLVMIsOpaqueStruct(elem_ty) != 0i32 {
+            return LLVMGetUndef(self.ctx.ptr_type);
+        }
+
+        switch lhs_ty.tag {
+            IrTyTag::Array => {
+                let arr_ty = self.ctx.llvm_type(lhs_ty);
+                let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);
+                indices[0] = LLVMConstInt(self.ctx.i64_type, 0u64, 0i32);
+                indices[1] = index_val;
+                let elem_ptr = LLVMBuildInBoundsGEP2(
+                    self.ctx.builder, arr_ty, base_val,
+                    &indices[0], 2, self.temp_cname()
+                );
+                self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname()))
+            }
+            IrTyTag::Pointer => {
+                // Bitcast i8* to elem_ty* for correct GEP
+                let typed_ptr = LLVMBuildBitCast(
+                    self.ctx.builder, base_val,
+                    LLVMPointerType(elem_ty, 0),
+                    self.temp_cname()
+                );
+                let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
+                indices[0] = index_val;
+                let elem_ptr = LLVMBuildInBoundsGEP2(
+                    self.ctx.builder, elem_ty, typed_ptr,
+                    &indices[0], 1, self.temp_cname()
+                );
+                LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
+            }
+            IrTyTag::Slice => {
+                // Slice indexing: extract data pointer, then GEP
+                let data_ptr = LLVMBuildExtractValue(self.ctx.builder, base_val, SLICE_DATA_FIELD, self.temp_cname());
+                let typed_ptr = LLVMBuildBitCast(
+                    self.ctx.builder, data_ptr,
+                    LLVMPointerType(elem_ty, 0),
+                    self.temp_cname()
+                );
+                let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
+                indices[0] = index_val;
+                let elem_ptr = LLVMBuildInBoundsGEP2(
+                    self.ctx.builder, elem_ty, typed_ptr,
+                    &indices[0], 1, self.temp_cname()
+                );
+                LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
+            }
+            _ => LLVMGetUndef(elem_ty),
+        }
+    }
+
+    /// Store the initial value of a variable (its place is there already).
+    fn gen_let(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        // Alloca should already be created; just store init value
+        // Use expr.ir_ty() (the variable type stored on the LET node) instead of
+        // init_expr.ty, because field accesses on locals from unwrap() are broken
+        // in the bootstrap binary.
+        if expr.opt_expr().is_some() {
+            let var_ty = self.ctx.llvm_type(expr.ir_ty());
+            // (In a loop, there can be pointers to the variable of the last iteration.)
+            let place: LLVMValueRef = if self.continue_bb.is_none() {
+                self.locals.get(&expr.id()._value).unwrap_or(null)
+            } else {
+                null
+            };
+            let init_val = self.gen_expr_to(expr.opt_expr().unwrap(), place, var_ty);
+            if !self.is_void_type(var_ty) {
+                let alloca = self.locals.get(&expr.id()._value);
+                if alloca.is_some() {
+                    self.safe_store(init_val, alloca.unwrap());
+                }
+            }
+        }
+        let alloca = self.locals.get(&expr.id()._value);
+        if alloca.is_some() {
+            self.declare_local(expr.id()._value, alloca.unwrap());
+        }
+        LLVMGetUndef(self.ctx.void_type)
+    }
+
+    fn gen_struct_lit(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let llvm_ty = self.ctx.llvm_type(expr.ir_ty());
+        if self.is_void_type(llvm_ty) {
+            return self.gen_for_effect(expr.items());
+        }
+
+        // Create an alloca, store fields, load result
+        let alloca = self.entry_alloca(llvm_ty, llvm_ty);
+
+        if expr.ir_ty().tag == IrTyTag::Struct && expr.ir_ty().struct_ref().is_union {
+            // Union: store the single initialized field via bitcast
+            if expr.items().len() == 1 {
+                let field_val = self.gen_expr(expr.items()[0]);
+                let fv_ty = LLVMTypeOf(field_val);
+                if !self.is_void_type(fv_ty) {
+                    let field_ptr_ty = LLVMPointerType(fv_ty, 0);
+                    let field_ptr = LLVMBuildBitCast(self.ctx.builder, alloca, field_ptr_ty, self.temp_cname());
+                    self.safe_store(field_val, field_ptr);
+                }
+            }
+        } else {
+            let llvm_field_count = LLVMCountStructElementTypes(llvm_ty);
+            let max_align = field_alignment_limit(expr.ir_ty());
+            for (i, field_expr) in expr.items().iter().enumerate() {
+                let field_val = self.gen_expr(field_expr);
+                let fv_ty = LLVMTypeOf(field_val);
+                if !self.is_void_type(fv_ty) {
+                    // Defensive: if AST items index exceeds LLVM struct
+                    // fields (can happen when a generic struct mono'd in
+                    // a recursive context has its body lowered before its
+                    // LLVM type fully synced), skip rather than crash
+                    // inside LLVMStructGetTypeAtIndex.
+                    if (i as u32) >= llvm_field_count {
+                        continue;
+                    }
+                    // Coerce value to expected field type (e.g. i32 -> i64 for usize fields)
+                    let member = self.ctx.llvm_field_index(expr.ty, i as u32);
+                    let expected_ty = LLVMStructGetTypeAtIndex(llvm_ty, member);
+                    let coerced = self.exact_value("struct field", field_val, expected_ty);
+                    let field_ptr = LLVMBuildStructGEP2(
+                        self.ctx.builder, llvm_ty, alloca, member,
+                        self.temp_cname()
+                    );
+                    self.safe_store_aligned(coerced, field_ptr, max_align);
+                }
+            }
+        }
+
+        LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
+    }
+
+    fn gen_tuple_lit(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        if expr.items().len() == 0 {
+            return LLVMGetUndef(self.ctx.void_type);
+        }
+
+        let llvm_ty = self.ctx.llvm_type(expr.ty);
+        let alloca = self.entry_alloca(llvm_ty, llvm_ty);
+
+        for (i, elem_expr) in expr.items().iter().enumerate() {
+            let elem_val = self.gen_expr(elem_expr);
+            let ev_ty = LLVMTypeOf(elem_val);
+            if !self.is_void_type(ev_ty) {
+                // Coerce value to expected field type (e.g. i32 -> i64 for usize fields)
+                let member = self.ctx.llvm_field_index(expr.ty, i as u32);
+                let expected_ty = LLVMStructGetTypeAtIndex(llvm_ty, member);
+                let coerced = self.exact_value("tuple element", elem_val, expected_ty);
+                let elem_ptr = LLVMBuildStructGEP2(
+                    self.ctx.builder, llvm_ty, alloca, member,
+                    self.temp_cname()
+                );
+                self.safe_store(coerced, elem_ptr);
+            }
+        }
+
+        LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
+    }
+
+    fn gen_array_lit(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let llvm_ty = self.ctx.llvm_type(expr.ty);
+        if self.is_void_type(llvm_ty) {
+            return self.gen_for_effect(expr.items());
+        }
+        // For empty arrays, return undef - avoids crashes with recursive element types
+        if expr.items().len() == 0usize {
+            return LLVMGetUndef(llvm_ty);
+        }
+        let alloca = self.entry_alloca(llvm_ty, llvm_ty);
+
+        for (i, elem_expr) in expr.items().iter().enumerate() {
+            let elem_val = self.gen_expr(elem_expr);
+            let elem_val_ty = LLVMTypeOf(elem_val);
+            if LLVMGetTypeKind(elem_val_ty) == LLVMTypeKind::Void {
+                // Skip storing void values
+            } else {
+                let indices = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);
+                indices[0] = LLVMConstInt(self.ctx.i64_type, 0u64, 0i32);
+                indices[1] = LLVMConstInt(self.ctx.i64_type, i as u64, 0i32);
+                let elem_ptr = LLVMBuildInBoundsGEP2(
+                    self.ctx.builder, llvm_ty, alloca,
+                    &indices[0], 2, self.temp_cname()
+                );
+                self.safe_store(elem_val, elem_ptr);
+            }
+        }
+
+        LLVMBuildLoad2(self.ctx.builder, llvm_ty, alloca, self.temp_cname())
+    }
+
+    /// End the program (with `llvm.trap`).
+    fn gen_trap(self: &mut FnCodegen) -> LLVMValueRef {
+        // Call llvm.trap intrinsic
+        let trap_fn_lookup = LLVMGetNamedFunction(self.ctx.module, &"llvm.trap\0"[0] as &libc::c_char);
+        let trap_fn = if (trap_fn_lookup as usize) == 0 {
+            let trap_void_ty = LLVMVoidTypeInContext(self.ctx.context);
+            let trap_fn_ty = LLVMFunctionType(trap_void_ty, null, 0u32, 0i32);
+            LLVMAddFunction(self.ctx.module, &"llvm.trap\0"[0] as &libc::c_char, trap_fn_ty)
+        } else {
+            trap_fn_lookup
+        };
+        let trap_call_void_ty = LLVMVoidTypeInContext(self.ctx.context);
+        let trap_call_ty = LLVMFunctionType(trap_call_void_ty, null, 0u32, 0i32);
+        LLVMBuildCall2(self.ctx.builder, trap_call_ty, trap_fn, null, 0u32, &"\0"[0] as &libc::c_char);
+        LLVMBuildUnreachable(self.ctx.builder);
+        LLVMGetUndef(self.ctx.void_type)
+    }
+
+    fn gen_type_layout(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let data = expr._data.type_layout;
+        let of = self.ctx.llvm_type(data.of);
+        // (A zero-sized type can have no sized LLVM representation.)
+        let sized = LLVMGetTypeKind(of) != LLVMTypeKind::Void && LLVMTypeIsSized(of) != 0;
+        let value: u64 = if !sized {
+            if data.query == "sizeof" { 0 } else { 1 }
+        } else if data.query == "sizeof" {
+            LLVMABISizeOfType(self.ctx.target_data, of)
+        } else {
+            self.ctx.alignment_of(data.of) as u64
+        };
+        LLVMConstInt(self.ctx.llvm_type(expr.ty), value, 0i32)
+    }
+
+    /// A call of an intrinsic function of LLVM.
+    fn gen_llvm_intrinsic(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let intrinsic_name = expr.str_val();
+        let items = expr.items();
+
+        // Generate code for each argument and collect LLVM types
+        let arg_vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(items.len());
+        let arg_types = self.ctx.arena.alloc_slice::<LLVMTypeRef>(items.len());
+        for (i, item) in items.iter().enumerate() {
+            arg_vals[i] = self.gen_expr(item);
+            arg_types[i] = LLVMTypeOf(arg_vals[i]);
+        }
+
+        // llvm.expect.i1 takes i1 args but aluminac stores bools as i8.
+        // Trunc each arg to i1 here so the call matches the intrinsic signature;
+        // the i1 result is widened back to i8 by the trailing coerce_value call.
+        let is_expect_i1 = intrinsic_name == "llvm.expect.i1";
+        if is_expect_i1 {
+            for i in 0usize..items.len() {
+                if arg_types[i] == self.ctx.i8_type {
+                    arg_vals[i] = LLVMBuildTrunc(self.ctx.builder, arg_vals[i], self.ctx.i1_type, self.temp_cname());
+                    arg_types[i] = self.ctx.i1_type;
+                }
+            }
+        }
+
+        // llvm.ctlz / llvm.cttz: signature is (iN, i1 is_zero_undef) where iN is
+        // the lone overload type. Aluminac's bool is i8, so trunc the flag arg
+        // to i1; we also force a single-element overload list (just the iN) so
+        // the intrinsic lookup doesn't include the i1 in the suffix.
+        let is_ctlz_cttz = intrinsic_name == "llvm.ctlz" || intrinsic_name == "llvm.cttz";
+        if is_ctlz_cttz && items.len() == 2 {
+            if arg_types[1] == self.ctx.i8_type {
+                arg_vals[1] = LLVMBuildTrunc(self.ctx.builder, arg_vals[1], self.ctx.i1_type, self.temp_cname());
+                arg_types[1] = self.ctx.i1_type;
+            }
+        }
+
+        // Deduplicate arg types to get overload types.
+        // LLVM intrinsics are parameterized by unique "any" types, not all arg types.
+        // e.g. llvm.uadd.with.overflow(i64, i64) has overload types [i64], not [i64, i64].
+        let overload_types = self.ctx.arena.alloc_slice::<LLVMTypeRef>(items.len());
+        let overload_count: usize = 0;
+        if is_ctlz_cttz {
+            // Single iN overload; the i1 flag is fixed and not part of the suffix.
+            if items.len() > 0 {
+                overload_types[0] = arg_types[0];
+                overload_count = 1;
+            }
+        } else if intrinsic_name == "llvm.frameaddress" {
+            // That of the result.
+            overload_types[0] = self.ctx.ptr_type;
+            overload_count = 1;
+        } else {
+            for i in 0usize..items.len() {
+                let ty = arg_types[i];
+                let found = overload_types[0usize..overload_count].iter().any(|=ty, e: LLVMTypeRef| -> bool { e == ty });
+                if !found {
+                    overload_types[overload_count] = ty;
+                    overload_count = overload_count + 1;
+                }
+            }
+        }
+
+        // Look up and declare the intrinsic
+        let intrinsic_id = LLVMLookupIntrinsicID(
+            &intrinsic_name[0] as &libc::c_char,
+            intrinsic_name.len()
+        );
+        let intrinsic_fn = LLVMGetIntrinsicDeclaration(
+            self.ctx.module, intrinsic_id,
+            &overload_types[0], overload_count
+        );
+        let intrinsic_fn_ty = LLVMIntrinsicGetType(
+            self.ctx.context, intrinsic_id,
+            &overload_types[0], overload_count
+        );
+
+        // Call the intrinsic
+        let call_result = LLVMBuildCall2(self.ctx.builder, intrinsic_fn_ty, intrinsic_fn,
+            &arg_vals[0], items.len() as u32, self.temp_cname());
+
+        // Check if LLVM returns a struct (e.g. {iN, i1} for overflow intrinsics)
+        let llvm_ret_ty = LLVMGetReturnType(intrinsic_fn_ty);
+        let expected_ty = self.ctx.llvm_type(expr.ty);
+
+        if LLVMGetTypeKind(llvm_ret_ty) == LLVMTypeKind::Struct {
+            // Struct return: decompose into fields, coerce each, and build Alumina tuple
+            let llvm_field_count = LLVMCountStructElementTypes(llvm_ret_ty);
+            let expected_kind = LLVMGetTypeKind(expected_ty);
+            let alumina_field_count = if expected_kind == LLVMTypeKind::Struct {
+                LLVMCountStructElementTypes(expected_ty)
+            } else {
+                0u32
+            };
+
+            if expected_kind == LLVMTypeKind::Struct && llvm_field_count == alumina_field_count {
+                // Build a tuple by extracting each field and coercing
+                let alloca = self.entry_alloca(expected_ty, expected_ty);
+                for i in 0u32..llvm_field_count {
+                    let field_val = LLVMBuildExtractValue(self.ctx.builder, call_result, i, self.temp_cname());
+                    let expected_field_ty = LLVMStructGetTypeAtIndex(expected_ty, i);
+                    let coerced = self.coerce_value(field_val, expected_field_ty);
+                    let field_ptr = LLVMBuildStructGEP2(self.ctx.builder, expected_ty, alloca, i, self.temp_cname());
+                    LLVMBuildStore(self.ctx.builder, coerced, field_ptr);
+                }
+                LLVMBuildLoad2(self.ctx.builder, expected_ty, alloca, self.temp_cname())
+            } else {
+                // Field count mismatch - emit diagnostic and return undef
+                self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
+                    expr.span,
+                    "LLVM intrinsic return type field count does not match Alumina type"
+                ));
+                LLVMGetUndef(expected_ty)
+            }
+        } else {
+            // Scalar return: coerce to expected type
+            self.coerce_value(call_result, expected_ty)
+        }
+    }
+
+    /// An atomic operation (see std::sync::Atomic).
+    fn gen_atomic(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let op = expr.str_val();
+        let items = expr.items();
+        if op == "fence" {
+            let ord = self.atomic_ord(items[0]);
+            // fence produces void — LLVM forbids naming a void instr.
+            LLVMBuildFence(self.ctx.builder, ord, 0i32, "\0".as_ptr() as &libc::c_char);
+            LLVMGetUndef(self.ctx.void_type)
+        } else if op == "load" {
+            // load(ptr, ordering) -> T
+            let ptr = self.gen_expr(items[0]);
+            let ord = self.atomic_ord(items[1]);
+            let ty = self.ctx.llvm_type(expr.ty);
+            let inst = LLVMBuildLoad2(self.ctx.builder, ty, ptr, self.temp_cname());
+            LLVMSetOrdering(inst, ord);
+            LLVMSetAlignment(inst, compute_type_size(expr.ty, self.ctx.pointer_size as usize) as u32);
+            inst
+        } else if op == "store" {
+            // store(ptr, value, ordering)
+            let ptr = self.gen_expr(items[0]);
+            let val = self.gen_expr(items[1]);
+            let ord = self.atomic_ord(items[2]);
+            let inst = LLVMBuildStore(self.ctx.builder, val, ptr);
+            LLVMSetOrdering(inst, ord);
+            LLVMSetAlignment(inst, compute_type_size(items[1].ty, self.ctx.pointer_size as usize) as u32);
+            LLVMGetUndef(self.ctx.void_type)
+        } else if op == "cmpxchg" {
+            // cmpxchg(ptr, &mut expected, desired, weak, succ, fail) -> bool
+            // Always strong (a valid substitute for weak — weak may fail
+            // spuriously, strong never does). Failure ordering clamped to
+            // LLVM-valid (not Release/AcqRel, ≤ success). Writes the
+            // actual prior value back through `expected` (C
+            // __atomic_compare_exchange_n in/out semantics).
+            let ptr = self.gen_expr(items[0]);
+            let exp_ptr = self.gen_expr(items[1]);  // &mut expected
+            let exp_ty = self.ctx.llvm_type(items[2].ty);
+            let exp = LLVMBuildLoad2(self.ctx.builder, exp_ty, exp_ptr, self.temp_cname());
+            let des = self.gen_expr(items[2]);
+            let succ = self.atomic_ord(items[4]);
+            let fail = self.atomic_clamp_fail_ord(succ);
+            let cx = LLVMBuildAtomicCmpXchg(self.ctx.builder, ptr, exp, des, succ, fail, 0i32);
+            // cmpxchg yields { T_actual, i1_success }.
+            let actual = LLVMBuildExtractValue(self.ctx.builder, cx, 0u32, self.temp_cname());
+            let okbit = LLVMBuildExtractValue(self.ctx.builder, cx, 1u32, self.temp_cname());
+            LLVMBuildStore(self.ctx.builder, actual, exp_ptr);
+            self.coerce_value(okbit, self.ctx.i8_type)
+        } else {
+            // "rmw:<op>" — op is encoded in the name (compile-time;
+            // aluminac doesn't inline the sync helpers so a runtime op
+            // arg wouldn't be a constant). rmw(ptr, value, ordering)->T
+            let rmwop = if op == "rmw:xchg" { LLVMAtomicRMWBinOp::Xchg }
+                else if op == "rmw:add" { LLVMAtomicRMWBinOp::Add }
+                else if op == "rmw:sub" { LLVMAtomicRMWBinOp::Sub }
+                else if op == "rmw:and" { LLVMAtomicRMWBinOp::And }
+                else if op == "rmw:nand" { LLVMAtomicRMWBinOp::Nand }
+                else if op == "rmw:or" { LLVMAtomicRMWBinOp::Or }
+                else { LLVMAtomicRMWBinOp::Xor };
+            let ptr = self.gen_expr(items[0]);
+            let val = self.gen_expr(items[1]);
+            let ord = self.atomic_ord(items[2]);
+            LLVMBuildAtomicRMW(self.ctx.builder, rmwop, ptr, val, ord, 0i32)
+        }
+    }
+
+    fn gen_inline_asm(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        let asm_str = expr.str_val();
+        let asm_cstr = self.ctx.null_terminate(asm_str);
+        let void_ty = LLVMVoidTypeInContext(self.ctx.context);
+        let fn_ty = LLVMFunctionType(void_ty, null, 0u32, 0i32);
+        let inline_asm = LLVMGetInlineAsm(
+            fn_ty,
+            &asm_cstr[0] as &libc::c_char, asm_str.len(),
+            &"\0"[0] as &libc::c_char, 0usize,
+            1i32, // has side effects
+            0i32, // not align stack
+            LLVMInlineAsmDialect::ATT,
+            0i32  // can throw = false
+        );
+        LLVMBuildCall2(self.ctx.builder, fn_ty, inline_asm,
+            null, 0u32, &"\0"[0] as &libc::c_char);
+        LLVMGetUndef(self.ctx.void_type)
     }
 
     fn gen_lvalue(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
@@ -2445,6 +2479,10 @@ impl FnCodegen {
             align = max_align.unwrap();
         }
         let kind = LLVMGetTypeKind(ty);
+        if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array) && LLVMIsUndef(value) != 0 {
+            // (Such as what is in `Option::none()`.)
+            return;
+        }
         if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array) && self.is_just_loaded(value)
             && LLVMGetOperand(value, 0u32) as usize == ptr as usize {
             // (It is there already, see `gen_expr_to`.)

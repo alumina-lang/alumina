@@ -109,6 +109,7 @@ check link_name_main 9 "" compile_and_run_link_name_main
 check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" inline_module_main.alu
 check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
+check command_as_in_other_languages 1 "there is no command or file \`run\`: use \`aluminac --run program.alu\`" "$ALUMINAC" run hello.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
 check output_directory_missing 1 "cannot write \`nowhere/hello\`" "$ALUMINAC" hello.alu -o nowhere/hello
 compile_and_run_native() {

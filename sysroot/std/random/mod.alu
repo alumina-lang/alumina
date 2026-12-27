@@ -348,6 +348,7 @@ impl WeightedIndex<T: builtins::Numeric> {
 /// ```
 struct StandardFloat<F: builtins::FloatingPoint> {}
 impl StandardFloat<F: builtins::FloatingPoint> {
+    /// Creates the distribution.
     fn new() -> StandardFloat<F> {
         StandardFloat::<F> { }
     }
@@ -382,6 +383,7 @@ impl StandardFloat<F: builtins::FloatingPoint> {
 /// ```
 struct OpenClosed01<F: builtins::FloatingPoint> {}
 impl OpenClosed01<F: builtins::FloatingPoint> {
+    /// Creates the distribution.
     fn new() -> OpenClosed01<F> {
         OpenClosed01::<F> { }
     }
@@ -417,6 +419,7 @@ impl OpenClosed01<F: builtins::FloatingPoint> {
 /// ```
 struct Open01<F: builtins::FloatingPoint> {}
 impl Open01<F: builtins::FloatingPoint> {
+    /// Creates the distribution.
     fn new() -> Open01<F> {
         Open01::<F> { }
     }
@@ -551,6 +554,26 @@ impl Pcg32 {
         seed[8..16].copy_to_nonoverlapping(&pcg.increment as &mut u8);
         pcg.increment = pcg.increment | 1;
 
+        pcg.state = pcg.state + pcg.increment;
+        pcg._step();
+        pcg
+    }
+
+    /// Create a Pcg32 random number generator from a number: the same one always gives the same
+    /// sequence of random numbers.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::random::{Pcg32, UniformInteger};
+    ///
+    /// let rng = Pcg32::from_u64(42);
+    /// let same = Pcg32::from_u64(42);
+    /// let die = UniformInteger::new(1..=6);
+    ///
+    /// assert_eq!(die.sample(&rng), die.sample(&same));
+    /// ```
+    fn from_u64(seed: u64) -> Pcg32 {
+        let pcg = Pcg32 { state: seed, increment: 0xda3e39cb94b95bdbu64 };
         pcg.state = pcg.state + pcg.increment;
         pcg._step();
         pcg
@@ -893,6 +916,22 @@ mod tests {
         0xdc, 0x2a, 0x0b, 0xab,
         0xc7, 0xa5, 0x75, 0x06
     ];
+
+    #[test]
+    fn test_from_u64() {
+        let a = Pcg32::from_u64(42);
+        let b = Pcg32::from_u64(42);
+        let c = Pcg32::from_u64(43);
+        let same = 0u32;
+        for _ in 0..100 {
+            let x = a.next_u32();
+            assert_eq!(x, b.next_u32());
+            if x == c.next_u32() {
+                same += 1;
+            }
+        }
+        assert!(same < 3);
+    }
 
     #[test]
     fn test_float() {

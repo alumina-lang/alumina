@@ -155,6 +155,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
             "Map", "Dict", "BTreeMap", "TreeMap" => "HashMap",
             "Set", "BTreeSet", "TreeSet" => "HashSet",
             "String", "StringBuilder" => "StringBuf",
+            "FileBuilder" => "OpenOptions",
             _ => "",
         };
         if !other.is_empty() && scopes.resolve_in_module(module.unwrap(), &[other]).is_some() {
@@ -167,6 +168,12 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     if module.is_some() && name == "self" && failing == last {
         let path = std::string::join("::", &segments[..last].iter());
         return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
+    }
+    if module.is_some() && failing == last && last > 0 && segments[last - 1] == "string" && name == "parse" {
+        return Option::some("a number is parsed with the function of its type, e.g. `i32::parse(s)`");
+    }
+    if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fmt" && name == "pad" {
+        return Option::some("there are `std::fmt::pad_with` and `std::fmt::pad_end`, e.g. `x.pad_with(8, ' ')`, and `zero_pad` for numbers");
     }
     if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fs" && name == "write" {
         return Option::some("it is `std::fs::File::write_string(path, contents)`");
@@ -918,7 +925,8 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
     }
     if text[0] == '"' {
-        return Option::some(if text.len() > 1 && std::string::contains(text[1..], "\"") {
+        let line = text[..std::string::find(text, "\n").unwrap_or(text.len())];
+        return Option::some(if line.len() > 1 && std::string::contains(line[1..], "\"") {
             "there may be a `,` or an operator missing before the string"
         } else {
             "the string is not closed on its line: write `\\n` for a new line, and join parts with `std::concat!(\"...\", \"...\")`"
@@ -1015,6 +1023,13 @@ mod tests {
         assert!(syntax_hint(source, one_at, one_at + 1).unwrap().starts_with("there may be a `;`"));
         assert!(syntax_hint(source, 0, 2).is_none());
         assert!(syntax_hint("", 0, 0).is_none());
+        // (At the start of the file.)
+        for text in [": a", "[", "\"", "'", "r\"", "= 1", "?", "$x", "|", "-", "<", "{", "1_"] {
+            for i in 1usize..=text.len() {
+                let _ = syntax_hint(text, 0, i);
+                let _ = syntax_hint(text, i - 1, i);
+            }
+        }
     }
 
     #[test]

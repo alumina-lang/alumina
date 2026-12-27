@@ -147,6 +147,20 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
 
     let receiver = code_at(m, call.lhs().lhs().span, "x");
     let args = if call.args().is_empty() { "()" } else { "(...)" };
+    if ty.tag == IrTyTag::Builtin && ty.builtin().is_signed() {
+        let unsigned = m.ctx.intern_builtin_ty(ty.builtin().to_unsigned());
+        if m.find_method_in_scope(unsigned, name).is_some() {
+            // (The code of `(a+b)` is without the parentheses.)
+            let value = if call.lhs().lhs().tag == ExprTag::Binary { "x" } else { receiver };
+            let pointer = m.lower_expr_tentative(call.lhs().lhs()).ty;
+            while pointer.tag == IrTyTag::Pointer {
+                value = format!("*{}", value).unwrap().as_slice();
+                pointer = pointer.inner();
+            }
+            return Option::some(format!("`{0}` is a method of unsigned integers: `({1} as {2}).{0}{3}`",
+                name, value, m.type_name(unsigned), args).unwrap().as_slice());
+        }
+    }
     // Whether a function may be the one that is meant: one for this type, or
     // one for any type which takes that many arguments.
     let accepts = |=call, ty: &IrTy, def: &FnDef, any: bool| -> bool {
@@ -269,6 +283,7 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "min_by" => "min_by_key",
         "fold" => "reduce",
         "resume" => "send",
+        "local_addr" => "socket_addr",
         "trim_left" => "trim_start",
         "trim_right" => "trim_end",
         // (That of a `Vector` does something else.)
@@ -480,6 +495,9 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
         && m.ctx.static_defs.get(&expr.id()._value).map(|d: &StaticDef| -> bool { d.is_const }).unwrap_or(false) {
         let name = code_at(m, expr.span, "A");
         return Option::some(format!("a constant cannot be changed: copy it, with `let copy = {};`, and give a slice of that: `copy[..]`", name).unwrap().as_slice());
+    }
+    if expr.tag == ExprTag::Ref && ty.tag == IrTyTag::Pointer && ty.inner().same_as(expected) {
+        return Option::some("remove the `&`");
     }
     if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
         if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
@@ -749,7 +767,14 @@ fn protocol(m: &mut Mono, ty: &IrTy, proto: &IrTy) -> Option<&[u8]> {
         "Hashable" => format!("mixin<H: std::hash::Hasher<H>> std::hash::DefaultHashable<{}, H>", m.type_name(ty)),
         _ => return Option::none(),
     };
-    Option::some(format!("if that is by all of its fields, add `{};` to an `impl` of the type", mixed_in.unwrap()).unwrap().as_slice())
+    // (The keys of a hash map need both.)
+    let other = if def.name == "Hashable" && m.find_method_in_scope(ty, "equals").is_none() {
+        format!(" and `mixin std::cmp::DefaultEquatable<{}>;`", m.type_name(ty)).unwrap()
+    } else {
+        StringBuf::new()
+    };
+    let how: &[u8] = if ty.tag == IrTyTag::Struct { "if that is by all of its fields, " } else { "" };
+    Option::some(format!("{}add `{};`{} to an `impl` of the type", how, mixed_in.unwrap(), other).unwrap().as_slice())
 }
 
 /// For a value that cannot be indexed.

@@ -194,6 +194,18 @@ fn defered_target(self: &mut Mono, defered: &Expr) -> Option<&IrTy> {
     Option::some(concrete_ty)
 }
 
+/// The type argument that a type alias has for the `i`-th generic parameter of `def`, a method of
+/// the alias's target: `Ints::new()` with `type Ints = Vector<i32>;`. None if there is none that
+/// does not depend on the alias's own parameters.
+fn alias_argument(self: &mut Mono, defered: &Expr, def: &FnDef, i: usize) -> Option<&IrTy> {
+    let alias = self.ctx.type_aliases.get(&defered.id()._value)?;
+    if !alias.generic_params.is_empty() {
+        return Option::none();
+    }
+    let args = self.resolve_type(alias.target).type_args();
+    if args.len() == def.impl_params && i < def.impl_params { Option::some(args[i]) } else { Option::none() }
+}
+
 /// `T::f` as a value: a path to the associated function.
 fn lower_defered_value(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let target = self.defered_target(expr);
@@ -232,37 +244,25 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         method_type_args = concrete_ty.type_args();
     }
 
-    // Handle turbofish type args on the call itself (e.g. T::method::<U>(args))
+    let of_type = method_type_args.len();
+
+    // Those given in the call itself (`T::method::<U>(args)`) are all there are.
     if expr.type_args().len() > 0 {
-        let extra = self.ctx.arena.alloc_slice::<&IrTy>(method_type_args.len() + expr.type_args().len());
-        for i in 0usize..method_type_args.len() {
-            extra[i] = method_type_args[i];
-        }
-        for i in 0usize..expr.type_args().len() {
-            extra[method_type_args.len() + i] = self.resolve_type(expr.type_args()[i]);
-        }
-        method_type_args = extra;
+        method_type_args = self.resolve_types(expr.type_args());
+        of_type = 0;
     }
 
-    // Pad method_type_args with void if shorter than needed, so inference
-    // can fill in the missing generic params.
-    if method_type_args.len() < def.generic_params.len() {
-        let padded = self.ctx.arena.alloc_slice::<&IrTy>(def.generic_params.len());
-        for i in 0usize..method_type_args.len() {
-            padded[i] = method_type_args[i];
-        }
-        for i in method_type_args.len()..def.generic_params.len() {
-            padded[i] = self.ctx.void_ty;
-        }
-        method_type_args = padded as &[&IrTy];
-    }
-
-    // The rest are inferred from the call (those the type implies and
-    // those given explicitly bound first).
-    if method_type_args.iter().any(|e: &IrTy| -> bool { e.is_void() }) {
+    // The rest are inferred from the call (those the type implies and those
+    // given explicitly bound first; any of them can be `()`). An alias of a
+    // generic alias has `()` for what is not known (see `defered_target`).
+    let is_alias = self.ctx.type_aliases.contains(&defered.id()._value);
+    let is_given = |=method_type_args, =of_type, =is_alias, i: usize| -> bool {
+        i < method_type_args.len() && !(is_alias && i < of_type && method_type_args[i].is_void())
+    };
+    if !(0usize..def.generic_params.len()).all(is_given) {
         let inf = mono::infer::Inference::new(self, def.generic_params);
         for (i, ty) in method_type_args.iter().enumerate() {
-            if !ty.is_void() {
+            if is_given(i) {
                 inf.bind(i, ty);
             }
         }
@@ -270,9 +270,21 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         self.caller_type_map = caller_type_map;
         mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
         self.caller_type_map = Option::none();
-        for (i, param) in def.generic_params.iter().enumerate() {
-            if !inf.found[i] && param.default_ty.is_none() {
-                return Option::some(self.uninferred_call(def, expr, 0));
+        let is_missing = |=def, i: usize, inf: &mono::infer::Inference| -> bool {
+            !inf.found[i] && def.generic_params[i].default_ty.is_none()
+        };
+        // If the call does not say it all, those of the alias are meant: also instead of the
+        // defaults, and of what was only inferred from the arguments (a `1` is any integer).
+        if (0usize..def.generic_params.len()).any(|=is_missing, &inf, i: usize| -> bool { is_missing(i, &inf) }) {
+            for i in 0usize..def.generic_params.len() {
+                let implied = if !is_given(i) { self.alias_argument(defered, def, i) } else { Option::none() };
+                if implied.is_some() {
+                    inf.found[i] = false;
+                    inf.bind(i, implied.unwrap());
+                }
+                if is_missing(i, &inf) {
+                    return Option::some(self.uninferred_call(def, expr, 0));
+                }
             }
         }
         method_type_args = inf.types;
@@ -684,7 +696,7 @@ fn build_dyn_vtable_ref(self: &mut Mono, impl_ty: &IrTy, protos_tuple: &IrTy) ->
 
         for proto_method in proto.methods.iter_ref() {
             let fn_def = self.method_def(impl_ty, proto_method.name).unwrap();
-            let matched = self.protocol_method_args(fn_def, proto_method, proto, proto_args);
+            let matched = self.protocol_method_args(impl_ty, fn_def, proto_method, proto, proto_args);
             if matched.is_err() {
                 // (Already reported, by the conversion to the `dyn` type.)
                 return Option::none();

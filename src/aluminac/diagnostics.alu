@@ -684,6 +684,10 @@ impl DiagnosticContext {
         })
     }
 
+    fn is_in_program(self: &DiagnosticContext, span: Span) -> bool {
+        !span.is_empty() && (span.file_id as usize) < self.files.len() && !self.files[span.file_id as usize].in_sysroot
+    }
+
     /// The diagnostics to show (their indexes).
     fn shown(self: &DiagnosticContext) -> std::collections::Vector<usize> {
         let shown: std::collections::Vector<usize> = std::collections::Vector::new();
@@ -691,6 +695,10 @@ impl DiagnosticContext {
         // the first one is shown (generic code gives them for each instance).
         // (An error can be where a lint is, which may be allowed.)
         let prev: Option<&CodeDiagnostic> = Option::none();
+        // The errors in the program that are shown, by kind and place: other instances of a
+        // generic function mostly have the same ones.
+        let seen: std::collections::HashSet<(i32, u32, u32, u32, u32)> = std::collections::HashSet::new();
+        defer seen.free();
         // Whether the last diagnostic is not shown (nor are its notes).
         let skipped = false;
         for (i, diag) in self.errors.iter_ref().enumerate() {
@@ -699,7 +707,9 @@ impl DiagnosticContext {
             }
             // (Each expansion of a macro is a place of its own.)
             let same = prev.is_some() && prev.unwrap().kind == diag.kind && prev.unwrap().span == diag.span
-                && prev.unwrap().level == diag.level && prev.unwrap().lint == diag.lint;
+                && prev.unwrap().level == diag.level && prev.unwrap().lint == diag.lint
+                || diag.level == DiagLevel::Error && !diag.attached && self.is_in_program(diag.span)
+                && !seen.insert((diag.kind as i32, diag.span.file_id, diag.span.start, diag.span.end, diag.span.expansion));
             if !diag.attached {
                 skipped = same || diag.level == DiagLevel::Allowed
                     || diag.level == DiagLevel::Warning && diag.lint == "unused_variable" && self.has_error_in_statement(diag.span);

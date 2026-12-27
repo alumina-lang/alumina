@@ -373,7 +373,19 @@ fn find_refs_in_static(self: &mut Mono, idx: usize, expr: &Expr, is_value: bool)
         ExprTag::Let => {
             if expr.opt_expr().is_some() { self.find_refs_in_static(idx, expr.opt_expr().unwrap(), false); }
         }
-        ExprTag::FieldAccess, ExprTag::TupleIndex, ExprTag::Index => self.find_refs_in_static(idx, expr.lhs(), false),
+        ExprTag::Index => {
+            // (`[1, 2, 3][..]` points to the array, see `lower_index`.)
+            let is_slice = expr.rhs().tag == ExprTag::Range;
+            let of = expr.lhs();
+            while of.tag == ExprTag::FieldAccess || of.tag == ExprTag::TupleIndex || of.tag == ExprTag::Index && of.rhs().tag != ExprTag::Range {
+                of = of.lhs();
+            }
+            if is_slice && (of.tag == ExprTag::ArrayLit || of.tag == ExprTag::StructLit || of.tag == ExprTag::TupleLit) {
+                self.ctx.refs_in_statics.insert((idx, expr.lhs() as usize), is_value);
+            }
+            self.find_refs_in_static(idx, expr.lhs(), is_value && is_slice);
+        }
+        ExprTag::FieldAccess, ExprTag::TupleIndex => self.find_refs_in_static(idx, expr.lhs(), false),
         _ => {}
     }
 }
