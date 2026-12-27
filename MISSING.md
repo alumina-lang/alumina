@@ -10,10 +10,10 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
 - On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
 - A pointer to a variable in the initializer of a static points to memory that is gone: `static P: &i32 = { let v = 7; &v };` (pointers to literals and other values are fine)
-- A `#[thread_local]` static whose initializer calls a function that keeps a pointer to a literal (`W::new(&[1, 2, 3])`) is an error (other statics can do that)
-- If the size of one type is in the definition of another and that one has a pointer to the first, it depends on which is used first whether "the size of `B` is needed to define it" is reported
-- An associated function through a type alias (`type I = G<i32>;`) can be called (`I::n()`), but as a value (`let f = I::n;`), it needs a type hint
-- If a macro uses an argument twice and it is wrong for both, only the first error is shown
+- A `#[thread_local]` static whose initializer calls a function that keeps a pointer to a literal (`W::new(&[1, 2, 3])`, but not a string) is an error (other statics can do that)
+- If the definition of `A` has the size of `B` in it, and `B` has a pointer to `A` (`struct A { n: [u8; size_of::<B>()] }`, `struct B { a: &A }`), it works if `A` is used first, but if `B` is, the error is "the size of `B` is needed to define it"
+- The type arguments of a generic type are ignored if its associated function is used as a value: with `type I = G<i32>;`, `I::n()` can be called, but `let f = I::n;` (or `G::<i32>::n`) is the error "type hint required". `G::n::<i32>` works
+- If a macro uses an argument twice and its type is wrong in both places, only the first error is shown
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
 
@@ -30,7 +30,7 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - a coherent story for operator overloading
 - `use` of all members of an enum (`use E::*;`)
 - Strings over several lines
-- Ranges that are not written in the index: `let r = 0..2; a[r]`
+- Indexing with a range that is in a variable: `let r = 0..2; a[r]`
 - `dyn` pointers for certain builtin protocols. Specifically `dyn Callable<...>` would be very useful for being type-erased closures.
 - get rid of println! and eprintln! in const-eval, give them separate names
 
