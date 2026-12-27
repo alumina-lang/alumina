@@ -72,6 +72,8 @@ struct CodegenCtx {
 
     // The compilation target (drives ABI-specific lowering).
     target: Target,
+    /// Which functions keep the frame pointer (LLVM's attribute `frame-pointer`)
+    frame_pointers: Option<&[u8]>,
 
     // Optimization level
     opt_level: main::OptLevel,
@@ -264,6 +266,7 @@ impl CodegenCtx {
             isize_type: i64_type,  // TODO: use pointer size to pick correct width
             pointer_size: pointer_size,
             target: *target,
+            frame_pointers: Option::none(),
             opt_level: opt_level,
             debug_enabled: debug_enabled,
             di_builder: di_builder,
@@ -768,6 +771,15 @@ impl CodegenCtx {
         }
 
         // Set attributes
+        if self.frame_pointers.is_some() {
+            let value = self.frame_pointers.unwrap();
+            let attr = LLVMCreateStringAttribute(
+                self.context,
+                &"frame-pointer"[0] as &libc::c_char, 13u32,
+                &value[0] as &libc::c_char, value.len() as u32
+            );
+            LLVMAddAttributeAtIndex(llvm_fn, 0xFFFFFFFFu32, attr); // function index
+        }
         for attr in ir_fn.attributes.iter_ref() {
             switch attr.tag {
                 AttrTag::NoReturn => {
@@ -886,6 +898,9 @@ impl CodegenCtx {
 
         if ir_global.is_const {
             LLVMSetGlobalConstant(global, 1i32);
+        }
+        if ir_global.is_not_linkable {
+            LLVMSetExternallyInitialized(global, 1i32);
         }
 
         // Thread local and export attributes
@@ -1562,12 +1577,22 @@ fn generate(
     target_cpu: Option<&[u8]>,
     test_mode: bool,
     debug_enabled: bool,
+    // For `std::runtime::stack_trace`, which is in debug builds
+    keep_frame_pointers: bool,
     opt_level: main::OptLevel,
     // Without the bodies of functions: to find the constants that cannot be
     // evaluated.
     only_constants: bool,
 ) -> CodegenCtx {
     let ctx = CodegenCtx::new(arena, diag, module_name, target, target_cpu, debug_enabled, opt_level);
+    ctx.frame_pointers = if keep_frame_pointers {
+        Option::some("all")
+    } else if target.os == aluminac::target::Os::MacOs && target.arch == Arch::AArch64 {
+        // The platform's ABI has them.
+        Option::some("non-leaf")
+    } else {
+        Option::none()
+    };
 
     // Phase 1: Declare all struct types (forward declarations)
     for struct_ref in unit.structs.iter_ref() {

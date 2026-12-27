@@ -191,7 +191,7 @@ impl slice {
         } else if runtime::in_const_context() {
             intrinsics::const_alloc::<T>(len)
         } else {
-            libc::malloc(size_of::<T>() * len) as &mut T
+            internal::allocate::<T>(len)
         };
 
         from_raw(ptr, len)
@@ -220,7 +220,7 @@ impl slice {
             }
             ptr
         } else {
-            libc::calloc(len, size_of::<T>()) as &mut T
+            internal::allocate_zeroed::<T>(len)
         };
 
         from_raw(ptr, len)
@@ -256,7 +256,7 @@ impl slice {
             slice.free();
             new
         } else {
-            libc::realloc(slice._ptr as &mut void, size_of::<T>() * len) as &mut T
+            internal::reallocate(slice, len)
         };
 
         from_raw(ptr, len)
@@ -635,6 +635,47 @@ impl SliceRefIterator<Ptr: builtins::Pointer> {
 mod internal {
     use builtins::{Primitive, Pointer, RangeOf};
 
+    /// What `malloc` aligns to.
+    const MALLOC_ALIGN: usize = 16;
+
+    /// Allocates memory for `len` values, aligned as their type is (`#[align(64)]`).
+    fn allocate<T>(len: usize) -> &mut T {
+        #[allow(constant_condition)]
+        if align_of::<T>() <= MALLOC_ALIGN {
+            return libc::malloc(size_of::<T>() * len) as &mut T;
+        }
+        let ptr: &mut void = null;
+        if libc::posix_memalign(&ptr, align_of::<T>(), size_of::<T>() * len) != 0 {
+            return null;
+        }
+        ptr as &mut T
+    }
+
+    fn allocate_zeroed<T>(len: usize) -> &mut T {
+        #[allow(constant_condition)]
+        if align_of::<T>() <= MALLOC_ALIGN {
+            return libc::calloc(len, size_of::<T>()) as &mut T;
+        }
+        let ptr = allocate::<T>(len);
+        if ptr != null {
+            libc::memset(ptr as &mut void, 0, size_of::<T>() * len);
+        }
+        ptr
+    }
+
+    fn reallocate<T>(slice: &mut [T], len: usize) -> &mut T {
+        #[allow(constant_condition)]
+        if align_of::<T>() <= MALLOC_ALIGN {
+            return libc::realloc(slice._ptr as &mut void, size_of::<T>() * len) as &mut T;
+        }
+        let ptr = allocate::<T>(len);
+        if ptr != null {
+            libc::memcpy(ptr as &mut void, slice._ptr as &void, size_of::<T>() * cmp::min(slice._len, len));
+            libc::free(slice._ptr as &mut void);
+        }
+        ptr
+    }
+
     #[cfg(any(debug, bounds_checks))]
     #[cold]
     #[inline(never)]
@@ -727,6 +768,32 @@ mod internal {
     #[track_caller]
     fn division_by_zero() -> ! {
         panic!("division by zero")
+    }
+
+    /// Check of the right operand of shifts.
+    ///
+    /// Compiler will convert `a << b` to `a << shift_amount::<A, B>(b)` (and similar for `>>`), if
+    /// this function exists.
+    #[cfg(debug)]
+    #[lang(shift_amount)]
+    #[inline(always)]
+    #[track_caller]
+    #[allow(unnecessary_cast)]
+    fn shift_amount<T: builtins::Integer, U: builtins::Integer>(amount: U) -> U {
+        // (A negative one is a large one.)
+        if amount as usize >= size_of::<T>() * 8 {
+            shift_too_large(amount as i128, size_of::<T>() * 8);
+        }
+
+        amount
+    }
+
+    #[cfg(debug)]
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn shift_too_large(amount: i128, bits: usize) -> ! {
+        panic!("shift by {}, but the integer has only {} bits", amount, bits)
     }
 
     /// Implementation for range indexing for slices.
@@ -875,7 +942,7 @@ fn alloc<T>() -> &mut T {
     } else if runtime::in_const_context() {
         intrinsics::const_alloc::<T>(1usize)
     } else {
-        libc::malloc(size_of::<T>()) as &mut T
+        internal::allocate::<T>(1)
     }
 }
 
@@ -901,7 +968,7 @@ fn alloc_zeroed<T>() -> &mut T {
         *ret = zeroed::<T>();
         ret
     } else {
-        libc::calloc(1, size_of::<T>()) as &mut T
+        internal::allocate_zeroed::<T>(1)
     }
 }
 

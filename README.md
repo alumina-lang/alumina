@@ -205,6 +205,12 @@ This is for working on the compiler, or for systems without releases (such as mu
   ```
 - Python 3, for the tests (and lldb, for the debug information tests)
 
+On Alpine Linux, these are the packages (besides Rust and Tree-sitter), and `LLVM_CONFIG` is `/usr/lib/llvm22/bin/llvm-config`:
+
+```bash
+apk add gcc g++ musl-dev make bash coreutils curl git nodejs clang-libclang llvm22-dev llvm22-static zstd-dev zstd-static zlib-dev zlib-static python3
+```
+
 ## Building
 
 ```bash
@@ -231,11 +237,10 @@ Of a directory, all files are used, and are modules named after their path in it
 `aluminac` uses the standard library that it was installed (or built) with; `--sysroot` or the `ALUMINA_SYSROOT` environment variable give another one. Some useful options:
 
 - `--run`: run the program too, without keeping it (`aluminac --run hello.alu -- argument`)
-- `--check`: only look for errors, also in functions that are not used
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
 - `-g`: debug information (see [Debugging](#debugging))
-- `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks)
+- `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks, and backtraces when the program fails)
 - `--check`: only look for errors, also in functions that the program does not use (`--diagnostics json` prints them for other programs, such as editors)
 - `--test`: build the unit tests instead of the program (`main` is replaced by the test runner)
 - `--cfg threading`: multithreading (e.g. [`examples/threading.alu`](./examples/threading.alu))

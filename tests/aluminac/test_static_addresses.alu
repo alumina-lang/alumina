@@ -27,19 +27,38 @@ static WHOLE: (usize, i32) = (function as fn() as usize, 9);
 // (Too far away for the linker of macOS: at startup.)
 static FAR_BEFORE: usize = &NUMBER as &void as usize - 131072;
 static TAGGED: usize = &NUMBER as &void as usize + 0x1000000000000;
+static FAR_POINTER: &i32 = &VALUES as &i32 - 4000000;
+static FAR_ELEMENT: usize = &VALUES[2] as &void as usize - 131072;
 static TAGGED_POINTERS: [&i32; 2] = [(&NUMBER as &void as usize + (1usize << 48)) as &i32, &NUMBER];
+
+// (Not aligned: neither.)
+#[packed] struct Packed { a: u8, address: usize, number: &i32 }
+static PACKED: Packed = Packed { a: 1, address: &NUMBER as &void as usize, number: &NUMBER };
+#[inline(never)]
+fn read_packed(p: &Packed) -> (usize, i32) { (p.address, *p.number) }
+#[inline(never)]
+fn change(p: &mut Packed, f: &mut &i32) { p.a = 2; *f = null; }
 
 #[thread_local]
 static LOCAL: Data = Data { base: &NUMBER, size: 10 / 3 };
 
-fn main() {
+// (The main thread's.)
+#[thread_local] static EACH: i32 = 7;
+static OF_LOCAL: &i32 = &EACH;
+
+fn main(args: &[&[u8]]) {
+    if args.len() > 5 { change(&PACKED, &FAR_POINTER); }
     let address = &NUMBER as &void as usize;
     assert!(*OFFSET.base == 3 && OFFSET.size == 16);
     assert!(ADDRESS == address && AFTER - address == 4 && PAIR.0 == address && PAIR.1 == 3);
     assert!(read(&FAR_BEFORE) == address - 131072);
     assert!(read(&TAGGED) == address + 0x1000000000000);
+    assert!(read(&FAR_POINTER as &usize) == &VALUES as &void as usize - 16000000);
+    assert!(read(&FAR_ELEMENT) == &VALUES as &void as usize + 8 - 131072);
+    assert!(read_packed(&PACKED).0 == address && read_packed(&PACKED).1 == 5);
     assert!(TAGGED_POINTERS[0] as usize == address + 0x1000000000000 && TAGGED_POINTERS[1] as usize == address);
     assert!(*LOCAL.base == 5 && LOCAL.size == 3);
+    assert!(OF_LOCAL == &EACH && *OF_LOCAL == 7);
 
     let address = function as fn() as usize;
     assert!(PARTS.a == address as u32 && PARTS.b == 7 && PARTS.c == address as u16);

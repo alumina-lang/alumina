@@ -99,8 +99,7 @@ macro const_bake($arg) {
 ///     println!("[out] got {}", val.unwrap());
 /// }
 ///
-/// // Output:
-/// // [in] got 0
+/// // Output (there is no `yield` yet for the first value to come from: it only starts the coroutine)
 /// // [out] got 0
 /// // [in] got 1
 /// // [out] got 1
@@ -164,7 +163,7 @@ impl Coroutine<YieldT, RecvT> {
     ///
     /// This method can be used to send a value to the coroutine and resume its execution. The coroutine
     /// will continue executing from the point where it last yielded, or from the beginning if it has
-    /// not been started yet.
+    /// not been started yet (the value is not received by any `yield` then).
     ///
     /// If the coroutine runs to completion after the value is sent, this method will return `Option::none()`.
     /// If the coroutine yields a value, this method will return `Option::some(value)`.
@@ -295,12 +294,17 @@ mod internal {
     }
 
     macro _minicoro_check($result) {
+        // (Not only in debug builds: a stack overflow is only known after the fact.)
         let result = $result;
-        when cfg!("debug") {
-            if result != minicoro::mco_result::MCO_SUCCESS {
-                panic!("{}", ffi::CString::from_raw(minicoro::mco_result_description(result))[..]);
-            }
+        if result != minicoro::mco_result::MCO_SUCCESS {
+            coroutine_failed(result);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn coroutine_failed(result: minicoro::mco_result) -> ! {
+        panic!("{}", ffi::CString::from_raw(minicoro::mco_result_description(result))[..])
     }
 
     /// Glue code for creating a generator.
@@ -392,7 +396,7 @@ mod internal {
     macro allocate_args($argc) {
         let argc = $argc as usize;
 
-        if argc > STACK_ARGS_MAX {
+        if argc <= STACK_ARGS_MAX {
             mem::stack_alloc::<&[u8]>(argc)
         } else {
             mem::slice::alloc::<&[u8]>(argc)
@@ -414,6 +418,9 @@ mod internal {
         #[lang(entrypoint_glue)]
         fn entrypoint<UserMain: NamedFunction>(argc: libc::c_int, argv: &&libc::c_char) -> libc::c_int {
             let func = std::util::unit::<UserMain>();
+
+            #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+            stack_trace::init();
 
             #[cfg(threading)]
             std::thread::internal::threading_init();

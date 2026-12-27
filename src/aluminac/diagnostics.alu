@@ -26,8 +26,8 @@ enum LintAction {
 
 /// The names `#[allow(...)]` etc. accept (as in alumina-boot, those of all
 /// its diagnostics).
-const LINT_NAMES: [&[u8]; 148] = [
-    "index_out_of_bounds", "dangling_pointer", "bit_or_in_case",
+const LINT_NAMES: [&[u8]; 149] = [
+    "index_out_of_bounds", "shift_overflow", "dangling_pointer", "bit_or_in_case",
     "parse_error", "parse_error_missing", "unexpected", "unresolved_path", "cycle_detected",
     "duplicate_name", "invalid_literal", "invalid_char_literal", "generic_param_count_mismatch",
     "unexpected_generic_params", "et_cetera_expr_in_unsupported", "et_cetera_in_unsupported",
@@ -866,14 +866,21 @@ impl DiagnosticContext {
             end_off -= 1;
         }
         let line_bytes = file.contents[start_off..end_off];
+        // The caret starts at column `col` (1-based) and covers the span (on
+        // this line, at least one character).
+        let indent = std::cmp::min((col - 1u32) as usize, line_bytes.len());
+
+        // (Of a long line, only the part around it.)
+        let prefix: &[u8] = "";
+        if indent >= MAX_SNIPPET_COLS - 40 {
+            prefix = "... ";
+            line_bytes = line_bytes[indent - 60..];
+            indent = 60;
+        }
         let truncated = line_bytes.len() > MAX_SNIPPET_COLS;
         if truncated {
             line_bytes = line_bytes[..MAX_SNIPPET_COLS];
         }
-
-        // The caret starts at column `col` (1-based) and covers the span (on
-        // this line, at least one character).
-        let indent = (col - 1u32) as usize;
         let span_len = if span.end > span.start { (span.end - span.start) as usize } else { 1usize };
         let line_remaining = if line_bytes.len() > indent { line_bytes.len() - indent } else { 1usize };
         let caret_len = std::cmp::max(std::cmp::min(span_len, line_remaining), 1usize);
@@ -882,9 +889,9 @@ impl DiagnosticContext {
         //  76 | buf.free();
         //     | ^^^^^^^^^^
         let gutter = std::fmt::repeat(" ", count_digits(line) as usize + 1);
-        write!(f, "\n{}|\n {} | {}{}\n{}| {}{}",
-            gutter, line, line_bytes, if truncated { " ..." } else { "" },
-            gutter, std::fmt::repeat(" ", indent), std::fmt::repeat("^", caret_len))
+        write!(f, "\n{}|\n {} | {}{}{}\n{}| {}{}",
+            gutter, line, prefix, line_bytes, if truncated { " ..." } else { "" },
+            gutter, std::fmt::repeat(" ", prefix.len() + indent), std::fmt::repeat("^", caret_len))
     }
 
     fn free(self: &mut DiagnosticContext) {

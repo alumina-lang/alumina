@@ -113,6 +113,11 @@ impl ConstEvalFailure {
     fn pointer_to_local(span: Span) -> ConstEvalFailure {
         ConstEvalFailure { code: EvalError::LocalInResult, span: span, what: "expression", function: "", calls: &[] }
     }
+
+    /// For a value that is only known at run time.
+    fn run_time(span: Span) -> ConstEvalFailure {
+        ConstEvalFailure { code: EvalError::Unsupported, span: span, what: "expression", function: "", calls: &[] }
+    }
 }
 
 /// A call made during a constant evaluation.
@@ -941,14 +946,7 @@ impl ConstEvaluator {
 
         // Float -> Int
         if inner.tag == CValTag::Float && target_bt.is_integer() {
-            let f = inner.float_val();
-            let bits: u128 = if target_bt.bit_width() > 64 {
-                if target_bt.is_signed() { (f as i128) as u128 } else { f as u128 }
-            } else if target_bt.is_signed() {
-                (f as i64) as u128
-            } else {
-                (f as u64) as u128
-            };
+            let bits = saturating_int(inner.float_val(), target_bt);
             return Result::ok(ConstValue::make_bits(mask_to_width(bits, target_bt.bit_width()), target_bt));
         }
 
@@ -1957,6 +1955,34 @@ fn mask_to_width(val: u128, width: u32) -> u128 {
         return 0;
     }
     val & ((1u128 << width) - 1)
+}
+
+/// A floating point number as an integer (its bits): the nearest there is, and
+/// 0 for NaN.
+fn saturating_int(f: f64, ty: BuiltinType) -> u128 {
+    let width = ty.bit_width();
+    let half = 1u128 << (width - 1);
+    if f != f {
+        0
+    } else if ty.is_signed() {
+        if f >= half as f64 {
+            half - 1
+        } else if f <= -(half as f64) {
+            half
+        } else if width > 64 {
+            (f as i128) as u128
+        } else {
+            (f as i64) as u128
+        }
+    } else if f <= 0.0 {
+        0
+    } else if f >= 2.0 * (half as f64) {
+        (half - 1) + half
+    } else if width > 64 {
+        f as u128
+    } else {
+        (f as u64) as u128
+    }
 }
 
 /// The value of the low `width` bits of `val` as a signed integer.

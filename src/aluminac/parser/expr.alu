@@ -471,6 +471,11 @@ impl ExprParser {
         let bytes = unescaped.unwrap_or("x");
         if bytes.len() != 1 {
             self.ctx.error(node, "invalid character literal (must be a single byte)");
+            self.ctx.diag.hint(if bytes.iter().all(|b: u8| -> bool { b < 128 }) {
+                "strings are written with double quotes: `\"...\"`"
+            } else {
+                "a character that is not ASCII has several bytes: write it as a string, with double quotes"
+            });
         }
         let e = self.make_expr(ExprTag::IntLit, span);
         e._data.lit.int_val = if bytes.len() == 1 { bytes[0] as u64 } else { 0 };
@@ -599,6 +604,14 @@ impl ExprParser {
             span,
             std::fmt::format!("`{}` cannot be used as a value", path).unwrap().as_slice(),
         ));
+        // (`Vector<i32>::new()` is two comparisons.)
+        let source = self.ctx.source;
+        let end = span.end as usize;
+        if span.expansion == 0 && end + 1 < source.len() && source[end] == '<' && source[end + 1] != ' ' {
+            self.ctx.diag.hint(std::fmt::format!(
+                "type arguments in expressions follow `::`, at the end: `{0}::new::<i32>()`, or as a type `let x: {0}<i32> = {0}::new();`", path
+            ).unwrap().as_slice());
+        }
         self.alloc_void(span)
     }
 

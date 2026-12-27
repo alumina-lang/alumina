@@ -181,12 +181,6 @@ mod internal {
         extern "C" fn longjmp(buf: &jmp_buf, arg: libc::c_int) -> !;
     }
 
-    // glibc runtime backtrace support
-    #[cfg(all(debug, target_env = "gnu", not(no_backtrace), not(target_os = "android")))]
-    {
-        extern "C" fn backtrace_symbols_fd(buffer: &mut &void, size: libc::c_int, fd: libc::c_int);
-    }
-
     /// Small formatter with as few dependencies as possible.
     ///
     /// PanicFormatter has no buffering, no checking for unwritten bytes. It just writes
@@ -352,13 +346,8 @@ mod internal {
                 }
             }
 
-            #[cfg(all(debug, target_env = "gnu", not(libbacktrace), not(no_backtrace), not(target_os = "android")))]
-            {
-                // Fallback use glibc's backtrace
-                let buf: [&mut void; 128];
-                let size = libc::backtrace(&buf[0], 128);
-                backtrace_symbols_fd(&buf[0] as &mut &void, size, libc::STDERR_FILENO);
-            }
+            #[cfg(all(debug, not(libbacktrace), not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let _ = runtime::stack_trace::print_current(&formatter);
         }
 
         Result::ok(())

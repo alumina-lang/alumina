@@ -388,6 +388,24 @@ fn format_expr(tcx: TyCtxt<'_>, renames: &Renames, expr: &rustc_hir::Expr) -> St
     try_format_expr(tcx, renames, &empty, expr).unwrap_or_else(|_| "/* expr */".to_string())
 }
 
+/// The address that `!0`, `-1` and similar are, which Rust infers to be integers as large as one.
+fn literal_address(expr: &Expr<'_>) -> Option<String> {
+    let ExprKind::Unary(op, operand) = &expr.kind else {
+        return None;
+    };
+    let ExprKind::Lit(lit) = &operand.kind else {
+        return None;
+    };
+    let rustc_ast::LitKind::Int(value, _) = lit.node else {
+        return None;
+    };
+    match op {
+        hir::UnOp::Not => Some(format!("~({}usize)", value)),
+        hir::UnOp::Neg => Some(format!("-({}isize) as usize", value)),
+        _ => None,
+    }
+}
+
 /// Try to format a HIR expression as .alu syntax. Returns Err for unsupported expressions.
 fn try_format_expr(
     tcx: TyCtxt<'_>,
@@ -410,7 +428,8 @@ fn try_format_expr(
             let inner_str = try_format_expr(tcx, renames, all_type_names, inner)?;
             match op {
                 rustc_hir::UnOp::Neg => Ok(format!("-({})", inner_str)),
-                rustc_hir::UnOp::Not => Ok(format!("!({})", inner_str)),
+                // (All of them are of integers.)
+                rustc_hir::UnOp::Not => Ok(format!("~({})", inner_str)),
                 rustc_hir::UnOp::Deref => Ok(format!("*({})", inner_str)),
             }
         }
@@ -443,6 +462,9 @@ fn try_format_expr(
             let inner_str = try_format_expr(tcx, renames, all_type_names, inner)?;
             if ty_contains_infer(ty) {
                 Ok(format!("std::util::cast({})", inner_str))
+            } else if let (hir::TyKind::Ptr(_), Some(address)) = (&ty.kind, literal_address(inner)) {
+                // (`!0 as *mut c_void`: only a `usize` can become a pointer.)
+                Ok(format!("({} as {})", address, format_ty(tcx, renames, ty)))
             } else {
                 Ok(format!(
                     "({} as {})",

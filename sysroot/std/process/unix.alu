@@ -184,7 +184,7 @@ impl ExitStatus {
     /// use std::process::Command;
     /// use std::fs::Path;
     ///
-    /// let command = Command::new(Path::new("/usr/bin/false"));
+    /// let command = Command::new(Path::new("false"));
     /// let status = command.spawn().unwrap().wait().unwrap();
     ///
     /// assert_eq!(status.wait_status(), 256); // (1 << 8) | 0
@@ -203,7 +203,7 @@ impl ExitStatus {
     /// use std::process::Command;
     /// use std::fs::Path;
     ///
-    /// let command = Command::new(Path::new("/usr/bin/true"));
+    /// let command = Command::new(Path::new("true"));
     /// let status = command.spawn().unwrap().wait().unwrap();
     ///
     /// assert!(status.success());
@@ -473,7 +473,7 @@ impl Forked {
 /// use std::string::trim;
 /// use std::fs::Path;
 ///
-/// let command = Command::new(Path::new("/usr/bin/uname"))
+/// let command = Command::new(Path::new("uname"))
 ///     .stdout(Stdio::Piped)
 ///     .args(&["-s"]);
 ///
@@ -499,6 +499,9 @@ impl Command {
     use internal::ChildStdio;
     use fs::Path;
 
+    /// A command that runs the program at `path`, or if that is only a name (without a `/`), the
+    /// one of that name in the directories of the environment variable `PATH` (that of [env], if
+    /// it is set).
     fn new(path: Path) -> Command {
         Command {
             _path: path,
@@ -565,11 +568,10 @@ impl Command {
             stdout.install(libc::STDOUT_FILENO).unwrap();
             stderr.install(libc::STDERR_FILENO).unwrap();
 
-            if self._environ.is_none() {
-                libc::execv(exec_params.name(), exec_params.argv());
-            } else {
-                libc::execve(exec_params.name(), exec_params.argv(), exec_params.envp());
+            if self._environ.is_some() {
+                internal::environ = exec_params.envp() as &&libc::c_char;
             }
+            libc::execvp(exec_params.name(), exec_params.argv());
 
             // If we are here, it means exec failed, send the error back to the
             // parrent over the pipe and exit

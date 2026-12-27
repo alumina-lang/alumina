@@ -1,0 +1,40 @@
+//! `std::mem::zeroed` clears all of a union, not only its last member (which
+//! C compilers differ on).
+
+struct Large { a: u64, b: bool, c: &[u8], d: [u8; 24] }
+struct Small { a: usize }
+union LastSmall { large: Large, bytes: [u8; 56], small: Small }
+struct Outer { tag: u8, value: LastSmall }
+
+static SEEN: usize = 0;
+
+/// Leave something other than zeros where the next call's variables will be.
+#[inline(never)]
+fn make_dirty() {
+    let bytes: [u8; 4096];
+    for i in 0usize..4096 { bytes[i] = 0xaa; }
+    SEEN = &bytes as usize;
+}
+
+#[inline(never)]
+fn make_union() -> LastSmall { std::mem::zeroed() }
+
+#[inline(never)]
+fn make_outer() -> Outer {
+    let ret = std::mem::zeroed::<Outer>();
+    ret.tag = 3;
+    ret
+}
+
+#[test]
+fn test_zeroed_unions() {
+    make_dirty();
+    let value = make_union();
+    make_dirty();
+    let outer = make_outer();
+    for i in 0usize..56 {
+        assert_eq!(value.bytes[i], 0);
+        assert_eq!(outer.value.bytes[i], 0);
+    }
+    assert_eq!(outer.tag, 3);
+}

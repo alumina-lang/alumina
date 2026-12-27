@@ -674,7 +674,9 @@ fn trim(self: &[u8]) -> &[u8] {
 struct SplitIterator {
     data: &[u8],
     sep: &[u8],
-    done: bool
+    done: bool,
+    /// Whether the empty separator at the start is still to come.
+    at_start: bool
 }
 
 impl SplitIterator {
@@ -682,7 +684,8 @@ impl SplitIterator {
         SplitIterator {
             data: data,
             sep: sep,
-            done: false
+            done: false,
+            at_start: sep.is_empty()
         }
     }
 
@@ -692,7 +695,17 @@ impl SplitIterator {
             return Option::none();
         }
 
-        let pos = self.data.find(self.sep);
+        let pos = if !self.sep.is_empty() {
+            self.data.find(self.sep)
+        } else if self.at_start {
+            self.at_start = false;
+            Option::some(0usize)
+        } else if !self.data.is_empty() {
+            // There is one after each byte.
+            Option::some(1usize)
+        } else {
+            Option::none()
+        };
         if pos.is_none() {
             self.done = true;
             return Option::some(self.data);
@@ -710,6 +723,8 @@ impl SplitIterator {
 }
 
 /// Returns an iterator over the parts of the string split by the given delimiter.
+///
+/// An empty delimiter is before and after each byte: the parts of `"ab"` are `""`, `"a"`, `"b"` and `""`.
 ///
 /// ## Example
 /// ```
@@ -1191,11 +1206,18 @@ mod tests {
         assert_eq!(iter.next(), Option::some("192.168.0.1"));
         assert_eq!(iter.next(), Option::none());
 
-        let iter = "192.168.0.1".split("");
+        let iter = "19.".split("");
+        assert_eq!(iter.next(), Option::some(""));
+        assert_eq!(iter.next(), Option::some("1"));
+        assert_eq!(iter.next(), Option::some("9"));
+        assert_eq!(iter.next(), Option::some("."));
+        assert_eq!(iter.next(), Option::some(""));
+        assert_eq!(iter.next(), Option::none());
+
+        let iter = "".split("");
         assert_eq!(iter.next(), Option::some(""));
         assert_eq!(iter.next(), Option::some(""));
-        assert_eq!(iter.next(), Option::some(""));
-        // ...
+        assert_eq!(iter.next(), Option::none());
 
         let iter = "  ab c ".split(" ");
         assert_eq!(iter.next(), Option::some(""));
@@ -1274,5 +1296,10 @@ mod tests {
         defer f.free();
 
         assert_eq!(f[..] as &[u8], "192::168::0::1");
+
+        let f = "ab".replace("", "-");
+        defer f.free();
+
+        assert_eq!(f[..] as &[u8], "-a-b-");
     }
 }

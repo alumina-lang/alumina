@@ -14,22 +14,29 @@ If you have used `alumina-boot`:
 ### Language
 
 - `#[track_caller]`: a panic in a function that has it is reported where the function was called.
-- Array indexes are checked in debug mode, like those of slices, and so are the divisors of integers.
+- Array indexes are checked in debug mode, like those of slices, and so are divisions by zero and shifts by too many bits.
 - Macros can use anonymous functions.
 - Arrays are compared with the `equals` of their elements.
 - Enums are compared with their own `compare`, if they have one: with `mixin LexicographicComparable<E>;`, `E::A < E::B`.
 - A variable that is initialized with a number without a type and used as an index is a `usize`.
 - The integer in a `Result` that `main` returns is the exit code.
+- There can be any number of `const _`, which are always evaluated: `const _: () = assert!(...);` checks something at compile time.
+- Floating point numbers that do not fit into the integer that they are cast to become the nearest one.
+- `std::mem::zeroed` clears all of a union, also with `alumina-boot` and C compilers that only clear the member initialized last.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
-- `write!` and `writeln!` to a file or another stream return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
+- `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
 - Inserting past the end of a `Vector` panics in debug mode.
+- In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- `Command` finds programs by their name in `PATH`.
+- Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
+- `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA` and others in `libc` work.
 
 ### Tools
 

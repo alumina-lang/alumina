@@ -15,6 +15,7 @@ pub enum Lang {
 
     ArrayIndex,
     Divisor,
+    ShiftAmount,
 
     RangeFull,
     RangeFrom,
@@ -167,6 +168,7 @@ impl TryFrom<&str> for Lang {
 
             "array_index" => Ok(Lang::ArrayIndex),
             "divisor" => Ok(Lang::Divisor),
+            "shift_amount" => Ok(Lang::ShiftAmount),
 
             "range_full" => Ok(Lang::RangeFull),
             "range_from" => Ok(Lang::RangeFrom),

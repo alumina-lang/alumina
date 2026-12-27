@@ -631,7 +631,7 @@ fn main() { println!("{}", [1, 2] < [1, 3]); }
 
 # (At the place in the program, not the one in the library.)
 > error: type `P` does not match `Comparable<P>` (missing method `compare`)
-> hint: to order its values, add `fn compare(self: &P, other: &P) -> std::cmp::Ordering { ... }` and `mixin std::cmp::Comparable<P>;` to an `impl` of the type
+> hint: to order its values by all of its fields, add `mixin std::cmp::LexicographicComparable<P>;` to an `impl` of the type (instead of `DefaultEquatable`); otherwise, a `fn compare(self: &P, other: &P) -> std::cmp::Ordering { ... }` and `mixin std::cmp::Comparable<P>;`
 > note: required here in the standard library
 struct P { x: i32 }
 impl P { mixin std::cmp::DefaultEquatable<P>; }
@@ -793,6 +793,148 @@ const A: [i32; 2] = [1, 2];
 fn f(_a: &mut [i32]) {}
 fn main() { f(A); }
 
+> hint: strings are written with double quotes: `"..."`
+fn main() { let c = 'ab'; }
+
+> hint: a character that is not ASCII has several bytes: write it as a string, with double quotes
+fn main() { let c = 'é'; }
+
+> hint: `.` also goes through pointers: `p.x`
+struct P { x: i32 }
+fn main() { let p = &P { x: 1 }; println!("{}", p->x); }
+
+> hint: any function can be used at compile time, there is no `const fn`
+const fn f() -> i32 { 1 }
+fn main() { f(); }
+
+> hint: a pointer to what can be changed is already a `&mut T`: `&a`
+fn f(x: &mut i32) { *x = 1; }
+fn main() { let a = 1; f(&mut a); }
+
+> hint: bounds are given with the type parameters: `fn f<T: Protocol<T>>(...)`
+fn f<T>(x: T) -> T where T: Copy { x }
+fn main() { f(1); }
+
+> hint: a `dyn` is behind a pointer: `&dyn Protocol`
+protocol A<Self> { fn a(self: &Self); }
+fn f(x: dyn A) {}
+fn main() {}
+
+> hint: type arguments in expressions follow `::`: `S::<i32> { ... }`
+struct S<T> { x: T }
+fn main() { let s = S<i32> { x: 1 }; }
+
+> hint: type arguments in expressions follow `::`, at the end: `Vector::new::<i32>()`, or as a type `let x: Vector<i32> = Vector::new();`
+use std::collections::Vector;
+fn main() { let v = Vector<i32>::new(); }
+
+> hint: a `const` is a value, which does not change: a variable for the whole program is a `static`
+const A: i32 = 1;
+fn main() { A = 2; }
+
+> hint: it is behind a `&T` or `&[T]`, which is only for reading: that has to be a `&mut T` or `&mut [T]`
+fn f(s: &[u8]) { s[0] = 1; }
+fn main() { f("abc"); }
+
+> hint: it is `std::collections::Vector`
+use std::collections::{HashMap, Vec};
+fn main() {}
+
+# ------------------- More of what other languages have ---------------------
+
+> hint: there may be a `;` missing at the end of the line before
+fn main() {
+    println!("a")
+    println!("b");
+}
+
+> hint: there may be a `,` or an operator missing at the end of the line before
+fn f(_a: i32, _b: i32) {}
+fn main() {
+    f(1
+      2);
+}
+
+> hint: there may be a `,` or an operator missing at the end of the line before
+struct P { x: i32, y: i32 }
+fn main() {
+    let _ = P {
+        x: 1
+        y: 2
+    };
+}
+
+> warning: a shift by -1, which is negative
+fn main() { let x = 1; println!("{}", x << -1i32); }
+
+> hint: there may be a `,` missing at the end of the line before
+struct P {
+    x: i32
+    y: i32
+}
+fn main() {}
+
+> hint: a field is initialized with `x: x`
+struct P { x: i32, y: i32 }
+fn main() { let x = 1; let y = 2; let p = P { x, y }; println!("{}", p.x + p.y); }
+
+> hint: a byte is written without the `b`: `'a'`
+fn main() { println!("{}", b'A'); }
+
+> hint: strings are bytes already: `"..."`
+fn main() { println!("{}", b"abc"); }
+
+> hint: the type parameters follow the name of the type: `impl S<T> { ... }`
+struct S<T> { v: T }
+impl<T> S<T> { fn get(self: &S<T>) -> T { self.v } }
+fn main() { println!("{}", S { v: 1 }.get()); }
+
+> hint: C functions are declared one by one: `extern "C" fn f(x: i32) -> i32;`
+extern "C" { fn puts(s: &libc::c_char) -> libc::c_int; }
+fn main() {}
+
+> hint: a pointer to a function, of C too, is a `fn(i32) -> i32`
+type Cb = extern "C" fn(i32) -> i32;
+fn main() {}
+
+> hint: a string for C ends with a zero byte: `std::ffi::c_str!("hello")`
+fn main() { libc::puts("hello"); }
+
+> hint: convert the pointer: `&v as &mut void`
+fn main() { let v = [2, 1]; libc::memset(&v, 0, 8); println!("{}", v[0]); }
+
+> hint: loops have no labels: use a variable, or a function to `return` from
+fn main() { 'a: loop { break 'a; } }
+
+> hint: a number with an exponent has a decimal point: `1.0e9`
+fn main() { println!("{}", 1e9); }
+
+> hint: take the value out of it first, e.g. with `?` or `.unwrap()`: `s.unwrap().len()`
+fn main() { let s = std::fmt::format!("{}", 1); println!("{}", s.len()); }
+
+> hint: a function is converted to its address with `as usize`: `h as usize`
+extern "C" fn h(s: libc::c_int) { println!("got {}", s); }
+fn main() { libc::signal(libc::SIGUSR1, h); }
+
+> hint: variables are declared with `let x = ...;`
+fn main() { x := 3; println!("{}", x); }
+
+> hint: it is `reduce(...)`
+fn main() { println!("{}", [1, 2].iter().fold(0, |a: i32, b: i32| -> i32 { a + b })); }
+
+> hint: in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`
+struct P { x: i32 }
+fn main() { let a = P { x: 1 }; if a.x == P { x: 1 }.x { println!("y"); } }
+
+> hint: the remainder of floating point numbers is `libc::fmod(a, b)`
+fn main() { println!("{}", 5.0 % 3.0); }
+
+> hint: the error of a C function is `std::io::Error::from_errno()`, its number is `*libc::errno_location()`
+fn main() { println!("{}", libc::errno); }
+
+> warning: a shift by 32, but `i32` has only 32 bits
+fn main() { println!("{}", 1 << 32); }
+
 > hint: convert it: `n as u8`
 fn t(_x: u8) {}
 fn main() { let n = 500; t(n); }
@@ -805,7 +947,7 @@ fn main() { let n = 3; t(n); }
 fn t(_x: i32) {}
 fn main() { let a = [1, 2]; let n = 1; println!("{}", a[n]); t(n); }
 
-> hint: add `mixin std::cmp::DefaultEquatable<E>;` to an `impl` of the type, or to order its values `mixin std::cmp::LexicographicComparable<E>;`
+> hint: to order its values, add `mixin std::cmp::LexicographicComparable<E>;` to an `impl` of the type (instead of `DefaultEquatable`)
 enum E { A, B }
 fn main() { println!("{}", E::A < E::B); }
 

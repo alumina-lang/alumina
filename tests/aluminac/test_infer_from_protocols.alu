@@ -1,0 +1,58 @@
+// The type arguments that only the bounds of others mention follow from the
+// methods of these: `I: Iterator<I, T>` gives T.
+// BOOT_DIVERGES: alumina-boot needs a type hint
+// ALUMINAC_FLAGS: --sysroot sysroot
+
+use std::iter::{Iterator, Iterable};
+use std::collections::{HashMap, Vector};
+
+fn count<T, I: Iterator<I, T>>(it: I) -> usize {
+    let n = 0usize;
+    while it.next().is_some() { n += 1; }
+    n
+}
+
+fn last<I: Iterator<I, T>, T>(it: &mut I) -> Option<T> {
+    let ret: Option<T> = Option::none();
+    for x in it { ret = Option::some(x); }
+    ret
+}
+
+protocol Shape<Self, Unit> {
+    fn area(self: &Self) -> Unit;
+    fn scale(self: &Self, by: Unit) -> Self;
+}
+
+struct Square<U> { side: U }
+impl Square<U> {
+    fn area(self: &Square<U>) -> U { self.side * self.side }
+    fn scale(self: &Square<U>, by: U) -> Square<U> { Square { side: self.side * by } }
+}
+
+fn double_area<S: Shape<S, U>, U>(s: S, two: U) -> U { s.scale(two).area() }
+fn area_of<U, S: Shape<S, U>>(s: &S) -> U { s.area() }
+
+fn local<T>(value: T) -> T {
+    struct Holder { value: T }
+    impl Holder {
+        fn next(self: &mut Holder) -> Option<T> { Option::some(self.value) }
+        fn size_hint(self: &Holder) -> Option<usize> { Option::none() }
+    }
+    fn first<I: Iterator<I, E>, E>(it: I) -> E { it.next().unwrap() }
+    first(Holder { value: value })
+}
+
+fn main() {
+    assert!(count([1, 2].iter()) == 2);
+    assert!(count("abc".iter().map(|c: u8| -> bool { c == 'a' })) == 3);
+    assert!(count((0..5).iter()) == 5);
+    assert!(last(&[1u8, 7].iter()).unwrap() == 7u8);
+    let map: HashMap<i32, bool> = HashMap::new();
+    map.insert(3, true);
+    assert!(last(&map.iter()).unwrap() == (3, true));
+    let v = Vector::from_slice(&[1.5, 2.5]);
+    assert!(last(&v.iter()).unwrap() == 2.5);
+    assert!(area_of(&Square { side: 3i64 }) == 9i64);
+    assert!(double_area(Square { side: 1.5 }, 2.0) == 9.0);
+    assert!(local(true) && local(5u8) == 5u8);
+}

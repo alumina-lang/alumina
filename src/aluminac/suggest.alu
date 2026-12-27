@@ -130,6 +130,21 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
         return foreign;
     }
 
+    // (Known by another name.)
+    if module.is_some() && failing == last {
+        let other: &[u8] = switch name {
+            "Vec", "ArrayList", "List" => "Vector",
+            "VecDeque", "Queue" => "Deque",
+            "Map", "Dict", "BTreeMap", "TreeMap" => "HashMap",
+            "Set", "BTreeSet", "TreeSet" => "HashSet",
+            "String", "StringBuilder" => "StringBuf",
+            _ => "",
+        };
+        if !other.is_empty() && scopes.resolve_in_module(module.unwrap(), &[other]).is_some() {
+            return Option::some(format!("it is `{}::{}`", std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
+        }
+    }
+
     if module.is_some() && name == "self" && failing == last {
         let path = std::string::join("::", &segments[..last].iter());
         return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
@@ -438,6 +453,9 @@ fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]
     if (name == "from" || name == "from_str") && scopes.get(scope).items.contains(&"from_slice") {
         return Option::some(format!("it is `{}::from_slice(...)`", ty).unwrap().as_slice());
     }
+    if name == "errno" {
+        return foreign_value_hint(name);
+    }
     Option::none()
 }
 
@@ -450,6 +468,7 @@ fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
         "Err" => "it is `Result::err`",
         "NULL", "nullptr", "nil" => "it is `null`",
         "move" => "anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself",
+        "errno" => "the error of a C function is `std::io::Error::from_errno()`, its number is `*libc::errno_location()`",
         "print", "printf" => "print with the macro `println!`, e.g. `println!(\"{}\", x)`",
         _ => return Option::none(),
     };
@@ -516,6 +535,16 @@ impl SyntaxErrorPlace {
         self.source[start..last.unwrap() + 1]
     }
 
+    /// The last character that is no space before the word before the error.
+    fn char_before_word(self: &SyntaxErrorPlace) -> u8 {
+        let last = self.before();
+        if last.is_none() {
+            return 0;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: last.unwrap() + 1 - self.word_before().len(), end: self.end };
+        place.char_before()
+    }
+
     /// Whether it is the first thing in braces that follow the name of a type.
     fn is_in_struct_literal(self: &SyntaxErrorPlace) -> bool {
         let brace = self.before();
@@ -523,8 +552,21 @@ impl SyntaxErrorPlace {
             return false;
         }
         let place = SyntaxErrorPlace { source: self.source, start: brace.unwrap(), end: self.end };
-        let last = place.char_before();
-        last == '>' || SyntaxErrorPlace::is_word(last)
+        let name = place.word_before();
+        self.is_after_type_arguments()
+            || !name.is_empty() && !is_unfinished(name) && !std::string::contains(" if while switch when for in ", format!(" {} ", SyntaxErrorPlace { source: self.source, start: place.before().unwrap() + 1 - name.len(), end: self.end }.word_before()).unwrap().as_slice())
+    }
+
+    /// Whether it is in the braces after type arguments (`S<i32> {`).
+    fn is_after_type_arguments(self: &SyntaxErrorPlace) -> bool {
+        let brace = self.before();
+        if brace.is_none() || self.source[brace.unwrap()] != '{' {
+            return false;
+        }
+        let place = SyntaxErrorPlace { source: self.source, start: brace.unwrap(), end: self.end };
+        let last = place.before().unwrap_or(0);
+        // (Not a comparison, which has spaces around it.)
+        self.source[last] == '>' && last > 0 && !self.source[last - 1].is_whitespace()
     }
 
     /// The first position after the error that is no space.
@@ -558,6 +600,27 @@ impl SyntaxErrorPlace {
         SyntaxErrorPlace { source: self.source, start: i, end: i }.statement_word()
     }
 
+    /// Whether it is directly in parentheses, brackets, or a struct literal,
+    /// where there are commas between things.
+    fn is_in_list(self: &SyntaxErrorPlace) -> bool {
+        let depth = 0;
+        let i = self.start;
+        while i > 0 {
+            i -= 1;
+            switch self.source[i] {
+                ')', ']', '}' => depth += 1,
+                '(', '[', '{' => {
+                    if depth == 0 {
+                        return self.source[i] != '{' || SyntaxErrorPlace { source: self.source, start: i + 1, end: self.end }.is_in_struct_literal();
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The first word of the item or statement the error is in.
     fn statement_word(self: &SyntaxErrorPlace) -> &[u8] {
         let i = self.start;
@@ -567,9 +630,23 @@ impl SyntaxErrorPlace {
         self.word_at(SyntaxErrorPlace { source: self.source, start: i, end: i }.after())
     }
 
+    /// Whether there is a new line between what is before the error and it.
+    fn is_first_in_line(self: &SyntaxErrorPlace) -> bool {
+        self.before().map(|=self, i: usize| -> bool { std::string::contains(self.source[i..self.start], "\n") }).unwrap_or(false)
+    }
+
     fn char_after(self: &SyntaxErrorPlace) -> u8 {
         let i = self.after();
         if i < self.source.len() { self.source[i] } else { 0 }
+    }
+}
+
+/// Whether something has to follow a word.
+fn is_unfinished(word: &[u8]) -> bool {
+    switch word {
+        "let", "if", "while", "for", "in", "switch", "return", "as", "is", "fn", "struct", "enum", "union", "impl", "protocol",
+        "mixin", "use", "type", "const", "static", "mod", "macro", "yield", "defer", "when", "mut", "pub", "extern", "else", "loop" => true,
+        _ => false,
     }
 }
 
@@ -585,6 +662,21 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let before = place.word_before();
     let char_before = place.char_before();
     let char_after = place.char_after();
+    let item = place.enclosing_item();
+
+    // (A complete statement, or field, and then something on a new line.)
+    let in_type = item == "struct" || item == "union" || item == "enum";
+    if !word.is_empty() && word != "else" && place.is_first_in_line() && (in_type || !place.statement_word().is_empty())
+        && (SyntaxErrorPlace::is_word(char_before) || std::string::contains(")]\"'", source[place.before().unwrap()..place.before().unwrap() + 1]))
+        && !is_unfinished(before) {
+        return Option::some(if in_type {
+            "there may be a `,` missing at the end of the line before"
+        } else if place.is_in_list() {
+            "there may be a `,` or an operator missing at the end of the line before"
+        } else {
+            "there may be a `;` missing at the end of the line before"
+        });
+    }
 
     if word == "let" {
         return Option::some(if before == "if" || before == "while" {
@@ -599,13 +691,53 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             return Option::some("there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`");
         }
     }
+    if word == "where" || std::string::contains(text, " where ") {
+        return Option::some("bounds are given with the type parameters: `fn f<T: Protocol<T>>(...)`");
+    }
+    if text.starts_with("const fn ") || before == "const" && word == "fn" {
+        return Option::some("any function can be used at compile time, there is no `const fn`");
+    }
+    if text.starts_with("->") && !place.word_at(start + 2).is_empty() && place.statement_word() != "fn" && (SyntaxErrorPlace::is_word(char_before) || char_before == ')' || char_before == ']') {
+        return Option::some(format!("`.` also goes through pointers: `{}.{}`", if before.is_empty() { "x" } else { before }, place.word_at(start + 2)).unwrap().as_slice());
+    }
+    if word == "b" && end <= start + text.len() && start + 1 < source.len() && (source[start + 1] == '\'' || source[start + 1] == '"') {
+        return Option::some(if source[start + 1] == '"' { "strings are bytes already: `\"...\"`" } else { "a byte is written without the `b`: `'a'`" });
+    }
+    if text[0] == '<' && before == "impl" {
+        return Option::some("the type parameters follow the name of the type: `impl S<T> { ... }`");
+    }
+    if text[0] == '{' && char_before == '"' && place.statement_word() == "extern" {
+        return Option::some("C functions are declared one by one: `extern \"C\" fn f(x: i32) -> i32;`");
+    }
+    if word == "extern" && place.statement_word() != "extern" {
+        return Option::some("a pointer to a function, of C too, is a `fn(i32) -> i32`");
+    }
+    if start > 0 && source[start - 1] == '\'' && (before == "break" || before == "continue" || before.is_empty() && char_before == '\'') {
+        return Option::some("loops have no labels: use a variable, or a function to `return` from");
+    }
+    if text[0] == ':' && start + 1 < source.len() && source[start + 1] == '=' {
+        return Option::some("variables are declared with `let x = ...;`");
+    }
+    if word == "if" && std::string::contains(text, "= ") && std::string::contains(text, " { ") && std::string::contains(text, ": ") {
+        return Option::some("in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`");
+    }
+    if before == "dyn" {
+        return Option::some("a `dyn` is behind a pointer: `&dyn Protocol`");
+    }
+    if before == "mut" && !word.is_empty() && word != "self" && !word[0].is_digit()
+        && place.char_before_word() == '&' {
+        return Option::some(format!("a pointer to what can be changed is already a `&mut T`: `&{}`", word).unwrap().as_slice());
+    }
+    if item != "struct" && item != "union" && !word.is_empty() && place.is_after_type_arguments() {
+        // (`S<i32> { x: 1 }`)
+        return Option::some("type arguments in expressions follow `::`: `S::<i32> { ... }`");
+    }
     if (before == "mut" || before == "const") && place.start > before.len() {
         let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };
         if pointer.char_before() == '*' {
             return Option::some("pointers are `&T` and `&mut T`");
         }
     }
-    let item = place.enclosing_item();
     if item == "enum" && text[0] == '(' {
         return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
     }
@@ -619,8 +751,11 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         return Option::some("there is no `[x; n]`: declare `let a: [T; n];`, then `a[..].fill(x)`");
     }
     if text[0].is_digit() && end < source.len() && SyntaxErrorPlace::is_word(source[end]) {
+        let exponent = place.word_at(end);
         return Option::some(if source[end] == '_' {
             "numbers are written without separators"
+        } else if exponent.starts_with("e") && (exponent.len() > 1 && exponent[1].is_digit() || exponent.len() == 1 && source[end + 1] == '-') {
+            format!("a number with an exponent has a decimal point: `{}.0{}{}`", text, exponent, if exponent.len() == 1 { "-..." } else { "" }).unwrap().as_slice()
         } else {
             "a number can end in its type: `1u8`, `1i64`, `1usize`, `1.5f32`"
         });
@@ -688,7 +823,7 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let only_word = word.len() == text.len();
     let may_be_field = char_before == ',' || place.is_in_struct_literal();
     if may_be_field && !word.is_empty() && !word[0].is_digit()
-        && text.len() == word.len() + 1 && text[word.len()] == ',' {
+        && text.len() > word.len() && text[word.len()] == ',' && !in_type && item != "switch" && place.statement_word() != "fn" {
         return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
     }
     if only_word && !word[0].is_digit() {

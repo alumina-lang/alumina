@@ -108,7 +108,7 @@ $(BOOT): $(BOOT_SOURCES)
 
 boot: $(BOOT)
 
-.PHONY: lint-boot test-boot test-boot-diag test-boot-std
+.PHONY: lint-boot test-boot test-boot-diag test-boot-std test-boot-lang
 lint-boot:
 	cargo fmt -- --check
 	cargo clippy --all-targets
@@ -130,6 +130,15 @@ test-boot-std: $(BOOT)
 	$(BOOT) --debug --cfg threading --cfg test --cfg test_std --sysroot $(SYSROOT) -o $(TESTS_DIR)/boot-std.c
 	$(CC) -w -o $(TESTS_DIR)/boot-std $(TESTS_DIR)/boot-std.c -lm -lpthread
 	$(TESTS_DIR)/boot-std $(TEST_FLAGS)
+
+# The language tests, which are for both compilers.
+test-boot-lang: $(BOOT)
+	@mkdir -p $(TESTS_DIR)
+	$(BOOT) --debug --cfg threading $(CORO_FLAGS) --cfg test --sysroot $(SYSROOT) \
+		$(call alumina_modules,$(LANG_TEST_FILES),tests/,) -o $(TESTS_DIR)/boot-lang.c
+	$(CC) -w -DMINICORO_IMPL -o $(TESTS_DIR)/boot-lang -x c $(TESTS_DIR)/boot-lang.c \
+		$(SYSROOT)/std/runtime/minicoro.h -lm -lpthread
+	$(TESTS_DIR)/boot-lang $(TEST_FLAGS)
 
 ## ------------------------------ The grammar -------------------------------
 
@@ -348,7 +357,7 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 ## ---------------------------------- CI ------------------------------------
 
 .PHONY: check
-check: lint-boot test-boot test-boot-diag test-boot-std bootstrap check-node-kinds test examples
+check: lint-boot test-boot test-boot-diag test-boot-std test-boot-lang bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 

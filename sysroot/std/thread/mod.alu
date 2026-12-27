@@ -555,8 +555,13 @@ mod internal {
         let handle = &handle_func.inner;
 
         THREAD_INFO = handle.thread_info;
+        #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+        runtime::stack_trace::init_thread();
+
         if handle.catch_panic {
             set_panic_hook.invoke(|=handle, info: &panicking::PanicInfo| {
+                // (What the message has in it may be gone when the thread is joined.)
+                let _ = panicking::internal::print_panic_message(info, true);
                 handle.panicked = true;
                 handle.ret = Result::err(*info);
 

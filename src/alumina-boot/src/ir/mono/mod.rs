@@ -3910,13 +3910,23 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
     }
 
     /// The right operand of `op`, checked not to be zero if it is a division of
-    /// integers and such checks are enabled.
-    fn check_divisor(
+    /// integers, and to be less than the bits there are if it is a shift, if
+    /// such checks are enabled.
+    fn checked_operand(
         &mut self,
         op: ast::BinOp,
+        lhs_ty: ir::TyP<'ir>,
         rhs: ir::ExprP<'ir>,
         ast_span: Option<Span>,
     ) -> Result<ir::ExprP<'ir>, AluminaError> {
+        if matches!(op, ast::BinOp::LShift | ast::BinOp::RShift) {
+            // (No integer has fewer than 8 bits.)
+            let is_small = matches!(rhs.kind, ir::ExprKind::Lit(Value::USize(value)) if value < 8);
+            if is_small || self.ctx.ast.lang_item(Lang::ShiftAmount).is_err() {
+                return Ok(rhs);
+            }
+            return self.call_lang_item(Lang::ShiftAmount, [lhs_ty, rhs.ty], [rhs], ast_span);
+        }
         let is_integer = matches!(rhs.ty, ir::Ty::Builtin(b) if b.is_integer());
         if !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
             || !is_integer
@@ -3965,7 +3975,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
 
         match self.typecheck_binary(op, lhs, rhs) {
             Ok(result_ty) => {
-                let rhs = self.check_divisor(op, rhs, ast_span)?;
+                let rhs = self.checked_operand(op, lhs.ty, rhs, ast_span)?;
                 Ok(self.exprs.binary(op, lhs, rhs, result_ty, ast_span))
             }
             // Operator overloading
@@ -4052,7 +4062,7 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
             Err(e) => return Err(e).with_backtrace(&self.diag),
         }
 
-        let rhs = self.check_divisor(op, rhs, ast_span)?;
+        let rhs = self.checked_operand(op, lhs.ty, rhs, ast_span)?;
         Ok(self.exprs.assign_op(op, lhs, rhs, ast_span))
     }
 

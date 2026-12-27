@@ -6,8 +6,8 @@ use crate::common::AluminaError;
 use crate::diagnostics::DiagnosticsStack;
 use crate::ir::const_eval::Value;
 use crate::ir::{
-    Const, Expr, ExprKind, ExprP, Function, Id, IntrinsicValueKind, LocalDef, Statement, Static,
-    Ty, ValueType,
+    Const, Expr, ExprKind, ExprP, Function, Id, IntrinsicValueKind, Item, LocalDef, Statement,
+    Static, Ty, TyP, ValueType,
 };
 
 use std::fmt::Write;
@@ -21,6 +21,43 @@ pub struct FunctionWriter<'ir, 'gen> {
     debug_info: bool,
     in_const_init: bool,
     last_span: Option<Span>,
+}
+
+fn is_union(ty: TyP<'_>) -> bool {
+    match ty {
+        Ty::Item(item) => {
+            matches!(item.get(), Ok(Item::StructLike(s)) if s.is_union)
+        }
+        _ => false,
+    }
+}
+
+/// Whether it is a literal of which all is zero.
+fn is_zeroed(expr: ExprP<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Lit(value) => match value {
+            Value::Bool(v) => !v,
+            Value::U8(v) => *v == 0,
+            Value::U16(v) => *v == 0,
+            Value::U32(v) => *v == 0,
+            Value::U64(v) => *v == 0,
+            Value::U128(v) => *v == 0,
+            Value::USize(v) => *v == 0,
+            Value::I8(v) => *v == 0,
+            Value::I16(v) => *v == 0,
+            Value::I32(v) => *v == 0,
+            Value::I64(v) => *v == 0,
+            Value::I128(v) => *v == 0,
+            Value::ISize(v) => *v == 0,
+            Value::F32(v) => v.to_bits() == 0,
+            Value::F64(v) => v.to_bits() == 0,
+            _ => false,
+        },
+        ExprKind::Array(elems) => elems.iter().all(|e| is_zeroed(e)),
+        ExprKind::Tuple(inits) => inits.iter().all(|i| is_zeroed(i.value)),
+        ExprKind::Struct(inits) => inits.iter().all(|i| is_zeroed(i.value)),
+        _ => expr.ty.is_zero_sized(),
+    }
 }
 
 pub fn write_function_signature<'ir, 'gen>(
@@ -612,6 +649,21 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
                     w!(self.fn_bodies, ",");
                 }
                 w!(self.fn_bodies, "}}");
+            }
+            // (An initializer of several members of a union only sets the
+            // last one, and leaves the bytes after it as they are.)
+            ExprKind::Struct(inits)
+                if !self.in_const_init
+                    && inits.len() > 1
+                    && is_union(expr.ty)
+                    && is_zeroed(expr) =>
+            {
+                self.type_writer.add_type(expr.ty)?;
+                w!(
+                    self.fn_bodies,
+                    "({{ {} __zeroed; __builtin_memset(&__zeroed, 0, sizeof(__zeroed)); __zeroed; }})",
+                    self.ctx.get_type(expr.ty)
+                );
             }
             ExprKind::Struct(inits) => {
                 self.type_writer.add_type(expr.ty)?;

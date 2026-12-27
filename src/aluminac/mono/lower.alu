@@ -288,9 +288,9 @@ impl Mono {
     // multiple cascading failures from the same root cause used to be
     // hidden behind a !has_errors guard, which masked second-order
     // problems. Dedup in emit_all suppresses adjacent duplicate spans.
-    // Mono stack notes still fire only for the FIRST error per
-    // compilation so deep instantiation chains don't repeat on every
-    // cascading error.
+    // Mono stack notes come with the first error of the compilation, and
+    // with the first in an instance of something generic, so that they
+    // don't repeat on every cascading error.
     fn emit_diag(self: &mut Mono, diag: diagnostics::CodeDiagnostic) {
         self.emit_diag_with_notes(diag, &[]);
     }
@@ -303,14 +303,15 @@ impl Mono {
         }
         // (A note of its own has no instantiation notes.)
         // For the first error, and for one in a function of the standard
-        // library, how the program gets there.
-        let first_error = diag.level != diagnostics::DiagLevel::Note
-            && (!self.ctx.diag.has_errors || diag.level == diagnostics::DiagLevel::Error && self.ctx.is_in_sysroot(diag.span));
+        // library or in an instance, how the program gets there.
+        let is_error = diag.level == diagnostics::DiagLevel::Error;
+        let is_first = diag.level != diagnostics::DiagLevel::Note && !self.ctx.diag.has_errors;
+        let is_explained = is_error && (self.ctx.needs_explanation() || self.ctx.is_in_sysroot(diag.span)) || is_first;
         self.ctx.diag.emit(diag);
         for note in notes {
             self.ctx.diag.attach(note);
         }
-        if first_error {
+        if is_explained {
             self.ctx.emit_mono_stack_notes();
         }
     }
@@ -1338,7 +1339,7 @@ impl Mono {
         // (Only instances of generic ones can go on without an end.)
         let is_instance = !cache_key.args.is_empty();
         if is_instance {
-            self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
+            self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span }, true);
         }
         defer {
             if is_instance { self.ctx.pop_mono_frame(); }
@@ -1639,7 +1640,7 @@ impl Mono {
         }
 
         // Push mono stack frame and check depth
-        self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span });
+        self.ctx.push_mono_frame(def.name, if self.type_span.is_empty() { def.span } else { self.type_span }, !cache_key.args.is_empty());
         if self.ctx.check_mono_depth(def.span, cache_key.args) {
             self.ctx.pop_mono_frame();
             self.current_fn_name = prev_fn_name;
@@ -3380,11 +3381,11 @@ impl Mono {
                     coerced = Option::some(ir_rhs);
                 }
             }
-            let rhs = if coerced.is_some() {
-                coerced.unwrap()
-            } else {
-                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs))
-            };
+            if coerced.is_none() {
+                self.report_mismatch(ir_rhs.ty, ir_lhs.ty, ir_rhs.span, hints::comparison(self, ir_lhs, ir_rhs));
+                return Option::some(self.mk_error());
+            }
+            let rhs = coerced.unwrap();
             return self.call_lang_fn(
                 lang_name,
                 &[ir_lhs.ty],
@@ -3537,8 +3538,30 @@ impl Mono {
     }
 
     /// The right operand of `op`, checked not to be zero if it is a division of
-    /// integers and such checks are enabled.
-    fn check_divisor(self: &mut Mono, op: BinOp, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+    /// integers, and to be less than the bits there are if it is a shift, if such
+    /// checks are enabled.
+    fn checked_operand(self: &mut Mono, op: BinOp, lhs_ty: &IrTy, ir_rhs: &IrExpr, span: Span) -> &IrExpr {
+        if op == BinOp::Shl || op == BinOp::Shr {
+            if lhs_ty.tag != IrTyTag::Builtin || ir_rhs.ty.tag != IrTyTag::Builtin {
+                return ir_rhs;
+            }
+            if ir_rhs.tag == IrTag::IntLit {
+                let bits = lhs_ty.builtin().bit_width();
+                if ir_rhs.int_val_u128() < bits as u128 {
+                    return ir_rhs;
+                }
+                if !self.tentative {
+                    let is_negative = ir_rhs.ty.builtin().is_signed() && ir_rhs.signed_literal() < 0;
+                    self.emit_diag(diagnostics::CodeDiagnostic::lint(self.ctx.diag.written_span(span), "shift_overflow",
+                        if is_negative {
+                            std::fmt::format!("a shift by {}, which is negative", ir_rhs.signed_literal()).unwrap().as_slice()
+                        } else {
+                            std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()
+                        }));
+                }
+            }
+            return self.call_lang_fn("shift_amount", &[lhs_ty, ir_rhs.ty], &[ir_rhs], span).unwrap_or(ir_rhs);
+        }
         if op != BinOp::Div && op != BinOp::Rem || ir_rhs.tag == IrTag::IntLit && ir_rhs.int_val_u128() != 0
             || ir_rhs.ty.tag != IrTyTag::Builtin || !ir_rhs.ty.builtin().is_integer() {
             return ir_rhs;
@@ -3556,7 +3579,7 @@ impl Mono {
 
         let result_ty = self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, span);
         if result_ty.is_some() {
-            return self.mk_binary(op, ir_lhs, self.check_divisor(op, ir_rhs, span), result_ty.unwrap());
+            return self.mk_binary(op, ir_lhs, self.checked_operand(op, ir_lhs.ty, ir_rhs, span), result_ty.unwrap());
         }
         // Comparisons of other types go through the operator protocols
         // (`Equatable`, `Comparable`), those of arrays as slices.
@@ -3972,7 +3995,8 @@ impl Mono {
                                 Option::none()
                             });
                     } else if self.is_const_place(ir_lhs) {
-                        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to const"));
+                        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to const"),
+                            Option::some(hints::const_place(ir_lhs)));
                     }
                 }
                 // Compound assignment: typechecked as the binary operation
@@ -3985,7 +4009,7 @@ impl Mono {
                         && self.binary_result_ty(op, ir_lhs.ty, ir_rhs.ty, expr.span).is_none() {
                         self.report_invalid_binop(op, ir_lhs.ty, ir_rhs.ty, expr.span, Option::some((expr.lhs(), expr.rhs())));
                     }
-                    ir_rhs = self.check_divisor(op, ir_rhs, expr.span);
+                    ir_rhs = self.checked_operand(op, ir_lhs.ty, ir_rhs, expr.span);
                     if ir_lhs.is_simple_place() {
                         return self.mk_assign(ir_lhs, self.mk_binary(op, ir_lhs, ir_rhs, ir_lhs.ty));
                     }
@@ -4818,7 +4842,7 @@ impl Mono {
         switch lv.tag {
             CLVTag::ConstItem => {
                 let global = self.ctx.ir_globals.iter_ref().find(|=lv, g: &IrGlobal| -> bool { g.id._value == lv.id()._value })?;
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
             }
             CLVTag::Alloc => {
                 let idx = self.ctx.baked_globals.get(&lv.id()._value);
@@ -4837,6 +4861,7 @@ impl Mono {
                         is_extern: false,
                         attributes: &[],
                         const_failure: Option::none(),
+                        is_not_linkable: false,
                     });
                     // (Before the elements, which may point to it.)
                     self.ctx.baked_globals.insert(lv.id()._value, idx.unwrap());
@@ -4844,7 +4869,7 @@ impl Mono {
                     self.ctx.ir_globals[idx.unwrap()].init = Option::some(init);
                 }
                 let global = self.ctx.ir_globals[idx.unwrap()];
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
             }
             CLVTag::Index => {
                 let base = self.const_place(lv.inner())?;
@@ -5108,7 +5133,8 @@ impl Mono {
             return Result::ok(proto_args);
         }
         if candidate.params.len() != method.params.len() {
-            return Result::err(" has wrong number of parameters");
+            return Result::err(std::fmt::format!(" has {} parameters instead of {}",
+                candidate.params.len(), method.params.len()).unwrap().as_slice());
         }
         // (Tentatively: resolving types, e.g. `typeof(...)`, lowers code, which
         // must leave no diagnostics or temporaries.)
@@ -5161,12 +5187,16 @@ impl Mono {
             self.type_map.insert(params[i].id._value, inferred[i]);
         }
         for (i, param) in candidate.params.iter().enumerate() {
-            if !self.resolve_type(param.ty).same_as(expected[i]) {
-                return Result::err(" has parameters of wrong type");
+            let ty = self.resolve_type(param.ty);
+            if !ty.same_as(expected[i]) {
+                return Result::err(std::fmt::format!(" takes `{}` as `{}` instead of `{}`",
+                    self.type_name(ty), param.name, self.type_name(expected[i])).unwrap().as_slice());
             }
         }
-        if !self.resolve_type(candidate.return_type).same_as(expected_ret) {
-            return Result::err(" has a wrong return type");
+        let ret = self.resolve_type(candidate.return_type);
+        if !ret.same_as(expected_ret) {
+            return Result::err(std::fmt::format!(" returns `{}` instead of `{}`",
+                self.type_name(ret), self.type_name(expected_ret)).unwrap().as_slice());
         }
         Result::ok(inferred as &[&IrTy])
     }
@@ -5347,6 +5377,13 @@ impl Mono {
             if !self.ctx.diag.has_errors {
                 self.emit_diag(diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)));
             }
+            return self.mk_error();
+        }
+
+        // (The evaluator lets variables that it does not know pass, as those
+        // whose value is not needed.)
+        if iterable_ir.lists_variable() {
+            self.report_const_failure(Option::some(const_eval::ConstEvalFailure::run_time(expr.lhs().span)), expr.lhs().span, Option::none());
             return self.mk_error();
         }
 
@@ -7406,9 +7443,10 @@ impl Mono {
             is_extern: false,
             attributes: &[],
             const_failure: Option::none(),
+            is_not_linkable: false,
         };
         self.ctx.ir_globals.push(global);
-        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
+        self.alloc(IrExpr::of_global(ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false }))
     }
 
     /// Infer `def`'s type arguments by unifying its parameter types with the
@@ -7982,7 +8020,8 @@ impl Mono {
         }
         let global = self.ctx.ir_globals[global_idx];
 
-        self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name }))
+        let global_ref = IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: global.is_thread_local() };
+        self.alloc(IrExpr::of_global(global.ty, global_ref))
     }
 
     /// The instance of the function that the local function `id` is declared
@@ -8113,6 +8152,7 @@ impl Mono {
             is_extern: is_extern,
             attributes: def.attributes,
             const_failure: Option::none(),
+            is_not_linkable: false,
         });
         if !ty.is_void() {
             self.ctx.static_cache.insert(cache_key.stored(self.ctx.arena), idx);
@@ -8177,11 +8217,11 @@ impl Mono {
                     }
                     self.alloc(IrExpr::of(IrTag::Zeroed, ty))
                 }
-            } else if is_extern || init_ir.is_plain_constant() && !init_ir.has_arithmetic() {
+            } else if is_extern || init_ir.is_plain_constant() && !init_ir.has_arithmetic() && !init_ir.has_packed_address() {
                 init_ir
             } else {
                 // (Each thread's is initialized with a constant.)
-                let is_thread_local = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal });
+                let is_thread_local = self.ctx.ir_globals[idx].is_thread_local();
                 let is_plain = init_ir.is_plain_constant();
                 let result = if is_plain || is_thread_local { self.arithmetic_result(init_ir) } else { Option::none() };
                 let value = if result.is_some() {
@@ -8191,12 +8231,14 @@ impl Mono {
                 } else {
                     init_ir
                 };
-                if !is_thread_local && (!is_plain || !value.is_known_to_linker()) {
+                let is_linkable = value.is_known_to_linker() && !value.has_packed_address();
+                if !is_thread_local && (!is_plain || !is_linkable) {
                     // Any other static initializer runs at startup (as in
                     // alumina-boot), after those of the statics it uses, which
                     // were emitted while it was lowered. (Folding it at compile
                     // time would lose its effects, e.g. on other statics.)
                     runtime_init = Option::some(init_ir);
+                    self.ctx.ir_globals[idx].is_not_linkable = is_plain;
                 }
                 value
             });

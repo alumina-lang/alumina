@@ -8,6 +8,8 @@ Short answers to what comes up in most programs. Each example can be pasted into
 - [Types](#types)
 - [Memory](#memory)
 - [Errors](#errors)
+- [The rest of the system](#the-rest-of-the-system)
+- [Threads](#threads)
 
 # Text
 
@@ -190,7 +192,7 @@ if exists(path) {
 }
 ```
 
-Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end.
+Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end. (To that, it is a `fmt::Result`: `writeln!(&writer, ...).map_err(Error::from_fmt)?`.)
 
 ## Use the command line's arguments
 
@@ -305,6 +307,27 @@ println!("{}", numbers.iter().find_index(|x: i32| -> bool { x == 3 }).unwrap());
 ```
 
 `|=limit, ...|` uses the value of a variable around the function, `|&limit, ...|` refers to the variable itself.
+
+## Combine two sets
+
+```rust
+use std::collections::HashSet;
+
+let a: HashSet<i32> = HashSet::from_iter(&(1..=4));
+defer a.free();
+let b: HashSet<i32> = HashSet::from_iter(&(3..=6));
+defer b.free();
+
+let either = a.clone();
+defer either.free();
+either.extend(&b.iter());
+println!("{}", either.len()); // 6
+
+let both = a.clone();
+defer both.free();
+both.retain(|&b, x: &i32| -> bool { b.contains(x) });
+println!("{}", both.len()); // 2
+```
 
 # Types
 
@@ -537,3 +560,180 @@ fn main() -> Result<(), Error> {
 ```
 
 If it is an error, the program prints it and exits with 1.
+
+# The rest of the system
+
+## Call a C function
+
+Declare it with `extern "C"`. The C library's functions and types are in the module `libc` already. Text has to end with a zero byte for C: `c_str!` makes that of a constant, [`CString`](https://docs.alumina-lang.net/std/ffi/CString.html) of anything else (and gives C's strings to Alumina).
+
+```rust
+use std::ffi::{CString, c_str};
+use libc::{c_char, c_int, c_void};
+
+extern "C" fn setenv(name: &c_char, value: &c_char, overwrite: c_int) -> c_int;
+
+// A function that C can call
+extern "C" fn compare(a: &c_void, b: &c_void) -> c_int {
+    *(a as &i32) - *(b as &i32)
+}
+
+fn main() {
+    let value = CString::from_slice("blue");
+    defer value.free();
+    setenv(c_str!("COLOR"), value.ptr, 1);
+    println!("{}", CString::from_raw(libc::getenv(c_str!("COLOR")))); // blue
+
+    let numbers = [3, 1, 2];
+    libc::qsort(&numbers as &mut c_void, numbers.len(), 4, compare);
+    println!("{}", numbers[0]); // 1
+}
+```
+
+If it is in another library, the linker has to know: `aluminac main.alu --link-args "-lsqlite3"`. The [language guide](./lang_guide.md#foreign-functions) has the rest, such as calling Alumina from C.
+
+## Run another program
+
+```rust
+use std::fs::Path;
+use std::process::{Command, Stdio};
+use std::string::trim;
+
+let child = Command::new(Path::new("echo"))
+    .args(&["hello", "world"])
+    .stdout(Stdio::Piped) // (Without this, it goes where that of this program goes.)
+    .spawn()
+    .unwrap();
+let output = child.wait_with_output().unwrap();
+defer output.free();
+println!("{}", output.stdout[..].trim()); // hello world
+println!("{}", output.status.success()); // true
+```
+
+`Command::new(...).args(...).status()` only runs it and waits. Anything with pipes or `*` in it is for a shell: `Command::new(Path::new("sh")).args(&["-c", "ls *.txt | wc -l"])`.
+
+## Measure time, wait, and pick random numbers
+
+```rust
+use std::random::thread_rng;
+use std::time::{Duration, Instant};
+
+let start = Instant::now();
+libc::usleep(1000);
+assert!(start.elapsed() >= Duration::from_millis(1));
+
+let dice = thread_rng().next(1..=6);
+assert!(dice >= 1 && dice <= 6);
+
+let cards = [1, 2, 3, 4];
+thread_rng().shuffle(cards[..]);
+```
+
+## Talk over the network
+
+A server, which answers each connection in a thread of its own:
+
+```rust,no_run
+use std::io::{Error, read_line};
+use std::fmt::writeln;
+use std::net::{SocketAddr, TcpListener, TcpStream, buffered};
+use std::string::StringBuf;
+use std::thread::spawn;
+
+fn answer(socket: TcpStream) -> Result<(), Error> {
+    defer socket.close();
+    let (reader, writer) = socket.buffered(1024, 1024);
+    defer reader.free();
+    defer writer.free();
+
+    let line = StringBuf::new();
+    defer line.free();
+    if reader.read_line(&line)? {
+        writeln!(&writer, "You said: {}", line).map_err(Error::from_fmt)?;
+        writer.flush()?;
+    }
+    Result::ok(())
+}
+
+fn main() -> Result<(), Error> {
+    let listener = TcpListener::bind(&SocketAddr::parse("127.0.0.1:8080").unwrap())?;
+    defer listener.close();
+    loop {
+        let (socket, _address) = listener.accept()?;
+        spawn(|=socket| {
+            let _ = answer(socket);
+        }).detach();
+    }
+}
+```
+
+`TcpStream::connect(&address)` is the other side. [`NameLookup::resolve("example.com", 80)`](https://docs.alumina-lang.net/std/net/NameLookup.html) has the addresses of a name.
+
+# Threads
+
+Programs with threads are compiled with `--cfg threading`.
+
+## Do something in other threads
+
+```rust
+use std::thread::spawn;
+
+let numbers = [1, 2, 3, 4];
+let first = spawn(|&numbers| -> i32 { numbers[0] + numbers[1] });
+let second = spawn(|&numbers| -> i32 { numbers[2] + numbers[3] });
+println!("{}", first.join().unwrap() + second.join().unwrap()); // 10
+```
+
+`join` waits for the thread, and has what its function returned, or an error if it panicked. The variables that a thread uses have to be there until then.
+
+## Change something from several threads
+
+```rust
+use std::collections::Vector;
+use std::sync::{Atomic, Mutex, Ordering};
+use std::thread::{JoinHandle, spawn};
+
+let done: Atomic<i32> = Atomic::new(0);
+let mutex = Mutex::new();
+let results: Vector<i32> = Vector::new();
+defer results.free();
+
+let threads: Vector<JoinHandle<()>> = Vector::new();
+defer threads.free();
+for i in 0..4 {
+    threads.push(spawn(|=i, &done, &mutex, &results| {
+        done.fetch_add(1, Ordering::Relaxed);
+
+        // Only one of them at a time from here on
+        mutex.lock();
+        defer mutex.unlock();
+        results.push(i * i);
+    }));
+}
+for thread in threads.iter_mut() {
+    thread.join().unwrap();
+}
+println!("{} {}", done.load(Ordering::Relaxed), results.len()); // 4 4
+```
+
+## Send values between threads
+
+```rust
+use std::sync::channel::Channel;
+use std::thread::spawn;
+
+let channel: Channel<i32> = Channel::new(16);
+defer channel.free();
+
+let sender = spawn(|&channel| {
+    for i in 1..=3 {
+        channel.send(i * i).unwrap();
+    }
+    channel.close();
+});
+defer sender.join().unwrap();
+
+for value in channel {
+    println!("{}", value); // 1
+}
+```

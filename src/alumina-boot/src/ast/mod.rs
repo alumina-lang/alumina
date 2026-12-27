@@ -435,13 +435,18 @@ impl Item<'_> {
                 self.can_compile() && attributes.contains(&Attribute::Export)
             }
             Item::StaticOrConst(StaticOrConst {
+                name,
                 placeholders,
                 attributes,
                 in_generic,
+                is_const,
                 ..
             }) => {
                 // (Those in generic functions are compiled with the function.)
-                placeholders.is_empty() && !in_generic && attributes.contains(&Attribute::Export)
+                // `const _` is there to be evaluated.
+                placeholders.is_empty()
+                    && !in_generic
+                    && (attributes.contains(&Attribute::Export) || *is_const && *name == Some("_"))
             }
             _ => false,
         }

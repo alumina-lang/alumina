@@ -750,6 +750,17 @@ impl IrExpr {
         }
     }
 
+    /// Whether it is an array, a tuple or a struct with the value of a
+    /// variable in it.
+    fn lists_variable(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::ArrayLit, IrTag::TupleLit, IrTag::StructLit => self.children().any(|e: &IrExpr| -> bool {
+                (e.tag == IrTag::Local || e.tag == IrTag::Param) && !e.ty.is_zero_sized() || e.lists_variable()
+            }),
+            _ => false,
+        }
+    }
+
     /// Whether there is something to calculate in it (a plain constant).
     fn has_arithmetic(self: &IrExpr) -> bool {
         switch self.tag {
@@ -789,6 +800,17 @@ impl IrExpr {
         }
     }
 
+    /// Whether there may be an address in it that is not aligned, as it is in a
+    /// packed struct (the linker of macOS does not store such).
+    fn has_packed_address(self: &IrExpr) -> bool {
+        self.tag == IrTag::StructLit && self.ty.tag == IrTyTag::Struct && layout::compute_type_align(self.ty, 8) < 8 && self.has_address()
+            || self.children().any(IrExpr::has_packed_address)
+    }
+
+    fn has_address(self: &IrExpr) -> bool {
+        self.tag == IrTag::StringLit || self.linked_address_offset().is_some() || self.children().any(IrExpr::has_address)
+    }
+
     /// The value of an integer literal, by its type.
     fn signed_literal(self: &IrExpr) -> i128 {
         if self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_signed() {
@@ -806,19 +828,30 @@ impl IrExpr {
 
         switch self.tag {
             IrTag::FnRef => Option::some(0),
-            IrTag::Ref => if self.lhs().tag == IrTag::GlobalRef { Option::some(0) } else { Option::none() },
+            IrTag::Ref => {
+                // (`&X`, or `&X[2]` of an array)
+                let place = self.lhs();
+                let offset = 0i128;
+                while place.tag == IrTag::Index && place.lhs().ty.tag == IrTyTag::Array && place.rhs().tag == IrTag::IntLit {
+                    offset += place.rhs().signed_literal() * layout::compute_type_size(place.ty, 8) as i128;
+                    place = place.lhs();
+                }
+                if place.tag == IrTag::GlobalRef && !place._data.global_ref.is_thread_local { Option::some(offset) } else { Option::none() }
+            }
             IrTag::Cast => {
                 let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
                     || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() == 64;
                 if has_room { self.lhs().linked_address_offset() } else { Option::none() }
             }
             IrTag::Binary => {
+                // (That of a pointer is in elements.)
+                let unit = if self.ty.tag == IrTyTag::Pointer { layout::compute_type_size(self.ty.inner(), 8) as i128 } else { 1i128 };
                 if self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit {
-                    Option::some(self.rhs().linked_address_offset()? + self.lhs().signed_literal())
+                    Option::some(self.rhs().linked_address_offset()? + self.lhs().signed_literal() * unit)
                 } else if self.bin_op() == BinOp::Add && self.rhs().tag == IrTag::IntLit {
-                    Option::some(self.lhs().linked_address_offset()? + self.rhs().signed_literal())
+                    Option::some(self.lhs().linked_address_offset()? + self.rhs().signed_literal() * unit)
                 } else if self.bin_op() == BinOp::Sub && self.rhs().tag == IrTag::IntLit {
-                    Option::some(self.lhs().linked_address_offset()? - self.rhs().signed_literal())
+                    Option::some(self.lhs().linked_address_offset()? - self.rhs().signed_literal() * unit)
                 } else {
                     Option::none()
                 }
@@ -834,7 +867,7 @@ impl IrExpr {
         switch self.tag {
             IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
             IrTag::Void, IrTag::Zeroed, IrTag::Undef, IrTag::FnRef => true,
-            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef,
+            IrTag::Ref => self.lhs().tag == IrTag::GlobalRef && !self.lhs()._data.global_ref.is_thread_local,
             IrTag::Cast, IrTag::Unary, IrTag::Binary, IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit =>
                 self.children().all(IrExpr::is_plain_constant),
             _ => false,
@@ -873,11 +906,13 @@ impl IrFnRef {
 struct IrGlobalRef {
     id: Id,
     mangled_name: &[u8],
+    /// Each thread has its own, so its address is not known to the linker.
+    is_thread_local: bool,
 }
 
 impl IrGlobalRef {
     fn empty() -> IrGlobalRef {
-        IrGlobalRef { id: Id { _value: 0 }, mangled_name: "" }
+        IrGlobalRef { id: Id { _value: 0 }, mangled_name: "", is_thread_local: false }
     }
 }
 
@@ -933,6 +968,15 @@ struct IrGlobal {
     /// For a const whose initializer the const evaluator could not reduce:
     /// where it gave up (reported if codegen cannot fold it either).
     const_failure: Option<aluminac::const_eval::ConstEvalFailure>,
+    /// Whether its initial value is calculated at startup because the linker
+    /// cannot store it (so the optimizer must not do it before, either).
+    is_not_linkable: bool,
+}
+
+impl IrGlobal {
+    fn is_thread_local(self: &IrGlobal) -> bool {
+        self.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::ThreadLocal })
+    }
 }
 
 // === Const evaluation value types ===
