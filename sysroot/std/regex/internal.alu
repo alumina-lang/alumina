@@ -136,27 +136,16 @@ impl IntervalSet {
             return result;
         }
 
-        let prev_end = 0u32;
-
+        // Where the next gap starts
+        let start = 0u32;
         for interval in self.intervals.iter() {
-            if prev_end < interval.start {
-                // Add gap before this interval
-                if interval.start > 0 {
-                    result.intervals.push(Interval {
-                        start: if prev_end == 0 { 0 } else { prev_end + 1 },
-                        end: interval.start - 1
-                    });
-                }
+            if start < interval.start {
+                result.intervals.push(Interval { start: start, end: interval.start - 1 });
             }
-            prev_end = interval.end;
+            start = interval.end + 1;
         }
-
-        // Add gap after last interval
-        if prev_end < 0x10FFFF {
-            result.intervals.push(Interval {
-                start: prev_end + 1,
-                end: 0x10FFFF
-            });
+        if start <= 0x10FFFF {
+            result.intervals.push(Interval { start: start, end: 0x10FFFF });
         }
 
         result
@@ -1588,6 +1577,21 @@ mod tests {
         assert!(negated.contains('0' as u32));
         assert!(negated.contains(0));
         assert!(negated.contains(0x10FFFF));
+    }
+
+    #[test]
+    fn test_interval_negate_from_zero() {
+        let set = IntervalSet::single(0);
+        defer set.free();
+        set.add_interval('a' as u32, 'b' as u32);
+        let negated = set.negate();
+        defer negated.free();
+        assert!(!negated.contains(0));
+        assert!(negated.contains(1));
+        assert!(negated.contains('`' as u32));
+        assert!(!negated.contains('a' as u32));
+        assert!(!negated.contains('b' as u32));
+        assert!(negated.contains('c' as u32));
     }
 
     #[test]

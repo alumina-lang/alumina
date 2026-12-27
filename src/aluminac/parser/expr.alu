@@ -544,7 +544,7 @@ impl ExprParser {
                 e._data.macro_expr.macro_id = item.kind.id()._value;
                 return self.ctx.alloc_expr(e);
             } else {
-                return self.not_a_value(span, name);
+                return self.not_a_value(span, name, item);
             }
         } else {
             // Unresolved at parse time. When parsing a macro body, the
@@ -599,7 +599,7 @@ impl ExprParser {
 
     /// Report a path to an item that cannot be used as a value (a type,
     /// module, protocol, ...).
-    fn not_a_value(self: &ExprParser, span: Span, path: &[u8]) -> &Expr {
+    fn not_a_value(self: &ExprParser, span: Span, path: &[u8], item: scope::NamedItem) -> &Expr {
         self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!("`{}` cannot be used as a value", path).unwrap().as_slice(),
@@ -613,7 +613,7 @@ impl ExprParser {
             ).unwrap().as_slice());
         }
         // (`Point(1, 2)`)
-        if span.expansion == 0 && end < source.len() && source[end] == '(' {
+        if span.expansion == 0 && end < source.len() && source[end] == '(' && item.kind.tag == scope::NamedItemTag::Struct {
             self.ctx.diag.hint(std::fmt::format!("the value of a struct is written with the names of its fields: `{} {{ x: 1, ... }}`",
                 path).unwrap().as_slice());
         }
@@ -845,7 +845,7 @@ impl ExprParser {
                 e._data.macro_expr.macro_id = item.kind.id()._value;
                 return self.ctx.alloc_expr(e);
             } else {
-                return self.not_a_value(span, self.ctx.node_text(node));
+                return self.not_a_value(span, self.ctx.node_text(node), item);
             }
         } else {
             // Resolve through TypeAlias / GenericParam anchors that occur
@@ -2708,7 +2708,7 @@ impl ExprParser {
                             e._data.id_ref.id = item.kind.id();
                             return self.ctx.alloc_expr(e);
                         }
-                        return self.not_a_value(expr.span, expr.str_val());
+                        return self.not_a_value(expr.span, expr.str_val(), item);
                     }
                     return self.unresolved_path(expr.span, expr.str_val());
                 }

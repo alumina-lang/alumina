@@ -2575,7 +2575,8 @@ impl Mono {
     }
 
     /// For what a method returns that has a pointer to the value it is called on, if that is one of
-    /// the function, as with the iterators made from others: `xs.iter().rev()`.
+    /// the function, as with the iterators made from others: `xs.iter().rev()`. (These have its type
+    /// as an argument. A type like `struct Cursor { node: &Node }` can point to another `Node`.)
     fn check_returned_adapter(self: &mut Mono, call: &Expr) {
         if call.lhs().tag != ExprTag::FieldAccess {
             return;
@@ -2585,7 +2586,9 @@ impl Mono {
             return;
         }
         let (ty, result) = (self.lower_expr_tentative(receiver).ty, self.lower_expr_tentative(call).ty);
-        if ty.tag != IrTyTag::Struct || result.tag != IrTyTag::Struct || !result.struct_ref().fields.iter().any(|=ty, f: IrField| -> bool {
+        if ty.tag != IrTyTag::Struct || result.tag != IrTyTag::Struct || result.same_as(ty)
+            || !result.struct_ref().type_args.iter().any(|=ty, a: &IrTy| -> bool { a.same_as(ty) })
+            || !result.struct_ref().fields.iter().any(|=ty, f: IrField| -> bool {
             f.ty.tag == IrTyTag::Pointer && f.ty.inner().same_as(ty)
         }) {
             return;
