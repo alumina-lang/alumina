@@ -1694,10 +1694,15 @@ impl Mono {
             _ => self.ctx.void_ty,
         };
         let ir_inner = self.lower_expr_hinted(expr.lhs(), inner_hint);
-        if !self.tentative && self.is_ref_in_static(expr) {
+        let in_static: Option<bool> = if self.tentative { Option::none() } else { self.ref_in_static(expr) };
+        if in_static.is_some() {
             let expected = self.expected_type;
-            let is_mut = (expected.tag == IrTyTag::Pointer || expected.tag == IrTyTag::Slice) && !expected.is_const();
-            let place = self.place_in_static(ir_inner, is_mut);
+            let is_const = if expected.tag == IrTyTag::Pointer || expected.tag == IrTyTag::Slice {
+                expected.is_const()
+            } else {
+                in_static.unwrap()
+            };
+            let place = self.place_in_static(ir_inner, !is_const);
             if place.is_some() {
                 return place.unwrap();
             }

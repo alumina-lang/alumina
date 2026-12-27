@@ -31,7 +31,7 @@ If you have used `alumina-boot`:
 - `==` of structs with `DefaultEquatable`, and `as_ptr` of their fields, work in constants.
 - `#[allow(...)]` takes several lints.
 - `use module::*;` also works for a module that is declared later, imports this one, or has star imports itself, and there is a warning if there is no such module. In a function, a star import does not hide what the same block declares or imports by name nor a parameter, and of several ones the first has precedence. The module that a star import names is looked for without other star imports first. `alumina-boot` took forever when a few modules imported each other.
-- `static X: &[i32] = &[1, 2, 3];` and the like: the values that are pointed to in the initializer of a static or a constant last as long as it does. The pointers used to be invalid.
+- `static X: &[i32] = &[1, 2, 3];` and the like: literals and other values that `&` is applied to in the initializer of a static or a constant last as long as it does. The pointers used to be invalid.
 - A `mixin` is an error if the type lacks a method that the protocol requires. The linker used to find that out, if the method was used.
 - Negative values of an `enum` stay negative in casts, and the smallest integer divided by -1 is itself, also in optimized programs.
 
