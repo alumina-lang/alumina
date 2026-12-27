@@ -129,8 +129,8 @@ impl Error {
 /// assert!(!re.is_match("foobaz"));
 /// ```
 struct Regex {
-    _dfa: Dfa,
-    _nfa: Nfa,              // To find the groups in a match
+    _dfa: Option<Dfa>,      // None if it would be too large
+    _nfa: Nfa,              // To find the groups in a match, and matches without a DFA
     _num_groups: usize,     // Number of capture groups (including group 0)
 }
 
@@ -185,7 +185,7 @@ impl Regex {
     /// assert!(!re.is_match("abc123"));
     /// ```
     fn is_match(self: &Regex, text: &[u8]) -> bool {
-        self._dfa.is_match(text)
+        self.find(text).is_some()
     }
 
     /// Find the first match in the text
@@ -202,7 +202,14 @@ impl Regex {
     /// assert_eq!(result, Option::some((3usize, 6usize)));
     /// ```
     fn find(self: &Regex, text: &[u8]) -> Option<(usize, usize)> {
-        self._dfa.find(text)
+        // Try starting the match at each position
+        for start in 0usize..text.len() + 1 {
+            let end = self._match_from(text, start);
+            if end.is_some() {
+                return Option::some((start, end.unwrap()));
+            }
+        }
+        Option::none()
     }
 
     /// Check if text matches from the beginning
@@ -218,7 +225,7 @@ impl Regex {
     /// assert!(!re.match_from_start("barfoo"));
     /// ```
     fn match_from_start(self: &Regex, text: &[u8]) -> bool {
-        self._dfa.match_from(text, 0).is_some()
+        self._match_from(text, 0).is_some()
     }
 
     /// Find first match and return capture groups
@@ -251,7 +258,7 @@ impl Regex {
     /// ```
     fn captures(self: &Regex, text: &[u8]) -> Option<Captures> {
         use option::try;
-        let (start, end) = self._dfa.find(text)?;
+        let (start, end) = self.find(text)?;
 
         let tags = find_tags(&self._nfa, text, start, end, self._num_groups * 2);
         defer tags.free();
@@ -268,6 +275,15 @@ impl Regex {
             _text: text,
             _positions: positions,
         })
+    }
+
+    /// Where the longest match that starts at a position ends
+    fn _match_from(self: &Regex, text: &[u8], start: usize) -> Option<usize> {
+        if self._dfa.is_some() {
+            self._dfa._inner.match_from(text, start)
+        } else {
+            internal::match_from(&self._nfa, text, start)
+        }
     }
 
     /// @ mem::Movable::move
@@ -392,6 +408,35 @@ mod tests {
     use internal::{IntervalSet, Nfa, Dfa, DfaState, DfaTransition};
     use string::unicode;
     use collections::Vector;
+
+    #[test]
+    fn test_without_dfa() {
+        use internal::match_from;
+
+        // (Its DFA would have two million states.)
+        let re = Regex::compile("(a|b)*a((?:a|b){20})$").unwrap();
+        defer re.free();
+        assert!(re._dfa.is_none());
+        assert!(!re.is_match("bbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        let captures = re.captures("xxbabbbbbbbbbbbbbbbbbbbb").unwrap();
+        defer captures.free();
+        assert_eq!(captures.get(0).unwrap(), "babbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(captures.get(2).unwrap().len(), 20usize);
+
+        // Both ways to match give the same.
+        fn check(pattern: &[u8]) {
+            let re = Regex::compile(pattern).unwrap();
+            defer re.free();
+            for text in ["", "a", "ab", "abab", "aab\n", "ba ab", "\xc4\x8dab", "ab\xff"] {
+                for start in 0usize..text.len() + 1 {
+                    assert_eq!(re._match_from(text, start), match_from(&re._nfa, text, start));
+                }
+            }
+        }
+        for pattern in ["a*", "^(ab)+$", "(a|ab)(b|$)", ".b", "[^a]", "^", "$", "(?:a?b?){2}$"] {
+            check(pattern);
+        }
+    }
 
     #[test]
     fn test_regex_literal() {
