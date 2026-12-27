@@ -549,17 +549,19 @@ mod internal {
     /// This is the function that gets passed to `pthread_create` and it is responsible
     /// for setting up the panic handler and storing the return value of the thread.
     fn _run_thread<T, F: Fn() -> T>(arg: &mut void) -> &mut void {
-        use panicking::internal::set_panic_hook;
+        use panicking::internal::{set_panic_hook, jmp_buf, setjmp, longjmp};
 
         let handle_func = arg as &mut ThreadHandleFunc<F, T>;
         let handle = &handle_func.inner;
 
         THREAD_INFO = handle.thread_info;
         #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
-        runtime::stack_trace::init_thread();
+        let signal_stack = runtime::stack_trace::init_thread();
 
+        // (`pthread_exit` would unwind the stack, which may be that of a coroutine.)
+        let end: jmp_buf;
         if handle.catch_panic {
-            set_panic_hook.invoke(|=handle, info: &panicking::PanicInfo| {
+            set_panic_hook.invoke(|=handle, &end, info: &panicking::PanicInfo| {
                 // (What the message has in it may be gone when the thread is joined.)
                 let _ = panicking::internal::print_panic_message(info, true);
                 handle.panicked = true;
@@ -569,15 +571,20 @@ mod internal {
                     // We have been detached, we need to propagate the panic
                     handle.free();
                 } else {
-                    libc::pthread_exit(null)
+                    longjmp(&end, 1);
                 }
             }.as_callback());
         }
 
-        handle.ret = Result::ok(handle_func.callback());
-        if handle.pop() {
-            handle.free();
+        if setjmp(&end) == 0 {
+            handle.ret = Result::ok(handle_func.callback());
+            if handle.pop() {
+                handle.free();
+            }
         }
+
+        #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+        runtime::stack_trace::end_thread(signal_stack);
 
         null
     }

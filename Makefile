@@ -259,7 +259,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide check-sysroot cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -286,6 +286,10 @@ test-diag: $(ALUMINAC)
 	python3 tests/aluminac/diag_check.py $(ALUMINAC) $(TEST_FILTER)
 	python3 tests/aluminac/hint_check.py $(ALUMINAC)
 
+# All of the standard library, for each platform.
+check-sysroot: $(ALUMINAC)
+	./tests/aluminac/sysroot_check.sh $(ALUMINAC)
+
 # The extension for Visual Studio Code (needs Node.js, so it is not in `test`).
 .PHONY: test-vscode
 test-vscode: $(ALUMINAC)
@@ -304,7 +308,7 @@ test-docs: $(BUILD_DIR)/doctest
 test-guide: $(ALUMINAC)
 	python3 tests/aluminac/guide_check.py $(ALUMINAC) $(wildcard docs/*.md)
 
-test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide check-sysroot
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
@@ -388,9 +392,9 @@ install-boot: $(BOOT)
 #
 # Releases are made by .github/workflows/release.yml: for Linux in the `dist`
 # stage of the Dockerfile, on an old distribution, as they need its glibc or a
-# newer one.
+# newer one, and in the `dist-musl` stage, for distributions with musl.
 VERSION := $(shell sed -n 's/^const VERSION: .* = "\(.*\)";/\1/p' src/aluminac/main.alu)
-DIST_PLATFORM := $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))
+DIST_PLATFORM = $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))$(if $(findstring musl,$(shell (ldd --version) 2>&1)),-musl)
 DIST_NAME = aluminac-$(VERSION)-$(DIST_PLATFORM)
 DIST_DIR = $(BUILD_ROOT)/dist
 

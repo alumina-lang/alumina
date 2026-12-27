@@ -182,6 +182,8 @@ aluminac --test main.alu words.alu -o wordcount-test
 aluminac --check main.alu words.alu
 ```
 
+(Not in the tests, unless `--test` is given too.)
+
 (What a generic function does with its parameters is only checked where it is used.) With `--diagnostics json`, errors and warnings are printed for other programs to read, such as editors.
 
 ## Debug it
@@ -217,6 +219,8 @@ test: wordcount-test
 clean:
 	rm -f wordcount wordcount-test
 ```
+
+(Without `-O1` or higher, functions use much more of the stack. A program with very deep recursion may need the optimization to not run out of it.)
 
 In larger programs, put the files in a directory and give the compiler that: with `aluminac src -o program`, `src/main.alu` is the module `main`, `src/net/http.alu` is `net::http`, and `src/net/mod.alu` is `net` itself. (A `-` in a name becomes `_`. Hidden directories and links to directories are left out.) A library is used in the same way, and can be put in a module: `aluminac src json=vendor/json -o program`. (Directories also work for `--test` and `--check`.)
 

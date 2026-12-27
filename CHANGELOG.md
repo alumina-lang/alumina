@@ -2,7 +2,7 @@
 
 ## 0.1.0 (not released yet)
 
-The first release of `aluminac`, the Alumina compiler written in Alumina. It compiles to native code with LLVM 22, for Linux (x86_64 and aarch64) and macOS (arm64), and replaces `alumina-boot`, which compiles to C, as the compiler to use. `alumina-boot` stays, to build `aluminac` from nothing and for other platforms.
+The first release of `aluminac`, the Alumina compiler written in Alumina. It compiles to native code with LLVM 22, for Linux (x86_64 and aarch64, with glibc or musl) and macOS (arm64), and replaces `alumina-boot`, which compiles to C, as the compiler to use. `alumina-boot` stays, to build `aluminac` from nothing and for other platforms.
 
 If you have used `alumina-boot`:
 
@@ -23,24 +23,31 @@ If you have used `alumina-boot`:
 - There can be any number of `const _`, which are always evaluated: `const _: () = assert!(...);` checks something at compile time.
 - Floating point numbers that do not fit into the integer that they are cast to become the nearest one.
 - `std::mem::zeroed` clears all of a union, also with `alumina-boot` and C compilers that only clear the member initialized last.
+- The type of an `if` or a `switch` does not depend on the order of its branches: `if a { 0 } else { n }` has the type of `n` either way.
+- A `use` inside an `impl` is there for the methods too: `use std::string::trim;`, and then `text.trim()`.
+- A type whose size is needed to define it, and a constant with the address of a `#[thread_local]`, are errors. They used to end the compiler, or make programs that crash.
+- Structs are passed to and from C functions as C does it also when the registers for arguments run out and to variadic functions, and so are integers of less than 32 bits.
 
 ### Standard library
 
-- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- New: `first`, `last` and `reverse` of slices; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of unsigned integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- `Regex::compile` says what is wrong with a pattern, and where. It accepted some that are not valid, such as `a)`.
 - `precision(n)` formats floating point numbers with a number of digits.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
 - Writing to a socket that the other end has closed is an error. It used to end the program with a signal.
 - Inserting past the end of a `Vector` panics in debug mode.
-- In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
 - `Command` finds programs by their name in `PATH`.
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
-- `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA` and others in `libc` work.
+- `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major` and others in `libc` work; `BufferedReader::read_exact` compiles; `print!("{{}}")` without arguments prints `{}`; a panic in a coroutine that runs in a thread is that of the thread.
 
 ### Tools
 
-- Many errors come with a hint of what to write instead, and a warning tells when a function returns a pointer to one of its variables.
+- Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables, or reads a variable that has no value yet.
+- An import that does not exist is an error in functions too, also if it is not used.
+- The compiler leaves other object files alone: `aluminac main.alu -o main` used to overwrite `main.o`.
 - The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.

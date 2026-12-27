@@ -21,12 +21,14 @@ if ! command -v cc >/dev/null || ! command -v curl >/dev/null; then
     if command -v apt-get >/dev/null; then
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends gcc libc6-dev curl ca-certificates >/dev/null
+    elif command -v apk >/dev/null; then
+        apk add --quiet gcc musl-dev curl
     else
         dnf install -y -q gcc curl
     fi
 fi
 
-version="$(ls "$archives" | sed -n 's/^aluminac-\(.*\)-[a-z0-9_]*-[a-z]*\.tar\.gz$/\1/p' | head -n 1)"
+version="$(ls "$archives" | sed -e 's/^aluminac-//' -e 's/-x86_64-.*//' -e 's/-aarch64-.*//' | head -n 1)"
 releases="$dir/repository/releases"
 mkdir -p "$releases/latest/download" "$releases/download"
 echo "$version" > "$releases/latest/download/VERSION"

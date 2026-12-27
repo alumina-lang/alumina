@@ -818,25 +818,52 @@ impl CodegenCtx {
         llvm_fn
     }
 
-    /// The attributes a signature's parameters take: `sret` for the result's
-    /// buffer, and on x86_64 `byval` for aggregates passed through memory (on
-    /// AArch64 a plain pointer is the convention). On a function, or with
-    /// `call_site` on a call.
+    /// The attributes of a signature's parameters and result: `sret` for the
+    /// result's buffer, on x86_64 `byval` for aggregates passed through memory
+    /// (on AArch64 a plain pointer is the convention), and how small integers
+    /// are extended. On a function, or with `call_site` on a call.
     fn add_abi_attributes(self: &mut CodegenCtx, value: LLVMValueRef, sig: &codegen::abi::Signature, call_site: bool) {
         if sig.sret {
-            let kind = LLVMGetEnumAttributeKindForName(&"sret\0"[0] as &libc::c_char, 4usize);
-            let attr = LLVMCreateTypeAttribute(self.context, kind, sig.ret_original);
-            if call_site { LLVMAddCallSiteAttribute(value, 1u32, attr); } else { LLVMAddAttributeAtIndex(value, 1u32, attr); }
+            self.add_type_attribute(value, 1u32, "sret", sig.ret_original, call_site);
+        } else {
+            self.add_extension(value, 0u32, sig.ret.extension, call_site);
         }
-        if self.uses_byval_attr() {
-            let kind = LLVMGetEnumAttributeKindForName(&"byval\0"[0] as &libc::c_char, 5usize);
-            for (i, p) in sig.params.iter().enumerate() {
-                if p.how == codegen::abi::Pass::Indirect {
-                    let attr = LLVMCreateTypeAttribute(self.context, kind, sig.originals[i]);
-                    let index = sig.param_index(i) + 1u32;
-                    if call_site { LLVMAddCallSiteAttribute(value, index, attr); } else { LLVMAddAttributeAtIndex(value, index, attr); }
-                }
+        for (i, p) in sig.params.iter().enumerate() {
+            let index = sig.param_index(i) + 1u32;
+            self.add_extension(value, index, p.extension, call_site);
+            if p.how == codegen::abi::Pass::Indirect && self.uses_byval_attr() {
+                self.add_type_attribute(value, index, "byval", sig.originals[i], call_site);
             }
+            if p.stack_align.is_some() {
+                self.add_enum_attribute(value, index, "alignstack", p.stack_align.unwrap() as u64, call_site);
+            }
+        }
+    }
+
+    fn add_extension(self: &mut CodegenCtx, value: LLVMValueRef, index: u32, extension: codegen::abi::Extension, call_site: bool) {
+        switch extension {
+            codegen::abi::Extension::Sign => self.add_enum_attribute(value, index, "signext", 0, call_site),
+            codegen::abi::Extension::Zero => self.add_enum_attribute(value, index, "zeroext", 0, call_site),
+            _ => {}
+        }
+    }
+
+    fn add_enum_attribute(self: &mut CodegenCtx, value: LLVMValueRef, index: u32, name: &[u8], argument: u64, call_site: bool) {
+        let kind = LLVMGetEnumAttributeKindForName(&name[0] as &libc::c_char, name.len());
+        self.add_attribute(value, index, LLVMCreateEnumAttribute(self.context, kind, argument), call_site);
+    }
+
+    fn add_type_attribute(self: &mut CodegenCtx, value: LLVMValueRef, index: u32, name: &[u8], ty: LLVMTypeRef, call_site: bool) {
+        let kind = LLVMGetEnumAttributeKindForName(&name[0] as &libc::c_char, name.len());
+        self.add_attribute(value, index, LLVMCreateTypeAttribute(self.context, kind, ty), call_site);
+    }
+
+    /// (0 is the result, and the parameters are counted from 1.)
+    fn add_attribute(self: &mut CodegenCtx, value: LLVMValueRef, index: u32, attribute: LLVMAttributeRef, call_site: bool) {
+        if call_site {
+            LLVMAddCallSiteAttribute(value, index, attribute);
+        } else {
+            LLVMAddAttributeAtIndex(value, index, attribute);
         }
     }
 

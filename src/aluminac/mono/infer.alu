@@ -123,6 +123,57 @@ fn has_default_type(e: &Expr) -> bool {
     }
 }
 
+/// The type the first of an expression's branches with a type of its own has,
+/// if those before it only have a default one or none (`if c { 0 } else { n }`,
+/// `if c { null } else { &x }`): what these are then meant to be. Void if there
+/// is no such branch, or the first one decides.
+fn type_of_branches(m: &mut Mono, branches: &[&Expr]) -> &IrTy {
+    let candidates: Vector<&Expr> = Vector::new();
+    defer candidates.free();
+    for branch in branches {
+        add_values(branch, &candidates);
+    }
+    if candidates.is_empty() || !has_default_type(candidates[0]) && !has_no_type(candidates[0]) {
+        return m.ctx.void_ty;
+    }
+    for value in candidates {
+        if has_default_type(value) || has_no_type(value) {
+            continue;
+        }
+        let ty = m.lower_expr_tentative(value).ty;
+        if !m.tentative_incomplete && !ty.is_never() {
+            return ty;
+        }
+    }
+    m.ctx.void_ty
+}
+
+/// The expressions whose value `e` can have, by its branches. (Those in a block
+/// with other statements are not taken out of it.)
+fn add_values(e: &Expr, values: &mut Vector<&Expr>) {
+    switch e.tag {
+        ExprTag::If => {
+            if e.opt_expr().is_some() {
+                add_values(e.lhs(), values);
+                add_values(e.opt_expr().unwrap(), values);
+            }
+        }
+        ExprTag::Switch => {
+            for arm in e.switch_arms() {
+                add_values(arm.body, values);
+            }
+        }
+        ExprTag::Block => {
+            if e.args().len() == 1 {
+                add_values(e.args()[0], values);
+            } else if !e.args().is_empty() {
+                values.push(e);
+            }
+        }
+        _ => values.push(e),
+    }
+}
+
 /// Whether an untyped constant is a floating point one.
 fn is_float_constant(e: &Expr) -> bool {
     switch e.tag {
@@ -293,8 +344,7 @@ fn from_protocols(m: &mut Mono, inf: &mut Inference) {
         for bound in param.bounds {
             if bound.tag != TyTag::Generic || bound.inner().tag != TyTag::Named
                 || !bound.elems().iter().any(|=inf, arg: &Ty| -> bool {
-                    let p = inf.parameter(arg);
-                    p.is_some() && !inf.found[p.unwrap()]
+                    mono::lower::mentions_unknown_param(arg, inf.params, inf.found)
                 }) {
                 continue;
             }

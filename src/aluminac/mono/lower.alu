@@ -1402,6 +1402,8 @@ impl Mono {
         // Now resolve field types (may recurse back to this struct via pointer fields)
         let fields = self.ctx.arena.alloc_slice::<IrField>(def.fields.len());
         let is_zst = true;
+        self.ctx.structs_in_progress.push(result);
+        defer self.ctx.structs_in_progress.pop();
         for i in 0usize..def.fields.len() {
             let field_ty = self.resolve_type(def.fields[i].ty);
             // (A field that contains the struct, not through a pointer.)
@@ -1897,6 +1899,9 @@ impl Mono {
         }
 
         self.current_fn_idx = prev_fn_idx;
+        if body.is_some() {
+            mono::uninit::check(self, body.unwrap());
+        }
 
         // Back to the caller's generic context.
         self.type_map.free();
@@ -1992,7 +1997,7 @@ impl Mono {
     /// (`coroutine_yield` is true when the coroutine is being cancelled).
     fn lower_yield(self: &mut Mono, expr: &Expr) -> &IrExpr {
         if self.in_defer {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot yield inside a defered expression"));
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot yield inside a deferred expression"));
             return self.mk_error();
         }
         if self.yield_type.is_none() {
@@ -3477,7 +3482,15 @@ impl Mono {
         let dyn_id = self.ctx.get_lang_item("dyn");
         let coerce_to_dyn = outer_expected.tag == IrTyTag::Struct
             && dyn_id.is_some() && outer_expected.struct_ref().id._value == dyn_id.unwrap();
-        let hint = outer_expected;
+        let hint = if outer_expected.is_void() {
+            let branches = self.ctx.arena.alloc_slice::<&Expr>(arms.len());
+            for (i, arm) in arms.iter().enumerate() {
+                branches[i] = arm.body;
+            }
+            mono::infer::type_of_branches(self, branches)
+        } else {
+            outer_expected
+        };
         let bodies: Vector<&IrExpr> = Vector::new();
         defer bodies.free();
         let default_idx: Option<usize> = Option::none();
@@ -4076,9 +4089,13 @@ impl Mono {
             };
 
         // Both branches get the if's hint; lacking one, the else branch
-        // gets the then branch's type (as in alumina-boot).
+        // gets the then branch's type (as in alumina-boot), and the then
+        // branch the else branch's if it has none of its own.
         let ir_then = if propagate {
             self.lower_expr_adapted(expr.lhs(), outer_expected)
+        } else if outer_expected.is_void() && expr.opt_expr().is_some() {
+            let hint = mono::infer::type_of_branches(self, &[expr.lhs(), expr.opt_expr().unwrap()]);
+            self.lower_expr_hinted(expr.lhs(), hint)
         } else {
             self.lower_expr_hinted(expr.lhs(), outer_expected)
         };
@@ -4842,7 +4859,7 @@ impl Mono {
         switch lv.tag {
             CLVTag::ConstItem => {
                 let global = self.ctx.ir_globals.iter_ref().find(|=lv, g: &IrGlobal| -> bool { g.id._value == lv.id()._value })?;
-                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: false })))
+                Option::some(self.alloc(IrExpr::of_global(global.ty, IrGlobalRef { id: global.id, mangled_name: global.mangled_name, is_thread_local: global.is_thread_local() })))
             }
             CLVTag::Alloc => {
                 let idx = self.ctx.baked_globals.get(&lv.id()._value);
@@ -6038,11 +6055,17 @@ impl Mono {
             || (from.tag == IrTyTag::Slice && ty.tag == IrTyTag::Slice
                 && from.inner().same_as(ty.inner()));
         if !valid {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            let is_integer = |=is_numeric, t: &IrTy| -> bool { is_numeric(t) && t.builtin().is_integer() };
+            let hint: Option<&[u8]> = if is_integer(from) && is_pointer(ty) || is_pointer(from) && is_integer(ty) {
+                Option::some(std::fmt::format!("an address is a `usize`: `x as usize as {}`", self.type_name(ty)).unwrap().as_slice())
+            } else {
+                Option::none()
+            };
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
                 span,
                 std::fmt::format!("cannot cast `{}` into `{}`", self.type_name(from), self.type_name(ty))
                     .unwrap().as_slice(),
-            ));
+            ), hint);
         }
         self.mk_cast(value, ty)
     }
@@ -7580,7 +7603,8 @@ impl Mono {
         } else {
             Option::none()
         };
-        if method_item.is_none() {
+        // (What an `impl` block only has a `use` for is no method.)
+        if method_item.is_none() || method_item.unwrap().kind.tag == NamedItemTag::UseAlias {
             // Try a function of that name, if there is one where it is called.
             return if field_expr.id2()._value != 0 {
                 self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize })
@@ -8244,6 +8268,10 @@ impl Mono {
             });
             if runtime_init.is_some() {
                 self.ctx.ir_globals[idx].init = Option::none();
+            } else if (def.is_const || self.ctx.ir_globals[idx].is_thread_local())
+                && self.ctx.ir_globals[idx].init.unwrap().has_thread_local_address() {
+                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(init_expr.span,
+                    "the address of a #[thread_local] static is not a constant, as each thread has its own"));
             }
         } else {
             self.ctx.static_cache.insert(cache_key.stored(self.ctx.arena), idx);
@@ -9022,12 +9050,13 @@ impl Mono {
             return self.mk_error();
         }
         if self.in_defer {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot defer inside a defered expression"));
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot defer inside a deferred expression"));
             return self.mk_error();
         }
         if !self.loop_contexts.is_empty() && !self.tentative {
-            self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
-                "defer inside a loop: this defered statement will only be executed once"));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
+                "defer inside a loop: this deferred statement will only be executed once"),
+                Option::some("it runs when the function returns: move the body of the loop to a function of its own"));
         }
         self.in_defer = true;
         let ir_inner = self.lower_expr(expr.lhs());
@@ -9159,6 +9188,17 @@ fn may_take(param: &Ty, ty: &IrTy) -> bool {
             || ty.tag == IrTyTag::Enum && ty.enum_ref().id._value == param.id()._value,
         TyTag::Generic => may_take(param.inner(), ty),
         _ => false,
+    }
+}
+
+/// Report it if the layout of a type is needed to define the type.
+fn check_layout_is_known(m: &mut Mono, ty: &IrTy, span: Span) {
+    for incomplete in m.ctx.structs_in_progress {
+        if contains_by_value(ty, incomplete, 0) {
+            m.emit_diag(diagnostics::CodeDiagnostic::generic_error(m.ctx.use_in_program(span),
+                std::fmt::format!("the size of `{}` is needed to define it", m.ir_type_name(incomplete)).unwrap().as_slice()));
+            return;
+        }
     }
 }
 

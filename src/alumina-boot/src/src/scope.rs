@@ -408,7 +408,11 @@ impl<'ast, 'src> Scope<'ast, 'src> {
                 // Unnamed items do not generate name conflicts (`const _` has
                 // no name, only a value to check)
                 if name.is_none()
-                    || name == Some("_") && matches!(item.kind, NamedItemKind::Const(_))
+                    || name == Some("_")
+                        && existing
+                            .iter()
+                            .chain([&item])
+                            .all(|i| matches!(i.kind, NamedItemKind::Const(_)))
                 {
                     existing.push(item);
                     return Ok(());

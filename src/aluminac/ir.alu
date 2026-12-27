@@ -860,6 +860,21 @@ impl IrExpr {
         }
     }
 
+    /// Whether there is the address of a thread-local in it (which is another
+    /// one in each thread, so that it is no constant).
+    fn has_thread_local_address(self: &IrExpr) -> bool {
+        if self.tag == IrTag::Ref {
+            let place = self.lhs();
+            while place.tag == IrTag::Index || place.tag == IrTag::FieldAccess {
+                place = place.lhs();
+            }
+            if place.tag == IrTag::GlobalRef && place._data.global_ref.is_thread_local {
+                return true;
+            }
+        }
+        self.children().any(IrExpr::has_thread_local_address)
+    }
+
     /// Whether it is a constant a global can be initialized with directly:
     /// literals, aggregates and arithmetic of them, and addresses of globals
     /// and functions.

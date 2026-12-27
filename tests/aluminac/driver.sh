@@ -110,7 +110,7 @@ check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" in
 check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
-check output_directory_missing 1 "cannot write \`nowhere/hello.o\`" "$ALUMINAC" hello.alu -o nowhere/hello
+check output_directory_missing 1 "cannot write \`nowhere/hello\`" "$ALUMINAC" hello.alu -o nowhere/hello
 compile_and_run_native() {
     "$ALUMINAC" hello.alu -o native -O2 --target-cpu native && ./native
 }
@@ -274,6 +274,15 @@ check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
 check check_function 1 "unused.alu:4:29" "$ALUMINAC" --check unused.alu
 check check_static 1 "unused.alu:3:22" "$ALUMINAC" --check unused.alu
 check check_generic 1 "error: type mismatch: expected 'i32', got '&[u8]'" "$ALUMINAC" --check unused.alu
+cat > in_generic.alu <<'ALU'
+struct W<T> { inner: T }
+impl W<T> {
+    fn method(self: &W<T>) { fn helper(w: &W<T>) { w.inner.go(); } helper(self); }
+}
+fn outer<T>(x: T) { fn inner(x: T) { x.go(); } inner(x); }
+fn main() {}
+ALU
+check check_in_generic 0 "" "$ALUMINAC" --check in_generic.alu
 check check_no_errors 0 "" "$ALUMINAC" --check hello.alu
 check check_no_main 0 "" "$ALUMINAC" --check no_main.alu
 check check_no_output 1 "" test -e a.out
@@ -365,6 +374,7 @@ mod inner {
     for _ in 0..10 { let _ = libc::malloc(20000); }
     value(null)
 }
+fn* panics() -> std::runtime::Coroutine<i32> { yield 1; panic!("in a coroutine"); }
 #[inline(never)] fn value(n: &Node) -> i32 { n.value }
 #[inline(never)] fn deep(n: i32) -> i32 { let a: [i32; 100]; a[n as usize % 100] = n; deep(n + 1) + a[3] }
 fn main(args: &[&[u8]]) {
@@ -373,13 +383,19 @@ fn main(args: &[&[u8]]) {
         "null" => value(null),
         "deep" => deep(0),
         "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join().unwrap(),
+        "thread_coroutine" => {
+            let result = std::thread::spawn(|| -> i32 { let c = panics(); let _ = c.next(); let _ = c.next(); 1 }).join();
+            println!("panicked: {}", result.is_err());
+            result.unwrap()
+        }
+        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join().unwrap(),
         "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
         "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
     });
 }
 ALU
-"$ALUMINAC" --debug --cfg threading fails.alu -o fails
+"$ALUMINAC" --debug --cfg threading --cfg coroutines fails.alu -o fails
 # (The shell writes about the signal, too.)
 fails() { ./fails "$1" 2>&1; }
 check backtrace 134 "> fails::inner::get<u8>" fails index
@@ -392,10 +408,33 @@ check thread_malloc 0 "ended by a signal: True" python3 -c '
 import subprocess
 code = subprocess.run(["./fails", "thread_malloc"], capture_output=True, timeout=20).returncode
 print("ended by a signal:", code < 0)'
+check thread_coroutine 134 "panicked: true" fails thread_coroutine
 check stack_overflow 139 "stack overflow: " fails deep
+# (macOS has another signal for it in threads.)
+check stack_overflow_thread "$([ "$(uname)" = Darwin ] && echo 138 || echo 139)" "stack overflow: " fails thread_deep
 check stack_overflow_backtrace 139 "> fails::deep (" fails deep
+cat > overflow_in_test.alu <<'ALU'
+#[inline(never)] fn deep(n: i32) -> i32 { let a: [i32; 50]; a[n as usize % 50] = n; deep(n + 1) + a[1] }
+#[test] fn test_deep() { assert_eq!(deep(0), 0); }
+ALU
+"$ALUMINAC" --debug --test overflow_in_test.alu -o overflow_in_test
+check stack_overflow_test 1 "stack overflow: " ./overflow_in_test
+
+# An object file next to the program is left alone.
+echo 'int answer(void) { return 42; }' > answer.c
+cc -c answer.c -o answer.o
+echo 'extern "C" fn answer() -> i32; fn main() { println!("{}", answer()); }' > uses_object.alu
+echo 'struct json {}' > json.alu
+echo 'use json::json; fn main() { let _j: json; }' > uses_json.alu
+echo 'struct json {} struct other {}' > json.alu
+echo 'use json::{json, other}; fn main() { let _j: json; let _o: other; }' > uses_both.alu
+check import_next_to_same_name 1 'write `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu
+check import_of_same_name 1 'write `use ::json::json;`' "$ALUMINAC" --check uses_json.alu json.alu
+check object_file_of_same_name 0 "42" bash -c "'$ALUMINAC' uses_object.alu --link-args answer.o -o answer && ./answer && ls answer.o"
+check no_object_file_left 1 "" bash -c 'ls | grep "aluminac\.o"'
+
 check sent_signal 139 "" fails sent
-"$ALUMINAC" --debug --cfg threading --cfg no_backtrace fails.alu -o fails
+"$ALUMINAC" --debug --cfg threading --cfg coroutines --cfg no_backtrace fails.alu -o fails
 check no_backtrace 134 "index is 7" fails index
 if ./fails index 2>&1 | grep -q "stack backtrace"; then echo "no_backtrace: there is one"; FAIL=$((FAIL + 1)); fi
 

@@ -15,12 +15,24 @@
 // - x86_64 (System V): up to 16 bytes, each eightbyte in an SSE register if
 //   it holds only floating-point values, else in an integer one (unless the
 //   eightbytes are single 64-bit values, which LLVM passes alike); larger
-//   ones through memory (`byval`, and for a result a buffer).
+//   ones through memory (`byval`, and for a result a buffer), as are packed
+//   ones with members that are not aligned.
+//
+// An aggregate is passed in registers as a whole, or on the stack if fewer are
+// left than it takes, where LLVM would split it. The registers are counted for
+// this (`Registers`): on AArch64, LLVM does not split arrays (and uses no more
+// registers of the kind after one that did not fit, as C); on x86_64, the
+// aggregate goes through memory.
+//
+// Integers of less than 32 bits are extended by who passes or returns them on
+// x86_64 and Apple's AArch64 (elsewhere on AArch64 by who uses them).
 
 use llvm::*;
 use ir::*;
+use layout::{layout_of, AggregateLayout};
 use codegen::CodegenCtx;
-use aluminac::target::Arch;
+use ast::BuiltinType;
+use aluminac::target::{Arch, Os};
 use std::collections::Vector;
 
 /// How a value is passed.
@@ -33,10 +45,45 @@ enum Pass {
     Indirect,
 }
 
+/// How a small integer fills a register.
+enum Extension {
+    None,
+    Sign,
+    Zero,
+}
+
 struct PassInfo {
     how: Pass,
     /// The LLVM type it is passed as.
     ty: LLVMTypeRef,
+    extension: Extension,
+    /// The alignment on the stack, where it is not that of the type.
+    stack_align: Option<u32>,
+}
+
+impl PassInfo {
+    fn new(how: Pass, ty: LLVMTypeRef) -> PassInfo {
+        PassInfo { how: how, ty: ty, extension: Extension::None, stack_align: Option::none() }
+    }
+}
+
+/// The registers left for the next arguments.
+struct Registers {
+    ints: u32,
+    floats: u32,
+}
+
+impl Registers {
+    /// Take the registers for an argument that needs so many of each kind;
+    /// false if fewer are left.
+    fn take(self: &mut Registers, ints: u32, floats: u32) -> bool {
+        if ints > self.ints || floats > self.floats {
+            return false;
+        }
+        self.ints -= ints;
+        self.floats -= floats;
+        true
+    }
 }
 
 /// A function's signature as it is called.
@@ -50,6 +97,9 @@ struct Signature {
     ret_void: bool,
     /// Whether the first parameter is the result's buffer.
     sret: bool,
+    /// The registers left for the arguments of a variadic function that are not
+    /// parameters.
+    registers: Registers,
     fn_type: LLVMTypeRef,
 }
 
@@ -63,23 +113,32 @@ impl Signature {
 /// The signature of a function with the given parameter and result types,
 /// in the C convention or aluminac's own.
 fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bool, c_abi: bool) -> Signature {
+    let ret_original = ctx.llvm_type(ret);
+    let ret_void = ret.is_void() || ret.is_never() || ret.tag == IrTyTag::Fn
+        || LLVMGetTypeKind(ret_original) == LLVMTypeKind::Void;
+    let ret_info = if ret_void || !c_abi {
+        PassInfo::new(Pass::Direct, ret_original)
+    } else {
+        // (What is returned in registers always fits.)
+        let registers = Registers { ints: 8, floats: 8 };
+        classify(ctx, ret, ret_original, &registers)
+    };
+    let sret = ret_info.how == Pass::Indirect;
+
+    let registers = if ctx.target.arch == Arch::AArch64 {
+        Registers { ints: 8, floats: 8 }
+    } else {
+        // (The result's buffer is an argument.)
+        Registers { ints: if sret { 5u32 } else { 6u32 }, floats: 8 }
+    };
     let originals = ctx.arena.alloc_slice::<LLVMTypeRef>(param_tys.len());
     let params = ctx.arena.alloc_slice::<PassInfo>(param_tys.len());
     for (i, ty) in param_tys.iter().enumerate() {
         let llvm_ty = ctx.llvm_type(ty);
         // (A `()` parameter is a `{}`: void is not a value.)
         originals[i] = ctx.value_type(llvm_ty);
-        params[i] = if c_abi { classify(ctx, originals[i]) } else { PassInfo { how: Pass::Direct, ty: originals[i] } };
+        params[i] = if c_abi { classify(ctx, ty, originals[i], &registers) } else { PassInfo::new(Pass::Direct, originals[i]) };
     }
-    let ret_original = ctx.llvm_type(ret);
-    let ret_void = ret.is_void() || ret.is_never() || ret.tag == IrTyTag::Fn
-        || LLVMGetTypeKind(ret_original) == LLVMTypeKind::Void;
-    let ret_info = if ret_void || !c_abi {
-        PassInfo { how: Pass::Direct, ty: ret_original }
-    } else {
-        classify(ctx, ret_original)
-    };
-    let sret = ret_info.how == Pass::Indirect;
 
     let llvm_params: Vector<LLVMTypeRef> = Vector::new();
     defer llvm_params.free();
@@ -99,121 +158,317 @@ fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bo
         ret_original: ret_original,
         ret_void: ret_void,
         sret: sret,
+        registers: registers,
         fn_type: fn_type,
     }
 }
 
-/// How C passes a value of LLVM type `ty` (as an argument or a result).
-fn classify(ctx: &mut CodegenCtx, ty: LLVMTypeRef) -> PassInfo {
-    let direct = PassInfo { how: Pass::Direct, ty: ty };
+/// How C passes an argument of a variadic function that is not one of its
+/// parameters. (Scalars are promoted before, to a value of LLVM type `ty`.)
+fn classify_variadic(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, registers: &mut Registers) -> PassInfo {
     let kind = LLVMGetTypeKind(ty);
     if kind != LLVMTypeKind::Struct && kind != LLVMTypeKind::Array {
+        classify_scalar(ctx, ty, registers);
+        return PassInfo::new(Pass::Direct, ty);
+    }
+    if ctx.target.arch == Arch::AArch64 && ctx.target.os == Os::MacOs {
+        // (All on the stack.)
+        *registers = Registers { ints: 0, floats: 0 };
+    }
+    classify(ctx, ir_ty, ty, registers)
+}
+
+/// How C passes a value of type `ir_ty` (as an argument or a result), whose LLVM
+/// type is `ty`. Takes the registers it is passed in.
+fn classify(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, registers: &mut Registers) -> PassInfo {
+    let direct = PassInfo::new(Pass::Direct, ty);
+    let kind = LLVMGetTypeKind(ty);
+    if kind != LLVMTypeKind::Struct && kind != LLVMTypeKind::Array {
+        classify_scalar(ctx, ty, registers);
+        direct.extension = extension_of(ctx, ir_ty);
         return direct;
     }
     let size = LLVMABISizeOfType(ctx.target_data, ty);
     if size == 0 {
         return direct;
     }
-    let leaves: Vector<(u64, LLVMTypeRef)> = Vector::new();
-    defer leaves.free();
-    flatten(ctx, ty, 0, &leaves);
-
-    if ctx.target.arch == Arch::AArch64 {
-        if is_homogeneous_float(leaves.as_slice()) {
-            return direct;
-        }
-        if size > 16 {
-            return PassInfo { how: Pass::Indirect, ty: ctx.ptr_type };
-        }
-        if words_only(ctx, leaves.as_slice(), size) {
-            return direct;
-        }
-        let coerced = if size <= 8 { ctx.i64_type } else { LLVMArrayType(ctx.i64_type, 2u32) };
-        return PassInfo { how: Pass::Coerce, ty: coerced };
+    let is_aarch64 = ctx.target.arch == Arch::AArch64;
+    let shape = Shape { size: size, leaves: Vector::new(), has_union: false };
+    defer shape.leaves.free();
+    // (Larger ones are never passed in registers.)
+    if size <= 32 {
+        shape.add(ctx, ir_ty, 0);
     }
+    if is_aarch64 { classify_aarch64(ctx, ir_ty, ty, &shape, registers) } else { classify_x86_64(ctx, ty, &shape, registers) }
+}
 
-    // x86_64
+/// Take the registers of a value that is no aggregate. (LLVM passes those as C
+/// does.)
+fn classify_scalar(ctx: &CodegenCtx, ty: LLVMTypeRef, registers: &mut Registers) {
+    switch LLVMGetTypeKind(ty) {
+        LLVMTypeKind::Void => {}
+        LLVMTypeKind::Float, LLVMTypeKind::Double => {
+            let _ = registers.take(0, 1);
+        }
+        LLVMTypeKind::Integer => {
+            if LLVMGetIntTypeWidth(ty) <= 64 {
+                let _ = registers.take(1, 0);
+            } else {
+                take_pair(ctx, true, registers);
+            }
+        }
+        _ => {
+            let _ = registers.take(1, 0);
+        }
+    }
+}
+
+/// Take two integer registers for one value. On AArch64, if fewer are left, no
+/// later argument gets the last one either; and one aligned to 16 bytes starts
+/// at a register with an even number, except on Apple's.
+fn take_pair(ctx: &CodegenCtx, is_aligned: bool, registers: &mut Registers) -> bool {
+    let is_aarch64 = ctx.target.arch == Arch::AArch64;
+    if is_aarch64 && is_aligned && ctx.target.os != Os::MacOs {
+        registers.ints -= registers.ints % 2;
+    }
+    let fits = registers.take(2, 0);
+    if !fits && is_aarch64 {
+        registers.ints = 0;
+    }
+    fits
+}
+
+/// How the C convention wants a value extended to 32 bits.
+fn extension_of(ctx: &CodegenCtx, ty: &IrTy) -> Extension {
+    if ctx.target.arch == Arch::AArch64 && ctx.target.os != Os::MacOs {
+        return Extension::None;
+    }
+    if ty.tag == IrTyTag::Enum {
+        ty = ty.enum_ref().underlying;
+    }
+    if ty.tag != IrTyTag::Builtin {
+        return Extension::None;
+    }
+    let builtin = ty.builtin();
+    if builtin != BuiltinType::Bool && !builtin.is_integer() || builtin.bit_width() >= 32 {
+        Extension::None
+    } else if builtin.is_signed() {
+        Extension::Sign
+    } else {
+        Extension::Zero
+    }
+}
+
+/// The largest alignment of the members of an aggregate.
+fn member_alignment(ctx: &CodegenCtx, ty: &IrTy) -> usize {
+    let pointer_size = ctx.pointer_size as usize;
+    let result = 1usize;
+    switch ty.tag {
+        IrTyTag::Struct, IrTyTag::Closure => {
+            for field in ty.struct_ref().fields {
+                result = std::cmp::max(result, layout_of(field.ty, pointer_size).align);
+            }
+        }
+        IrTyTag::Tuple => {
+            for elem in ty.elems() {
+                result = std::cmp::max(result, layout_of(elem, pointer_size).align);
+            }
+        }
+        IrTyTag::Array => result = member_alignment(ctx, ty.inner()),
+        _ => result = layout_of(ty, pointer_size).align,
+    }
+    result
+}
+
+fn classify_aarch64(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, shape: &Shape, registers: &mut Registers) -> PassInfo {
+    let size = shape.size;
+    let floats = shape.homogeneous_floats(ctx);
+    if floats > 0 {
+        let fits = registers.take(0, floats);
+        if fits && !shape.has_union {
+            return PassInfo::new(Pass::Direct, ty);
+        }
+        let info = PassInfo::new(Pass::Coerce, LLVMArrayType(shape.leaves[0].1, floats));
+        if !fits {
+            registers.floats = 0;
+        }
+        if ctx.target.os != Os::MacOs {
+            info.stack_align = Option::some(8u32);
+        }
+        return info;
+    }
     if size > 16 {
-        // (A result too: LLVM would return one of up to four integers or
-        // four doubles in registers.)
-        return PassInfo { how: Pass::Indirect, ty: ctx.ptr_type };
+        let _ = registers.take(1, 0);
+        return PassInfo::new(Pass::Indirect, ctx.ptr_type);
     }
-    if words_only(ctx, leaves.as_slice(), size) {
-        return direct;
+    if size <= 8 {
+        let _ = registers.take(1, 0);
+        return if shape.is_words(ctx) { PassInfo::new(Pass::Direct, ty) } else { PassInfo::new(Pass::Coerce, ctx.i64_type) };
+    }
+    // (The alignment of the members counts, not an `#[align]` of the whole, except on
+    // Apple's.)
+    let is_aligned = LLVMABIAlignmentOfType(ctx.target_data, ty) == 16
+        && (ctx.target.os == Os::MacOs || member_alignment(ctx, ir_ty) == 16);
+    let fits = take_pair(ctx, is_aligned, registers);
+    if is_aligned {
+        PassInfo::new(Pass::Coerce, ctx.i128_type)
+    } else if fits && shape.is_words(ctx) {
+        PassInfo::new(Pass::Direct, ty)
+    } else {
+        PassInfo::new(Pass::Coerce, LLVMArrayType(ctx.i64_type, 2u32))
+    }
+}
+
+fn classify_x86_64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registers: &mut Registers) -> PassInfo {
+    let size = shape.size;
+    // (A result too: LLVM would return one of up to four integers or
+    // four doubles in registers.)
+    let indirect = PassInfo::new(Pass::Indirect, ctx.ptr_type);
+    if size > 16 || shape.leaves.iter().any(|&ctx, l: (u64, LLVMTypeRef)| -> bool {
+        l.0 % (LLVMABIAlignmentOfType(ctx.target_data, l.1) as u64) != 0
+    }) {
+        return indirect;
     }
     let chunks = ((size + 7) / 8) as usize;
+    // (Eight bytes of padding at the end, from an `#[align]`, are not passed.)
+    if chunks == 2 && !shape.leaves.iter().any(|&ctx, l: (u64, LLVMTypeRef)| -> bool {
+        l.0 + LLVMABISizeOfType(ctx.target_data, l.1) > 8
+    }) {
+        chunks = 1;
+    }
     let parts = ctx.arena.alloc_slice::<LLVMTypeRef>(chunks);
+    let (ints, floating) = (0u32, 0u32);
     for c in 0usize..chunks {
         let (start, end) = ((c * 8) as u64, (c * 8 + 8) as u64);
-        let floats = 0u32;
-        let doubles = 0u32;
-        let others = 0u32;
-        for (offset, leaf) in leaves {
-            if offset >= start && offset < end {
+        let (has_double, has_other) = (false, false);
+        let floats_end = start;
+        for (offset, leaf) in shape.leaves {
+            let leaf_end = offset + LLVMABISizeOfType(ctx.target_data, leaf);
+            // (An `i128` is in both.)
+            if offset < end && leaf_end > start {
                 switch LLVMGetTypeKind(leaf) {
-                    LLVMTypeKind::Float => floats += 1,
-                    LLVMTypeKind::Double => doubles += 1,
-                    _ => others += 1,
+                    LLVMTypeKind::Float => floats_end = std::cmp::max(floats_end, leaf_end),
+                    LLVMTypeKind::Double => has_double = true,
+                    _ => has_other = true,
                 }
             }
         }
-        parts[c] = if others == 0 && doubles == 1 && floats == 0 {
-            ctx.f64_type
-        } else if others == 0 && doubles == 0 && floats == 2 {
-            LLVMVectorType(ctx.f32_type, 2u32)
-        } else if others == 0 && doubles == 0 && floats == 1 {
-            ctx.f32_type
-        } else {
+        parts[c] = if has_other || !has_double && floats_end == start {
             // (An integer of the bytes left.)
             LLVMIntTypeInContext(ctx.context, (std::cmp::min(8u64, size - start) * 8) as u32)
+        } else if has_double {
+            ctx.f64_type
+        } else if floats_end - start > 4 {
+            LLVMVectorType(ctx.f32_type, 2u32)
+        } else {
+            ctx.f32_type
         };
+        if LLVMGetTypeKind(parts[c]) == LLVMTypeKind::Integer {
+            ints += 1;
+        } else {
+            floating += 1;
+        }
     }
-    let coerced = if chunks == 1 { parts[0] } else { LLVMStructTypeInContext(ctx.context, &parts[0], chunks as u32, 0i32) };
-    PassInfo { how: Pass::Coerce, ty: coerced }
+    if !registers.take(ints, floating) {
+        if size > 8 {
+            return indirect;
+        }
+        // (The same bytes on the stack. A vector would take 16 there.)
+        if LLVMGetTypeKind(parts[0]) == LLVMTypeKind::Vector {
+            parts[0] = ctx.f64_type;
+        }
+    }
+    if shape.is_words(ctx) {
+        return PassInfo::new(Pass::Direct, ty);
+    }
+    PassInfo::new(Pass::Coerce, if chunks == 1 { parts[0] } else { LLVMStructTypeInContext(ctx.context, &parts[0], chunks as u32, 0i32) })
 }
 
-/// The scalar members of an aggregate, with their offsets.
-fn flatten(ctx: &mut CodegenCtx, ty: LLVMTypeRef, offset: u64, leaves: &mut Vector<(u64, LLVMTypeRef)>) {
-    switch LLVMGetTypeKind(ty) {
-        LLVMTypeKind::Struct => {
-            for i in 0u32..LLVMCountStructElementTypes(ty) {
-                flatten(ctx, LLVMStructGetTypeAtIndex(ty, i), offset + LLVMOffsetOfElement(ctx.target_data, ty, i), leaves);
+/// What an aggregate consists of.
+struct Shape {
+    size: u64,
+    /// The scalar members, with their offsets.
+    leaves: Vector<(u64, LLVMTypeRef)>,
+    /// (The LLVM type of a union does not tell what is in it.)
+    has_union: bool,
+}
+
+impl Shape {
+    fn add(self: &mut Shape, ctx: &mut CodegenCtx, ty: &IrTy, offset: u64) {
+        let pointer_size = ctx.pointer_size as usize;
+        switch ty.tag {
+            IrTyTag::Struct, IrTyTag::Closure => {
+                let s = ty.struct_ref();
+                self.has_union = self.has_union || s.is_union;
+                let aggregate = AggregateLayout::of_struct(&s);
+                for field in s.fields {
+                    let at = aggregate.add(layout_of(field.ty, pointer_size));
+                    self.add(ctx, field.ty, offset + at as u64);
+                }
+            }
+            IrTyTag::Tuple => {
+                let aggregate = AggregateLayout::new(false, false, 1);
+                for elem in ty.elems() {
+                    let at = aggregate.add(layout_of(elem, pointer_size));
+                    self.add(ctx, elem, offset + at as u64);
+                }
+            }
+            IrTyTag::Array => {
+                let stride = layout_of(ty.inner(), pointer_size).size;
+                if stride > 0 {
+                    for i in 0usize..ty.array_size() {
+                        self.add(ctx, ty.inner(), offset + (i * stride) as u64);
+                    }
+                }
+            }
+            IrTyTag::Slice => {
+                self.leaves.push((offset, ctx.ptr_type));
+                self.leaves.push((offset + pointer_size as u64, ctx.i64_type));
+            }
+            _ => {
+                if layout_of(ty, pointer_size).size > 0 {
+                    self.leaves.push((offset, ctx.llvm_type(ty)));
+                }
             }
         }
-        LLVMTypeKind::Array => {
-            let elem = LLVMGetElementType(ty);
-            let stride = LLVMABISizeOfType(ctx.target_data, elem);
-            for i in 0u32..LLVMGetArrayLength(ty) {
-                flatten(ctx, elem, offset + (i as u64) * stride, leaves);
-            }
+    }
+
+    /// How many floating-point values of the same type it consists of, if one
+    /// to four of them and nothing else (0 otherwise).
+    fn homogeneous_floats(self: &Shape, ctx: &CodegenCtx) -> u32 {
+        if self.leaves.is_empty() {
+            return 0;
         }
-        _ => leaves.push((offset, ty)),
-    }
-}
-
-/// Whether the members are one to four of the same floating-point type.
-fn is_homogeneous_float(leaves: &[(u64, LLVMTypeRef)]) -> bool {
-    if leaves.is_empty() || leaves.len() > 4 {
-        return false;
-    }
-    let first = leaves[0].1;
-    let kind = LLVMGetTypeKind(first);
-    (kind == LLVMTypeKind::Float || kind == LLVMTypeKind::Double)
-        && leaves.iter().all(|=first, l: (u64, LLVMTypeRef)| -> bool { l.1 == first })
-}
-
-/// Whether the members are 64-bit integers and pointers filling the
-/// aggregate (so that LLVM passes it as C does).
-fn words_only(ctx: &CodegenCtx, leaves: &[(u64, LLVMTypeRef)], size: u64) -> bool {
-    (leaves.len() as u64) * 8 == size
-        && leaves.iter().all(|&ctx, l: (u64, LLVMTypeRef)| -> bool {
-            l.0 % 8 == 0 && switch LLVMGetTypeKind(l.1) {
-                LLVMTypeKind::Pointer => true,
-                LLVMTypeKind::Integer => LLVMGetIntTypeWidth(l.1) == 64,
-                // (On x86_64, a double in an eightbyte of its own is
-                // passed as C does too.)
-                LLVMTypeKind::Double => ctx.target.arch == Arch::X86_64,
-                _ => false,
+        let first = self.leaves[0].1;
+        let kind = LLVMGetTypeKind(first);
+        if kind != LLVMTypeKind::Float && kind != LLVMTypeKind::Double {
+            return 0;
+        }
+        let elem_size = LLVMABISizeOfType(ctx.target_data, first);
+        let end = 0u64;
+        for (offset, leaf) in self.leaves {
+            if leaf != first {
+                return 0;
             }
-        })
+            end = std::cmp::max(end, offset + elem_size);
+        }
+        // (Padding, as that of `#[align]`, is something else.)
+        if end == self.size && end <= 4 * elem_size { (end / elem_size) as u32 } else { 0 }
+    }
+
+    /// Whether the members are 64-bit integers and pointers filling the
+    /// aggregate (so that LLVM passes it as C does).
+    fn is_words(self: &Shape, ctx: &CodegenCtx) -> bool {
+        !self.has_union && (self.leaves.len() as u64) * 8 == self.size
+            && self.leaves.iter().all(|&ctx, l: (u64, LLVMTypeRef)| -> bool {
+                l.0 % 8 == 0 && switch LLVMGetTypeKind(l.1) {
+                    LLVMTypeKind::Pointer => true,
+                    LLVMTypeKind::Integer => LLVMGetIntTypeWidth(l.1) == 64,
+                    // (On x86_64, a double in an eightbyte of its own is
+                    // passed as C does too.)
+                    LLVMTypeKind::Double => ctx.target.arch == Arch::X86_64,
+                    _ => false,
+                }
+            })
+    }
 }

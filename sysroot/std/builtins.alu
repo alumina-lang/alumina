@@ -1947,10 +1947,105 @@ mod internal {
                 }
             }
         }
+
+        /// Adds two numbers. If the result does not fit, it is the nearest number that does.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(250u8.saturating_add(10), 255);
+        /// assert_eq!((-100i8).saturating_add(-100), -128);
+        /// ```
+        fn saturating_add(lhs: Self, rhs: Self) -> Self {
+            // (With numbers of different signs, it always fits.)
+            lhs.checked_add(rhs).unwrap_or(if rhs < 0 { Self::min_value() } else { Self::max_value() })
+        }
+
+        /// Subtracts two numbers. If the result does not fit, it is the nearest number that does.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(3usize.saturating_sub(5), 0);
+        /// assert_eq!(100i8.saturating_sub(-100), 127);
+        /// ```
+        fn saturating_sub(lhs: Self, rhs: Self) -> Self {
+            when lhs is Unsigned {
+                if lhs < rhs { 0 } else { lhs - rhs }
+            } else {
+                lhs.checked_sub(rhs).unwrap_or(if rhs < 0 { Self::max_value() } else { Self::min_value() })
+            }
+        }
+
+        /// Multiplies two numbers. If the result does not fit, it is the nearest number that does.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(20u8.saturating_mul(20), 255);
+        /// assert_eq!((-20i8).saturating_mul(20), -128);
+        /// ```
+        fn saturating_mul(lhs: Self, rhs: Self) -> Self {
+            lhs.checked_mul(rhs).unwrap_or(if (lhs < 0) != (rhs < 0) { Self::min_value() } else { Self::max_value() })
+        }
     }
 
     /// Bitwise operations on unsigned integers
     protocol BitOps<Self: builtins::Unsigned> {
+        /// The bytes of the number, the least significant one first (little-endian).
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(0x01020304u32.to_le_bytes(), [4u8, 3, 2, 1]);
+        /// ```
+        fn to_le_bytes(self: Self) -> [u8; mem::size_of::<Self>()] {
+            let ret: [u8; mem::size_of::<Self>()];
+            for i in 0usize..ret.len() {
+                ret[i] = (self >> (8 * i)) as u8;
+            }
+            ret
+        }
+
+        /// The bytes of the number, the most significant one first (big-endian, as in
+        /// network protocols).
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(0x01020304u32.to_be_bytes(), [1u8, 2, 3, 4]);
+        /// ```
+        fn to_be_bytes(self: Self) -> [u8; mem::size_of::<Self>()] {
+            self.swap_bytes().to_le_bytes()
+        }
+
+        /// The number with these bytes, the least significant one first. There must be as many
+        /// as the number has.
+        ///
+        /// ## Example
+        /// ```
+        /// let header = [1u8, 0, 44, 1];
+        /// assert_eq!(u16::from_le_bytes(header[2..]), 300);
+        /// ```
+        #[track_caller]
+        fn from_le_bytes(bytes: &[u8]) -> Self {
+            if bytes.len() != mem::size_of::<Self>() {
+                panic!("expected {} bytes, got {}", mem::size_of::<Self>(), bytes.len());
+            }
+            let ret: Self = 0;
+            for i in 0usize..bytes.len() {
+                ret |= (bytes[i] as Self) << (8 * i);
+            }
+            ret
+        }
+
+        /// The number with these bytes, the most significant one first. There must be as many
+        /// as the number has.
+        ///
+        /// ## Example
+        /// ```
+        /// assert_eq!(u32::from_be_bytes(&[0, 0, 1, 44]), 300);
+        /// ```
+        #[track_caller]
+        fn from_be_bytes(bytes: &[u8]) -> Self {
+            Self::from_le_bytes(bytes).swap_bytes()
+        }
+
         /// Swaps the byte order (endianness) of the number.
         ///
         /// ## Example
@@ -2810,13 +2905,13 @@ mod tests {
         assert_eq!(u64::min_value().checked_sub(1), Option::none());
         assert_eq!(1u64.checked_sub(1), Option::some(0u64));
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(boot, target_arch = "aarch64")))]
         {
             assert_eq!(u128::min_value().checked_sub(1), Option::none());
             assert_eq!(1u128.checked_sub(1), Option::some(0u128));
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(boot, target_arch = "aarch64"))]
         compile_note!("checked_sub is broken for 128-bit integers on aarch64");
 
         assert_eq!(usize::min_value().checked_sub(1), Option::none());
@@ -2834,13 +2929,13 @@ mod tests {
         assert_eq!(i64::min_value().checked_sub(1), Option::none());
         assert_eq!(1i64.checked_sub(1), Option::some(0i64));
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(boot, target_arch = "aarch64")))]
         {
             assert_eq!(i128::min_value().checked_sub(1), Option::none());
             assert_eq!(1i128.checked_sub(1), Option::some(0i128));
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(boot, target_arch = "aarch64"))]
         compile_note!("checked_sub is broken for 128-bit integers on aarch64");
 
         assert_eq!(isize::min_value().checked_sub(1), Option::none());
@@ -2884,6 +2979,37 @@ mod tests {
 
         assert_eq!(isize::max_value().checked_mul(2), Option::none());
         assert_eq!(1isize.checked_mul(2), Option::some(2isize));
+    }
+
+    #[test]
+    fn test_saturating() {
+        assert_eq!(i32::max_value().saturating_add(1), i32::max_value());
+        assert_eq!(i32::min_value().saturating_add(-1), i32::min_value());
+        assert_eq!(1i32.saturating_add(-2), -1);
+        assert_eq!(i32::min_value().saturating_sub(1), i32::min_value());
+        assert_eq!(0i32.saturating_sub(i32::min_value()), i32::max_value());
+        assert_eq!(u64::max_value().saturating_add(1), u64::max_value());
+        assert_eq!(1u64.saturating_sub(2), 0);
+        assert_eq!(2u64.saturating_sub(1), 1);
+        assert_eq!(i64::min_value().saturating_mul(-1), i64::max_value());
+        assert_eq!(i64::max_value().saturating_mul(-2), i64::min_value());
+        assert_eq!(3u16.saturating_mul(4), 12);
+        assert_eq!(0u16.saturating_mul(4), 0);
+    }
+
+    #[test]
+    fn test_bytes() {
+        assert_eq!(7u8.to_le_bytes(), [7u8]);
+        assert_eq!(0x0102u16.to_be_bytes(), [1u8, 2]);
+        assert_eq!(0x0102030405060708u64.to_le_bytes(), [8u8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(usize::from_be_bytes(&300usize.to_be_bytes()), 300);
+        assert_eq!(u128::from_le_bytes(&u128::max_value().to_le_bytes()), u128::max_value());
+        assert_eq!(u64::from_be_bytes(&[0x80, 0, 0, 0, 0, 0, 0, 1]), 0x8000000000000001u64);
+    }
+
+    #[test]
+    fn test_bytes_length() {
+        test::assert_panics!({ let _ = u32::from_le_bytes(&[1, 2, 3]); });
     }
 
     #[test]
