@@ -1,0 +1,76 @@
+// Calls between Alumina and C (c/c_abi_registers.c) when fewer registers are
+// left than an aggregate takes: all of it is passed on the stack then. And small
+// integers, which are extended to 32 bits on some platforms.
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_QUIET
+
+struct Vec3 { x: f64, y: f64, z: f64 }
+struct Vec2 { x: f64, y: f64 }
+struct Vec3f { x: f32, y: f32, z: f32 }
+struct Vec2f { x: f32, y: f32 }
+struct Pair { a: i64, b: i64 }
+struct Wide { a: i128 }
+union Floats { one: f64, two: [f64; 2] }
+#[packed] struct Packed { a: u8, b: u64 }
+
+extern "C" fn c_vec3(a: Vec3, b: Vec3, c: Vec3, d: f64) -> f64;
+extern "C" fn c_vec2(a: Vec2, b: Vec2, c: Vec2, d: f64, e: Vec2, f: f64) -> f64;
+extern "C" fn c_vec3f(a: Vec3f, b: Vec3f, c: Vec3f, d: f32) -> f32;
+extern "C" fn c_vec2f(a: Vec3, b: Vec3, c: f64, d: f64, e: Vec2f, f: Vec2f, g: f32) -> f32;
+extern "C" fn c_pair(a: i32, b: i32, c: i32, d: i32, e: i32, p: Pair, q: Pair, last: i32) -> i64;
+extern "C" fn c_wide(a: i32, w: Wide, b: i32, x: Wide, c: i32, y: Wide, d: i32) -> i64;
+extern "C" fn c_floats(a: Floats, b: i32, c: Floats) -> f64;
+extern "C" fn c_packed(a: Packed, b: i32, c: Packed) -> i64;
+extern "C" fn c_call_vec3(f: fn(Vec3, Vec3, Vec3, f64) -> f64) -> f64;
+extern "C" fn c_call_pair(f: fn(i32, i32, i32, i32, i32, Pair, Pair, i32) -> i64) -> i64;
+extern "C" fn c_call_floats(f: fn(Floats, i32, Floats) -> f64) -> f64;
+
+fn vec3(_a: Vec3, _b: Vec3, c: Vec3, d: f64) -> f64 { c.x * 100.0 + c.y * 10.0 + c.z + d / 10.0 }
+fn pair(_a: i32, _b: i32, _c: i32, _d: i32, _e: i32, p: Pair, q: Pair, last: i32) -> i64 {
+    p.a * 10000 + p.b * 1000 + q.a * 100 + q.b * 10 + last as i64
+}
+fn floats(a: Floats, b: i32, c: Floats) -> f64 { a.two[1] * 100.0 + b as f64 * 10.0 + c.two[1] }
+
+extern "C" fn c_i8(x: i8) -> i32;
+extern "C" fn c_u8(x: u8) -> i32;
+extern "C" fn c_i16(x: i16) -> i32;
+extern "C" fn c_u16(x: u16) -> i32;
+extern "C" fn c_bool(x: bool) -> i32;
+extern "C" fn c_call_i8(f: fn(i32) -> i8) -> i32;
+extern "C" fn c_call_u8(f: fn(i32) -> u8) -> i32;
+extern "C" fn c_call_i16(f: fn(i32) -> i16) -> i32;
+extern "C" fn c_call_u16(f: fn(i32) -> u16) -> i32;
+
+fn main() {
+    let a = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
+    let c = Vec3 { x: 7.0, y: 8.0, z: 9.0 };
+    assert_eq!(c_vec3(a, a, c, 5.0), 789.5);
+    assert_eq!(c_call_vec3(vec3), 789.5);
+    let v = Vec2 { x: 1.0, y: 2.0 };
+    assert_eq!(c_vec2(v, v, v, 3.0, Vec2 { x: 4.0, y: 5.0 }, 6.0), 3456.0);
+    let f = Vec3f { x: 7.0, y: 8.0, z: 9.0 };
+    assert_eq!(c_vec3f(f, f, f, 5.0), 7895.0f32);
+    assert_eq!(c_vec2f(a, a, 1.0, 1.0, Vec2f { x: 1.0, y: 2.0 }, Vec2f { x: 3.0, y: 4.0 }, 5.0), 12345.0f32);
+    assert_eq!(c_pair(1, 2, 3, 4, 5, Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }, 5), 12345i64);
+    assert_eq!(c_call_pair(pair), 12345i64);
+    assert_eq!(c_wide(1, Wide { a: 2 }, 3, Wide { a: 4 }, 5, Wide { a: 6 }, 7), 1234567i64);
+    let (p, q): (Floats, Floats);
+    p.two[0] = 0.0;
+    p.two[1] = 1.0;
+    q.two[0] = 0.0;
+    q.two[1] = 3.0;
+    assert_eq!(c_floats(p, 2, q), 123.0);
+    assert_eq!(c_call_floats(floats), 123.0);
+    assert_eq!(c_packed(Packed { a: 1, b: 2 }, 3, Packed { a: 4, b: 5 }), 12345i64);
+
+    let numbers = [-7, -300, 300, 70000];
+    assert_eq!(c_i8(numbers[0] as i8), -7);
+    assert_eq!(c_u8(numbers[2] as u8), 44);
+    assert_eq!(c_i16(numbers[1] as i16), -300);
+    assert_eq!(c_u16(numbers[3] as u16), 4464);
+    assert_eq!(c_bool(numbers[0] < 0), 1);
+    assert_eq!(c_call_i8(|x: i32| -> i8 { x as i8 }), 44);
+    assert_eq!(c_call_u8(|x: i32| -> u8 { x as u8 }), 44);
+    assert_eq!(c_call_i16(|x: i32| -> i16 { x as i16 }), 4464);
+    assert_eq!(c_call_u16(|x: i32| -> u16 { x as u16 }), 4464);
+}
