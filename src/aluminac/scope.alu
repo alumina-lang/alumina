@@ -140,6 +140,8 @@ struct Scope {
     // The scopes that its star imports lead to, each once, in the order in which they are
     // looked at: also those that are star-imported by the ones it imports.
     star_imports: &[u32],
+    /// For the rest of a block, see `ScopeArena::continue_block`.
+    is_continued: bool,
     // For impl blocks: what type is being implemented
     impl_target: Option<&Ty>,
     // For functions: generic params
@@ -153,6 +155,7 @@ impl Scope {
             parent: parent,
             items: HashMap::new(),
             star_imports: &[],
+            is_continued: false,
             impl_target: Option::none(),
             generic_params: &[],
         }
@@ -171,6 +174,8 @@ struct StarImport {
 
 /// A method of a protocol that the type of a `mixin` does not have itself.
 struct MixedInMethod {
+    /// The scope of the type's methods.
+    scope_idx: u32,
     fn_id: usize,
     protocol_id: usize,
     /// The `mixin`'s.
@@ -197,11 +202,15 @@ struct ScopeArena {
     fn_scope_owners: HashMap<u32, (usize, &[u8])>,
     star_imports: std::collections::Vector<StarImport>,
     mixed_in: std::collections::Vector<MixedInMethod>,
+    /// The functions without a body (by id).
+    bodyless: std::collections::HashSet<usize>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
 }
 
 impl ScopeArena {
+    use std::option::try;
+
     fn new() -> ScopeArena {
         ScopeArena {
             scopes: std::collections::Vector::new(),
@@ -214,6 +223,7 @@ impl ScopeArena {
             fn_scope_owners: HashMap::new(),
             star_imports: std::collections::Vector::new(),
             mixed_in: std::collections::Vector::new(),
+            bodyless: std::collections::HashSet::new(),
             has_all_modules: false,
         }
     }
@@ -274,6 +284,43 @@ impl ScopeArena {
         let idx = self.scopes.len() as u32;
         self.scopes.push(Scope::new(kind, parent));
         idx
+    }
+
+    /// The scope of the rest of a block, from the declaration of an item on. It has the star
+    /// imports of what is before it too.
+    fn continue_block(self: &mut ScopeArena, block: u32) -> u32 {
+        let idx = self.create_scope(ScopeKind::Block, Option::some(block));
+        let scope = self.get_mut(idx);
+        scope.star_imports = self.get(block).star_imports;
+        scope.is_continued = true;
+        idx
+    }
+
+    /// The star imports to look at after the items of a scope, when looking for a name from
+    /// there outwards. Those of a block come after everything that it declares or imports by
+    /// name, and those of a function's (or a closure's) body also after the parameters:
+    /// `waiting` has them until then (none at first).
+    fn star_imports_after(self: &ScopeArena, scope_idx: u32, waiting: &mut Option<&[u32]>) -> &[u32] {
+        let scope = self.get(scope_idx);
+        if scope.kind != ScopeKind::Block && scope.kind != ScopeKind::Function {
+            return scope.star_imports;
+        }
+        if scope.kind == ScopeKind::Block {
+            if waiting.is_none() {
+                *waiting = Option::some(scope.star_imports);
+            }
+            let is_body = !self.has_parameters(scope_idx) && scope.parent.is_some() && self.has_parameters(scope.parent.unwrap());
+            if scope.is_continued || is_body {
+                return &[];
+            }
+        }
+        let imports = waiting.unwrap_or(&[]);
+        *waiting = Option::none();
+        imports
+    }
+
+    fn has_parameters(self: &ScopeArena, scope_idx: u32) -> bool {
+        self.get(scope_idx).kind == ScopeKind::Function || self.closure_scopes.contains(&scope_idx)
     }
 
     fn get(self: &ScopeArena, idx: u32) -> &Scope {
@@ -370,7 +417,12 @@ impl ScopeArena {
         defer all.free();
         let found: std::collections::Vector<u32> = std::collections::Vector::new();
         defer found.free();
+        let done: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        defer done.free();
         for import in self.star_imports.iter_ref() {
+            if !done.insert(import.scope_idx) {
+                continue;
+            }
             found.clear();
             for imported in self.get(import.scope_idx).star_imports {
                 self.collect_star_imported(imported, import.scope_idx, &found);
@@ -458,6 +510,11 @@ impl ScopeArena {
         self.mixin_type_args.get(&ScopeArena::mixin_key(scope_idx, fn_id))
     }
 
+    /// Whether a method is one that a `mixin` requires, but does not have itself.
+    fn is_required_method(self: &ScopeArena, scope_idx: u32, item: NamedItem) -> bool {
+        item.kind.tag == NamedItemTag::Method && item.kind.scope_idx == scope_idx && self.bodyless.contains(&item.kind.id()._value)
+    }
+
     fn get_mixin_impl_generic_ids(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[Id]> {
         self.mixin_impl_generic_ids.get(&ScopeArena::mixin_key(scope_idx, fn_id))
     }
@@ -514,29 +571,23 @@ impl ScopeArena {
 
     // Resolve without following use aliases
     fn resolve_raw(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<NamedItem> {
-        let scope = self.get(scope_idx);
-
-        // 1. Check current scope
-        let found = scope.items.get(&name);
-        if found.is_some() {
-            self.mark_used(found.unwrap());
-            return found;
-        }
-
-        // 2. Check star imports
-        for import_idx in scope.star_imports {
-            let imp_found = self.get(import_idx).items.get(&name);
-            if imp_found.is_some() {
-                return imp_found;
+        let waiting: Option<&[u32]> = Option::none();
+        loop {
+            // The scope's own items, then its star imports, then the scope around it.
+            let scope = self.get(scope_idx);
+            let found = scope.items.get(&name);
+            if found.is_some() {
+                self.mark_used(found.unwrap());
+                return found;
             }
+            for import_idx in self.star_imports_after(scope_idx, &waiting) {
+                let imp_found = self.get(import_idx).items.get(&name);
+                if imp_found.is_some() {
+                    return imp_found;
+                }
+            }
+            scope_idx = scope.parent?;
         }
-
-        // 3. Check parent scope
-        if scope.parent.is_some() {
-            return self.resolve_raw(scope.parent.unwrap(), name);
-        }
-
-        Option::none()
     }
 
     // Walk the scope chain looking for a free Function named `name`, skipping
@@ -548,6 +599,7 @@ impl ScopeArena {
     // the free fn specifically, so step over non-Function matches.
     fn resolve_function_for_ufcs(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<Id> {
         let s = scope_idx;
+        let waiting: Option<&[u32]> = Option::none();
         loop {
             let scope = self.get(s);
             let found = scope.items.get(&name);
@@ -569,7 +621,7 @@ impl ScopeArena {
                 // Non-Function match: skip past it, but check star-imports
                 // and parents — those may carry the actual free fn.
             }
-            for import_idx in scope.star_imports {
+            for import_idx in self.star_imports_after(s, &waiting) {
                 let imp_found = self.get(import_idx).items.get(&name);
                 if imp_found.is_some() {
                     let imp_fn = imp_found.unwrap();
@@ -642,52 +694,50 @@ impl ScopeArena {
 
     // Like resolve_raw but only matches scope-bearing items
     fn resolve_scoped_raw(self: &ScopeArena, scope_idx: u32, name: &[u8]) -> Option<NamedItem> {
-        let scope = self.get(scope_idx);
+        let waiting: Option<&[u32]> = Option::none();
+        loop {
+            let scope = self.get(scope_idx);
 
-        // Check current scope for scope-bearing items
-        let found = scope.items.get(&name);
-        if found.is_some() {
-            let item = found.unwrap();
-            let tag = item.kind.tag;
-            if tag == NamedItemTag::Module || tag == NamedItemTag::Struct || tag == NamedItemTag::Enum || tag == NamedItemTag::Protocol || tag == NamedItemTag::UseAlias {
-                self.mark_used(item);
-                return found;
-            }
-            // BuiltinType with a scope_idx (from #[lang(builtin_X)] struct) can be navigated
-            if tag == NamedItemTag::BuiltinType && item.kind.scope_idx != 0u32 {
-                return found;
-            }
-            // TypeAlias is not scope-bearing but should shadow parent scope items
-            // (e.g. `type Result<T> = std::result::Result<T, Error>` should shadow
-            // the prelude's Result). Return None to let the parser handle it via Defered.
-            if tag == NamedItemTag::TypeAlias {
-                return Option::none();
-            }
-            // Found something else (local var, etc.) but it's not a scope-bearing item; continue looking
-        }
-
-        // Check star imports. As in alumina-boot, a path's first segment is
-        // also looked up in the ancestors of a star-imported scope: through
-        // the root's `use std::prelude::*`, every child of `std` (`mem`,
-        // `typing`, ...) can start a path anywhere.
-        for import_idx in scope.star_imports {
-            let cur: Option<u32> = Option::some(import_idx);
-            while cur.is_some() {
-                let imported = self.get(cur.unwrap());
-                let imp_found = imported.items.get(&name);
-                if imp_found.is_some() && ScopeArena::is_scope_bearing(imp_found.unwrap()) {
-                    return imp_found;
+            // Check current scope for scope-bearing items
+            let found = scope.items.get(&name);
+            if found.is_some() {
+                let item = found.unwrap();
+                let tag = item.kind.tag;
+                if tag == NamedItemTag::Module || tag == NamedItemTag::Struct || tag == NamedItemTag::Enum || tag == NamedItemTag::Protocol || tag == NamedItemTag::UseAlias {
+                    self.mark_used(item);
+                    return found;
                 }
-                cur = imported.parent;
+                // BuiltinType with a scope_idx (from #[lang(builtin_X)] struct) can be navigated
+                if tag == NamedItemTag::BuiltinType && item.kind.scope_idx != 0u32 {
+                    return found;
+                }
+                // TypeAlias is not scope-bearing but should shadow parent scope items
+                // (e.g. `type Result<T> = std::result::Result<T, Error>` should shadow
+                // the prelude's Result). Return None to let the parser handle it via Defered.
+                if tag == NamedItemTag::TypeAlias {
+                    return Option::none();
+                }
+                // Found something else (local var, etc.) but it's not a scope-bearing item; continue looking
             }
-        }
 
-        // Check parent scope
-        if scope.parent.is_some() {
-            return self.resolve_scoped_raw(scope.parent.unwrap(), name);
-        }
+            // Check star imports. As in alumina-boot, a path's first segment is
+            // also looked up in the ancestors of a star-imported scope: through
+            // the root's `use std::prelude::*`, every child of `std` (`mem`,
+            // `typing`, ...) can start a path anywhere.
+            for import_idx in self.star_imports_after(scope_idx, &waiting) {
+                let cur: Option<u32> = Option::some(import_idx);
+                while cur.is_some() {
+                    let imported = self.get(cur.unwrap());
+                    let imp_found = imported.items.get(&name);
+                    if imp_found.is_some() && ScopeArena::is_scope_bearing(imp_found.unwrap()) {
+                        return imp_found;
+                    }
+                    cur = imported.parent;
+                }
+            }
 
-        Option::none()
+            scope_idx = scope.parent?;
+        }
     }
 
     /// Whether an item can start a multi-segment path (`item::x`).

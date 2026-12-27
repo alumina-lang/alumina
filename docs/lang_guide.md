@@ -207,6 +207,8 @@ A path that starts with `::` starts at the root module, whatever has the same na
 
 Others, such as `std::debug_assert!`, which only checks in debug mode, have to be imported, or written with their path.
 
+`use` imports an item by its name (`use math::regular::PI;`), possibly giving it another one (`as`). `use math::*;` imports all items of a module, and what the module imports itself. What a module or a block declares or imports by name comes before what it imports with `*`.
+
 # Functions
 
 Functions are defined using the `fn` keyword. The return type can be omitted if the return type is `()`.
@@ -498,7 +500,7 @@ Coroutines allocate memory on the heap to store the state of the coroutine and n
 
 ### Implementation details
 
-Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB (and 4 times the size of what it receives and yields, if that is more than 1 KB).
+Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB (and 16 times the size of its arguments and of what it receives and yields, if that is more than 1 KB).
 
 The first `send` only starts the coroutine: there is no `yield` yet that would receive the value, so it is dropped. A coroutine that is closed before it was started does not run at all.
 
@@ -1547,7 +1549,7 @@ let two_ptr = &(2 + 2);
 let three = *one_ptr + *two_ptr;
 ```
 
-In the initializer of a static or a constant, arrays, structs and tuples that are pointed to last as long as it does:
+In the initializer of a static or a constant, the values that are pointed to last as long as it does:
 
 ```rust
 struct Command { name: &[u8], aliases: &[&[u8]] }
