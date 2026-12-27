@@ -150,13 +150,27 @@ Full list of missing features, open questions, bugs and ideas for the future is 
 
 Don't want to install anything? Try https://play.alumina-lang.net, an online compiler playground.
 
-On Linux (x86_64 and aarch64, with glibc 2.35 or newer, or with musl, such as Alpine) and macOS 15 or newer (arm64):
+`aluminac` needs a C compiler to link programs with (GCC or Clang; `xcode-select --install` on macOS). Everything else is in the archive. Download the one for your system from the [latest release](https://github.com/alumina-lang/alumina/releases/latest):
+
+| System | Archive |
+| --- | --- |
+| Linux, x86_64 | `aluminac-<version>-x86_64-linux.tar.gz` |
+| Linux, aarch64 | `aluminac-<version>-aarch64-linux.tar.gz` |
+| Linux with musl (such as Alpine), x86_64 | `aluminac-<version>-x86_64-linux-musl.tar.gz` |
+| Linux with musl (such as Alpine), aarch64 | `aluminac-<version>-aarch64-linux-musl.tar.gz` |
+| macOS 15 or newer, Apple silicon | `aluminac-<version>-aarch64-macos.tar.gz` |
+
+(Those without `musl` need glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12.) Unpack it into `/usr/local`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alumina-lang/alumina/master/install.sh | sh
+sudo tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
 ```
 
-downloads the [latest release](https://github.com/alumina-lang/alumina/releases) of `aluminac` into `~/.alumina` and links it in `~/.local/bin`. There is nothing else to install but a C compiler (GCC or Clang; `xcode-select --install` on macOS), which links the programs. The archives can also be unpacked anywhere by hand (on macOS, download them with `curl`: programs that a browser downloaded only run after `xattr -d com.apple.quarantine <file>`).
+or anywhere else, such as `~/.local`, which does not need `sudo` (its `bin` has to be in your `PATH`). The compiler finds its standard library next to it, in `share`.
+
+- To update or uninstall, first remove what is there: `sudo rm -r /usr/local/share/alumina /usr/local/share/aluminac /usr/local/bin/aluminac /usr/local/bin/alumina-lldb`.
+- Each archive has a checksum: `sha256sum -c <archive>.sha256` (or `shasum -a 256 -c`).
+- On macOS, unpack the archive with `tar` as above and not in Finder: macOS does not run programs from the internet that Finder unpacked.
 
 Then:
 
@@ -167,6 +181,14 @@ aluminac hello.alu -o hello
 ```
 
 [Getting started](./docs/getting_started.md) goes on from here with a larger program, its tests and a Makefile; [Using the compiler](#using-the-compiler) has the compiler's options. [`tools/vscode-highlighting`](./tools/vscode-highlighting) is an extension for Visual Studio Code, with syntax highlighting and the compiler's errors.
+
+## With the install script
+
+[`install.sh`](./install.sh) does the same: it downloads the archive of the latest release for your system, checks it, unpacks it into `~/.alumina` and links the programs in `~/.local/bin`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alumina-lang/alumina/master/install.sh | sh
+```
 
 ## With Docker or Podman
 
