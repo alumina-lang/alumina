@@ -480,14 +480,23 @@ impl<'src> AluminaVisitor<'src> for AttributeVisitor<'_, 'src> {
                 self.attributes.push(Attribute::Packed(size));
             }
             "allow" | "deny" | "warn" => {
-                let lint_name = node
+                let mut cursor = node.walk();
+                let lint_names: Vec<_> = node
                     .child_by_field(FieldKind::Arguments)
-                    .and_then(|n| n.child_by_field(FieldKind::Argument))
-                    .map(|n| self.code.node_text(n))
-                    .ok_or_else(|| {
-                        CodeDiagnostic::InvalidAttributeDetail("missing lint name".to_string())
+                    .into_iter()
+                    .flat_map(|n| {
+                        n.children_by_field(FieldKind::Argument, &mut cursor)
+                            .collect::<Vec<_>>()
                     })
-                    .with_span_from(&self.scope, node)?;
+                    .map(|n| self.code.node_text(n))
+                    .collect();
+
+                if lint_names.is_empty() {
+                    return Err(CodeDiagnostic::InvalidAttributeDetail(
+                        "missing lint name".to_string(),
+                    ))
+                    .with_span_from(&self.scope, node);
+                }
 
                 let action = match name {
                     "allow" => diagnostics::Action::Allow,
@@ -498,31 +507,33 @@ impl<'src> AluminaVisitor<'src> for AttributeVisitor<'_, 'src> {
 
                 let enclosing_span = Span::from_node(self.scope.file_id(), self.applies_to_node);
 
-                match CodeDiagnostic::VARIANTS.iter().find(|v| **v == lint_name) {
-                    Some(lint) => {
-                        self.global_ctx.diag().add_override(diagnostics::Override {
-                            span: Some(enclosing_span),
-                            kind: Some(lint.to_string()),
-                            action,
-                        });
-                    }
-                    None if lint_name.starts_with("warnings") => {
-                        // all warnings
-                        self.global_ctx.diag().add_override(diagnostics::Override {
-                            span: Some(enclosing_span),
-                            kind: None,
-                            action,
-                        });
-                    }
-                    None => {
-                        // ironic really
-                        self.global_ctx.diag().add_warning(CodeError {
-                            kind: CodeDiagnostic::ImSoMetaEvenThisAcronym(
-                                name.to_string(),
-                                lint_name.to_string(),
-                            ),
-                            backtrace: vec![Marker::Span(span)],
-                        })
+                for lint_name in lint_names {
+                    match CodeDiagnostic::VARIANTS.iter().find(|v| **v == lint_name) {
+                        Some(lint) => {
+                            self.global_ctx.diag().add_override(diagnostics::Override {
+                                span: Some(enclosing_span),
+                                kind: Some(lint.to_string()),
+                                action,
+                            });
+                        }
+                        None if lint_name.starts_with("warnings") => {
+                            // all warnings
+                            self.global_ctx.diag().add_override(diagnostics::Override {
+                                span: Some(enclosing_span),
+                                kind: None,
+                                action,
+                            });
+                        }
+                        None => {
+                            // ironic really
+                            self.global_ctx.diag().add_warning(CodeError {
+                                kind: CodeDiagnostic::ImSoMetaEvenThisAcronym(
+                                    name.to_string(),
+                                    lint_name.to_string(),
+                                ),
+                                backtrace: vec![Marker::Span(span)],
+                            })
+                        }
                     }
                 }
             }

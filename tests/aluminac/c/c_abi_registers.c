@@ -73,3 +73,18 @@ double c_variadic(int n, ...) {
     va_end(args);
     return a.z * 100000 + b * 10000 + c.b * 1000 + d.y * 100 + e.x * 10 + f;
 }
+
+// (On x86_64, a float in the first eight bytes, and padding after it, before a second part.)
+typedef struct __attribute__((aligned(8))) { float x; } Spaced;
+typedef struct { Spaced a, b; } TwoSpaced;
+double c_spaced(int n, TwoSpaced s, double x, TwoSpaced t) {
+    return n * 100000 + s.a.x * 10000 + s.b.x * 1000 + x * 100 + t.a.x * 10 + t.b.x;
+}
+double c_call_spaced(double (*f)(int, TwoSpaced, double, TwoSpaced)) {
+    TwoSpaced s = {{2}, {3}}, t = {{5}, {6}};
+    return f(1, s, 4, t);
+}
+TwoSpaced c_make_spaced(float a, float b) {
+    TwoSpaced s = {{a}, {b}};
+    return s;
+}

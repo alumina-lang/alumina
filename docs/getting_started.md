@@ -184,7 +184,7 @@ aluminac --check main.alu words.alu
 
 (Not in the tests, unless `--test` is given too.)
 
-(What a generic function does with its parameters is only checked where it is used.) With `--diagnostics json`, errors and warnings are printed for other programs to read, such as editors.
+(What a generic function does with its parameters is only checked where it is used.) Errors and warnings go to the standard error stream; with `--diagnostics json`, they are printed for other programs to read, such as editors.
 
 ## Debug it
 

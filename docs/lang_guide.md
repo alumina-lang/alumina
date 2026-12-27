@@ -354,6 +354,8 @@ aluminac lib.alu -c -o lib.o
 cc main.c lib.o -lm -o main
 ```
 
+`extern "C"` alone does not export a function that has a body. It has the C calling convention, for a pointer to it that C is given, but no name that C could call it by, so there can be several of the same name.
+
 Similarly, Alumina can use foreign functions with the `extern "ABI"` syntax. Only C ABI with standard calling convention for the target platform is supported at the moment.
 
 ```c
@@ -405,6 +407,33 @@ fn main() {
 }
 ```
 
+An anonymous function that captures variables is not a pointer to a function, but many C functions also take a `void *` that they give to the callback. With it, a function in a generic function can call any anonymous function (`alumina-boot` does not support this):
+
+```rust
+use libc::{c_int, c_void};
+
+// This could be a C function, `void each(void (*callback)(void *data, int value), void *data)`
+extern "C" fn each(callback: fn(&mut c_void, c_int), data: &mut c_void) {
+    callback(data, 1);
+    callback(data, 2);
+}
+
+fn for_each<F: Fn(c_int)>(f: F) {
+    extern "C" fn trampoline(data: &mut c_void, value: c_int) {
+        (*(data as &F))(value)
+    }
+    each(trampoline, &f as &mut c_void);
+}
+
+fn main() {
+    let sum = 0;
+    for_each(|&sum, value: c_int| { sum += value; });
+    println!("{}", sum); // 3
+}
+```
+
+The anonymous function has to be there for as long as C calls it: here it is a parameter of `for_each`.
+
 The fields of structs and unions have the same layout as in C.
 
 Usual things in C headers, and what they are in Alumina:
@@ -415,7 +444,7 @@ Usual things in C headers, and what they are in Alumina:
 | `int open(const char *name, db **out);` | `extern "C" fn open(name: &c_char, out: &mut &mut db) -> c_int;` |
 | `void (*callback)(int, void *)` | `callback: fn(c_int, &mut c_void)` |
 | `(void *)-1` | `-1isize as usize as &mut c_void` |
-| `NULL` | `null` |
+| `NULL` | `null` (`null as fn(c_int)` for a pointer to a function) |
 
 An argument that the function writes to is a pointer to a variable, which does not need a value before:
 
@@ -566,7 +595,7 @@ Constant evaluation supports many of the language features, including variable a
   };
   ```
 - converting between pointers and integers
-- all operations[^1] that would cause undefined behavior at runtime (out of bounds array access, signed overflow, division by zero, reaching `std::unreachable()`, etc.)
+- all operations[^1] that would cause undefined behavior at runtime (out of bounds array access, division by zero, reaching `std::unreachable()`, etc.), and overflow of signed integers, which [wraps around](#numbers) at runtime
   - uninitialized memory is not forbidden - a constant is allowed e.g. to evaluate to a struct with an uninitialized field, but if the uninitialized value is used for computation during constant evaluation itself, this will result in a compile-time error.
     ```rust
     struct Maybe<T> { just: bool, val: T }
@@ -958,6 +987,20 @@ enum Color {
 
 Enum members can optionally have associated values. They must be constant expressions (see [Constants](#constants)) of an integer type. The underlying type of the enum is determined by the value of the first member and defaults to `i32` if no values are specified.
 
+The members without a value are numbered from 0 among themselves, skipping the values that others have. Unlike in C, they do not go on from the member before, so an enum with numbers that matter should give all of them:
+
+```rust
+enum Status {
+    Ok = 200,
+    Created, // 0, not 201
+    NotFound = 404,
+    Gone, // 1
+}
+
+assert_eq!(Status::Created as i32, 0);
+assert_eq!(Status::Gone as i32, 1);
+```
+
 The underlying value of an enum member can be retrieved by casting.
 
 ```rust
@@ -1279,6 +1322,8 @@ assert_eq!(
 );
 ```
 
+The arguments of a macro are expressions, not types. `typeof($x)` is the type of an argument; what needs a type of its own is better a generic function.
+
 As macros operate on the AST level, they are not quite first-class citizens, however, a "reference to a macro" can be passed as a parameter to another macro.
 
 ```rust
@@ -1498,6 +1543,8 @@ let two_ptr = &(2 + 2);
 let three = *one_ptr + *two_ptr;
 ```
 
+Such a variable is gone when the function returns. That matters for iterators: `xs.iter().rev()` has a pointer to the iterator `xs.iter()`, so a function can use it, or pass it on, but not return it.
+
 That allows the above example to work in the other direction too.
 
 ```rust
@@ -1693,6 +1740,20 @@ fn accepts_closure<F>(f: F) {
 
 let increment = 1;
 accepts_closure(|=increment, x: i32| -> i32 { x + increment });
+```
+
+As its type has no name, a closure cannot be returned either. A struct with the variables and a method does the same:
+
+```rust
+struct Adder { n: i32 }
+
+impl Adder {
+    fn add(self: &Adder, x: i32) -> i32 { x + self.n }
+}
+
+fn adder(n: i32) -> Adder { Adder { n: n } }
+
+assert_eq!(adder(1).add(2), 3);
 ```
 
 # Protocols and mixins
