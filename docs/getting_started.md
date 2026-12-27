@@ -4,11 +4,10 @@ This walks through writing, building, testing and debugging a small program: one
 
 ## Install the compiler
 
-There are releases for Linux (x86_64 and aarch64) and macOS (Apple silicon). Download the archive for your system from the [latest release](https://github.com/alumina-lang/alumina/releases/latest), unpack it anywhere and add its `bin` to your `PATH`. For example, on Linux on x86_64:
+There are releases for Linux (x86_64 and aarch64) and macOS (Apple silicon). Download the archive for your system from the [latest release](https://github.com/alumina-lang/alumina/releases/latest), and unpack it into `/usr/local`. For example, on Linux on x86_64:
 
 ```bash
-tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz -C ~
-export PATH="$HOME/aluminac-0.1.0-x86_64-linux/bin:$PATH"
+sudo tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
 aluminac --version
 ```
 

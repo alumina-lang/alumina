@@ -397,6 +397,8 @@ VERSION := $(shell sed -n 's/^const VERSION: .* = "\(.*\)";/\1/p' src/aluminac/m
 DIST_PLATFORM = $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))$(if $(findstring musl,$(shell (ldd --version) 2>&1)),-musl)
 DIST_NAME = aluminac-$(VERSION)-$(DIST_PLATFORM)
 DIST_DIR = $(BUILD_ROOT)/dist
+# (In the containers, the files are root's anyway.)
+DIST_OWNER = $(if $(filter Darwin,$(HOST_OS)),--uid 0 --gid 0 --uname root --gname wheel)
 
 .PHONY: dist dist-archive version
 version:
@@ -405,13 +407,16 @@ version:
 dist:
 	$(MAKE) DIST=1 dist-archive
 
+# (Only the files are in the archive: unpacked into /usr/local, `tar` would
+# otherwise change the owner and mode of the directories there.)
 dist-archive: $(ALUMINAC)
 	rm -rf $(DIST_DIR)/$(DIST_NAME) $(DIST_DIR)/$(DIST_NAME).tar.gz*
 	$(MAKE) DIST=1 PREFIX=/$(DIST_NAME) DESTDIR=$(DIST_DIR) install
 	strip $(DIST_DIR)/$(DIST_NAME)/bin/aluminac
 	cp LICENSE.md THIRD-PARTY.md $(DIST_DIR)/$(DIST_NAME)/share/aluminac/
 	./tests/aluminac/driver.sh $(DIST_DIR)/$(DIST_NAME)/bin/aluminac
-	tar -czf $(DIST_DIR)/$(DIST_NAME).tar.gz -C $(DIST_DIR) $(DIST_NAME)
+	cd $(DIST_DIR) && find $(DIST_NAME) -type f | LC_ALL=C sort > $(DIST_NAME).files && \
+		tar -czf $(DIST_NAME).tar.gz $(DIST_OWNER) -T $(DIST_NAME).files && rm $(DIST_NAME).files
 	cd $(DIST_DIR) && (sha256sum $(DIST_NAME).tar.gz 2>/dev/null || shasum -a 256 $(DIST_NAME).tar.gz) > $(DIST_NAME).tar.gz.sha256
 
 ## -------------------------------- Various ---------------------------------

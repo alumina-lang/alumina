@@ -160,14 +160,17 @@ Don't want to install anything? Try https://play.alumina-lang.net, an online com
 | Linux with musl (such as Alpine), aarch64 | `aluminac-<version>-aarch64-linux-musl.tar.gz` |
 | macOS 15 or newer, Apple silicon | `aluminac-<version>-aarch64-macos.tar.gz` |
 
-(Those without `musl` need glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12.) Unpack it anywhere, for example in your home directory, and add its `bin` to your `PATH`:
+(Those without `musl` need glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12.) Unpack it into `/usr/local`:
 
 ```bash
-tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz -C ~
-export PATH="$HOME/aluminac-0.1.0-x86_64-linux/bin:$PATH"
+sudo tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
 ```
 
-To keep it, put the second line in your shell's startup file (such as `~/.bashrc` or `~/.zshrc`). The directory can be moved, and `bin/aluminac` can be linked from elsewhere; to uninstall, delete it. The checksum of each archive is next to it, in a `.sha256` file: `shasum -a 256 -c <archive>.sha256`, or `sha256sum -c <archive>.sha256`. On macOS, unpack the archive with `tar` as above and not in Finder: macOS does not run programs from the internet that Finder unpacked.
+or anywhere else, such as `~/.local`, which does not need `sudo` (its `bin` has to be in your `PATH`). The compiler finds its standard library next to it, in `share`.
+
+- To update or uninstall, first remove what is there: `sudo rm -r /usr/local/share/alumina /usr/local/share/aluminac /usr/local/bin/aluminac /usr/local/bin/alumina-lldb`.
+- Each archive has a checksum: `sha256sum -c <archive>.sha256` (or `shasum -a 256 -c`).
+- On macOS, unpack the archive with `tar` as above and not in Finder: macOS does not run programs from the internet that Finder unpacked.
 
 Then:
 
