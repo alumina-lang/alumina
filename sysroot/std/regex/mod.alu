@@ -4,23 +4,33 @@
 //! engine with support for Unicode, capture groups, and anchors. The implementation uses
 //! Thompson's NFA construction followed by subset construction to build an efficient DFA.
 //!
+//! Of the matches, the first one in the text is found, and of those that start there the longest
+//! one: `a|ab` matches all of `ab`. (In Perl, Python or Rust, it is `a`, as that is the first
+//! alternative.) What the groups match in it is what they do if the alternatives are tried in
+//! their order, and each repetition takes as much as it can.
+//!
 //! ## Supported Features
 //!
 //! - **Literals**: `abc`, Unicode characters
 //! - **Character classes**: `[a-z]`, `[^0-9]`, `[α-ω]`
-//! - **Predefined classes**: `\d` (digits), `\w` (word), `\s` (whitespace), `.` (any except newline)
+//! - **Predefined classes**: `\d` (digits), `\w` (word), `\s` (whitespace), those of all other
+//!   characters `\D`, `\W` and `\S`, also in `[]`; `.` (any except newline)
 //! - **Quantifiers**: `*` (zero or more), `+` (one or more), `?` (zero or one)
 //! - **Bounded repetition**: `{n}`, `{n,}`, `{n,m}`
 //! - **Alternation**: `foo|bar`
 //! - **Grouping**: `(foo)` capturing, `(?:foo)` non-capturing
 //! - **Anchors**: `^` (start of string), `$` (end of string)
-//! - **Escape sequences**: `\t`, `\n`, `\r`, `\xHH`, `\uHHHH`
+//! - **Escape sequences**: `\t`, `\n`, `\r`, `\f`, `\v`, `\xHH`, `\uHHHH`, and `\` before a character
+//!   that is neither a letter nor a digit
 //!
 //! ## Limitations
+//!
+//! These are errors of [Regex::compile]:
 //!
 //! - No backreferences (this is a regular language engine)
 //! - No lookahead/lookbehind assertions
 //! - No word boundaries (`\b`, `\B`)
+//! - No repetitions that match as little as possible (`*?`)
 //! - No Unicode property classes
 //!
 //! ## Examples
@@ -78,9 +88,7 @@
 //! assert!(!re.is_match("not at start"));
 //! ```
 
-use internal::{
-    RegexParser, thompson_construct, Nfa, Dfa
-};
+use internal::{RegexParser, Nfa, Dfa, NOWHERE, find_tags};
 use cmp::{DefaultEquatable, Equatable};
 use collections::Vector;
 use fmt::Formatter;
@@ -122,6 +130,7 @@ impl Error {
 /// ```
 struct Regex {
     _dfa: Dfa,
+    _nfa: Nfa,              // To find the groups in a match
     _num_groups: usize,     // Number of capture groups (including group 0)
 }
 
@@ -154,25 +163,16 @@ impl Regex {
         // Capture the number of groups (next_group_id is one past the last group)
         let num_groups = parser.next_group_id;
 
-        // Build NFA using Thompson construction
-        let nfa = Nfa::new();
-        defer nfa.free();
-
-        let frag = thompson_construct(&ast, &nfa);
-
-        // Set the NFA start state
-        nfa.start = frag.start;
-
-        // Convert NFA to DFA
-        let dfa = Dfa::from_nfa(&nfa);
-
+        let nfa = Nfa::of(&ast);
         Result::ok(Regex {
-            _dfa: dfa,
+            _dfa: Dfa::from_nfa(&nfa),
+            _nfa: nfa,
             _num_groups: num_groups,
         })
     }
 
-    /// Check if the entire text matches the pattern
+    /// Check if there is a match in the text. (For all of the text to match, the pattern
+    /// is one with `^(?:` and `)$` around it.)
     ///
     /// ## Example
     ///
@@ -182,7 +182,7 @@ impl Regex {
     /// let re = Regex::compile("^[0-9]+$").unwrap();
     /// defer re.free();
     /// assert!(re.is_match("123"));
-    /// assert!(!re.is_match("abc"));
+    /// assert!(!re.is_match("abc123"));
     /// ```
     fn is_match(self: &Regex, text: &[u8]) -> bool {
         self._dfa.is_match(text)
@@ -218,8 +218,7 @@ impl Regex {
     /// assert!(!re.match_from_start("barfoo"));
     /// ```
     fn match_from_start(self: &Regex, text: &[u8]) -> bool {
-        let result = self._dfa.match_from(text, 0);
-        result.is_some() && result.unwrap() > 0
+        self._dfa.match_from(text, 0).is_some()
     }
 
     /// Find first match and return capture groups
@@ -237,72 +236,49 @@ impl Regex {
     /// assert_eq!(caps.get(1).unwrap(), "123");
     /// assert_eq!(caps.get(2).unwrap(), "456");
     /// ```
+    ///
+    /// A group that is not a part of the match is none:
+    ///
+    /// ```
+    /// use std::regex::Regex;
+    ///
+    /// let re = Regex::compile("(a)|(b)").unwrap();
+    /// defer re.free();
+    /// let caps = re.captures("b").unwrap();
+    /// defer caps.free();
+    /// assert!(caps.get(1).is_none());
+    /// assert_eq!(caps.get(2).unwrap(), "b");
+    /// ```
     fn captures(self: &Regex, text: &[u8]) -> Option<Captures> {
-        // Calculate number of tags needed (2 per group: start and end)
-        let num_tags = self._num_groups * 2usize;
+        use option::try;
+        let (start, end) = self._dfa.find(text)?;
 
-        // Try matching at each position using helper to avoid loop variable issues
-        self._captures_search(text, 0, num_tags)
-    }
+        let tags = find_tags(&self._nfa, text, start, end, self._num_groups * 2);
+        defer tags.free();
 
-    /// Helper to search for captures starting from a given position
-    #[inline(never)]
-    fn _captures_search(self: &Regex, text: &[u8], start_pos: usize, num_tags: usize) -> Option<Captures> {
-        if start_pos > text.len() {
-            return Option::none();
+        let positions: Vector<Option<(usize, usize)>> = Vector::new();
+        // Set group 0 (full match)
+        positions.push(Option::some((start, end)));
+        for group_id in 1usize..self._num_groups {
+            let (group_start, group_end) = (tags[2 * group_id], tags[2 * group_id + 1]);
+            positions.push(if group_end == NOWHERE { Option::none() } else { Option::some((group_start, group_end)) });
         }
 
-        // Allocate fresh tag_positions for this search attempt
-        let tag_positions: Vector<usize> = Vector::new();
-        for _ in 0usize..num_tags {
-            tag_positions.push(0);
-        }
-        defer tag_positions.free();
-
-        let result = self._dfa.match_with_captures(text, start_pos, &tag_positions);
-
-        if result.is_some() {
-            let end_pos = result.unwrap();
-
-            // Build Captures object
-            let positions: Vector<Option<(usize, usize)>> = Vector::new();
-
-            // Set group 0 (full match)
-            positions.push(Option::some((start_pos, end_pos)));
-
-            // Set user groups from tag positions
-            for group_id in 1usize..self._num_groups {
-                let start_tag = 2usize * group_id;
-                let end_tag = 2usize * group_id + 1usize;
-                let group_start = tag_positions[start_tag];
-                let group_end = tag_positions[end_tag];
-                if group_start <= group_end {
-                    positions.push(Option::some((group_start, group_end)));
-                } else {
-                    positions.push(Option::none());
-                }
-            }
-
-            return Option::some(Captures {
-                _text: text,
-                _positions: positions,
-            });
-        }
-
-        // Try next position
-        self._captures_search(text, start_pos + 1usize, num_tags)
+        Option::some(Captures {
+            _text: text,
+            _positions: positions,
+        })
     }
 
     /// @ mem::Movable::move
     fn move(self: &mut Regex) -> Regex {
-        let ret = *self;
-        self._dfa = Dfa::new();
-        ret
+        Regex { _dfa: self._dfa.move(), _nfa: self._nfa.move(), _num_groups: self._num_groups }
     }
 
     /// @ mem::Freeable::free
     fn free(self: &mut Regex) {
         self._dfa.free();
+        self._nfa.free();
     }
 }
 
@@ -1768,5 +1744,83 @@ mod tests {
         check("[\\u00", 5, "expected a hexadecimal digit");
         check("(?=a)", 2, "expected `:`, as `(?:` starts a group that is not captured");
         check("a\xff", 1, "invalid UTF-8");
+    }
+
+    /// What `find` finds in the text.
+    fn found(pattern: &[u8], text: &[u8]) -> Option<&[u8]> {
+        let re = Regex::compile(pattern).unwrap();
+        defer re.free();
+        re.find(text).map(|=text, range: (usize, usize)| -> &[u8] { text[range.0..range.1] })
+    }
+
+    fn message(pattern: &[u8]) -> &[u8] {
+        Regex::compile(pattern).unwrap_err().message
+    }
+
+    #[test]
+    fn test_regex_repetitions() {
+        assert_eq!(found("a{0,2}b", "aaab"), Option::some("aab" as &[u8]));
+        assert_eq!(found("^a{0,}b$", "aab"), Option::some("aab" as &[u8]));
+        assert_eq!(found("^(?:ab){0}$", "ab"), Option::none());
+        assert_eq!(found("(?:ab){2,}", "abababa"), Option::some("ababab" as &[u8]));
+        assert_eq!(found("(?:a{2}){2}", "aaaaa"), Option::some("aaaa" as &[u8]));
+        assert_eq!(message("a*?"), "repetitions that match as little as possible are not supported");
+        assert_eq!(message("a**"), "this is repeated already: put it in a group, `(?:`...`)`");
+        assert_eq!(message("+a"), "there is nothing to repeat");
+        assert_eq!(message("(a{9999}){9999}"), "too many repetitions");
+    }
+
+    #[test]
+    fn test_regex_anchors_in_alternatives() {
+        assert_eq!(found("^x|b", "ab"), Option::some("b" as &[u8]));
+        assert_eq!(found("^x|b", "b"), Option::some("b" as &[u8]));
+        assert_eq!(found("a$|ab", "abc"), Option::some("ab" as &[u8]));
+        assert_eq!(found("(^|,)b", "ab,b"), Option::some(",b" as &[u8]));
+        assert_eq!(found("$^", ""), Option::some("" as &[u8]));
+        assert_eq!(found("$^", "a"), Option::none());
+        assert_eq!(found("a^b", "ab"), Option::none());
+    }
+
+    #[test]
+    fn test_regex_classes_in_classes() {
+        assert_eq!(found("[\\d.]+", "v1.5b"), Option::some("1.5" as &[u8]));
+        assert_eq!(found("[\\w-]+", " a-b "), Option::some("a-b" as &[u8]));
+        assert_eq!(found("[^\\s\\d]+", "1 ab"), Option::some("ab" as &[u8]));
+        assert_eq!(found("[]a]+", "x]a"), Option::some("]a" as &[u8]));
+        assert_eq!(message("[\\d-z]"), "a range starts with a character");
+        assert_eq!(message("[[:alpha:]]"), "classes such as `[:alpha:]` are not supported");
+    }
+
+    #[test]
+    fn test_regex_unsupported_escapes() {
+        assert_eq!(message("\\bfoo"), "word boundaries are not supported");
+        assert_eq!(message("(a)\\1"), "references to groups are not supported");
+        assert_eq!(message("\\A"), "there is no such escape sequence");
+    }
+
+    #[test]
+    fn test_regex_groups_of_alternatives() {
+        let re = Regex::compile("(?:(a+)(b)?|(c))+").unwrap();
+        defer re.free();
+        let captures = re.captures("xaabaa").unwrap();
+        defer captures.free();
+        assert_eq!(captures.get(0), Option::some("aabaa" as &[u8]));
+        assert_eq!(captures.get(1), Option::some("aa" as &[u8]));
+        assert_eq!(captures.get_pos(2), Option::some((3usize, 4usize)));
+        assert!(captures.get(3).is_none());
+    }
+
+    #[test]
+    fn test_regex_long_text() {
+        let text = string::StringBuf::new();
+        defer text.free();
+        for _ in 0..100000 {
+            text.push('a');
+        }
+        let re = Regex::compile("(x)y|(a)$").unwrap();
+        defer re.free();
+        let captures = re.captures(text[..]).unwrap();
+        defer captures.free();
+        assert_eq!(captures.get_pos(2), Option::some((99999usize, 100000usize)));
     }
 }

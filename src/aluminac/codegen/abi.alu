@@ -97,6 +97,8 @@ struct Signature {
     ret_void: bool,
     /// Whether the first parameter is the result's buffer.
     sret: bool,
+    /// Whether it is called as C functions are.
+    c_abi: bool,
     /// The registers left for the arguments of a variadic function that are not
     /// parameters.
     registers: Registers,
@@ -116,8 +118,10 @@ fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bo
     let ret_original = ctx.llvm_type(ret);
     let ret_void = ret.is_void() || ret.is_never() || ret.tag == IrTyTag::Fn
         || LLVMGetTypeKind(ret_original) == LLVMTypeKind::Void;
-    let ret_info = if ret_void || !c_abi {
+    let ret_info = if ret_void {
         PassInfo::new(Pass::Direct, ret_original)
+    } else if !c_abi {
+        pass_internally(ctx, ret_original)
     } else {
         // (What is returned in registers always fits.)
         let registers = Registers { ints: 8, floats: 8 };
@@ -137,7 +141,7 @@ fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bo
         let llvm_ty = ctx.llvm_type(ty);
         // (A `()` parameter is a `{}`: void is not a value.)
         originals[i] = ctx.value_type(llvm_ty);
-        params[i] = if c_abi { classify(ctx, ty, originals[i], &registers) } else { PassInfo::new(Pass::Direct, originals[i]) };
+        params[i] = if c_abi { classify(ctx, ty, originals[i], &registers) } else { pass_internally(ctx, originals[i]) };
     }
 
     let llvm_params: Vector<LLVMTypeRef> = Vector::new();
@@ -158,8 +162,45 @@ fn signature(ctx: &mut CodegenCtx, param_tys: &[&IrTy], ret: &IrTy, variadic: bo
         ret_original: ret_original,
         ret_void: ret_void,
         sret: sret,
+        c_abi: c_abi,
         registers: registers,
         fn_type: fn_type,
+    }
+}
+
+/// The largest structs that Alumina's functions pass to each other in registers:
+/// in bytes, and in fields (with those of the structs in it).
+const MAX_DIRECT_SIZE: u64 = 32;
+const MAX_DIRECT_FIELDS: u64 = 4;
+
+/// How Alumina's own functions pass a value of LLVM type `ty` to each other. LLVM
+/// would pass each field of a large struct on its own.
+fn pass_internally(ctx: &mut CodegenCtx, ty: LLVMTypeRef) -> PassInfo {
+    let kind = LLVMGetTypeKind(ty);
+    if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array)
+        && (LLVMABISizeOfType(ctx.target_data, ty) > MAX_DIRECT_SIZE || field_count(ctx, ty) > MAX_DIRECT_FIELDS) {
+        PassInfo::new(Pass::Indirect, ctx.ptr_type)
+    } else {
+        PassInfo::new(Pass::Direct, ty)
+    }
+}
+
+/// The number of values that are not structs or arrays in a value of LLVM type `ty`.
+fn field_count(ctx: &CodegenCtx, ty: LLVMTypeRef) -> u64 {
+    switch LLVMGetTypeKind(ty) {
+        LLVMTypeKind::Struct => {
+            let count = 0u64;
+            for i in 0u32..LLVMCountStructElementTypes(ty) {
+                count += field_count(ctx, LLVMStructGetTypeAtIndex(ty, i));
+            }
+            count
+        }
+        LLVMTypeKind::Array => {
+            let element = LLVMGetElementType(ty);
+            let size = LLVMABISizeOfType(ctx.target_data, element);
+            if size == 0 { 0u64 } else { LLVMABISizeOfType(ctx.target_data, ty) / size * field_count(ctx, element) }
+        }
+        _ => 1u64,
     }
 }
 
@@ -363,6 +404,10 @@ fn classify_x86_64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registe
         } else {
             ctx.f32_type
         };
+        // (After a `float`, the second one would be at an offset of 4 bytes.)
+        if c == 0 && chunks == 2 && parts[c] == ctx.f32_type {
+            parts[c] = ctx.f64_type;
+        }
         if LLVMGetTypeKind(parts[c]) == LLVMTypeKind::Integer {
             ints += 1;
         } else {

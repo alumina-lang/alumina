@@ -37,6 +37,9 @@ fn packed_alignment(place: &IrExpr) -> Option<u32> {
     if limit.is_some() && outer.is_some() { Option::some(std::cmp::min(limit.unwrap(), outer.unwrap())) } else { limit.or(outer) }
 }
 
+/// The largest struct or array that is loaded and stored to copy it, in bytes.
+const MAX_LOADED_SIZE: u64 = 16;
+
 struct FnCodegen {
     ctx: &mut CodegenCtx,
     llvm_fn: LLVMValueRef,
@@ -79,6 +82,13 @@ struct FnCodegen {
 
     /// How the function is called (see `codegen::abi`).
     sig: codegen::abi::Signature,
+
+    /// Where the call that is generated next can put its result, or null (see
+    /// `gen_expr_to`).
+    result_place: LLVMValueRef,
+
+    /// Loads of large values that were copied instead (see `store`).
+    copied_loads: std::collections::Vector<LLVMValueRef>,
 }
 
 impl FnCodegen {
@@ -101,6 +111,8 @@ impl FnCodegen {
             local_info: HashMap::new(),
             di_line: 0,
             sig: ctx.fn_sigs.get(&ir_fn.mangled_name).unwrap(),
+            result_place: null,
+            copied_loads: std::collections::Vector::new(),
         }
     }
 
@@ -378,11 +390,17 @@ impl FnCodegen {
         if self.ir_fn.body.is_some() {
             self.collect_defers(self.ir_fn.body.unwrap());
         }
-        if !self.defers.is_empty() {
+        // (Also for structs, see `is_split`.)
+        if !self.defers.is_empty() || self.ir_fn.body.is_some() && !self.sig.ret_void && self.is_split(self.sig.ret_original) {
             self.cleanup_bb = Option::some(LLVMAppendBasicBlockInContext(
                 self.ctx.context, self.llvm_fn, &"cleanup\0"[0] as &libc::c_char));
             if !self.sig.ret_void {
-                self.ret_slot = LLVMBuildAlloca(self.ctx.builder, self.sig.ret_original, &"result\0"[0] as &libc::c_char);
+                // (The buffer of the result is only for this call, but C's may be anything.)
+                self.ret_slot = if self.sig.sret && !self.sig.c_abi {
+                    LLVMGetParam(self.llvm_fn, 0u32)
+                } else {
+                    LLVMBuildAlloca(self.ctx.builder, self.sig.ret_original, &"result\0"[0] as &libc::c_char)
+                };
             }
         }
 
@@ -404,7 +422,7 @@ impl FnCodegen {
                 LLVMBuildRetVoid(self.ctx.builder);
                 return;
             }
-            let body_val = self.gen_expr(body_expr);
+            let body_val = self.gen_expr_to(body_expr, self.ret_slot, self.sig.ret_original);
 
             // Add return if the block isn't terminated
             let current_bb = LLVMGetInsertBlock(self.ctx.builder);
@@ -413,9 +431,24 @@ impl FnCodegen {
                 self.gen_return(body_val);
             }
             self.gen_cleanup();
+            for load in self.copied_loads {
+                if LLVMGetFirstUse(load) as usize == 0 {
+                    LLVMInstructionEraseFromParent(load);
+                }
+            }
         } else {
             LLVMBuildRetVoid(self.ctx.builder);
         }
+    }
+
+    /// Whether values of LLVM type `ty` that come from several places are
+    /// merged in a stack slot: LLVM optimizes one of a struct field by field, but
+    /// not a phi of whole structs (such as the `Option`s of `Iterator::next`).
+    /// Without optimization, only large ones are, which are copied (see `store`).
+    fn is_split(self: &FnCodegen, ty: LLVMTypeRef) -> bool {
+        let kind = LLVMGetTypeKind(ty);
+        (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array)
+            && (self.ctx.opt_level != main::OptLevel::O0 || LLVMABISizeOfType(self.ctx.target_data, ty) > MAX_LOADED_SIZE)
     }
 
     /// Return `value` (of the function's result type), as the signature
@@ -423,7 +456,7 @@ impl FnCodegen {
     fn build_return(self: &mut FnCodegen, value: LLVMValueRef) {
         if self.sig.sret {
             let v = self.exact_value("returned value", value, self.sig.ret_original);
-            LLVMBuildStore(self.ctx.builder, v, LLVMGetParam(self.llvm_fn, 0u32));
+            self.store(v, LLVMGetParam(self.llvm_fn, 0u32));
             LLVMBuildRetVoid(self.ctx.builder);
         } else if self.sig.ret_void {
             LLVMBuildRetVoid(self.ctx.builder);
@@ -441,7 +474,7 @@ impl FnCodegen {
             _ => {
                 // (A copy, which the callee may change.)
                 let copy = self.entry_alloca(original, original);
-                LLVMBuildStore(self.ctx.builder, value, copy);
+                self.store(value, copy);
                 copy
             }
         }
@@ -507,7 +540,7 @@ impl FnCodegen {
             return;
         }
         if (self.ret_slot as usize) != 0 {
-            LLVMBuildStore(self.ctx.builder, self.exact_value("returned value", value, self.sig.ret_original), self.ret_slot);
+            self.store(self.exact_value("returned value", value, self.sig.ret_original), self.ret_slot);
         }
         LLVMBuildBr(self.ctx.builder, self.cleanup_bb.unwrap());
     }
@@ -539,6 +572,23 @@ impl FnCodegen {
             LLVMGetUndef(self.ctx.void_type)
         };
         self.build_return(value);
+    }
+
+    /// The value of `expr`, which is stored in `place` (of LLVM type `ty`, or null)
+    /// next. If it is that of a call which returns it in memory, it is there already.
+    /// Nothing else may refer to the place.
+    fn gen_expr_to(self: &mut FnCodegen, expr: &IrExpr, place: LLVMValueRef, ty: LLVMTypeRef) -> LLVMValueRef {
+        if (expr.tag == IrTag::Call || expr.tag == IrTag::Block) && self.ctx.llvm_type(expr.ty) == ty {
+            self.result_place = place;
+        }
+        self.gen_expr(expr)
+    }
+
+    /// `result_place`, for this expression only.
+    fn take_result_place(self: &mut FnCodegen) -> LLVMValueRef {
+        let place = self.result_place;
+        self.result_place = null;
+        place
     }
 
     fn gen_expr(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
@@ -648,14 +698,18 @@ impl FnCodegen {
         IrTag::Block => {
             let entered = self.enter_di_block(expr.span);
             let result = LLVMGetUndef(self.ctx.void_type);
-            for item in expr.items().iter() {
+            let place = self.take_result_place();
+            let ty = self.ctx.llvm_type(expr.ty);
+            let items = expr.items();
+            for (i, item) in items.iter().enumerate() {
                 // Check if current block is terminated
                 let current_bb = LLVMGetInsertBlock(self.ctx.builder);
                 let term = LLVMGetBasicBlockTerminator(current_bb);
                 if (term as usize) != 0 {
                     break; // Block already terminated, skip rest
                 }
-                result = self.gen_expr(item);
+                let is_last: bool = i + 1 == items.len();
+                result = self.gen_expr_to(item, if is_last { place } else { null }, ty);
             }
             if entered {
                 self.di_scopes.pop();
@@ -680,7 +734,7 @@ impl FnCodegen {
             let rhs_val = self.gen_expr(expr.rhs());
             let lhs_ptr = self.gen_lvalue(expr.lhs());
             if LLVMGetTypeKind(LLVMTypeOf(rhs_val)) != LLVMTypeKind::Void {
-                self.aligned_as(expr.lhs(), self.safe_store(rhs_val, lhs_ptr));
+                self.safe_store_aligned(rhs_val, lhs_ptr, packed_alignment(expr.lhs()));
             }
             LLVMGetUndef(self.ctx.void_type)
         }
@@ -852,7 +906,8 @@ impl FnCodegen {
             // Evaluate return expression BEFORE running defers, so deferred
             // cleanup (e.g. buf.free()) doesn't clobber the return value.
             let ret_val = if expr.opt_expr().is_some() {
-                self.gen_expr(expr.opt_expr().unwrap())
+                let place: LLVMValueRef = if self.in_defers { null } else { self.ret_slot };
+                self.gen_expr_to(expr.opt_expr().unwrap(), place, self.sig.ret_original)
             } else {
                 LLVMGetUndef(self.ctx.void_type)
             };
@@ -865,8 +920,14 @@ impl FnCodegen {
             // init_expr.ty, because field accesses on locals from unwrap() are broken
             // in the bootstrap binary.
             if expr.opt_expr().is_some() {
-                let init_val = self.gen_expr(expr.opt_expr().unwrap());
                 let var_ty = self.ctx.llvm_type(expr.ir_ty());
+                // (In a loop, there can be pointers to the variable of the last iteration.)
+                let place: LLVMValueRef = if self.continue_bb.is_none() {
+                    self.locals.get(&expr.id()._value).unwrap_or(null)
+                } else {
+                    null
+                };
+                let init_val = self.gen_expr_to(expr.opt_expr().unwrap(), place, var_ty);
                 if !self.is_void_type(var_ty) {
                     let alloca = self.locals.get(&expr.id()._value);
                     if alloca.is_some() {
@@ -923,10 +984,7 @@ impl FnCodegen {
                             self.ctx.builder, llvm_ty, alloca, member,
                             self.temp_cname()
                         );
-                        let store = self.safe_store(coerced, field_ptr);
-                        if max_align.is_some() && LLVMGetAlignment(store) > max_align.unwrap() {
-                            LLVMSetAlignment(store, max_align.unwrap());
-                        }
+                        self.safe_store_aligned(coerced, field_ptr, max_align);
                     }
                 }
             }
@@ -1431,7 +1489,7 @@ impl FnCodegen {
             }
             let alloca = self.entry_alloca(ty, ty);
             LLVMSetAlignment(alloca, self.ctx.alignment_of(expr.ty));
-            LLVMBuildStore(self.ctx.builder, val, alloca);
+            self.store(val, alloca);
             alloca
         }
         }
@@ -1772,6 +1830,7 @@ impl FnCodegen {
     }
 
     fn gen_call(self: &mut FnCodegen, target: &IrCallTarget, args: &[&IrExpr], result_ty: &IrTy) -> LLVMValueRef {
+        let place = self.take_result_place();
         let callee: LLVMValueRef = if target.tag == CallKind::Direct {
             let mangled = target.fn_ref.mangled_name;
             let key = mangled;
@@ -1830,7 +1889,11 @@ impl FnCodegen {
         defer arg_vals.free();
         let ret_buf = std::mem::zeroed::<LLVMValueRef>();
         if sig.sret {
-            ret_buf = self.entry_alloca(sig.ret_original, sig.ret_original);
+            ret_buf = if place as usize != 0 && !sig.c_abi {
+                place
+            } else {
+                self.entry_alloca(sig.ret_original, sig.ret_original)
+            };
             arg_vals.push(ret_buf);
         }
         // (With those past the parameters, for the attributes of the call)
@@ -2061,6 +2124,15 @@ impl FnCodegen {
                     let else_terminator = LLVMGetBasicBlockTerminator(else_end_bb);
                     LLVMPositionBuilderBefore(self.ctx.builder, else_terminator);
                     let coerced_else = self.exact_value("`if` branch", else_val, phi_ty);
+                    if self.is_split(phi_ty) {
+                        let slot = self.entry_alloca(phi_ty, phi_ty);
+                        LLVMPositionBuilderBefore(self.ctx.builder, then_terminator);
+                        self.store(coerced_then, slot);
+                        LLVMPositionBuilderBefore(self.ctx.builder, else_terminator);
+                        self.store(coerced_else, slot);
+                        LLVMPositionBuilderAtEnd(self.ctx.builder, merge_bb);
+                        return LLVMBuildLoad2(self.ctx.builder, phi_ty, slot, self.temp_cname());
+                    }
                     LLVMPositionBuilderAtEnd(self.ctx.builder, merge_bb);
                     let phi = LLVMBuildPhi(self.ctx.builder, phi_ty, self.temp_cname());
                     let vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);
@@ -2071,22 +2143,18 @@ impl FnCodegen {
                     bbs[1] = else_end_bb;
                     LLVMAddIncoming(phi, &vals[0], &bbs[0], 2);
                     return phi;
-                } else if !then_terminated && else_terminated {
-                    let phi = LLVMBuildPhi(self.ctx.builder, phi_ty, self.temp_cname());
-                    let vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
-                    let bbs = self.ctx.arena.alloc_slice::<LLVMBasicBlockRef>(1);
-                    vals[0] = self.exact_value("`if` branch", then_val, phi_ty);
-                    bbs[0] = then_end_bb;
-                    LLVMAddIncoming(phi, &vals[0], &bbs[0], 1);
-                    return phi;
-                } else if then_terminated && !else_terminated {
-                    let phi = LLVMBuildPhi(self.ctx.builder, phi_ty, self.temp_cname());
-                    let vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(1);
-                    let bbs = self.ctx.arena.alloc_slice::<LLVMBasicBlockRef>(1);
-                    vals[0] = self.exact_value("`if` branch", else_val, phi_ty);
-                    bbs[0] = else_end_bb;
-                    LLVMAddIncoming(phi, &vals[0], &bbs[0], 1);
-                    return phi;
+                } else if !then_terminated || !else_terminated {
+                    // (Only one branch gets here: its value is that of the `if`.)
+                    let value = self.exact_value("`if` branch", if else_terminated { then_val } else { else_val }, phi_ty);
+                    if !self.is_split(phi_ty) {
+                        return value;
+                    }
+                    let slot = self.entry_alloca(phi_ty, phi_ty);
+                    LLVMPositionBuilderBefore(self.ctx.builder,
+                        LLVMGetBasicBlockTerminator(if else_terminated { then_end_bb } else { else_end_bb }));
+                    self.store(value, slot);
+                    LLVMPositionBuilderAtEnd(self.ctx.builder, merge_bb);
+                    return LLVMBuildLoad2(self.ctx.builder, phi_ty, slot, self.temp_cname());
                 }
             }
         }
@@ -2324,10 +2392,15 @@ impl FnCodegen {
 
     /// Store a value to a pointer, handling type mismatches by bitcasting the pointer.
     /// Also coerces i1 values to i8 for bool storage.
-    fn safe_store(self: &mut FnCodegen, val: LLVMValueRef, ptr: LLVMValueRef) -> LLVMValueRef {
+    fn safe_store(self: &mut FnCodegen, val: LLVMValueRef, ptr: LLVMValueRef) {
+        self.safe_store_aligned(val, ptr, Option::none());
+    }
+
+    /// `safe_store` to a place that is aligned to at most `max_align`.
+    fn safe_store_aligned(self: &mut FnCodegen, val: LLVMValueRef, ptr: LLVMValueRef, max_align: Option<u32>) {
         let val_ty = LLVMTypeOf(val);
         if LLVMGetTypeKind(val_ty) == LLVMTypeKind::Void {
-            return LLVMGetUndef(self.ctx.void_type);
+            return;
         }
         // Coerce i1 -> i8 for bool storage (i1 loads from memory are UB if byte != 0/1)
         let store_val = val;
@@ -2342,10 +2415,65 @@ impl FnCodegen {
             LLVMPointerType(store_ty, 0),
             self.temp_cname()
         );
-        LLVMBuildStore(self.ctx.builder, store_val, cast_ptr)
+        self.store_aligned(store_val, cast_ptr, max_align);
     }
 
-    /// Give a load from or store to `place` the alignment that the place has,
+    fn store(self: &mut FnCodegen, value: LLVMValueRef, ptr: LLVMValueRef) {
+        self.store_aligned(value, ptr, Option::none());
+    }
+
+    /// Store `value` in `ptr`, which is aligned as its type or to `max_align`, if
+    /// that is less. A large one that was just loaded is copied with `memcpy`:
+    /// LLVM would load and store each of its fields.
+    fn store_aligned(self: &mut FnCodegen, value: LLVMValueRef, ptr: LLVMValueRef, max_align: Option<u32>) {
+        let ty = LLVMTypeOf(value);
+        let align = LLVMABIAlignmentOfType(self.ctx.target_data, ty);
+        if max_align.is_some() && max_align.unwrap() < align {
+            align = max_align.unwrap();
+        }
+        let kind = LLVMGetTypeKind(ty);
+        if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array) && self.is_just_loaded(value)
+            && LLVMGetOperand(value, 0u32) as usize == ptr as usize {
+            // (It is there already, see `gen_expr_to`.)
+            self.copied_loads.push(value);
+            return;
+        }
+        let size = LLVMABISizeOfType(self.ctx.target_data, ty);
+        if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array) && size > MAX_LOADED_SIZE && self.is_just_loaded(value) {
+            self.copied_loads.push(value);
+            // (They can overlap, as fields of a union or through pointers.)
+            LLVMBuildMemMove(self.ctx.builder, ptr, align, LLVMGetOperand(value, 0u32), LLVMGetAlignment(value),
+                LLVMConstInt(self.ctx.i64_type, size, 0i32));
+            return;
+        }
+        LLVMSetAlignment(LLVMBuildStore(self.ctx.builder, value, ptr), align);
+    }
+
+    /// Whether `value` is a load, and nothing has been stored since.
+    fn is_just_loaded(self: &FnCodegen, value: LLVMValueRef) -> bool {
+        if LLVMGetInstructionOpcode(value) != LLVMOpcode::Load || LLVMGetVolatile(value) != 0 {
+            return false;
+        }
+        let block = LLVMGetInsertBlock(self.ctx.builder);
+        let inst = LLVMGetLastInstruction(block);
+        // (Values of branches are stored before the jump at the end.)
+        if inst as usize != 0 && inst as usize == LLVMGetBasicBlockTerminator(block) as usize {
+            inst = LLVMGetPreviousInstruction(inst);
+        }
+        while inst as usize != 0 {
+            if inst as usize == value as usize {
+                return true;
+            }
+            switch LLVMGetInstructionOpcode(inst) {
+                LLVMOpcode::Load, LLVMOpcode::GetElementPtr, LLVMOpcode::BitCast => {}
+                _ => return false,
+            }
+            inst = LLVMGetPreviousInstruction(inst);
+        }
+        false
+    }
+
+    /// Give a load from `place` the alignment that the place has,
     /// if it is less than that of its type: in a packed struct.
     fn aligned_as(self: &mut FnCodegen, place: &IrExpr, inst: LLVMValueRef) -> LLVMValueRef {
         let align = packed_alignment(place);
@@ -2357,6 +2485,7 @@ impl FnCodegen {
 
     fn free(self: &mut FnCodegen) {
         self.locals.free();
+        self.copied_loads.free();
         self.defers.free();
         self.di_scopes.free();
         self.local_info.free();

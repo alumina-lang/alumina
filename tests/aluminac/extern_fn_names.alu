@@ -1,0 +1,38 @@
+// Functions with the calling convention of C and a body are not exported by their name unless
+// they say so: there can be several of a name, and one for each instance of a generic function.
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_QUIET
+
+use libc::c_void;
+
+fn size<T>() -> usize {
+    extern "C" fn callback() -> usize { std::mem::size_of::<T>() }
+    let f: fn() -> usize = callback;
+    f()
+}
+
+/// A function for C, and the pointer to give to it, for any anonymous function.
+fn call<F: Fn(i32) -> i32>(f: F) -> i32 {
+    extern "C" fn trampoline(data: &mut c_void, x: i32) -> i32 {
+        (*(data as &F))(x)
+    }
+    let callback: fn(&mut c_void, i32) -> i32 = trampoline;
+    callback(&f as &mut c_void, 1)
+}
+
+extern "C" fn next(x: i32) -> i32 { x + 1 }
+mod other {
+    extern "C" fn next(x: i32) -> i32 { x + 2 }
+}
+
+// (That of the C library is another one.)
+extern "C" fn write(x: i32) -> i32 { x + 3 }
+
+fn main() {
+    assert_eq!((size::<u8>(), size::<u64>()), (1usize, 8usize));
+    let (a, b) = (10, "text");
+    assert_eq!(call(|=a, x: i32| -> i32 { a + x }), 11);
+    assert_eq!(call(|=b, x: i32| -> i32 { b.len() as i32 + x }), 5);
+    let functions: [fn(i32) -> i32; 3] = [next, other::next, write];
+    assert_eq!((functions[0](1), functions[1](1), functions[2](1)), (2, 3, 4));
+}

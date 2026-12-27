@@ -123,9 +123,29 @@ fn has_default_type(e: &Expr) -> bool {
     }
 }
 
+fn is_simple(e: &Expr) -> bool {
+    switch e.tag {
+        ExprTag::IntLit, ExprTag::FloatLit, ExprTag::BoolLit, ExprTag::StringLit, ExprTag::Void,
+        ExprTag::Local, ExprTag::Param, ExprTag::BoundValue, ExprTag::EnumRef, ExprTag::StaticRef => true,
+        ExprTag::Ref, ExprTag::FieldAccess => is_simple(e.lhs()),
+        _ => false,
+    }
+}
+
+/// Whether an expression is a call whose type arguments do not follow from it,
+/// such as `Option::none()`. (Only of those with simple arguments, as this lowers
+/// them once more.)
+fn needs_type(m: &mut Mono, e: &Expr) -> bool {
+    if e.tag != ExprTag::Call || !e.args().iter().all(is_simple) {
+        return false;
+    }
+    m.lower_expr_tentative(e);
+    m.tentative_incomplete
+}
+
 /// The type the first of an expression's branches with a type of its own has,
 /// if those before it only have a default one or none (`if c { 0 } else { n }`,
-/// `if c { null } else { &x }`): what these are then meant to be. Void if there
+/// `if c { null } else { &x }`, `if c { Option::none() } else { x }`): what these are then meant to be. Void if there
 /// is no such branch, or the first one decides.
 fn type_of_branches(m: &mut Mono, branches: &[&Expr]) -> &IrTy {
     let candidates: Vector<&Expr> = Vector::new();
@@ -133,10 +153,11 @@ fn type_of_branches(m: &mut Mono, branches: &[&Expr]) -> &IrTy {
     for branch in branches {
         add_values(branch, &candidates);
     }
-    if candidates.is_empty() || !has_default_type(candidates[0]) && !has_no_type(candidates[0]) {
+    if candidates.is_empty() || !has_default_type(candidates[0]) && !has_no_type(candidates[0])
+        && !needs_type(m, candidates[0]) {
         return m.ctx.void_ty;
     }
-    for value in candidates {
+    for value in candidates[..] {
         if has_default_type(value) || has_no_type(value) {
             continue;
         }

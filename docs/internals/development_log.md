@@ -217,7 +217,8 @@ boot misreads the language (record such cases here).
   are now classified as clang does (AArch64: HFAs as they are, up to 16
   bytes as i64s, larger through memory/sret; x86_64: eightbytes, byval)
   for extern "C", exported and address-taken functions and every call
-  through a pointer; other functions keep LLVM's passing. Found with it:
+  through a pointer; other functions keep LLVM's passing, but for large
+  structs, which they get a pointer to. Found with it:
   `llvm_type` built pointee types, which could query a struct's layout
   while it was opaque and poison LLVM's layout cache (sizes of 0).
 - **alumina-doc is built by aluminac** (`make docs`; no minicoro). Its

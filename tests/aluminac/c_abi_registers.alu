@@ -58,8 +58,30 @@ fn test_variadic() {
     assert_eq!(c_variadic(0, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 2i32, Pair { a: 0, b: 3 }, Vec2f { x: 0.0, y: 4.0 }, last, 6i32), 123456.0);
 }
 
+#[align(8)] struct Spaced { x: f32 }
+struct TwoSpaced { a: Spaced, b: Spaced }
+extern "C" fn c_spaced(n: i32, s: TwoSpaced, x: f64, t: TwoSpaced) -> f64;
+extern "C" fn c_call_spaced(f: fn(i32, TwoSpaced, f64, TwoSpaced) -> f64) -> f64;
+extern "C" fn c_make_spaced(a: f32, b: f32) -> TwoSpaced;
+
+fn two_spaced(a: f32, b: f32) -> TwoSpaced {
+    TwoSpaced { a: Spaced { x: a }, b: Spaced { x: b } }
+}
+
+fn spaced(n: i32, s: TwoSpaced, x: f64, t: TwoSpaced) -> f64 {
+    n as f64 * 100000.0 + s.a.x as f64 * 10000.0 + s.b.x as f64 * 1000.0 + x * 100.0 + t.a.x as f64 * 10.0 + t.b.x as f64
+}
+
+fn test_spaced() {
+    assert_eq!(c_spaced(1, two_spaced(2.0, 3.0), 4.0, two_spaced(5.0, 6.0)), 123456.0);
+    assert_eq!(c_call_spaced(spaced), 123456.0);
+    let s = c_make_spaced(7.0, 8.0);
+    assert_eq!(s.a.x * 10.0 + s.b.x, 78.0f32);
+}
+
 fn main() {
     test_aligned();
+    test_spaced();
     test_variadic();
     let a = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
     let c = Vec3 { x: 7.0, y: 8.0, z: 9.0 };

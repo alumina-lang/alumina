@@ -805,7 +805,21 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
             "a number can end in its type: `1u8`, `1i64`, `1usize`, `1.5f32`"
         });
     }
+    if text[0] == ':' && std::string::contains(text, "[") && !std::string::contains(text, ";") && text[text.len() - 1] == ']' {
+        return Option::some(format!("the type of a slice is `&{0}`, that of an array has its length: `{1}; 3]`",
+            std::string::trim(text[1..]), std::string::trim(text[1..text.len() - 1])).unwrap().as_slice());
+    }
+    if text[0] == '[' && text[text.len() - 1] == ']' && place.char_before_word() == ':' {
+        return Option::some(format!("the type of an array is `[{}; {}]`", before, text[1..text.len() - 1]).unwrap().as_slice());
+    }
+    if text[0] == '=' && place.statement_word() == "fn" && place.is_in_list() {
+        return Option::some("parameters have no default values: declare another function, or give an `Option`");
+    }
+    if before == "static" && word == "mut" {
+        return Option::some("all statics can be changed: `static X: i32 = 0;`");
+    }
     if text[0] == '$' && (char_before == ':' || char_before == '>' || before == "as")
+        || std::string::contains(text, "<$")
         || std::string::contains(text, ": $") || std::string::contains(text, "as $") || text.starts_with("-> $") {
         return Option::some("the parameters of a macro are expressions, not types: `typeof($x)` is the type of one");
     }
@@ -870,6 +884,9 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     if may_be_field && !word.is_empty() && !word[0].is_digit()
         && text.len() > word.len() && text[word.len()] == ',' && !in_type && item != "switch" && place.statement_word() != "fn" {
         return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+    }
+    if char_before == '(' && !word.is_empty() && place.statement_word() == "fn" && text.starts_with(format!("{},", word).unwrap().as_slice()) {
+        return Option::some(format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice());
     }
     if only_word && !word[0].is_digit() {
         if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {

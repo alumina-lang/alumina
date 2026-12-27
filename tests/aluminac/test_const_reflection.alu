@@ -1,0 +1,47 @@
+// `==` and the fields' pointers of structs in constants.
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_QUIET
+// BOOT_DIVERGES: alumina-boot has no pointers to fields by their offset in constants
+#![allow(unused_variable, constant_condition)]
+
+use std::cmp::{DefaultEquatable, Equatable};
+
+struct Empty {}
+impl Empty {
+    mixin DefaultEquatable<Empty>;
+    mixin Equatable<Empty>;
+}
+
+struct Point { x: i8, nothing: Empty, y: i64 }
+impl Point {
+    mixin DefaultEquatable<Point>;
+    mixin Equatable<Point>;
+}
+
+struct Line { from: Point, to: Point, name: &[u8] }
+impl Line {
+    mixin DefaultEquatable<Line>;
+    mixin Equatable<Line>;
+}
+
+fn point(x: i8, y: i64) -> Point { Point { x: x, nothing: Empty {}, y: y } }
+
+const A: Point = point(1, 2);
+const EQUAL: bool = A == point(1, 2);
+const DIFFERENT: bool = A != point(1, 3);
+const LINES: (bool, bool, bool) = (
+    Line { from: A, to: point(3, 4), name: "a" } == Line { from: point(1, 2), to: point(3, 4), name: "a" },
+    Line { from: A, to: point(3, 4), name: "a" } == Line { from: point(1, 2), to: point(3, 5), name: "a" },
+    Line { from: A, to: point(3, 4), name: "a" } == Line { from: point(1, 2), to: point(3, 4), name: "b" },
+);
+
+fn y_of(p: &Point) -> i64 {
+    *std::typing::Type::new::<Point>().fields().2.as_ptr(p)
+}
+const Y: i64 = y_of(&A);
+
+fn main() {
+    assert!(EQUAL && DIFFERENT);
+    assert_eq!(LINES, (true, false, false));
+    assert_eq!(Y, 2i64);
+}

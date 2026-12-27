@@ -12,9 +12,16 @@ use string::{StringBuf, unicode};
 use cmp::{sort_by_key, sort, max};
 use regex::Error;
 
-/// Pseudo-characters for anchors (beyond valid Unicode range)
-const START_OF_STRING: u32 = 0x110000;
-const END_OF_STRING: u32 = 0x110001;
+const MAX_CHAR: u32 = 0x10FFFF;
+
+/// What the position in the text must be for a transition.
+enum Anchor {
+    None,
+    /// The start of the text (`^`)
+    Start,
+    /// The end of the text (`$`)
+    End,
+}
 
 /// An interval representing a range of Unicode codepoints [start, end] inclusive
 struct Interval {
@@ -129,27 +136,16 @@ impl IntervalSet {
             return result;
         }
 
-        let prev_end = 0u32;
-
+        // Where the next gap starts
+        let start = 0u32;
         for interval in self.intervals.iter() {
-            if prev_end < interval.start {
-                // Add gap before this interval
-                if interval.start > 0 {
-                    result.intervals.push(Interval {
-                        start: if prev_end == 0 { 0 } else { prev_end + 1 },
-                        end: interval.start - 1
-                    });
-                }
+            if start < interval.start {
+                result.intervals.push(Interval { start: start, end: interval.start - 1 });
             }
-            prev_end = interval.end;
+            start = interval.end + 1;
         }
-
-        // Add gap after last interval
-        if prev_end < 0x10FFFF {
-            result.intervals.push(Interval {
-                start: prev_end + 1,
-                end: 0x10FFFF
-            });
+        if start <= 0x10FFFF {
+            result.intervals.push(Interval { start: start, end: 0x10FFFF });
         }
 
         result
@@ -172,6 +168,10 @@ impl IntervalSet {
     }
 
     /// Move semantics - transfer ownership leaving empty set behind
+    fn clone(self: &IntervalSet) -> IntervalSet {
+        IntervalSet { intervals: self.intervals.clone() }
+    }
+
     fn move(self: &mut IntervalSet) -> IntervalSet {
         let ret = *self;
         self.intervals = Vector::new();
@@ -212,13 +212,14 @@ impl IntervalSet {
         word.negate()
     }
 
-    /// Create character class for \s (whitespace: space, tab, newline, carriage return, form feed)
+    /// Create character class for \s (whitespace: space, tab, newline, carriage return, vertical tab, form feed)
     fn whitespace_class() -> IntervalSet {
         let result = IntervalSet::new();
         result.add(' ' as u32);   // space
         result.add('\t' as u32);  // tab
         result.add('\n' as u32);  // newline
         result.add('\r' as u32);  // carriage return
+        result.add(0x0B);         // vertical tab
         result.add(0x0C);         // form feed
         result
     }
@@ -240,17 +241,16 @@ struct NfaTransition {
     to: usize,
     /// Character class for this transition (None = epsilon transition)
     on_chars: Option<IntervalSet>,
-    /// Tags to record when crossing this transition (for captures)
-    /// Tags are indices: even = group start, odd = group end
-    /// Tag 0 = start of capture 0 (full match), tag 1 = end of capture 0, etc.
-    tags: Vector<usize>,
+    /// Where an epsilon transition can be taken
+    anchor: Anchor,
+    /// Where a group starts (2 * its number) or ends (2 * its number + 1)
+    tag: Option<usize>,
 }
 
 impl NfaTransition {
     fn move(self: &mut NfaTransition) -> NfaTransition {
         let ret = *self;
         self.on_chars = Option::none();
-        self.tags = Vector::new();
         ret
     }
 
@@ -258,12 +258,12 @@ impl NfaTransition {
         if self.on_chars.is_some() {
             self.on_chars.unwrap().free();
         }
-        self.tags.free();
     }
 }
 
 /// NFA state
 struct NfaState {
+    /// The transitions, the preferred ones first
     transitions: Vector<NfaTransition>,
     /// Is this an accepting/final state?
     is_final: bool,
@@ -290,16 +290,17 @@ struct Nfa {
 impl Nfa {
     /// Create a new NFA with a start state
     fn new() -> Nfa {
-        let states: Vector<NfaState> = Vector::new();
-        states.push(NfaState {
-            transitions: Vector::new(),
-            is_final: false,
-        });
+        let nfa = Nfa { states: Vector::new(), start: 0 };
+        nfa.add_state(false);
+        nfa
+    }
 
-        Nfa {
-            states: states,
-            start: 0,
-        }
+    /// Create the NFA of a pattern
+    fn of(node: &RegexNode) -> Nfa {
+        let nfa = Nfa::new();
+        let end = nfa.construct(node, nfa.start);
+        nfa.states[end].is_final = true;
+        nfa
     }
 
     /// Add a new state and return its index
@@ -317,16 +318,28 @@ impl Nfa {
         self.states[from].transitions.push(NfaTransition {
             to: to,
             on_chars: Option::none(),
-            tags: Vector::new(),
+            anchor: Anchor::None,
+            tag: Option::none(),
         });
     }
 
-    /// Add an epsilon transition with tags
-    fn add_epsilon_tagged(self: &mut Nfa, from: usize, to: usize, tags: Vector<usize>) {
+    /// Add an epsilon transition where a group starts or ends
+    fn add_tagged(self: &mut Nfa, from: usize, to: usize, tag: usize) {
         self.states[from].transitions.push(NfaTransition {
             to: to,
             on_chars: Option::none(),
-            tags: tags,
+            anchor: Anchor::None,
+            tag: Option::some(tag),
+        });
+    }
+
+    /// Add an epsilon transition for the start or end of the text only
+    fn add_anchored(self: &mut Nfa, from: usize, to: usize, anchor: Anchor) {
+        self.states[from].transitions.push(NfaTransition {
+            to: to,
+            on_chars: Option::none(),
+            anchor: anchor,
+            tag: Option::none(),
         });
     }
 
@@ -335,17 +348,75 @@ impl Nfa {
         self.states[from].transitions.push(NfaTransition {
             to: to,
             on_chars: Option::some(chars),
-            tags: Vector::new(),
+            anchor: Anchor::None,
+            tag: Option::none(),
         });
     }
 
-    /// Add a character transition with tags
-    fn add_transition_tagged(self: &mut Nfa, from: usize, to: usize, chars: IntervalSet, tags: Vector<usize>) {
-        self.states[from].transitions.push(NfaTransition {
-            to: to,
-            on_chars: Option::some(chars),
-            tags: tags,
-        });
+    /// Thompson construction: add the states for `node` after the state `from`, which has no
+    /// transitions yet, and return the one that they lead to (which has none either).
+    fn construct(self: &mut Nfa, node: &RegexNode, from: usize) -> usize {
+        switch node.kind {
+            REGEX_CHAR_CLASS => {
+                let end = self.add_state(false);
+                self.add_transition(from, end, node.char_class.clone());
+                end
+            }
+            REGEX_START_ANCHOR, REGEX_END_ANCHOR => {
+                let end = self.add_state(false);
+                self.add_anchored(from, end, if node.kind == REGEX_START_ANCHOR { Anchor::Start } else { Anchor::End });
+                end
+            }
+            REGEX_CONCAT => {
+                for child in node.children.iter_ref() {
+                    from = self.construct(child, from);
+                }
+                from
+            }
+            REGEX_ALT => {
+                let end = self.add_state(false);
+                for child in node.children.iter_ref() {
+                    let start = self.add_state(false);
+                    self.add_epsilon(from, start);
+                    let child_end = self.construct(child, start);
+                    self.add_epsilon(child_end, end);
+                }
+                end
+            }
+            REGEX_CAPTURE => {
+                let (start, end) = (self.add_state(false), self.add_state(false));
+                self.add_tagged(from, start, 2 * node.group_id);
+                let child_end = self.construct(&node.children[0], start);
+                self.add_tagged(child_end, end, 2 * node.group_id + 1);
+                end
+            }
+            REGEX_REPEAT => {
+                // (Another repetition is preferred to going on.)
+                let child = &node.children[0];
+                for _ in 0usize..node.repeat_min {
+                    from = self.construct(child, from);
+                }
+                let end = self.add_state(false);
+                if node.repeat_max.is_none() {
+                    let (again, start) = (self.add_state(false), self.add_state(false));
+                    self.add_epsilon(from, again);
+                    self.add_epsilon(again, start);
+                    self.add_epsilon(again, end);
+                    let child_end = self.construct(child, start);
+                    self.add_epsilon(child_end, again);
+                    return end;
+                }
+                for _ in node.repeat_min..node.repeat_max.unwrap() {
+                    let start = self.add_state(false);
+                    self.add_epsilon(from, start);
+                    self.add_epsilon(from, end);
+                    from = self.construct(child, start);
+                }
+                self.add_epsilon(from, end);
+                end
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn move(self: &mut Nfa) -> Nfa {
@@ -359,183 +430,85 @@ impl Nfa {
     }
 }
 
-/// NFA fragment used during Thompson construction
-/// Represents a partial NFA with designated start and end states
-struct NfaFragment {
-    start: usize,
-    end: usize,
-}
-
 /// Regex AST node types
-/// Using discriminant + union pattern since Alumina doesn't have enums
 struct RegexNode {
-    kind: u8,  // 0=Literal, 1=Concat, 2=Alt, 3=Star, 4=Plus, 5=Question, 6=CharClass, 7=StartAnchor, 8=EndAnchor, 9=Capture, 10=Repeat
-    // Union of possible data
-    literal_char: u32,
+    kind: u8,
+    // Of each kind, only what it needs
     char_class: IntervalSet,
     children: Vector<RegexNode>,
     group_id: usize,  // For capture groups
-    repeat_min: usize,  // For bounded repetition
+    repeat_min: usize,  // For repetition
     repeat_max: Option<usize>,  // None = unbounded
 }
 
 // Kind constants
-const REGEX_LITERAL: u8 = 0;
+const REGEX_CHAR_CLASS: u8 = 0;
 const REGEX_CONCAT: u8 = 1;
 const REGEX_ALT: u8 = 2;
-const REGEX_STAR: u8 = 3;
-const REGEX_PLUS: u8 = 4;
-const REGEX_QUESTION: u8 = 5;
-const REGEX_CHAR_CLASS: u8 = 6;
-const REGEX_START_ANCHOR: u8 = 7;
-const REGEX_END_ANCHOR: u8 = 8;
-const REGEX_CAPTURE: u8 = 9;
-const REGEX_REPEAT: u8 = 10;
+const REGEX_START_ANCHOR: u8 = 3;
+const REGEX_END_ANCHOR: u8 = 4;
+const REGEX_CAPTURE: u8 = 5;
+const REGEX_REPEAT: u8 = 6;
 
 impl RegexNode {
-    fn literal(ch: u32) -> RegexNode {
+    fn new(kind: u8, children: Vector<RegexNode>) -> RegexNode {
         RegexNode {
-            kind: REGEX_LITERAL,
-            literal_char: ch,
+            kind: kind,
             char_class: IntervalSet::new(),
-            children: Vector::new(),
+            children: children,
             group_id: 0,
             repeat_min: 0,
             repeat_max: Option::none(),
         }
+    }
+
+    fn literal(ch: u32) -> RegexNode {
+        char_class(IntervalSet::single(ch))
     }
 
     fn char_class(class: IntervalSet) -> RegexNode {
-        RegexNode {
-            kind: REGEX_CHAR_CLASS,
-            literal_char: 0,
-            char_class: class,
-            children: Vector::new(),
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
+        let node = new(REGEX_CHAR_CLASS, Vector::new());
+        node.char_class = class;
+        node
+    }
+
+    fn anchor(kind: u8) -> RegexNode {
+        new(kind, Vector::new())
     }
 
     fn concat(nodes: Vector<RegexNode>) -> RegexNode {
-        RegexNode {
-            kind: REGEX_CONCAT,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: nodes,
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
+        new(REGEX_CONCAT, nodes)
     }
 
-    fn alt(left: RegexNode, right: RegexNode) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(left);
-        children.push(right);
-        RegexNode {
-            kind: REGEX_ALT,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
-    }
-
-    fn star(node: RegexNode) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(node);
-        RegexNode {
-            kind: REGEX_STAR,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
-    }
-
-    fn plus(node: RegexNode) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(node);
-        RegexNode {
-            kind: REGEX_PLUS,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
-    }
-
-    fn question(node: RegexNode) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(node);
-        RegexNode {
-            kind: REGEX_QUESTION,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
-    }
-
-    fn start_anchor() -> RegexNode {
-        RegexNode {
-            kind: REGEX_START_ANCHOR,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: Vector::new(),
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
-    }
-
-    fn end_anchor() -> RegexNode {
-        RegexNode {
-            kind: REGEX_END_ANCHOR,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: Vector::new(),
-            group_id: 0,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
+    fn alt(nodes: Vector<RegexNode>) -> RegexNode {
+        new(REGEX_ALT, nodes)
     }
 
     fn capture(group_id: usize, inner: RegexNode) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(inner);
-        RegexNode {
-            kind: REGEX_CAPTURE,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: group_id,
-            repeat_min: 0,
-            repeat_max: Option::none(),
-        }
+        let node = new(REGEX_CAPTURE, Vector::new());
+        node.children.push(inner);
+        node.group_id = group_id;
+        node
     }
 
-    fn repeat(node: RegexNode, min: usize, max: Option<usize>) -> RegexNode {
-        let children: Vector<RegexNode> = Vector::new();
-        children.push(node);
-        RegexNode {
-            kind: REGEX_REPEAT,
-            literal_char: 0,
-            char_class: IntervalSet::new(),
-            children: children,
-            group_id: 0,
-            repeat_min: min,
-            repeat_max: max,
+    fn repeat(inner: RegexNode, min: usize, max: Option<usize>) -> RegexNode {
+        let node = new(REGEX_REPEAT, Vector::new());
+        node.children.push(inner);
+        node.repeat_min = min;
+        node.repeat_max = max;
+        node
+    }
+
+    /// About how many states it takes.
+    fn size(self: &RegexNode) -> usize {
+        let result = 1usize;
+        for child in self.children.iter_ref() {
+            result += child.size();
         }
+        if self.kind == REGEX_REPEAT {
+            result *= max(self.repeat_max.unwrap_or(self.repeat_min + 1), 1);
+        }
+        result
     }
 
     fn move(self: &mut RegexNode) -> RegexNode {
@@ -551,255 +524,14 @@ impl RegexNode {
     }
 }
 
-/// Thompson construction: Convert regex AST to NFA
-fn thompson_construct(node: &RegexNode, nfa: &mut Nfa) -> NfaFragment {
-    if node.kind == REGEX_LITERAL {
-        // Create: start --ch--> end
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        let chars = IntervalSet::single(node.literal_char);
-        nfa.add_transition(start, end, chars);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_CHAR_CLASS {
-        // Create: start --[class]--> end
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Clone the character class
-        let chars = IntervalSet::new();
-        for interval in node.char_class.intervals.iter() {
-            chars.intervals.push(interval);
-        }
-        nfa.add_transition(start, end, chars);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_CONCAT {
-        // Concatenation: connect fragments in sequence
-        if node.children.is_empty() {
-            // Empty concatenation - epsilon transition
-            let start = nfa.states.len();
-            nfa.add_state(false);
-            let end = nfa.add_state(true);
-            nfa.add_epsilon(start, end);
-            return NfaFragment { start: start, end: end };
-        }
-
-        let first_frag = thompson_construct(&node.children[0], nfa);
-        let overall_start = first_frag.start;
-        let prev_end = first_frag.end;
-
-        for i in 1usize..node.children.len() {
-            let frag = thompson_construct(&node.children[i], nfa);
-            // Connect previous end to this start
-            nfa.states[prev_end].is_final = false;
-            nfa.add_epsilon(prev_end, frag.start);
-            prev_end = frag.end;
-        }
-
-        NfaFragment { start: overall_start, end: prev_end }
-    } else if node.kind == REGEX_ALT {
-        // Alternation: start -ε-> (left | right) -ε-> end
-        let left_frag = thompson_construct(&node.children[0], nfa);
-        let right_frag = thompson_construct(&node.children[1], nfa);
-
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Connect start to both alternatives
-        nfa.add_epsilon(start, left_frag.start);
-        nfa.add_epsilon(start, right_frag.start);
-
-        // Connect both alternatives to end
-        nfa.states[left_frag.end].is_final = false;
-        nfa.states[right_frag.end].is_final = false;
-        nfa.add_epsilon(left_frag.end, end);
-        nfa.add_epsilon(right_frag.end, end);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_STAR {
-        // Star: start -ε-> (inner -ε-> start) and start -ε-> end
-        let inner_frag = thompson_construct(&node.children[0], nfa);
-
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Connect start to inner and to end (zero occurrences)
-        nfa.add_epsilon(start, inner_frag.start);
-        nfa.add_epsilon(start, end);
-
-        // Connect inner end back to inner start (repeat)
-        nfa.states[inner_frag.end].is_final = false;
-        nfa.add_epsilon(inner_frag.end, inner_frag.start);
-        nfa.add_epsilon(inner_frag.end, end);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_PLUS {
-        // Plus: same as star but no epsilon from start to end
-        let inner_frag = thompson_construct(&node.children[0], nfa);
-
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Connect start to inner (at least one occurrence)
-        nfa.add_epsilon(start, inner_frag.start);
-
-        // Connect inner end back to inner start (repeat) and to end
-        nfa.states[inner_frag.end].is_final = false;
-        nfa.add_epsilon(inner_frag.end, inner_frag.start);
-        nfa.add_epsilon(inner_frag.end, end);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_QUESTION {
-        // Question: start -ε-> inner -ε-> end, and start -ε-> end
-        let inner_frag = thompson_construct(&node.children[0], nfa);
-
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Connect start to inner and to end (optional)
-        nfa.add_epsilon(start, inner_frag.start);
-        nfa.add_epsilon(start, end);
-
-        // Connect inner end to end
-        nfa.states[inner_frag.end].is_final = false;
-        nfa.add_epsilon(inner_frag.end, end);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_CAPTURE {
-        // Capture group: add tags for start/end boundaries
-        // Tag numbering: group N has start_tag = 2*N, end_tag = 2*N + 1
-        let group_id = node.group_id;
-        let start_tag = 2usize * group_id;
-        let end_tag = 2usize * group_id + 1usize;
-
-        // Build inner fragment
-        let inner_frag = thompson_construct(&node.children[0], nfa);
-
-        // Create wrapper with tagged epsilon transitions
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-
-        // Add epsilon with start tag: start -[tag:start]-> inner_start
-        let start_tags: Vector<usize> = Vector::new();
-        start_tags.push(start_tag);
-        nfa.add_epsilon_tagged(start, inner_frag.start, start_tags);
-
-        // Add epsilon with end tag: inner_end -[tag:end]-> end
-        nfa.states[inner_frag.end].is_final = false;
-        let end_tags: Vector<usize> = Vector::new();
-        end_tags.push(end_tag);
-        nfa.add_epsilon_tagged(inner_frag.end, end, end_tags);
-
-        NfaFragment { start: start, end: end }
-    } else if node.kind == REGEX_REPEAT {
-        // Bounded repetition: {n,m}
-        // Construct as: inner{n} inner?{m-n} (when m is Some)
-        // Or: inner{n} inner* (when m is None, meaning unbounded)
-        let min = node.repeat_min;
-        let max = node.repeat_max;
-
-        let fragments: Vector<NfaFragment> = Vector::new();
-        defer fragments.free();
-
-        // Create min required copies
-        for _ in 0usize..min {
-            let frag = thompson_construct(&node.children[0], nfa);
-            fragments.push(frag);
-        }
-
-        // If there's a max, create (max - min) optional copies
-        if max.is_some() {
-            let max_val = max.unwrap();
-            if max_val > min {
-                for _ in 0usize..(max_val - min) {
-                    let frag = thompson_construct(&node.children[0], nfa);
-                    fragments.push(frag);
-                }
-            }
-        }
-        // Note: for unbounded (max is None), we don't add extra fragments here
-        // Instead, we'll make the last fragment loop back to itself
-
-        if fragments.is_empty() {
-            // {0} or {0,0} - matches empty string
-            let start = nfa.states.len();
-            nfa.add_state(false);
-            let end = nfa.add_state(true);
-            nfa.add_epsilon(start, end);
-            return NfaFragment { start: start, end: end };
-        }
-
-        // Chain all fragments together
-        let start = fragments[0].start;
-
-        // First, connect all required fragments in sequence
-        let num_required = if min < fragments.len() { min } else { fragments.len() };
-        for i in 0usize..(num_required - 1) {
-            nfa.states[fragments[i].end].is_final = false;
-            nfa.add_epsilon(fragments[i].end, fragments[i + 1].start);
-        }
-
-        // If we have optional fragments (when max > min)
-        if fragments.len() > min {
-            // Create a shared end state
-            let final_end = nfa.add_state(true);
-
-            // The last required fragment can either stop here OR continue to optional
-            nfa.states[fragments[min - 1].end].is_final = false;
-            nfa.add_epsilon(fragments[min - 1].end, final_end);  // Can stop after required
-            if min < fragments.len() {
-                nfa.add_epsilon(fragments[min - 1].end, fragments[min].start);  // Or continue to optional
-            }
-
-            // Connect optional fragments, each can skip to the end
-            for i in min..(fragments.len() - 1) {
-                nfa.states[fragments[i].end].is_final = false;
-                nfa.add_epsilon(fragments[i].end, fragments[i + 1].start);  // Continue to next
-                nfa.add_epsilon(fragments[i].end, final_end);  // Or stop here
-            }
-
-            // Last fragment (optional) also points to end
-            nfa.states[fragments[fragments.len() - 1].end].is_final = false;
-            nfa.add_epsilon(fragments[fragments.len() - 1].end, final_end);
-
-            NfaFragment { start: start, end: final_end }
-        } else {
-            // No optional fragments - just return the last required fragment
-            // Handle unbounded case
-            if max.is_none() && !fragments.is_empty() {
-                // Unbounded - make the last required fragment loop back (like star)
-                let last_frag = &fragments[fragments.len() - 1];
-                nfa.add_epsilon(last_frag.end, last_frag.start);
-            }
-
-            NfaFragment { start: start, end: fragments[fragments.len() - 1].end }
-        }
-    } else {
-        // Unknown node type - create empty epsilon transition
-        let start = nfa.states.len();
-        nfa.add_state(false);
-        let end = nfa.add_state(true);
-        nfa.add_epsilon(start, end);
-        NfaFragment { start: start, end: end }
-    }
-}
-
 /// The most repetitions that `{n}` can ask for, as each of them is a part of
 /// the automaton.
 const MAX_REPETITIONS: usize = 10000;
+/// The most states that repetitions in repetitions can take.
+const MAX_REPEATED_SIZE: usize = 1000000;
 const INVALID_UTF8: &[u8] = "invalid UTF-8";
 
-/// Simple regex parser
-/// Parses a subset of regex syntax: literals, ., *, +, ?, |, (), []
+/// The parser of regular expressions
 struct RegexParser {
     input: &[u8],
     pos: usize,
@@ -873,24 +605,25 @@ impl RegexParser {
 
     /// Parse alternation (lowest precedence): a|b|c
     fn parse_alternation(self: &mut RegexParser) -> Result<RegexNode, Error> {
-        let left = self.parse_concatenation();
-        if left.is_err() {
-            return left;
-        }
-        let left = left.unwrap();
-
-        let ch = self.peek();
-        if ch.is_some() && ch.unwrap() == '|' {
-            self.advance();
-            let right = self.parse_alternation();
-            if right.is_err() {
-                left.free();
-                return right;
+        let nodes: Vector<RegexNode> = Vector::new();
+        loop {
+            let node = self.parse_concatenation();
+            if node.is_err() {
+                nodes.free_all();
+                return node;
             }
-            Result::ok(RegexNode::alt(left, right.unwrap()))
-        } else {
-            Result::ok(left)
+            nodes.push(node.unwrap());
+            if self.peek() != Option::some('|') {
+                break;
+            }
+            self.advance();
         }
+        if nodes.len() == 1 {
+            let result = nodes[0].move();
+            nodes.free();
+            return Result::ok(result);
+        }
+        Result::ok(RegexNode::alt(nodes))
     }
 
     /// Parse concatenation: abc
@@ -924,89 +657,73 @@ impl RegexParser {
         }
     }
 
-    /// Parse postfix operators: *, +, ?
+    /// Parse an atom and how often it is repeated: *, +, ?, {n}, {n,}, {n,m}
     fn parse_postfix(self: &mut RegexParser) -> Result<RegexNode, Error> {
-        let base = self.parse_atom();
-        if base.is_err() {
-            return base;
+        let base = self.parse_atom()?;
+        let position = self.pos;
+        let repetition = self.parse_repetition();
+        if repetition.is_err() {
+            base.free();
+            return Result::err(repetition.unwrap_err());
         }
-        let base = base.unwrap();
-
-        let ch = self.peek();
-        if ch.is_none() {
+        if repetition.unwrap().is_none() {
             return Result::ok(base);
         }
+        let (min, max) = repetition.unwrap().unwrap();
+        let node = RegexNode::repeat(base, min, max);
+        if node.size() > MAX_REPEATED_SIZE {
+            node.free();
+            return Result::err(Error { position: position, message: "too many repetitions" });
+        }
+        let next = self.peek().unwrap_or(0);
+        if next == '?' {
+            node.free();
+            return self.error("repetitions that match as little as possible are not supported");
+        }
+        if next == '*' || next == '+' || next == '{' {
+            node.free();
+            return self.error("this is repeated already: put it in a group, `(?:`...`)`");
+        }
+        Result::ok(node)
+    }
 
-        if ch.unwrap() == '*' {
-            self.advance();
-            Result::ok(RegexNode::star(base))
-        } else if ch.unwrap() == '+' {
-            self.advance();
-            Result::ok(RegexNode::plus(base))
-        } else if ch.unwrap() == '?' {
-            self.advance();
-            Result::ok(RegexNode::question(base))
-        } else if ch.unwrap() == '{' {
-            // Bounded repetition: {n}, {n,}, {n,m}
-            self.advance();
-
-            // Parse min count
-            let min_result = self.parse_number();
-            if min_result.is_err() {
-                base.free();
-                return Result::err(min_result.unwrap_err());
-            }
-            let min = min_result.unwrap();
-
-            let ch2 = self.peek();
-            if ch2.is_none() {
-                base.free();
-                return self.error("expected `}`");
-            }
-
-            if ch2.unwrap() == '}' {
-                // {n} - exact count
+    /// The minimum and the maximum of a repetition, if there is one here.
+    fn parse_repetition(self: &mut RegexParser) -> Result<Option<(usize, Option<usize>)>, Error> {
+        switch self.peek().unwrap_or(0) {
+            '*' => {
                 self.advance();
-                Result::ok(RegexNode::repeat(base, min, Option::some(min)))
-            } else if ch2.unwrap() == ',' {
+                Result::ok(Option::some((0usize, Option::none::<usize>())))
+            }
+            '+' => {
                 self.advance();
-                let ch3 = self.peek();
-                if ch3.is_none() {
-                    base.free();
-                    return self.error("expected `}`");
-                }
-
-                if ch3.unwrap() == '}' {
-                    // {n,} - at least n
+                Result::ok(Option::some((1usize, Option::none::<usize>())))
+            }
+            '?' => {
+                self.advance();
+                Result::ok(Option::some((0usize, Option::some(1usize))))
+            }
+            '{' => {
+                self.advance();
+                let min = self.parse_number()?;
+                let max = Option::some(min);
+                if self.peek() == Option::some(',') {
                     self.advance();
-                    Result::ok(RegexNode::repeat(base, min, Option::none()))
-                } else {
-                    // {n,m} - between n and m
-                    let max_result = self.parse_number();
-                    if max_result.is_err() {
-                        base.free();
-                        return Result::err(max_result.unwrap_err());
-                    }
-                    let max = max_result.unwrap();
-                    if max < min {
-                        base.free();
+                    max = if self.peek() == Option::some('}') {
+                        Option::none()
+                    } else {
+                        Option::some(self.parse_number()?)
+                    };
+                    if max.is_some() && max.unwrap() < min {
                         return self.error("the maximum is less than the minimum");
                     }
-
-                    if self.peek().is_none() || self.peek().unwrap() != '}' {
-                        base.free();
-                        return self.error("expected `}`");
-                    }
-                    self.advance();
-
-                    Result::ok(RegexNode::repeat(base, min, Option::some(max)))
                 }
-            } else {
-                base.free();
-                self.error("expected `}`")
+                if self.peek() != Option::some('}') {
+                    return self.error("expected `}`");
+                }
+                self.advance();
+                Result::ok(Option::some((min, max)))
             }
-        } else {
-            Result::ok(base)
+            _ => Result::ok(Option::none()),
         }
     }
 
@@ -1039,11 +756,6 @@ impl RegexParser {
         }
 
         Result::ok(result)
-    }
-
-    /// Parse hex escape sequence: \xHH or \uHHHH
-    fn parse_hex_escape(self: &mut RegexParser, num_digits: usize) -> Result<RegexNode, Error> {
-        Result::ok(RegexNode::literal(self.parse_hex_value(num_digits)?))
     }
 
     /// Parse atomic expression: literal, ., [], ()
@@ -1099,14 +811,9 @@ impl RegexParser {
         } else if ch.unwrap() == '.' {
             // Any character (except newline)
             self.advance();
-            let any_char = IntervalSet::new();
-            any_char.add_interval(0, 0x10FFFF);
-            // Remove newline
             let newline = IntervalSet::single('\n' as u32);
             defer newline.free();
-            let without_newline = any_char.union(&newline.negate());
-            any_char.free();
-            Result::ok(RegexNode::char_class(without_newline))
+            Result::ok(RegexNode::char_class(newline.negate()))
         } else if ch.unwrap() == '[' {
             // Character class
             self.parse_char_class()
@@ -1118,44 +825,21 @@ impl RegexParser {
                 return self.error(if self.pos < self.input.len() { INVALID_UTF8 } else { "expected a character after `\\`" });
             }
             let esc = escaped.unwrap();
-
-            // Check for character class escapes
-            if esc == 'd' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::digit_class()))
-            } else if esc == 'D' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::non_digit_class()))
-            } else if esc == 'w' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::word_class()))
-            } else if esc == 'W' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::non_word_class()))
-            } else if esc == 's' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::whitespace_class()))
-            } else if esc == 'S' as u32 {
-                Result::ok(RegexNode::char_class(IntervalSet::non_whitespace_class()))
-            } else if esc == 't' as u32 {
-                Result::ok(RegexNode::literal('\t' as u32))
-            } else if esc == 'n' as u32 {
-                Result::ok(RegexNode::literal('\n' as u32))
-            } else if esc == 'r' as u32 {
-                Result::ok(RegexNode::literal('\r' as u32))
-            } else if esc == 'x' as u32 {
-                // Hex escape: \xHH
-                self.parse_hex_escape(2)
-            } else if esc == 'u' as u32 {
-                // Unicode escape: \uHHHH
-                self.parse_hex_escape(4)
-            } else {
-                // Regular escaped character (e.g., \(, \), \*, \., \\, etc.)
-                Result::ok(RegexNode::literal(esc))
+            let class = class_of_escape(esc);
+            if class.is_some() {
+                return Result::ok(RegexNode::char_class(class.unwrap()));
             }
+            Result::ok(RegexNode::literal(self.parse_escape(esc)?))
         } else if ch.unwrap() == '^' {
             // Start of string anchor
             self.advance();
-            Result::ok(RegexNode::literal(START_OF_STRING))
+            Result::ok(RegexNode::anchor(REGEX_START_ANCHOR))
         } else if ch.unwrap() == '$' {
             // End of string anchor
             self.advance();
-            Result::ok(RegexNode::literal(END_OF_STRING))
+            Result::ok(RegexNode::anchor(REGEX_END_ANCHOR))
+        } else if ch.unwrap() == '*' || ch.unwrap() == '+' || ch.unwrap() == '?' {
+            self.error("there is nothing to repeat")
         } else {
             // Literal character
             let literal = self.consume_char();
@@ -1178,25 +862,7 @@ impl RegexParser {
             if esc.is_none() {
                 return self.error(if self.pos < self.input.len() { INVALID_UTF8 } else { "expected a character after `\\`" });
             }
-            let esc_ch = esc.unwrap();
-
-            // Handle escape sequences
-            if esc_ch == 't' as u32 {
-                Result::ok('\t' as u32)
-            } else if esc_ch == 'n' as u32 {
-                Result::ok('\n' as u32)
-            } else if esc_ch == 'r' as u32 {
-                Result::ok('\r' as u32)
-            } else if esc_ch == 'x' as u32 {
-                // Hex escape
-                self.parse_hex_value(2)
-            } else if esc_ch == 'u' as u32 {
-                // Unicode escape
-                self.parse_hex_value(4)
-            } else {
-                // Literal escaped character (e.g., \], \-, \\)
-                Result::ok(esc_ch)
-            }
+            self.parse_escape(esc.unwrap())
         } else {
             let ch = self.consume_char();
             if ch.is_some() {
@@ -1207,7 +873,38 @@ impl RegexParser {
         }
     }
 
-    /// Parse hex value (helper for parse_hex_escape and parse_class_char)
+    /// The character that `\` and `ch` mean.
+    fn parse_escape(self: &mut RegexParser, ch: u32) -> Result<u32, Error> {
+        if ch >= 0x80 {
+            return Result::ok(ch);
+        }
+        switch ch as u8 {
+            't' => Result::ok('\t' as u32),
+            'n' => Result::ok('\n' as u32),
+            'r' => Result::ok('\r' as u32),
+            'f' => Result::ok(0x0Cu32),
+            'v' => Result::ok(0x0Bu32),
+            'x' => self.parse_hex_value(2),
+            'u' => self.parse_hex_value(4),
+            _ => {
+                let is_digit = ch >= '0' as u32 && ch <= '9' as u32;
+                if is_digit || (ch | 0x20) >= 'a' as u32 && (ch | 0x20) <= 'z' as u32 {
+                    self.pos -= 1;
+                    return self.error(if ch == 'b' as u32 || ch == 'B' as u32 {
+                        "word boundaries are not supported"
+                    } else if is_digit {
+                        "references to groups are not supported"
+                    } else {
+                        "there is no such escape sequence"
+                    });
+                }
+                // (E.g. `\(`, `\.`)
+                Result::ok(ch)
+            }
+        }
+    }
+
+    /// Parse hex value (helper for parse_escape)
     fn parse_hex_value(self: &mut RegexParser, num_digits: usize) -> Result<u32, Error> {
         let value = 0u32;
 
@@ -1255,6 +952,8 @@ impl RegexParser {
         }
 
         let class = IntervalSet::new();
+        // (`]` is itself as the first one.)
+        let is_first = true;
 
         loop {
             let ch = self.peek();
@@ -1262,9 +961,32 @@ impl RegexParser {
                 class.free();
                 return self.error("expected `]`");
             }
-            if ch.unwrap() == ']' {
+            if ch.unwrap() == ']' && !is_first {
                 self.advance();
                 break;
+            }
+            is_first = false;
+            if ch.unwrap() == '[' && self.pos + 1 < self.input.len() && self.input[self.pos + 1] == ':' {
+                class.free();
+                return self.error("classes such as `[:alpha:]` are not supported");
+            }
+
+            // (`\d` and the like)
+            if ch.unwrap() == '\\' && self.pos + 1 < self.input.len() {
+                let escape = class_of_escape(self.input[self.pos + 1] as u32);
+                if escape.is_some() {
+                    let escape = escape.unwrap();
+                    for interval in escape.intervals {
+                        class.add_interval(interval.start, interval.end);
+                    }
+                    escape.free();
+                    self.pos += 2;
+                    if self.pos + 1 < self.input.len() && self.input[self.pos] == '-' && self.input[self.pos + 1] != ']' {
+                        class.free();
+                        return self.error("a range starts with a character");
+                    }
+                    continue;
+                }
             }
 
             let start_result = self.parse_class_char();
@@ -1309,99 +1031,71 @@ impl RegexParser {
     }
 }
 
-/// Result of epsilon closure computation - states and accumulated tags
-struct EpsilonClosureResult {
-    states: HashSet<usize>,
-    tags: Vector<usize>,
-}
-
-impl EpsilonClosureResult {
-    fn free(self: &mut EpsilonClosureResult) {
-        self.states.free();
-        self.tags.free();
+/// The class of characters that `\` and `ch` mean, if it is one.
+fn class_of_escape(ch: u32) -> Option<IntervalSet> {
+    if ch >= 0x80 {
+        return Option::none();
+    }
+    switch ch as u8 {
+        'd' => Option::some(IntervalSet::digit_class()),
+        'D' => Option::some(IntervalSet::non_digit_class()),
+        'w' => Option::some(IntervalSet::word_class()),
+        'W' => Option::some(IntervalSet::non_word_class()),
+        's' => Option::some(IntervalSet::whitespace_class()),
+        'S' => Option::some(IntervalSet::non_whitespace_class()),
+        _ => Option::none(),
     }
 }
 
-/// Compute epsilon closure of a set of NFA states
-/// Returns all states reachable via epsilon transitions, plus tags encountered
-fn epsilon_closure(nfa: &Nfa, states: &HashSet<usize>) -> EpsilonClosureResult {
+/// Compute epsilon closure of a set of NFA states: all states reachable via epsilon
+/// transitions, at the start or the end of the text or elsewhere
+fn epsilon_closure(nfa: &Nfa, states: &HashSet<usize>, at_start: bool, at_end: bool) -> HashSet<usize> {
     let result: HashSet<usize> = HashSet::new();
-    let tags: Vector<usize> = Vector::new();
     let stack: Vector<usize> = Vector::new();
     defer stack.free();
 
-    // Start with the input states
     for state in states.iter() {
         result.insert(state);
         stack.push(state);
     }
 
-    // Process stack: follow epsilon transitions and collect tags
     while !stack.is_empty() {
         let current = stack.pop().unwrap();
-
-
-
-        for trans in nfa.states[current].transitions.iter() {
-            if trans.on_chars.is_none() {
-                // Epsilon transition - collect its tags
-                //eprintln!("{}", trans.tags.len());
-                for tag in trans.tags.iter() {
-                    tags.push(tag);
-                }
-
-                if !result.contains(&trans.to) {
-                    result.insert(trans.to);
-                    stack.push(trans.to);
-                }
+        for trans in nfa.states[current].transitions.iter_ref() {
+            let can_take = trans.on_chars.is_none() && switch trans.anchor {
+                Anchor::Start => at_start,
+                Anchor::End => at_end,
+                _ => true,
+            };
+            if can_take && result.insert(trans.to) {
+                stack.push(trans.to);
             }
         }
     }
-
-    EpsilonClosureResult {
-        states: result,
-        tags: tags,
-    }
-}
-
-/// Result of move operation - states and accumulated tags
-struct MoveResult {
-    states: HashSet<usize>,
-    tags: Vector<usize>,
-}
-
-impl MoveResult {
-    fn free(self: &mut MoveResult) {
-        self.states.free();
-        self.tags.free();
-    }
+    result
 }
 
 /// Compute the set of NFA states reachable from a set of states on a character
-/// Also collects tags from the transitions taken
-fn move_on_char(nfa: &Nfa, states: &HashSet<usize>, ch: u32) -> MoveResult {
+fn move_on_char(nfa: &Nfa, states: &HashSet<usize>, ch: u32) -> HashSet<usize> {
     let result: HashSet<usize> = HashSet::new();
-    let tags: Vector<usize> = Vector::new();
-
     for state in states.iter() {
-        for trans in nfa.states[state].transitions.iter() {
-            if trans.on_chars.is_some() {
-                let chars = trans.on_chars.unwrap();
-                if chars.contains(ch) {
-                    result.insert(trans.to);
-                    // Collect tags from this transition
-                    for tag in trans.tags.iter() {
-                        tags.push(tag);
-                    }
-                }
+        for trans in nfa.states[state].transitions.iter_ref() {
+            if trans.on_chars.is_some() && trans.on_chars.unwrap().contains(ch) {
+                result.insert(trans.to);
             }
         }
     }
+    result
+}
 
-    MoveResult {
-        states: result,
-        tags: tags,
+/// Whether there is a final state in a set
+fn has_final(nfa: &Nfa, states: &HashSet<usize>) -> bool {
+    for state in states.iter() {
+        if nfa.states[state].is_final {
+            return true;
+        }
     }
+    false
 }
 
 /// Hash a set of NFA states to use as a key in the state map
@@ -1453,10 +1147,7 @@ fn collect_character_classes(nfa: &Nfa, states: &HashSet<usize>) -> Vector<Inter
 
     for interval in all_intervals.iter() {
         boundaries.push(interval.start);
-        // Include boundaries beyond Unicode range for pseudo-characters
-        if interval.end < END_OF_STRING {
-            boundaries.push(interval.end + 1);
-        }
+        boundaries.push(interval.end + 1);
     }
 
     // Sort and deduplicate boundaries
@@ -1481,7 +1172,7 @@ fn collect_character_classes(nfa: &Nfa, states: &HashSet<usize>) -> Vector<Inter
         let end = if i + 1 < unique_boundaries.len() {
             unique_boundaries[i + 1] - 1
         } else {
-            END_OF_STRING  // Include pseudo-characters
+            MAX_CHAR
         };
 
         // Check if this range is covered by any original interval
@@ -1510,21 +1201,17 @@ fn collect_character_classes(nfa: &Nfa, states: &HashSet<usize>) -> Vector<Inter
 struct DfaTransition {
     chars: IntervalSet,
     to: usize,
-    /// Tags to record when crossing this transition (for captures)
-    tags: Vector<usize>,
 }
 
 impl DfaTransition {
     fn move(self: &mut DfaTransition) -> DfaTransition {
         let ret = *self;
         self.chars = IntervalSet::new();
-        self.tags = Vector::new();
         ret
     }
 
     fn free(self: &mut DfaTransition) {
         self.chars.free();
-        self.tags.free();
     }
 }
 
@@ -1532,27 +1219,32 @@ impl DfaTransition {
 struct DfaState {
     transitions: Vector<DfaTransition>,
     is_final: bool,
-    /// Tags to record when entering this state (from epsilon closures)
-    entry_tags: Vector<usize>,
+    /// Whether it is final at the end of the text (`$`)
+    is_final_at_end: bool,
 }
 
 impl DfaState {
+    fn new(is_final: bool, is_final_at_end: bool) -> DfaState {
+        DfaState { transitions: Vector::new(), is_final: is_final, is_final_at_end: is_final_at_end }
+    }
+
     fn move(self: &mut DfaState) -> DfaState {
         let ret = *self;
         self.transitions = Vector::new();
-        self.entry_tags = Vector::new();
         ret
     }
 
     fn free(self: &mut DfaState) {
         self.transitions.free_all();
-        self.entry_tags.free();
     }
 }
 
 /// Complete DFA
 struct Dfa {
     states: Vector<DfaState>,
+    /// Where a match at the start of the text starts
+    start_of_text: usize,
+    /// Where one elsewhere does
     start: usize,
 }
 
@@ -1561,6 +1253,7 @@ impl Dfa {
     fn new() -> Dfa {
         Dfa {
             states: Vector::new(),
+            start_of_text: 0,
             start: 0,
         }
     }
@@ -1575,116 +1268,67 @@ impl Dfa {
         let state_map: HashMap<u64, usize> = HashMap::new();
         defer state_map.free();
 
-        let work_list: Vector<HashSet<usize>> = Vector::new();
-        defer work_list.free_all();
+        // The state sets whose transitions are to be found, with the DFA states
+        let work_list: Vector<(HashSet<usize>, usize)> = Vector::new();
+        defer work_list.free();
 
-        // Compute initial state (epsilon closure of NFA start state)
         let start_set: HashSet<usize> = HashSet::new();
         defer start_set.free();
-
         start_set.insert(nfa.start);
-        let start_closure_result = epsilon_closure(nfa, &start_set);
 
-        // Check if start state is final
-        let is_start_final = false;
-        for s in start_closure_result.states.iter() {
-            if nfa.states[s].is_final {
-                is_start_final = true;
-                break;
-            }
-        }
+        // (No other state is one for the start of the text, so it is not in the map.)
+        let at_start = epsilon_closure(nfa, &start_set, true, false);
+        let at_start_and_end = epsilon_closure(nfa, &start_set, true, true);
+        defer at_start_and_end.free();
+        dfa.start_of_text = dfa.states.len();
+        dfa.states.push(DfaState::new(has_final(nfa, &at_start), has_final(nfa, &at_start_and_end)));
+        work_list.push((at_start, dfa.start_of_text));
 
-        // Add start state to DFA (with entry tags from initial epsilon closure)
-        dfa.states.push(DfaState {
-            transitions: Vector::new(),
-            is_final: is_start_final,
-            entry_tags: start_closure_result.tags.move(),
-        });
+        dfa.start = dfa._state_for(nfa, epsilon_closure(nfa, &start_set, false, false), &state_map, &work_list);
 
-        let start_hash = hash_state_set(&start_closure_result.states);
-        state_map.insert(start_hash, 0);
-        work_list.push(start_closure_result.states.move());
-
-        // Process work list
         while !work_list.is_empty() {
-            let current_set = work_list.pop().unwrap();
-
-            let current_hash = hash_state_set(&current_set);
-            let current_idx = state_map.get(&current_hash).unwrap();
+            let (current_set, current_idx) = work_list.pop().unwrap();
 
             // Collect all possible character classes from this state set
             let char_classes = collect_character_classes(nfa, &current_set);
 
-            // For each character class, compute the next state
             for char_class in char_classes.iter() {
                 // Find a representative character in this class
-                if char_class.intervals.is_empty() {
-                    continue;
-                }
                 let rep_char = char_class.intervals[0].start;
-
-                // Compute next state set and collect tags
-                let move_result = move_on_char(nfa, &current_set, rep_char);
-                let closure_result = epsilon_closure(nfa, &move_result.states);
-
-                // Tags from move go on the transition
-                // Tags from epsilon closure become entry tags for the destination state
-                let trans_tags = move_result.tags.move();
-                let entry_tags_for_dest = closure_result.tags.move();
-                move_result.free();
-
-                if closure_result.states.is_empty() {
-                    closure_result.states.free();
-                    trans_tags.free();
-                    entry_tags_for_dest.free();
-                    continue;
-                }
-
-                // Check if this state set already exists
-                let next_hash = hash_state_set(&closure_result.states);
-                let existing = state_map.get(&next_hash);
-                let next_idx = if existing.is_some() {
-                    // State already exists, free the closure and entry tags
-                    closure_result.states.free();
-                    entry_tags_for_dest.free();
-                    existing.unwrap()
-                } else {
-                    // Create new DFA state with entry tags
-                    let new_idx = dfa.states.len();
-                    let is_final = false;
-                    for s in closure_result.states.iter() {
-                        if nfa.states[s].is_final {
-                            is_final = true;
-                            break;
-                        }
-                    }
-
-                    dfa.states.push(DfaState {
-                        transitions: Vector::new(),
-                        is_final: is_final,
-                        entry_tags: entry_tags_for_dest,
-                    });
-
-                    state_map.insert(next_hash, new_idx);
-                    work_list.push(closure_result.states.move());  // Transfer ownership to work_list
-                    new_idx
-                };
-
-                // Add transition to current DFA state with tags
-                // Note: char_class is being moved here, so we need to avoid reusing it
-                dfa.states[current_idx].transitions.push(DfaTransition {
-                    chars: char_class,
-                    to: next_idx,
-                    tags: trans_tags,
-                });
+                let moved = move_on_char(nfa, &current_set, rep_char);
+                let next_idx = dfa._state_for(nfa, epsilon_closure(nfa, &moved, false, false), &state_map, &work_list);
+                moved.free();
+                dfa.states[current_idx].transitions.push(DfaTransition { chars: char_class, to: next_idx });
             }
-
-            // char_classes elements were moved, just free the vector itself
+            // (Its elements were moved.)
             char_classes.free();
             current_set.free();
         }
 
         dfa
+    }
+
+    /// The state for a set of NFA states (which it takes), a new one if there is none
+    fn _state_for(
+        self: &mut Dfa,
+        nfa: &Nfa,
+        states: HashSet<usize>,
+        state_map: &mut collections::HashMap<u64, usize>,
+        work_list: &mut Vector<(HashSet<usize>, usize)>,
+    ) -> usize {
+        let key = hash_state_set(&states);
+        let existing = state_map.get(&key);
+        if existing.is_some() {
+            states.free();
+            return existing.unwrap();
+        }
+        let at_end = epsilon_closure(nfa, &states, false, true);
+        defer at_end.free();
+        let index = self.states.len();
+        self.states.push(DfaState::new(has_final(nfa, &states), has_final(nfa, &at_end)));
+        state_map.insert(key, index);
+        work_list.push((states, index));
+        index
     }
 
     /// Check if text matches (simple boolean match)
@@ -1704,193 +1348,37 @@ impl Dfa {
         Option::none()
     }
 
-    /// Process START_OF_STRING anchor
-    fn _process_start(self: &Dfa, state: usize, start_pos: usize) -> usize {
-        if start_pos != 0 {
-            return state;
-        }
-
-        for trans in self.states[state].transitions.iter() {
-            if trans.chars.contains(START_OF_STRING) {
-                return trans.to;
-            }
-        }
-        state
-    }
-
-    /// Process END_OF_STRING anchor
-    fn _process_end(self: &Dfa, state: usize, pos: usize, text_len: usize) -> usize {
-        if pos != text_len {
-            return state;
-        }
-
-        for trans in self.states[state].transitions.iter() {
-            if trans.chars.contains(END_OF_STRING) {
-                return trans.to;
-            }
-        }
-        state
-    }
-
-    /// Try to match starting from a specific position
+    /// Where the longest match that starts at a position ends
     fn match_from(self: &Dfa, text: &[u8], start_pos: usize) -> Option<usize> {
-        let state = self._process_start(self.start, start_pos);
+        let state = &self.states[if start_pos == 0 { self.start_of_text } else { self.start }];
         let pos = start_pos;
-        let last_accept = if self.states[state].is_final {
-            Option::some(pos)
-        } else {
-            Option::none()
-        };
+        let last_accept: Option<usize> = Option::none();
 
-        while pos < text.len() {
+        loop {
+            if state.is_final || pos == text.len() && state.is_final_at_end {
+                last_accept = Option::some(pos);
+            }
+            if pos == text.len() || state.transitions.is_empty() {
+                return last_accept;
+            }
             let decoded = unicode::decode_utf8(text[pos..]);
             if decoded.is_err() {
-                break;
+                return last_accept;
             }
 
             let (ch, bytes) = decoded.unwrap();
-            let next_state_val = 0usize;
-            let found = false;
-
-            for trans in self.states[state].transitions.iter() {
+            let next: Option<usize> = Option::none();
+            for trans in state.transitions.iter_ref() {
                 if trans.chars.contains(ch) {
-                    next_state_val = trans.to;
-                    found = true;
+                    next = Option::some(trans.to);
                     break;
                 }
             }
-
-            if !found {
-                break;
+            if next.is_none() {
+                return last_accept;
             }
-
-            state = next_state_val;
+            state = &self.states[next.unwrap()];
             pos += bytes;
-
-            if self.states[state].is_final {
-                last_accept = Option::some(pos);
-            }
-        }
-
-        state = self._process_end(state, pos, text.len());
-
-        if self.states[state].is_final {
-            Option::some(pos)
-        } else {
-            last_accept
-        }
-    }
-
-    /// Process START_OF_STRING anchor with tag recording
-    fn _process_start_with_tags(self: &Dfa, state: usize, start_pos: usize, tag_positions: &mut Vector<usize>) -> usize {
-        if start_pos != 0 {
-            return state;
-        }
-
-        for trans in self.states[state].transitions.iter() {
-            if trans.chars.contains(START_OF_STRING) {
-                for tag in trans.tags.iter() {
-                    tag_positions[tag] = start_pos;
-                }
-                return trans.to;
-            }
-        }
-        state
-    }
-
-    /// Process END_OF_STRING anchor with tag recording
-    fn _process_end_with_tags(self: &Dfa, state: usize, pos: usize, text_len: usize, tag_positions: &mut Vector<usize>) -> usize {
-        if pos != text_len {
-            return state;
-        }
-
-        for trans in self.states[state].transitions.iter() {
-            if trans.chars.contains(END_OF_STRING) {
-                for tag in trans.tags.iter() {
-                    tag_positions[tag] = pos;
-                }
-                for tag in self.states[trans.to].entry_tags.iter() {
-                    tag_positions[tag] = pos;
-                }
-                return trans.to;
-            }
-        }
-        state
-    }
-
-    /// Match from a position and track capture groups
-    /// Updates tag_positions vector with tag positions and returns end_pos if match found
-    /// Caller is responsible for freeing tag_positions
-    fn match_with_captures(self: &Dfa, text: &[u8], start_pos: usize, tag_positions: &mut Vector<usize>) -> Option<usize> {
-        // Reinitialize all tag positions to 0 (reuse existing allocation)
-        for i in 0usize..tag_positions.len() {
-            tag_positions[i] = 0;
-        }
-
-        let state = self._process_start_with_tags(self.start, start_pos, tag_positions);
-        let pos = start_pos;
-
-        // Record entry tags for the start state
-        for tag in self.states[state].entry_tags.iter() {
-            tag_positions[tag] = pos;
-        }
-
-        let last_accept = if self.states[state].is_final {
-            Option::some(pos)
-        } else {
-            Option::none()
-        };
-
-        while pos < text.len() {
-            let decoded = unicode::decode_utf8(text[pos..]);
-            if decoded.is_err() {
-                break;
-            }
-
-            let (ch, bytes) = decoded.unwrap();
-
-            let next_trans_idx_val = 0usize;
-            let found_idx = false;
-            for i in 0usize..self.states[state].transitions.len() {
-                let trans = &self.states[state].transitions[i];
-                if trans.chars.contains(ch) {
-                    next_trans_idx_val = i;
-                    found_idx = true;
-                    break;
-                }
-            }
-
-            if !found_idx {
-                break;
-            }
-
-            let trans = &self.states[state].transitions[next_trans_idx_val];
-
-            state = trans.to;
-            pos += bytes;
-
-            // Record tags from transition (after advancing position)
-            for tag in trans.tags.iter() {
-                tag_positions[tag] = pos;
-            }
-
-            // Record entry tags for destination state
-            for tag in self.states[state].entry_tags.iter() {
-                tag_positions[tag] = pos;
-            }
-
-            // Update last accepting position
-            if self.states[state].is_final {
-                last_accept = Option::some(pos);
-            }
-        }
-
-        state = self._process_end_with_tags(state, pos, text.len(), tag_positions);
-
-        if self.states[state].is_final {
-            Option::some(pos)
-        } else {
-            last_accept
         }
     }
 
@@ -1903,6 +1391,138 @@ impl Dfa {
     fn free(self: &mut Dfa) {
         self.states.free_all();
     }
+}
+
+/// For a tag that was not passed
+const NOWHERE: usize = 0xFFFFFFFFFFFFFFFF;
+
+/// What is left to do for the epsilon transitions from a state
+struct Step {
+    /// The state to go to, if `is_visit`
+    state: usize,
+    is_visit: bool,
+    /// The tag to set (or to set back) to `position`, if there is one
+    tag: Option<usize>,
+    position: usize,
+}
+
+/// The ways through an NFA that lead to a position in the text, in the order of preference:
+/// one for each state that they lead to, with where it passed the tags
+struct Threads {
+    states: Vector<usize>,
+    is_visited: Vector<bool>,
+    /// (For each state of the NFA)
+    positions: Vector<usize>,
+    num_tags: usize,
+}
+
+impl Threads {
+    fn new(num_states: usize, num_tags: usize) -> Threads {
+        let is_visited: Vector<bool> = Vector::new();
+        is_visited.extend(&iter::repeat(false).take(num_states));
+        let positions: Vector<usize> = Vector::new();
+        positions.extend(&iter::repeat(NOWHERE).take(num_states * num_tags));
+        Threads { states: Vector::new(), is_visited: is_visited, positions: positions, num_tags: num_tags }
+    }
+
+    fn positions_at(self: &Threads, state: usize) -> &[usize] {
+        self.positions[state * self.num_tags..(state + 1) * self.num_tags]
+    }
+
+    /// Add a state, reached with the tags passed at `positions`, and those that epsilon
+    /// transitions lead to from it. (`steps` is empty before and after.)
+    fn add(self: &mut Threads, nfa: &Nfa, state: usize, pos: usize, text_len: usize, positions: &mut [usize], steps: &mut Vector<Step>) {
+        steps.push(Step { state: state, is_visit: true, tag: Option::none(), position: pos });
+        while !steps.is_empty() {
+            let step = steps.pop().unwrap();
+            if !step.is_visit {
+                positions[step.tag.unwrap()] = step.position;
+                continue;
+            }
+            if self.is_visited[step.state] {
+                continue;
+            }
+            if step.tag.is_some() {
+                let tag = step.tag.unwrap();
+                steps.push(Step { state: 0, is_visit: false, tag: step.tag, position: positions[tag] });
+                positions[tag] = pos;
+            }
+            self.is_visited[step.state] = true;
+            self.states.push(step.state);
+            for i in 0usize..self.num_tags {
+                self.positions[step.state * self.num_tags + i] = positions[i];
+            }
+            // (The step pushed last is done first.)
+            for trans in nfa.states[step.state].transitions.iter_ref().rev() {
+                let can_take = trans.on_chars.is_none() && switch trans.anchor {
+                    Anchor::Start => pos == 0,
+                    Anchor::End => pos == text_len,
+                    _ => true,
+                };
+                if can_take {
+                    steps.push(Step { state: trans.to, is_visit: true, tag: trans.tag, position: pos });
+                }
+            }
+        }
+    }
+
+    fn clear(self: &mut Threads) {
+        for state in self.states {
+            self.is_visited[state] = false;
+        }
+        self.states.clear();
+    }
+
+    fn free(self: &mut Threads) {
+        self.states.free();
+        self.is_visited.free();
+        self.positions.free();
+    }
+}
+
+/// Where the match from `start` to `end` passed the tags (`NOWHERE` if it did not): with the
+/// first of the alternatives and the most repetitions with which it is one.
+fn find_tags(nfa: &Nfa, text: &[u8], start: usize, end: usize, num_tags: usize) -> Vector<usize> {
+    let (a, b) = (Threads::new(nfa.states.len(), num_tags), Threads::new(nfa.states.len(), num_tags));
+    defer a.free();
+    defer b.free();
+    let (current, next) = (&a, &b);
+    let steps: Vector<Step> = Vector::new();
+    defer steps.free();
+    let positions: Vector<usize> = Vector::new();
+    positions.extend(&iter::repeat(NOWHERE).take(num_tags));
+
+    current.add(nfa, nfa.start, start, text.len(), positions[..], &steps);
+    let pos = start;
+    while pos < end {
+        let (ch, bytes) = unicode::decode_utf8(text[pos..]).unwrap();
+        pos += bytes;
+        for state in current.states {
+            for trans in nfa.states[state].transitions.iter_ref() {
+                if trans.on_chars.is_some() && trans.on_chars.unwrap().contains(ch) {
+                    let passed = current.positions_at(state);
+                    for i in 0usize..num_tags {
+                        positions[i] = passed[i];
+                    }
+                    next.add(nfa, trans.to, pos, text.len(), positions[..], &steps);
+                }
+            }
+        }
+        current.clear();
+        let previous = current;
+        current = next;
+        next = previous;
+    }
+    for state in current.states {
+        if nfa.states[state].is_final {
+            let passed = current.positions_at(state);
+            for i in 0usize..num_tags {
+                positions[i] = passed[i];
+            }
+            break;
+        }
+    }
+    positions
 }
 
 #[cfg(all(test, test_std))]
@@ -1957,6 +1577,21 @@ mod tests {
         assert!(negated.contains('0' as u32));
         assert!(negated.contains(0));
         assert!(negated.contains(0x10FFFF));
+    }
+
+    #[test]
+    fn test_interval_negate_from_zero() {
+        let set = IntervalSet::single(0);
+        defer set.free();
+        set.add_interval('a' as u32, 'b' as u32);
+        let negated = set.negate();
+        defer negated.free();
+        assert!(!negated.contains(0));
+        assert!(negated.contains(1));
+        assert!(negated.contains('`' as u32));
+        assert!(!negated.contains('a' as u32));
+        assert!(!negated.contains('b' as u32));
+        assert!(negated.contains('c' as u32));
     }
 
     #[test]
@@ -2082,37 +1717,23 @@ mod tests {
         defer dfa.free();
 
         // State 0 (start) --'a'--> State 1
-        dfa.states.push(DfaState {
-            transitions: Vector::new(),
-            is_final: false,
-            entry_tags: Vector::new(),
-        });
+        dfa.states.push(DfaState::new(false, false));
 
         // State 1 --'b'--> State 2
-        dfa.states.push(DfaState {
-            transitions: Vector::new(),
-            is_final: false,
-            entry_tags: Vector::new(),
-        });
+        dfa.states.push(DfaState::new(false, false));
 
         // State 2 (final)
-        dfa.states.push(DfaState {
-            transitions: Vector::new(),
-            is_final: true,
-            entry_tags: Vector::new(),
-        });
+        dfa.states.push(DfaState::new(true, true));
 
         // Add transitions
         dfa.states[0].transitions.push(DfaTransition {
             chars: IntervalSet::single('a' as u32),
             to: 1,
-            tags: Vector::new(),
         });
 
         dfa.states[1].transitions.push(DfaTransition {
             chars: IntervalSet::single('b' as u32),
             to: 2,
-            tags: Vector::new(),
         });
 
         // Test matching

@@ -426,6 +426,14 @@ cc -c answer.c -o answer.o
 echo 'extern "C" fn answer() -> i32; fn main() { println!("{}", answer()); }' > uses_object.alu
 echo 'struct json {}' > json.alu
 echo 'use json::json; fn main() { let _j: json; }' > uses_json.alu
+cat > error_at_lint.alu <<'ALU'
+#![allow(unnecessary_cast, index_out_of_bounds)]
+const TABLE: [i32; 2] = [1, 2];
+const LAST: i32 = TABLE[2] as i32;
+fn main() { println!("{}", LAST); }
+ALU
+check error_at_allowed_lint 1 "not evaluable at compile time" "$ALUMINAC" --check error_at_lint.alu
+check error_without_warnings 1 "not evaluable at compile time" "$ALUMINAC" --check -Z allow-warnings error_at_lint.alu
 echo 'struct json {} struct other {}' > json.alu
 echo 'use json::{json, other}; fn main() { let _j: json; let _o: other; }' > uses_both.alu
 check import_next_to_same_name 1 'write `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu
@@ -437,6 +445,19 @@ check sent_signal 139 "" fails sent
 "$ALUMINAC" --debug --cfg threading --cfg coroutines --cfg no_backtrace fails.alu -o fails
 check no_backtrace 134 "index is 7" fails index
 if ./fails index 2>&1 | grep -q "stack backtrace"; then echo "no_backtrace: there is one"; FAIL=$((FAIL + 1)); fi
+
+# With optimization, nothing is left of the `Option`s of a chain of iterators
+# (see `is_split` in fn_codegen.alu).
+cat > chain.alu <<'EOF'
+#[export]
+fn chain(n: u64) -> u64 {
+    (0u64..n).filter(|x: u64| -> bool { x % 3 == 0 }).map(|x: u64| -> u64 { x * x }).sum()
+}
+fn main() { println!("{}", chain(10)); }
+EOF
+"$ALUMINAC" -O2 --emit-llvm chain.alu -o chain.ll
+check optimized_iterators 0 "0 structs" bash -c "echo \$(sed -n '/define.*@chain/,/^}/p' chain.ll | grep -c 'insertvalue\|extractvalue') structs"
+check optimized_result 0 "126" "$ALUMINAC" -O2 --run chain.alu
 
 # The same program is compiled to the same code each time.
 cat > type_ids.alu <<'ALU'
@@ -461,7 +482,7 @@ struct Big { a: u128, b: [u8; 100] }
 fn main() {}
 ALU
 "$ALUMINAC" --emit-llvm packed.alu -o packed.ll
-check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
+check packed_copy 0 "" grep -Eq "mem(move|cpy).*\(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
 check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
 check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
 # Statics with addresses are constants, where possible.

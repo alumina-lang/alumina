@@ -1769,7 +1769,8 @@ impl Mono {
 
         // Determine mangled name. Precedence:
         // 1. #[link_name("foo")] always wins — overrides every other choice.
-        // 2. extern functions keep their declared name (looked up by that name at link time).
+        // 2. extern functions without a body keep their declared name (looked up by that name
+        //    at link time).
         // 3. #[export] or #[main] keeps the declared name.
         // 4. Otherwise, run name-mangling.
         let link_name: Option<&[u8]> = Option::none();
@@ -1790,9 +1791,7 @@ impl Mono {
         }
         let mangled = if link_name.is_some() {
             link_name.unwrap()
-        } else if def.abi.is_some() {
-            def.name
-        } else if keep_name {
+        } else if keep_name || def.abi.is_some() && def.body.is_none() {
             def.name
         } else {
             let namespace = self.item_namespace(def.id._value, true);
@@ -2293,7 +2292,8 @@ impl Mono {
             ExprTag::Defer => self.lower_defer(expr),
             ExprTag::TupleLit => self.lower_tuple_lit(expr),
             ExprTag::EtCetera, ExprTag::MacroEtCetera => {
-                self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "... can only be used inside a tuple"));
+                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span, "... can only be used inside a tuple"),
+                    Option::some("`(t...)` has the elements of the tuple `t`; in a macro, `f($args$...)` calls `f` with all of the arguments `$args...`"));
                 self.mk_error()
             }
             ExprTag::ArrayLit => {
@@ -2561,6 +2561,8 @@ impl Mono {
             ExprTag::Call => {
                 if value.args().len() == 1 && self.is_wrapper(value.lhs()) {
                     self.check_returned_pointer(value.args()[0]);
+                } else {
+                    self.check_returned_adapter(value);
                 }
             }
             _ => {
@@ -2570,6 +2572,31 @@ impl Mono {
                 }
             }
         }
+    }
+
+    /// For what a method returns that has a pointer to the value it is called on, if that is one of
+    /// the function, as with the iterators made from others: `xs.iter().rev()`. (These have its type
+    /// as an argument. A type like `struct Cursor { node: &Node }` can point to another `Node`.)
+    fn check_returned_adapter(self: &mut Mono, call: &Expr) {
+        if call.lhs().tag != ExprTag::FieldAccess {
+            return;
+        }
+        let receiver = call.lhs().lhs();
+        if receiver.tag != ExprTag::Call && receiver.tag != ExprTag::Local {
+            return;
+        }
+        let (ty, result) = (self.lower_expr_tentative(receiver).ty, self.lower_expr_tentative(call).ty);
+        if ty.tag != IrTyTag::Struct || result.tag != IrTyTag::Struct || result.same_as(ty)
+            || !result.struct_ref().type_args.iter().any(|=ty, a: &IrTy| -> bool { a.same_as(ty) })
+            || !result.struct_ref().fields.iter().any(|=ty, f: IrField| -> bool {
+            f.ty.tag == IrTyTag::Pointer && f.ty.inner().same_as(ty)
+        }) {
+            return;
+        }
+        let name = hints::quoted_code_at(self, receiver.span, "a value of the function");
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(call.span, "dangling_pointer",
+            std::fmt::format!("this has a pointer to {}, which is gone when the function returns", name).unwrap().as_slice()),
+            Option::some("have the caller pass a pointer to that, as in `fn f<I: Iterator<I, i32>>(it: &mut I)`"));
     }
 
     /// Whether a function is `Option::some`, `Result::ok` or `Result::err`.
@@ -2629,9 +2656,14 @@ impl Mono {
     /// Report that a value has a wrong type. Returns an expression of the
     /// expected one, to continue with.
     fn report_mismatch(self: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span, hint: Option<&[u8]>) -> &IrExpr {
+        // (What could not be lowered has the type `!`, and what follows from it is not wrong itself.)
+        if !self.tentative && self.ctx.diag.errors_found > 0 && (is_never_or_pointer_to_it(ty) || is_never_or_pointer_to_it(expected)) {
+            return self.alloc(IrExpr::void_expr(expected));
+        }
         if ty.tag == IrTyTag::Closure && expected.tag == IrTyTag::FnPointer {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
-                "anonymous functions that bind environment variables cannot be coerced to a function pointer"));
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span,
+                "anonymous functions that bind environment variables cannot be coerced to a function pointer"),
+                Option::some("a pointer to a function has no place for them: take any function with `<F: Fn(i32) -> i32>`, or have a `struct` with the variables and a method"));
         } else {
             // (Different types can have the same name.)
             let (expected_name, name) = (self.ir_type_name(expected), self.ir_type_name(ty));
@@ -9227,4 +9259,12 @@ fn mentions_unknown_param(ty: &Ty, params: &[GenericParam], found: &[bool]) -> b
             .map(|=found, i: usize| -> bool { !found[i] })
             .unwrap_or(false)
     })
+}
+
+/// Whether a type is `!`, or that of a pointer to one.
+fn is_never_or_pointer_to_it(ty: &IrTy) -> bool {
+    while ty.tag == IrTyTag::Pointer {
+        ty = ty.inner();
+    }
+    ty.is_never()
 }

@@ -4,13 +4,11 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 
 ## aluminac
 
-- Code is not yet as fast as the C of `alumina-boot` compiled with an optimizing C compiler
 - Every program is compiled from source in full, including what it uses from the standard library
 - A cycle of protocol bounds (`protocol P<T: P<T>>`) is an error, "recursive protocol bounds are not supported"
 - An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
 - On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
-- Passing or returning arrays of 100,000 elements and more by value takes minutes to compile (copying them does not)
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
 

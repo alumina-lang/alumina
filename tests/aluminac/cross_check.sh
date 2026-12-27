@@ -34,7 +34,7 @@ for src in "$TESTDIR"/*.alu; do
     if [ -n "$flags_line" ]; then
         flags="${flags_line#// ALUMINAC_FLAGS:}"
     fi
-    flags="$(echo "$flags" | sed -e 's/--sysroot [^ ]*//')"
+    flags="$(echo "$flags" | sed -e 's/--sysroot [^ ]*//; s/-O[0-3]//')"
     # alumina-boot always needs the sysroot (entry point, lang items), even
     # for tests aluminac compiles freestanding.
     sysroot="--sysroot sysroot"

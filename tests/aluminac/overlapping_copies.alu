@@ -1,0 +1,40 @@
+// Copies between places that overlap, optimized.
+// ALUMINAC_FLAGS: --sysroot sysroot -O2
+// EXPECTED_QUIET
+// BOOT_DIVERGES: C compilers assume that the places of an assignment do not partly overlap
+
+union Fields { a: [i64; 6], c: (i64, [i64; 6]) }
+
+struct Block { words: [u64; 5] }
+
+#[inline(never)]
+fn up(p: &mut u64) {
+    *((p + 1) as &mut Block) = *(p as &Block);
+}
+
+#[inline(never)]
+fn down(p: &mut u64) {
+    *(p as &mut Block) = *((p + 1) as &Block);
+}
+
+#[inline(never)]
+fn up_and_down(p: &mut u64) {
+    *((p + 1) as &mut Block) = *(p as &Block);
+    *(p as &mut Block) = *((p + 1) as &Block);
+}
+
+fn main() {
+    let u: Fields;
+    u.a = [1, 2, 3, 4, 5, 6];
+    u.c.1 = u.a;
+    u.a = u.c.1;
+    assert_eq!(u.a, [1i64, 2, 3, 4, 5, 6]);
+
+    let words: [u64; 6] = [1, 2, 3, 4, 5, 6];
+    up(&words[0]);
+    assert_eq!(words, [1u64, 1, 2, 3, 4, 5]);
+    down(&words[0]);
+    assert_eq!(words, [1u64, 2, 3, 4, 5, 5]);
+    up_and_down(&words[0]);
+    assert_eq!(words, [1u64, 2, 3, 4, 5, 5]);
+}

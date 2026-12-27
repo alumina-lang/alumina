@@ -1,3 +1,6 @@
+use cmp::{Comparable, Equatable, Ordering};
+use hash::{Hashable, Hasher};
+
 /// Growable heap-allocated array.
 ///
 /// ## Example
@@ -393,10 +396,79 @@ impl Vector<T> {
     }
 }
 
+impl Vector<T: Equatable<T>> {
+    /// Returns `true` if both have the same number of elements, which are equal (which `==` and
+    /// `assert_eq!` use).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    /// let a: Vector<i32> = Vector::from_iter(&(0..3));
+    /// defer a.free();
+    /// let b: Vector<i32> = Vector::from_iter(&(0..3));
+    /// defer b.free();
+    ///
+    /// assert!(a == b);
+    /// b.push(3);
+    /// assert!(a != b);
+    /// ```
+    fn equals(self: &Vector<T>, other: &Vector<T>) -> bool {
+        self[..] == other[..]
+    }
+
+    mixin Equatable<Vector<T>>;
+}
+
+impl Vector<T: Comparable<T>> {
+    /// Compares the elements one after the other: the first ones that differ decide, or else the
+    /// number of elements.
+    fn compare(self: &Vector<T>, other: &Vector<T>) -> Ordering {
+        self[..].compare(&other[..])
+    }
+
+    mixin Comparable<Vector<T>>;
+}
+
+impl Vector<T: Hashable<T, H>, H: Hasher<H>> {
+    /// @ hash::Hashable::hash
+    fn hash(self: &Vector<T>, hasher: &mut H) {
+        self[..].hash(hasher);
+    }
+
+    mixin Hashable<Vector<T>, H>;
+}
+
 
 #[cfg(all(test, test_std))]
 #[docs(hide)]
 mod tests {
+    #[test]
+    fn test_equals_compare_hash() {
+        use cmp::DefaultEquatable;
+        use hash::hash_of;
+
+        struct Polygon { name: &[u8], points: Vector<(i32, i32)> }
+        impl Polygon {
+            mixin DefaultEquatable<Polygon>;
+            mixin cmp::Equatable<Polygon>;
+        }
+        let a: Vector<(i32, i32)> = Vector::from_slice(&[(1, 2), (3, 4)]);
+        defer a.free();
+        let b = a.clone();
+        defer b.free();
+        assert_eq!(a, b);
+        assert_eq!(a.compare(&b), cmp::Ordering::Equal);
+        assert_eq!(hash_of(&a), hash_of(&b));
+        assert!(Polygon { name: "a", points: a } == Polygon { name: "a", points: b });
+
+        b.push((0, 0));
+        assert!(a != b);
+        assert!(a < b);
+        assert!(Polygon { name: "a", points: a } != Polygon { name: "a", points: b });
+        a[1].1 = 5;
+        assert!(a > b);
+    }
+
 
     #[test]
     fn test_vector_new() {

@@ -752,13 +752,13 @@ impl CodegenCtx {
             let is_export = false;
             let is_main = false;
             for linkage_attr in ir_fn.attributes.iter_ref() {
-                if linkage_attr.tag == AttrTag::Export {
+                if linkage_attr.tag == AttrTag::Export || linkage_attr.tag == AttrTag::LinkName {
                     is_export = true;
                 } else if linkage_attr.tag == AttrTag::Main {
                     is_main = true;
                 }
             }
-            if is_export || is_main || ir_fn.abi.is_some() {
+            if is_export || is_main {
                 LLVMSetLinkage(llvm_fn, LLVMLinkage::External);
             } else {
                 LLVMSetLinkage(llvm_fn, LLVMLinkage::Internal);
@@ -825,13 +825,22 @@ impl CodegenCtx {
     fn add_abi_attributes(self: &mut CodegenCtx, value: LLVMValueRef, sig: &codegen::abi::Signature, call_site: bool) {
         if sig.sret {
             self.add_type_attribute(value, 1u32, "sret", sig.ret_original, call_site);
+            if !sig.c_abi {
+                self.add_enum_attribute(value, 1u32, "noalias", 0, call_site);
+            }
         } else {
             self.add_extension(value, 0u32, sig.ret.extension, call_site);
         }
         for (i, p) in sig.params.iter().enumerate() {
             let index = sig.param_index(i) + 1u32;
             self.add_extension(value, index, p.extension, call_site);
-            if p.how == codegen::abi::Pass::Indirect && self.uses_byval_attr() {
+            if p.how == codegen::abi::Pass::Indirect && !sig.c_abi {
+                // (The caller's copy is for this call only, and the callee makes its own.
+                // With these, LLVM removes those that are not needed.)
+                self.add_enum_attribute(value, index, "noalias", 0, call_site);
+                self.add_enum_attribute(value, index, "readonly", 0, call_site);
+                self.add_enum_attribute(value, index, "captures", 0, call_site);
+            } else if p.how == codegen::abi::Pass::Indirect && self.uses_byval_attr() {
                 self.add_type_attribute(value, index, "byval", sig.originals[i], call_site);
             }
             if p.stack_align.is_some() {

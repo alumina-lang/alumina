@@ -242,7 +242,7 @@ fn main() { let _x = m!(1, 2); }
 > hint: add a `use` of `std::intrinsics::size_of` or `std::mem::size_of`
 fn main() { fn f<T>() -> usize { size_of::<T>() } f::<i32>(); }
 
-> error: could not resolve the path `y` (a nested function cannot use the variables of the one around it)
+> error: could not resolve the path `y` (functions and types in a function cannot use its variables)
 fn main() { let y = 1; fn f() -> i32 { y } f(); }
 
 # ------------------------- Types and their methods -------------------------
@@ -1056,3 +1056,83 @@ fn main() { let _v: Vector<_> = Vector::from_slice(&[1]); }
 > hint: say what it is of, with the type of the variable, e.g. `let x: HashMap<i32, i32> = HashMap::new();`
 use std::collections::HashMap;
 fn main() { let v = HashMap::new(); println!("{}", v.len()); }
+
+> warning: this has a pointer to `xs.iter()`, which is gone when the function returns
+> hint: have the caller pass a pointer to that, as in `fn f<I: Iterator<I, i32>>(it: &mut I)`
+use std::iter::RevIterator;
+use std::mem::SliceIterator;
+fn newest(xs: &[i32]) -> RevIterator<SliceIterator<&i32>, i32> { xs.iter().rev() }
+fn main() { for x in newest(&[1, 2]) { println!("{}", x); } }
+
+> hint: a pointer to a function has no place for them: take any function with `<F: Fn(i32) -> i32>`, or have a `struct` with the variables and a method
+fn add(n: i32) -> fn(i32) -> i32 { |=n, x: i32| -> i32 { x + n } }
+fn main() { println!("{}", add(1)(2)); }
+
+> hint: the arguments of a macro are given to another one with `$args$...`
+macro log($fmt, $args...) { println!($fmt, $args...) }
+fn main() { log!("{} {}", 1, 2); }
+
+> hint: `(t...)` has the elements of the tuple `t`; in a macro, `f($args$...)` calls `f` with all of the arguments `$args...`
+fn f(x: i32) -> i32 { x }
+macro call($args...) { f($args...) }
+fn main() { println!("{}", call!(1)); }
+
+> error: could not resolve the path `x` (functions and types in a function cannot use its variables)
+fn main() { let x = 1u8; type T = typeof(x); let y: T = 2; println!("{} {}", x, y); }
+
+> hint: a null pointer to a function is `null as fn(i32)`
+fn f(callback: fn(i32)) { callback(1); }
+fn main() { f(null); }
+
+> hint: a null pointer to a function is `null as fn(i32)`
+fn f(callback: fn(i32)) -> bool { callback == null }
+fn main() { println!("{}", f(|x: i32| { println!("{}", x); })); }
+
+> hint: the parameters of a macro are expressions, not types: `typeof($x)` is the type of one
+macro size($T) { std::mem::size_of::<$T>() }
+fn main() { println!("{}", size!(i32)); }
+
+> hint: the type of a slice is `&[i32]`, that of an array has its length: `[i32; 3]`
+fn main() { let x: [i32] = [1, 2]; println!("{}", x.len()); }
+
+> hint: the type of an array is `[i32; 3]`
+fn f(x: i32[3]) -> usize { x.len() }
+fn main() { println!("{}", f([1, 2, 3])); }
+
+> hint: a parameter needs a type: `a: T`
+fn g(a, b) -> i32 { a + b }
+fn main() { println!("{}", g(1, 2)); }
+
+> hint: parameters have no default values: declare another function, or give an `Option`
+fn g(a: i32 = 5) -> i32 { a }
+fn main() { println!("{}", g(1)); }
+
+> hint: the value of a struct is written with the names of its fields: `Point { x: 1, ... }`
+struct Point { x: i32, y: i32 }
+fn main() { let p = Point(1, 2); println!("{}", p.x); }
+
+> hint: it has no message of its own: write `if !(...) { panic!("..."); }`
+fn main(args: &[&[u8]]) { assert!(args.len() == 1, "no arguments"); }
+
+> hint: did you mean `std::collections::Vector`?
+fn main() { let v: std::collections::Vectr<i32> = std::collections::Vector::new(); v.push(1); }
+
+> hint: it is `push(...)`
+use std::collections::Vector;
+fn main() { let v: Vector<i32> = Vector::new(); v.append(1); }
+
+> hint: all statics can be changed: `static X: i32 = 0;`
+static mut COUNT: i32 = 0;
+fn main() { COUNT += 1; println!("{}", COUNT); }
+
+> error: a `#[test]` has no parameters and returns nothing
+#[test] fn test_it() -> Result<(), i32> { Result::ok(()) }
+fn main() {}
+
+> hint: it is `push(...)`
+use std::collections::Vector;
+fn main() { let v: Vector<Vector<i32>> = Vector::new(); let w: Vector<i32> = Vector::new(); v.append(w); }
+
+> error: `E` cannot be used as a value
+enum E { A, B }
+fn main() { let _ = E(1); }

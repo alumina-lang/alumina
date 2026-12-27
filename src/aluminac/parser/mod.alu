@@ -431,11 +431,16 @@ impl ParseContext {
             _ => return,
         };
         let args = self.meta_args(meta);
-        if args.is_none() || args.unwrap().len() != 1 {
+        if args.is_none() || args.unwrap().is_empty() {
             self.error(meta, "invalid attribute (missing lint name)");
             return;
         }
-        let lint = self.intern_str(self.node_text(args.unwrap()[0]));
+        for arg in args.unwrap() {
+            self.one_lint_level(meta, name, action, self.intern_str(self.node_text(arg)), owner);
+        }
+    }
+
+    fn one_lint_level(self: &mut ParseContext, meta: Node, name: &[u8], action: diagnostics::LintAction, lint: &[u8], owner: Node) {
         if !diagnostics::is_lint_name(lint) {
             self.diag.emit(diagnostics::CodeDiagnostic::lint(self.make_span(meta), "im_so_meta_even_this_acronym",
                 std::fmt::format!("#[{}({})] refers to a lint that does not currently exist", name, lint).unwrap().as_slice()));
@@ -485,7 +490,7 @@ impl ParseContext {
         // it: those declared after the function are not known yet.)
         let reason = if wanted == suggest::Wanted::Value && segments.len() == 1 && hint.is_none()
             && self.scopes.is_in_nested_function(scope_idx) {
-            " (a nested function cannot use the variables of the one around it)"
+            " (functions and types in a function cannot use its variables)"
         } else {
             ""
         };
