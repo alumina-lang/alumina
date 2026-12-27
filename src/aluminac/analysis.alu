@@ -1,0 +1,1769 @@
+// Questions about source code, for editors and other tools
+//
+// An `Analysis` is a file that has been through the front end and `mono`, together with what they
+// have noted in a `Trace` on the way. So the answers are the compiler's own: there is no second
+// implementation of name lookup or type inference that could disagree with it.
+//
+// Nothing in the compiler itself uses this. It is for a host such as a language server or a web page.
+// All places are offsets in bytes.
+//
+// While a program is edited, it is invalid most of the time. Whatever has syntax errors is blanked
+// out item by item (see `without_errors`), so that the rest can still be looked at. To complete a
+// name, a marker is put where the cursor is, and what follows is adjusted until it can be parsed
+// (see `complete_source`).
+
+use aluminac::ast::*;
+use aluminac::ir::{IrTy, IrTyTag};
+use aluminac::scope::*;
+use aluminac::frontend::Frontend;
+use aluminac::mono::MonoCtx;
+use aluminac::mono::lower::Mono;
+use aluminac::trace::Trace;
+use aluminac_common::common::{NodeVisitorExt, child_by, children_by};
+use aluminac_common::node_kinds::{NodeKind, FieldKind, NODE_KINDS, FIELD_IDS};
+use tree_sitter::{Node, Tree};
+use std::collections::{HashMap, HashSet, Vector};
+use std::fmt::format;
+use std::string::{StringBuf, starts_with, ends_with, find, contains, trim, trim_start, is_whitespace, is_alphanumeric};
+use std::option::try;
+
+/// What stands for the name that is being written, after its part before the cursor
+const MARKER: &[u8] = "aluminac_cursor";
+
+/// How a name is used, which decides where to look for it
+enum Role {
+    /// It stands for an item or a variable, by its path.
+    Path,
+    /// After a `.`
+    Field,
+    /// What is initialized in `S { name: ... }`. The path is that of `S`, and then the name.
+    Member,
+    /// What declares it, e.g. after `let`
+    Declaration,
+    /// In an attribute
+    Attribute,
+}
+
+/// A name in the source code
+struct Name {
+    start: u32,
+    end: u32,
+    role: Role,
+    /// The path up to this name (which is its last part)
+    path: &[&[u8]],
+    /// For `Role::Field`, the expression before the `.`
+    receiver: (u32, u32),
+    /// For a variable, whether its type is not written.
+    is_untyped: bool,
+}
+
+impl Name {
+    fn text(self: &Name) -> &[u8] {
+        self.path[self.path.len() - 1]
+    }
+}
+
+enum TargetKind {
+    Module,
+    Struct,
+    Enum,
+    EnumVariant,
+    Protocol,
+    TypeAlias,
+    TypeParameter,
+    BuiltinType,
+    Function,
+    Method,
+    Macro,
+    MacroParameter,
+    Static,
+    Const,
+    Variable,
+    Parameter,
+    Field,
+}
+
+/// What a name stands for
+struct Target {
+    kind: TargetKind,
+    name: &[u8],
+    /// Its declaration, or the variable's name in it
+    span: Span,
+    /// For a variable or a field, if it is known
+    ty: Option<&IrTy>,
+    /// For what has items of its own
+    scope_idx: u32,
+    function: Option<&FnDef>,
+    field: Option<&StructField>,
+}
+
+/// A suggestion of what could be written
+struct Completion {
+    target: Target,
+    /// The path to be imported for it to work
+    import_path: &[u8],
+    /// How far away from the cursor it is declared: 0 for local variables and members
+    distance: u32,
+}
+
+struct Symbol {
+    kind: TargetKind,
+    name: &[u8],
+    span: Span,
+    /// How many other symbols it is in
+    depth: u32,
+    is_test: bool,
+}
+
+struct Call {
+    target: Target,
+    /// Which argument the cursor is in
+    argument: usize,
+}
+
+// -- Names in the syntax tree --
+
+struct NameCollector {
+    arena: &mut aluminac_common::arena::Arena,
+    source: &[u8],
+    names: Vector<Name>,
+    symbols: Vector<Symbol>,
+    depth: u32,
+    /// The name of the item that is being visited
+    item: Option<Node>,
+}
+
+impl NameCollector {
+    mixin NodeVisitorExt<NameCollector, ()>;
+
+    fn text(self: &NameCollector, node: Node) -> &[u8] {
+        self.source[node.start_byte()..node.end_byte()]
+    }
+
+    fn path(self: &mut NameCollector, prefix: &[&[u8]], name: &[u8]) -> &[&[u8]] {
+        let path = self.arena.alloc_slice::<&[u8]>(prefix.len() + 1);
+        for (i, segment) in prefix.iter().enumerate() {
+            path[i] = segment;
+        }
+        path[prefix.len()] = name;
+        path
+    }
+
+    fn add(self: &mut NameCollector, node: Node, role: Role, prefix: &[&[u8]]) {
+        self.names.push(Name {
+            start: node.start_byte() as u32,
+            end: node.end_byte() as u32,
+            role: role,
+            path: self.path(prefix, self.text(node)),
+            receiver: (0, 0),
+            is_untyped: false,
+        });
+    }
+
+    fn declare(self: &mut NameCollector, node: Option<Node>, is_untyped: bool) {
+        if node.is_some() {
+            self.add(node.unwrap(), Role::Declaration, &[]);
+            self.names[self.names.len() - 1].is_untyped = is_untyped;
+        }
+    }
+
+    /// Visit a path, and return what it consists of.
+    fn visit_path(self: &mut NameCollector, node: Node, prefix: &[&[u8]]) -> &[&[u8]] {
+        switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::ScopedIdentifier, NodeKind::ScopedTypeIdentifier => {
+                let path = child_by!(node, FieldKind::Path);
+                // (`::x` starts at the root.)
+                let before = if path.is_some() { self.visit_path(path.unwrap(), prefix) } else { self.path(prefix, "") };
+                let name = child_by!(node, FieldKind::Name);
+                if name.is_none() {
+                    return before;
+                }
+                self.add(name.unwrap(), Role::Path, before);
+                self.names[self.names.len() - 1].path
+            }
+            NodeKind::GenericType, NodeKind::GenericTypeWithTurbofish => {
+                let args = child_by!(node, FieldKind::TypeArguments);
+                let ty = child_by!(node, FieldKind::Type);
+                let path = if ty.is_some() { self.visit_path(ty.unwrap(), prefix) } else { prefix };
+                if args.is_some() {
+                    self.visit_children(args.unwrap());
+                }
+                path
+            }
+            NodeKind::Identifier, NodeKind::TypeIdentifier, NodeKind::MacroIdentifier => {
+                self.add(node, Role::Path, prefix);
+                self.names[self.names.len() - 1].path
+            }
+            _ => {
+                self.visit_children(node);
+                prefix
+            }
+        }
+    }
+
+    fn visit_use(self: &mut NameCollector, node: Node, prefix: &[&[u8]]) {
+        switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::UseAsClause => {
+                let path = child_by!(node, FieldKind::Path);
+                let alias = child_by!(node, FieldKind::Alias);
+                if path.is_some() && alias.is_some() {
+                    let full = self.visit_path(path.unwrap(), prefix);
+                    self.add(alias.unwrap(), Role::Path, full[..full.len() - 1]);
+                    // (It stands for what the path leads to.)
+                    self.names[self.names.len() - 1].path = full;
+                }
+            }
+            NodeKind::UseWildcard => {
+                let path = child_by!(node, FieldKind::Path);
+                if path.is_some() {
+                    self.visit_path(path.unwrap(), prefix);
+                }
+            }
+            NodeKind::ScopedUseList => {
+                let path = child_by!(node, FieldKind::Path);
+                let list = child_by!(node, FieldKind::List);
+                let full = if path.is_some() { self.visit_path(path.unwrap(), prefix) } else { prefix };
+                if list.is_some() {
+                    self.visit_use(list.unwrap(), full);
+                }
+            }
+            NodeKind::UseList => {
+                let cursor = node.walk();
+                defer cursor.free();
+                for item in children_by!(node, FieldKind::Item, &cursor) {
+                    self.visit_use(item, prefix);
+                }
+            }
+            _ => {
+                self.visit_path(node, prefix);
+            }
+        }
+    }
+
+    /// Visit an item that has a name of its own.
+    fn visit_item(self: &mut NameCollector, node: Node, kind: TargetKind) {
+        let name = child_by!(node, FieldKind::Name);
+        self.declare(name, false);
+        if name.is_some() {
+            let attributes = child_by!(node, FieldKind::Attributes);
+            let is_test = kind == TargetKind::Function && attributes.is_some() && self.has_test(attributes.unwrap());
+            self.symbols.push(Symbol {
+                kind: kind,
+                name: self.text(name.unwrap()),
+                span: Span { file_id: 0, start: node.start_byte() as u32, end: node.end_byte() as u32, expansion: 0 },
+                depth: self.depth,
+                is_test: is_test,
+            });
+        }
+        let outer = self.item;
+        self.item = name;
+        self.depth += 1;
+        self.visit_children(node);
+        self.depth -= 1;
+        self.item = outer;
+    }
+
+    fn has_test(self: &mut NameCollector, attributes: Node) -> bool {
+        let cursor = attributes.walk();
+        defer cursor.free();
+        for item in attributes.children(&cursor) {
+            let text = self.text(item);
+            if text == "#[test]" || text.starts_with("#[test(") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The names that a member of a struct expression or an enum is found by
+    fn visit_member(self: &mut NameCollector, name: Option<Node>, of: Option<Node>, role: Role) {
+        if name.is_none() || of.is_none() {
+            return;
+        }
+        // (The names in the path were visited already, or will be.)
+        let n = self.names.len();
+        let path = self.visit_path(of.unwrap(), &[]);
+        self.names.truncate(n);
+        self.add(name.unwrap(), role, path);
+    }
+
+    fn visit(self: &mut NameCollector, node: Node) {
+        switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::Identifier, NodeKind::TypeIdentifier, NodeKind::MacroIdentifier => {
+                // (Names that are declared, or something else, are handled where that is known.)
+                let n = self.names.len();
+                if n == 0 || !self.is_known(node) {
+                    self.add(node, Role::Path, &[]);
+                }
+            }
+            NodeKind::ScopedIdentifier, NodeKind::ScopedTypeIdentifier, NodeKind::GenericType,
+            NodeKind::GenericTypeWithTurbofish => {
+                self.visit_path(node, &[]);
+            }
+            NodeKind::FieldExpression => {
+                let value = child_by!(node, FieldKind::Value);
+                let field = child_by!(node, FieldKind::Field);
+                if value.is_some() {
+                    self.visit(value.unwrap());
+                }
+                if field.is_some() && value.is_some() {
+                    if NODE_KINDS[field.unwrap().symbol() as usize] == NodeKind::Identifier {
+                        self.add(field.unwrap(), Role::Field, &[]);
+                        self.names[self.names.len() - 1].receiver =
+                            (value.unwrap().start_byte() as u32, value.unwrap().end_byte() as u32);
+                    } else {
+                        self.visit(field.unwrap());
+                    }
+                }
+            }
+            NodeKind::StructExpression => {
+                let name = child_by!(node, FieldKind::Name);
+                if name.is_some() {
+                    self.visit_path(name.unwrap(), &[]);
+                }
+                let arguments = child_by!(node, FieldKind::Arguments);
+                if arguments.is_some() {
+                    let cursor = arguments.unwrap().walk();
+                    defer cursor.free();
+                    for item in children_by!(arguments.unwrap(), FieldKind::Item, &cursor) {
+                        self.visit_member(child_by!(item, FieldKind::Field), name, Role::Member);
+                        let value = child_by!(item, FieldKind::Value);
+                        if value.is_some() {
+                            self.visit(value.unwrap());
+                        }
+                    }
+                }
+            }
+            NodeKind::UseDeclaration => {
+                self.visit_attributes(node);
+                let argument = child_by!(node, FieldKind::Argument);
+                if argument.is_some() {
+                    self.visit_use(argument.unwrap(), &[]);
+                }
+            }
+            NodeKind::MetaItem => {
+                let name = child_by!(node, FieldKind::Name);
+                if name.is_some() {
+                    self.add(name.unwrap(), Role::Attribute, &[]);
+                }
+                let arguments = child_by!(node, FieldKind::Arguments);
+                if arguments.is_some() {
+                    self.visit_children(arguments.unwrap());
+                }
+            }
+
+            NodeKind::FunctionDefinition => self.visit_item(node, TargetKind::Function),
+            NodeKind::StructDefinition => self.visit_item(node, TargetKind::Struct),
+            NodeKind::EnumDefinition => self.visit_item(node, TargetKind::Enum),
+            NodeKind::ProtocolDefinition => self.visit_item(node, TargetKind::Protocol),
+            NodeKind::TypeDefinition => self.visit_item(node, TargetKind::TypeAlias),
+            NodeKind::MacroDefinition => self.visit_item(node, TargetKind::Macro),
+            NodeKind::ModDefinition => self.visit_item(node, TargetKind::Module),
+            NodeKind::StaticDeclaration => self.visit_item(node, TargetKind::Static),
+            NodeKind::ConstDeclaration => self.visit_item(node, TargetKind::Const),
+            NodeKind::ImplBlock => {
+                self.depth += 1;
+                self.visit_children(node);
+                self.depth -= 1;
+            }
+            NodeKind::StructField => {
+                self.visit_member(child_by!(node, FieldKind::Name), self.item, Role::Member);
+                self.visit_attributes(node);
+                let ty = child_by!(node, FieldKind::Type);
+                if ty.is_some() {
+                    self.visit(ty.unwrap());
+                }
+            }
+            NodeKind::EnumItem => {
+                self.visit_member(child_by!(node, FieldKind::Name), self.item, Role::Path);
+                self.visit_attributes(node);
+                let value = child_by!(node, FieldKind::Value);
+                if value.is_some() {
+                    self.visit(value.unwrap());
+                }
+            }
+
+            NodeKind::LetDeclaration => {
+                let is_untyped = child_by!(node, FieldKind::Type).is_none();
+                self.declare(child_by!(node, FieldKind::Name), is_untyped);
+                self.declare_elements(node, is_untyped);
+                self.visit_children(node);
+            }
+            NodeKind::ForExpression, NodeKind::StaticForExpression => {
+                self.declare(child_by!(node, FieldKind::Name), true);
+                self.declare_elements(node, true);
+                self.visit_children(node);
+            }
+            NodeKind::Parameter, NodeKind::MacroParameter, NodeKind::BoundIdentifier => {
+                self.declare(child_by!(node, FieldKind::Name), false);
+                self.visit_children(node);
+            }
+            NodeKind::GenericArgument => {
+                self.declare(child_by!(node, FieldKind::Placeholder), false);
+                self.visit_children(node);
+            }
+            _ => {
+                // (Iterating over the children of a leaf gives the leaf itself.)
+                let cursor = node.walk();
+                defer cursor.free();
+                if cursor.goto_first_child() {
+                    self.visit_children(node);
+                }
+            }
+        }
+    }
+
+    fn visit_attributes(self: &mut NameCollector, node: Node) {
+        let attributes = child_by!(node, FieldKind::Attributes);
+        if attributes.is_some() {
+            self.visit_children(attributes.unwrap());
+        }
+    }
+
+    fn declare_elements(self: &mut NameCollector, node: Node, is_untyped: bool) {
+        let cursor = node.walk();
+        defer cursor.free();
+        for element in children_by!(node, FieldKind::Element, &cursor) {
+            self.declare(Option::some(element), is_untyped);
+        }
+    }
+
+    /// Whether the last few names have this one already.
+    fn is_known(self: &NameCollector, node: Node) -> bool {
+        let start = node.start_byte() as u32;
+        for i in 0usize..self.names.len() {
+            let name = &self.names[self.names.len() - 1 - i];
+            if name.start == start && name.end == node.end_byte() as u32 {
+                return true;
+            }
+            // (Names of a tuple's elements are declared before it is visited.)
+            if i > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    fn free(self: &mut NameCollector) {
+        self.names.free();
+        self.symbols.free();
+    }
+}
+
+// -- Invalid source code --
+
+fn has_syntax_error(source: &[u8]) -> bool {
+    let parser = aluminac_common::common::parser();
+    defer parser.free();
+    let tree = parser.parse_string(source);
+    defer tree.free();
+    Node { inner: tree_sitter::ts_tree_root_node(tree.inner) }.has_error()
+}
+
+/// Divide a file into its items, given how files are usually indented: an item begins with a line
+/// that has something in its first column (but not the end of the one before). Attributes and
+/// comments belong to the item that follows.
+fn divide(source: &[u8]) -> Vector<(usize, usize)> {
+    let parts: Vector<(usize, usize)> = Vector::new();
+    let start = 0usize;
+    // Whether the current part has more than attributes and comments.
+    let has_item = false;
+    let line = 0usize;
+    while line < source.len() {
+        let c = source[line];
+        let is_start = std::string::is_alphabetic(c) || c == '#' || c == '/' || c == '_';
+        if is_start {
+            if has_item {
+                parts.push((start, line));
+                start = line;
+                has_item = false;
+            }
+            has_item = has_item || c != '#' && c != '/';
+        }
+        let end = source[line..].find("\n");
+        if end.is_none() {
+            break;
+        }
+        line += end.unwrap() + 1;
+    }
+    parts.push((start, source.len()));
+    parts
+}
+
+/// Replace a part by spaces, so that everything else stays where it is.
+fn blank(source: &mut [u8]) {
+    for i in 0usize..source.len() {
+        if source[i] != '\n' {
+            source[i] = ' ';
+        }
+    }
+}
+
+/// The source code, but with spaces instead of the items that have syntax errors.
+///
+/// To be freed by the caller.
+fn without_errors(source: &[u8]) -> StringBuf {
+    let result = StringBuf::from_slice(source);
+    let parts = divide(source);
+    defer parts.free();
+    for (start, end) in parts {
+        if has_syntax_error(source[start..end]) {
+            blank(result[start..end]);
+        }
+    }
+    if has_syntax_error(result[..]) {
+        blank(result[..]);
+    }
+    result
+}
+
+/// What it takes to close all brackets that are open at the end of `source`
+fn closing_brackets(source: &[u8]) -> StringBuf {
+    let open = StringBuf::new();
+    defer open.free();
+    let i = 0usize;
+    while i < source.len() {
+        let c = source[i];
+        i += 1;
+        switch c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ')', ']', '}' => {
+                if open.len() > 0 {
+                    open.truncate(open.len() - 1);
+                }
+            }
+            '"', '\'' => {
+                while i < source.len() && source[i] != c && source[i] != '\n' {
+                    i += if source[i] == '\\' { 2usize } else { 1usize };
+                }
+                i += 1;
+            }
+            '/' => {
+                if i < source.len() && source[i] == '/' {
+                    while i < source.len() && source[i] != '\n' {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let result = StringBuf::new();
+    for j in 0usize..open.len() {
+        let bracket = open[open.len() - 1 - j];
+        // (What is in a block may be a statement that is not finished.)
+        result.push(bracket);
+    }
+    result
+}
+
+/// The source code with [MARKER] at the cursor, adjusted so that it can be parsed.
+///
+/// To be freed by the caller.
+fn complete_source(source: &[u8], cursor: usize) -> StringBuf {
+    let parts = divide(source);
+    defer parts.free();
+    let result = StringBuf::new();
+    for (start, end) in parts {
+        if cursor < start || cursor > end || cursor == end && end != source.len() {
+            if has_syntax_error(source[start..end]) {
+                let blanked = StringBuf::from_slice(source[start..end]);
+                blank(blanked[..]);
+                result.extend_from_slice(blanked[..]);
+                blanked.free();
+            } else {
+                result.extend_from_slice(source[start..end]);
+            }
+        } else {
+            _complete_part(source[start..end], cursor - start, &result);
+        }
+    }
+    result
+}
+
+fn _complete_part(part: &[u8], cursor: usize, result: &mut StringBuf) {
+    let before = part[..cursor];
+    let after = part[cursor..];
+    // (The rest of a name that the cursor is in the middle of.)
+    let name_end = 0usize;
+    while name_end < after.len() && is_name_char(after[name_end]) {
+        name_end += 1;
+    }
+    let closing = closing_brackets(before);
+    defer closing.free();
+
+    let candidate = StringBuf::new();
+    defer candidate.free();
+    // What could be missing after the name, in what is there or in only what is before the cursor.
+    for rest in [after[name_end..], closing[..] as &[u8]] {
+        for missing in ["", ";", "()", "();", ": 0", " {}", ": i32", "::x;", "!()", ") {}", "; }"] {
+            candidate.clear();
+            candidate.extend_from_slice(before);
+            candidate.extend_from_slice(MARKER);
+            candidate.extend_from_slice(missing);
+            candidate.extend_from_slice(rest);
+            candidate.push('\n');
+            if !has_syntax_error(candidate[..]) {
+                result.extend_from_slice(candidate[..]);
+                return;
+            }
+        }
+    }
+
+    // A statement in a block in brackets, e.g. `f(|x| { let y = x.` ends with `;` and then those.
+    if closing.len() > 0 {
+        candidate.clear();
+        candidate.extend_from_slice(before);
+        candidate.extend_from_slice(MARKER);
+        for i in 0usize..closing.len() {
+            if closing[i] == '}' {
+                candidate.push(';');
+            }
+            candidate.push(closing[i]);
+        }
+        candidate.push('\n');
+        if !has_syntax_error(candidate[..]) {
+            result.extend_from_slice(candidate[..]);
+            return;
+        }
+    }
+
+    candidate.clear();
+    candidate.extend_from_slice(part);
+    blank(candidate[..]);
+    result.extend_from_slice(candidate[..]);
+}
+
+fn is_name_char(c: u8) -> bool {
+    is_alphanumeric(c) || c == '_' || c >= 0x80
+}
+
+// -- The analysis --
+
+struct Analysis {
+    front: &mut Frontend,
+    file_id: u32,
+    source: &[u8],
+    trace: &mut Trace,
+    ctx: &mut MonoCtx,
+    names: Vector<Name>,
+    symbols: Vector<Symbol>,
+}
+
+impl Analysis {
+    /// Analyze a file, given a front end that has parsed all that it needs.
+    ///
+    /// This leaves its traces in the front end, which cannot be used for another version of the
+    /// same file. There is no syntax error in `source` (see [without_errors]).
+    fn new(front: &mut Frontend, path: &[u8], module_path: &[u8], source: &[u8]) -> Analysis {
+        let arena = &front.arena;
+        let file_id = front.sources.len() as u32;
+        let trace = arena.alloc::<Trace>(Trace::new(file_id));
+        front.scopes.trace = Option::some(trace);
+        front.add_source(path, false, source, module_path);
+        front.parse();
+
+        let ctx = arena.alloc::<MonoCtx>(MonoCtx::new(
+            arena, &front.scopes, &front.id_gen, &front.diag, front.items.as_slice(),
+            aluminac::const_eval::Limits::default()
+        ));
+        ctx.lower_program(false, true);
+
+        let parser = aluminac_common::common::parser();
+        defer parser.free();
+        let tree = parser.parse_string(source);
+        defer tree.free();
+        let collector = NameCollector {
+            arena: arena, source: source, names: Vector::new(), symbols: Vector::new(), depth: 0, item: Option::none()
+        };
+        collector.visit(Node { inner: tree_sitter::ts_tree_root_node(tree.inner) });
+
+        Analysis {
+            front: front,
+            file_id: file_id,
+            source: source,
+            trace: trace,
+            ctx: ctx,
+            names: collector.names,
+            symbols: collector.symbols,
+        }
+    }
+
+    fn scopes(self: &Analysis) -> &ScopeArena {
+        &self.front.scopes
+    }
+
+    /// The innermost scope at some place
+    fn scope_at(self: &Analysis, offset: u32) -> u32 {
+        let best = self.front.resolve_or_create_module_scope(
+            self.front.root_scope, self.front.sources[self.file_id as usize].module_path
+        );
+        let best_len = 0xffffffffu32;
+        for (span, scope_idx) in self.trace.scopes {
+            // (Among several of the same code, e.g. in the arguments of a macro, the last one)
+            if span.start <= offset && offset < span.end && span.end - span.start <= best_len {
+                best = scope_idx;
+                best_len = span.end - span.start;
+            }
+        }
+        best
+    }
+
+    /// The variable of this name that is meant at some place: the scope only has the last one.
+    fn variable_at(self: &Analysis, scope_idx: u32, name: &[u8], offset: u32) -> Option<NamedItem> {
+        let scope = Option::some(scope_idx);
+        while scope.is_some() {
+            let best: Option<NamedItem> = Option::none();
+            let has_other = false;
+            for (declared_in, item) in self.trace.declared {
+                if declared_in != scope.unwrap() || item.name != name {
+                    continue;
+                }
+                if !is_variable(item) {
+                    has_other = true;
+                } else if item.span.start < offset && (best.is_none() || best.unwrap().span.start < item.span.start) {
+                    best = Option::some(item);
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            if has_other {
+                break;
+            }
+            scope = self.scopes().get(scope.unwrap()).parent;
+        }
+        Option::none()
+    }
+
+    /// The scope with the items of something, also if it is another name for a type.
+    fn scope_of(self: &Analysis, item: NamedItem) -> Option<u32> {
+        switch item.kind.tag {
+            NamedItemTag::Module => Option::some(item.kind.scope_idx),
+            NamedItemTag::Struct, NamedItemTag::Enum, NamedItemTag::Protocol, NamedItemTag::BuiltinType =>
+                if item.kind.scope_idx != 0 { Option::some(item.kind.scope_idx) } else { Option::none() },
+            NamedItemTag::TypeAlias => {
+                let alias = self.ctx.type_aliases.get(&item.kind.id()._value)?;
+                self.scope_of_type(alias.target)
+            }
+            _ => Option::none(),
+        }
+    }
+
+    /// The scope with the methods of a type as it is written
+    fn scope_of_type(self: &Analysis, ty: &Ty) -> Option<u32> {
+        while ty.tag == TyTag::Pointer || ty.tag == TyTag::Generic {
+            ty = ty.inner();
+        }
+        let lang_name: &[u8] = switch ty.tag {
+            TyTag::Slice => "slice",
+            TyTag::Array => "builtin_array",
+            TyTag::Tuple => "builtin_tuple",
+            TyTag::Builtin => ty.builtin().lang_name(),
+            _ => "",
+        };
+        if !lang_name.is_empty() {
+            let lang_item = self.ctx.get_lang_item(lang_name)?;
+            return Option::some(self.ctx.struct_defs.get(&lang_item)?.scope_idx);
+        }
+        if ty.tag != TyTag::Named {
+            return Option::none();
+        }
+        let id = ty.id()._value;
+        let struct_def = self.ctx.struct_defs.get(&id);
+        if struct_def.is_some() {
+            return Option::some(struct_def.unwrap().scope_idx);
+        }
+        let enum_def = self.ctx.enum_defs.get(&id);
+        if enum_def.is_some() {
+            return Option::some(enum_def.unwrap().scope_idx);
+        }
+        let alias = self.ctx.type_aliases.get(&id)?;
+        self.scope_of_type(alias.target)
+    }
+
+    /// What a path leads to
+    fn resolve_path(self: &Analysis, path: &[&[u8]], offset: u32) -> Option<NamedItem> {
+        let scope_idx = self.scope_at(offset);
+        if path.len() == 1 {
+            let variable = self.variable_at(scope_idx, path[0], offset);
+            if variable.is_some() {
+                return variable;
+            }
+            return self.scopes().resolve_path(scope_idx, path);
+        }
+        let found = self.scopes().resolve_path(scope_idx, path);
+        if found.is_some() {
+            return found;
+        }
+        // (Through another name for a type)
+        let owner = self.resolve_path(path[..path.len() - 1], offset)?;
+        let owner_scope = self.scope_of(owner)?;
+        self.scopes().resolve_in_module(owner_scope, path[path.len() - 1..])
+    }
+
+    fn target(self: &Analysis, item: NamedItem) -> Target {
+        let kind = switch item.kind.tag {
+            NamedItemTag::Function => TargetKind::Function,
+            NamedItemTag::Method => TargetKind::Method,
+            NamedItemTag::Struct => TargetKind::Struct,
+            NamedItemTag::Enum => TargetKind::Enum,
+            NamedItemTag::EnumVariant => TargetKind::EnumVariant,
+            NamedItemTag::Protocol => TargetKind::Protocol,
+            NamedItemTag::TypeAlias => TargetKind::TypeAlias,
+            NamedItemTag::Static => TargetKind::Static,
+            NamedItemTag::Const => TargetKind::Const,
+            NamedItemTag::Macro => TargetKind::Macro,
+            NamedItemTag::Module => TargetKind::Module,
+            NamedItemTag::Param => TargetKind::Parameter,
+            NamedItemTag::GenericParam => TargetKind::TypeParameter,
+            NamedItemTag::BuiltinType => TargetKind::BuiltinType,
+            _ => TargetKind::Variable,
+        };
+        let target = Target {
+            kind: kind,
+            name: item.name,
+            span: item.span,
+            ty: Option::none(),
+            scope_idx: item.kind.scope_idx,
+            function: Option::none(),
+            field: Option::none(),
+        };
+        switch item.kind.tag {
+            NamedItemTag::Function => target.function = self.ctx.fn_defs.get(&item.kind.id()._value),
+            NamedItemTag::Method => target.function = self.ctx.fn_defs.get(&item.kind.id2()._value),
+            NamedItemTag::Local, NamedItemTag::Param, NamedItemTag::BoundValue =>
+                target.ty = self.trace.variables.get(&item.kind.id()._value),
+            _ => {}
+        }
+        if target.function.is_some() {
+            // (Those that are mixed in have no place of their own.)
+            target.span = target.function.unwrap().span;
+        }
+        target
+    }
+
+    fn method_target(self: &Analysis, method: &FnDef) -> Target {
+        Target {
+            kind: TargetKind::Method,
+            name: method.name,
+            span: method.span,
+            ty: Option::none(),
+            scope_idx: 0,
+            function: Option::some(method),
+            field: Option::none(),
+        }
+    }
+
+    fn field_target(self: &Analysis, field: &StructField, ty: Option<&IrTy>) -> Target {
+        Target {
+            kind: TargetKind::Field,
+            name: field.name,
+            span: field.span,
+            ty: ty,
+            scope_idx: 0,
+            function: Option::none(),
+            field: Option::some(field),
+        }
+    }
+
+    /// The type of an expression, through all pointers
+    fn receiver_type(self: &Analysis, receiver: (u32, u32)) -> Option<&IrTy> {
+        // (The brackets around an expression are not a part of it.)
+        let (start, end) = receiver;
+        let ty = self.trace.types.get(&(start, end));
+        while ty.is_none() && end > start + 2 && self.source[start as usize] == '(' && self.source[end as usize - 1] == ')' {
+            start += 1;
+            end -= 1;
+            ty = self.trace.types.get(&(start, end));
+        }
+        let ty = ty?;
+        while ty.tag == IrTyTag::Pointer {
+            ty = ty.inner();
+        }
+        Option::some(ty)
+    }
+
+    /// The scope with the methods of an expression's type, if nothing has used the code so that
+    /// the type itself is not known: from how a variable is declared.
+    fn declared_scope(self: &Analysis, receiver: (u32, u32)) -> Option<(u32, Option<&StructDef>)> {
+        let name = self.source[receiver.0 as usize..receiver.1 as usize];
+        let variable = self.resolve_path(&[name], receiver.0)?;
+        if variable.kind.tag != NamedItemTag::Param {
+            return Option::none();
+        }
+        let id = variable.kind.id()._value;
+        for (_id, function) in self.ctx.fn_defs {
+            if function.span.file_id != self.file_id {
+                continue;
+            }
+            for param in function.params {
+                if param.id._value == id {
+                    return Option::some((self.scope_of_type(param.ty)?, self.struct_of_type(param.ty)));
+                }
+            }
+        }
+        Option::none()
+    }
+
+    fn struct_of_type(self: &Analysis, ty: &Ty) -> Option<&StructDef> {
+        while ty.tag == TyTag::Pointer || ty.tag == TyTag::Generic {
+            ty = ty.inner();
+        }
+        if ty.tag == TyTag::Named { self.ctx.struct_defs.get(&ty.id()._value) } else { Option::none() }
+    }
+
+    /// What a name stands for
+    fn resolve(self: &Analysis, name: &Name) -> Option<Target> {
+        switch name.role {
+            Role::Attribute => Option::none(),
+            Role::Path => {
+                let item = self.resolve_path(name.path, name.start)?;
+                Option::some(self.target(item))
+            }
+            Role::Declaration => {
+                let best: Option<NamedItem> = Option::none();
+                for (_scope, item) in self.trace.declared {
+                    if item.name == name.text() && item.span.start <= name.start && name.end <= item.span.end
+                        && (best.is_none() || item.span.end - item.span.start < best.unwrap().span.end - best.unwrap().span.start) {
+                        best = Option::some(item);
+                    }
+                }
+                Option::some(self.target(best?))
+            }
+            Role::Member => {
+                let owner = self.resolve_path(name.path[..name.path.len() - 1], name.start)?;
+                let struct_def = self.struct_of(owner)?;
+                self.find_field(struct_def, name.text(), Option::none())
+            }
+            Role::Field => {
+                let method = self.trace.methods.get(&name.end);
+                if method.is_some() {
+                    return Option::some(self.method_target(method.unwrap()));
+                }
+                let ty = self.receiver_type(name.receiver);
+                if ty.is_some() && ty.unwrap().tag == IrTyTag::Struct {
+                    let struct_ref = ty.unwrap().struct_ref();
+                    let field_ty: Option<&IrTy> = Option::none();
+                    for field in struct_ref.fields {
+                        if field.name == name.text() {
+                            field_ty = Option::some(field.ty);
+                        }
+                    }
+                    return self.find_field(self.ctx.struct_defs.get(&struct_ref.id._value)?, name.text(), field_ty);
+                }
+                let (scope_idx, struct_def) = self.declared_scope(name.receiver)?;
+                if struct_def.is_some() {
+                    let field = self.find_field(struct_def.unwrap(), name.text(), Option::none());
+                    if field.is_some() {
+                        return field;
+                    }
+                }
+                Option::some(self.target(self.scopes().get(scope_idx).items.get(&name.text())?))
+            }
+            _ => unreachable!()
+        }
+    }
+
+    fn struct_of(self: &Analysis, item: NamedItem) -> Option<&StructDef> {
+        switch item.kind.tag {
+            NamedItemTag::Struct => self.ctx.struct_defs.get(&item.kind.id()._value),
+            NamedItemTag::TypeAlias => self.struct_of_type(self.ctx.type_aliases.get(&item.kind.id()._value)?.target),
+            _ => Option::none(),
+        }
+    }
+
+    fn find_field(self: &Analysis, struct_def: &StructDef, name: &[u8], ty: Option<&IrTy>) -> Option<Target> {
+        for field in struct_def.fields.iter_ref() {
+            if field.name == name {
+                return Option::some(self.field_target(field, ty));
+            }
+        }
+        Option::none()
+    }
+
+    fn name_at(self: &Analysis, offset: u32) -> Option<&Name> {
+        for name in self.names.iter_ref() {
+            if name.start <= offset && offset <= name.end {
+                return Option::some(name);
+            }
+        }
+        Option::none()
+    }
+
+    /// The names in this file that stand for the same as the one at some place
+    fn occurrences(self: &Analysis, offset: u32) -> Vector<Name> {
+        let result: Vector<Name> = Vector::new();
+        let name = self.name_at(offset);
+        let target = if name.is_some() { self.resolve(name.unwrap()) } else { Option::none() };
+        if target.is_none() || target.unwrap().span.is_empty() {
+            return result;
+        }
+        let target = target.unwrap();
+        for other in self.names.iter_ref() {
+            if other.text() != name.unwrap().text() {
+                continue;
+            }
+            let other_target = self.resolve(other);
+            if other_target.is_some() && other_target.unwrap().kind == target.kind
+                && other_target.unwrap().span.file_id == target.span.file_id
+                && other_target.unwrap().span.start == target.span.start {
+                result.push(*other);
+            }
+        }
+        result
+    }
+
+    // -- Texts --
+
+    fn type_name(self: &Analysis, ty: &IrTy) -> &[u8] {
+        let mono = Mono::new(self.ctx);
+        defer mono.free();
+        mono.ir_type_name(ty)
+    }
+
+    /// A type as it is written in the source code
+    fn written_type(self: &Analysis, field: &StructField) -> &[u8] {
+        let text = self.front.diag.files[field.span.file_id as usize].contents[field.span.start as usize..field.span.end as usize];
+        let colon = text.find(":");
+        if colon.is_none() { "" } else { text[colon.unwrap() + 1..].trim() }
+    }
+
+    /// The declaration of something, as code
+    fn describe(self: &Analysis, target: &Target) -> &[u8] {
+        let type_name: &[u8] = if target.ty.is_some() { self.type_name(target.ty.unwrap()) } else { "" };
+        switch target.kind {
+            TargetKind::Variable, TargetKind::Parameter => {
+                let what: &[u8] = if target.kind == TargetKind::Variable { "let " } else { "" };
+                if type_name.is_empty() {
+                    format!("{}{}", what, target.name).unwrap()[..]
+                } else {
+                    format!("{}{}: {}", what, target.name, type_name).unwrap()[..]
+                }
+            }
+            TargetKind::Field => {
+                if type_name.is_empty() && target.field.is_some() {
+                    type_name = self.written_type(target.field.unwrap());
+                }
+                format!("{}: {}", target.name, type_name).unwrap()[..]
+            }
+            TargetKind::Module => format!("mod {}", self.module_path(target.scope_idx)).unwrap()[..],
+            TargetKind::BuiltinType, TargetKind::TypeParameter, TargetKind::MacroParameter => target.name,
+            _ => {
+                if target.span.is_empty() {
+                    return target.name;
+                }
+                let source = self.front.diag.files[target.span.file_id as usize].contents;
+                let text = source[target.span.start as usize..target.span.end as usize];
+                let signature = self.front.diag.signature(target.span);
+                switch target.kind {
+                    TargetKind::Struct, TargetKind::Enum => {
+                        // All of it, if there is not much.
+                        let code = without_comments(text);
+                        let lines = code.iter().filter(|c: u8| -> bool { c == '\n' }).count();
+                        if lines <= 12 { code } else { signature }
+                    }
+                    TargetKind::EnumVariant => without_comments(text),
+                    TargetKind::Static, TargetKind::Const => if signature.len() > 200 { signature[..200] } else { signature },
+                    _ => signature,
+                }
+            }
+        }
+    }
+
+    /// The documentation of what is declared at some place: the `///` lines before it.
+    ///
+    /// To be freed by the caller.
+    fn documentation(self: &Analysis, span: Span) -> StringBuf {
+        let result = StringBuf::new();
+        if span.is_empty() {
+            return result;
+        }
+        let source = self.front.diag.files[span.file_id as usize].contents;
+
+        // The line that it starts in, and then those before it.
+        let line = line_start(source, span.start as usize);
+        let first = line;
+        while first > 0 {
+            let previous = line_start(source, first - 1);
+            let text = source[previous..first].trim();
+            if !text.starts_with("///") && !text.starts_with("#[") {
+                break;
+            }
+            first = previous;
+        }
+        // (The comments of fields and variants are a part of them.)
+        let end = span.start as usize;
+        let own = source[end..span.end as usize];
+        while own.starts_with("///") {
+            let next = own.find("\n");
+            if next.is_none() {
+                break;
+            }
+            end += next.unwrap() + 1;
+            own = source[end..span.end as usize];
+            let trimmed = own.trim_start();
+            end += own.len() - trimmed.len();
+            own = trimmed;
+        }
+
+        for text in std::string::split(source[first..end], "\n") {
+            let text = text.trim();
+            if text.starts_with("///") {
+                let text = text[3..];
+                result.extend_from_slice(if text.starts_with(" ") { text[1..] } else { text });
+                result.push('\n');
+            }
+        }
+
+        // `@ std::fmt::Formattable::fmt`: the documentation is that of the protocol's method.
+        let text = result[..].trim() as &[u8];
+        if text.starts_with("@ ") && !text.contains("\n") {
+            let path: Vector<&[u8]> = Vector::new();
+            defer path.free();
+            for segment in std::string::split(text[2..].trim(), "::") {
+                path.push(segment);
+            }
+            let item = self.scopes().resolve_path(self.front.root_scope, path[..]);
+            result.clear();
+            if item.is_some() {
+                let target = self.target(item.unwrap());
+                if target.span.start != span.start || target.span.file_id != span.file_id {
+                    result.free();
+                    return self.documentation(target.span);
+                }
+            }
+        }
+        result
+    }
+
+    /// The path of a module, e.g. `std::collections`
+    fn module_path(self: &Analysis, scope_idx: u32) -> &[u8] {
+        std::string::trim_prefix(self.scopes().module_path_for_scope(&self.front.arena, scope_idx), "::")
+    }
+
+    /// The documentation of a module, which is at the start of its file
+    fn module_documentation(self: &Analysis, scope_idx: u32) -> StringBuf {
+        let result = StringBuf::new();
+        let path = self.module_path(scope_idx);
+        for entry in self.front.sources {
+            if entry.module_path != path {
+                continue;
+            }
+            for line in std::string::split(entry.contents, "\n") {
+                if line.starts_with("//!") {
+                    result.extend_from_slice(if line.starts_with("//! ") { line[4..] } else { line[3..] });
+                    result.push('\n');
+                } else if !line.is_empty() && !line.starts_with("#!") {
+                    break;
+                }
+            }
+            break;
+        }
+        result
+    }
+
+    /// The path of an item of the standard library, e.g. `std::collections::Vector`
+    fn path_of(self: &Analysis, target: &Target) -> &[u8] {
+        if target.kind == TargetKind::Module || target.kind == TargetKind::BuiltinType || target.span.is_empty()
+            || target.span.file_id == self.file_id {
+            return "";
+        }
+        for (idx, scope) in self.scopes().scopes.iter_ref().enumerate() {
+            let item = scope.items.get(&target.name);
+            if item.is_some() && item.unwrap().span.file_id == target.span.file_id
+                && item.unwrap().span.start == target.span.start && !item.unwrap().span.is_empty() {
+                return aluminac::suggest::item_path(self.scopes(), idx as u32, item.unwrap()).unwrap_or("");
+            }
+        }
+        ""
+    }
+
+    // -- Completion --
+
+    /// What could be written at the place of [MARKER] in the source code
+    fn completions(self: &Analysis) -> Vector<Completion> {
+        let result: Vector<Completion> = Vector::new();
+        let seen: HashSet<&[u8]> = HashSet::new();
+        defer seen.free();
+
+        let name = self.marked_name();
+        if name.is_none() {
+            return result;
+        }
+        let name = name.unwrap();
+        let prefix = name.text()[..name.text().find(MARKER).unwrap()];
+
+        switch name.role {
+            Role::Attribute, Role::Declaration => {}
+            Role::Member => {
+                let owner = self.resolve_path(name.path[..name.path.len() - 1], name.start);
+                let struct_def = owner.and_then(|=self, item: NamedItem| -> Option<&StructDef> { self.struct_of(item) });
+                if struct_def.is_some() {
+                    let first = self.enclosing_brace(name.start);
+                    for field in struct_def.unwrap().fields.iter_ref() {
+                        // (Not those that have a value already)
+                        let is_given = self.names[..].iter().any(|=first, =name, =field, other: Name| -> bool {
+                            other.role == Role::Member && other.start > first && other.text() == field.name
+                                && other.path.len() == name.path.len()
+                        });
+                        if !is_given {
+                            result.push(Completion {
+                                target: self.field_target(field, Option::none()), import_path: "", distance: 0
+                            });
+                        }
+                    }
+                }
+            }
+            Role::Field => {
+                let ty = self.receiver_type(name.receiver);
+                if ty.is_none() {
+                    let declared = self.declared_scope(name.receiver);
+                    if declared.is_some() {
+                        if declared.unwrap().1.is_some() {
+                            for field in declared.unwrap().1.unwrap().fields.iter_ref() {
+                                result.push(Completion {
+                                    target: self.field_target(field, Option::none()), import_path: "", distance: 0
+                                });
+                            }
+                        }
+                        self.add_methods(declared.unwrap().0, prefix, &result);
+                    }
+                    return result;
+                }
+                let ty = ty.unwrap();
+                if ty.tag == IrTyTag::Struct {
+                    let struct_def = self.ctx.struct_defs.get(&ty.struct_ref().id._value);
+                    for field in ty.struct_ref().fields {
+                        let target = if struct_def.is_some() {
+                            self.find_field(struct_def.unwrap(), field.name, Option::some(field.ty))
+                        } else {
+                            Option::none()
+                        };
+                        if target.is_some() && self.is_offered(field.name, target.unwrap().span, prefix) {
+                            result.push(Completion { target: target.unwrap(), import_path: "", distance: 0 });
+                        }
+                    }
+                }
+                if ty.tag == IrTyTag::Struct && self.ctx.is_lang_item(ty.struct_ref().id._value, "dyn")
+                    && ty.struct_ref().type_args[0].tag == IrTyTag::Tuple {
+                    // The methods of the protocols, instead of those of the pointer
+                    for protocol in ty.struct_ref().type_args[0].elems().iter() {
+                        let def = if protocol.tag == IrTyTag::Protocol {
+                            self.ctx.protocol_defs.get(&protocol.proto_id())
+                        } else {
+                            Option::none()
+                        };
+                        if def.is_some() {
+                            for method in def.unwrap().methods.iter_ref() {
+                                result.push(Completion { target: self.method_target(method), import_path: "", distance: 0 });
+                            }
+                        }
+                    }
+                    return result;
+                }
+                let mono = Mono::new(self.ctx);
+                defer mono.free();
+                let scope_idx = aluminac::mono::bounds::method_scope(&mono, ty);
+                if scope_idx != 0 {
+                    self.add_methods(scope_idx, prefix, &result);
+                }
+                for completion in result {
+                    seen.insert(completion.target.name);
+                }
+                self.add_functions_on(ty, name.start, prefix, &seen, &result);
+            }
+            Role::Path => {
+                if name.path.len() > 1 {
+                    let owner_path = name.path[..name.path.len() - 1];
+                    let scope_idx = if owner_path.len() == 1 && owner_path[0].is_empty() {
+                        Option::some(self.front.root_scope)
+                    } else {
+                        self.resolve_path(owner_path, name.start)
+                            .and_then(|=self, item: NamedItem| -> Option<u32> { self.scope_of(item) })
+                    };
+                    if scope_idx.is_some() {
+                        self.add_items(scope_idx.unwrap(), name.start, prefix, 0, &seen, &result);
+                        for imported in self.scopes().get(scope_idx.unwrap()).star_imports {
+                            self.add_items(imported, name.start, prefix, 0, &seen, &result);
+                        }
+                    }
+                    return result;
+                }
+
+                let distance = 0u32;
+                let scope = Option::some(self.scope_at(name.start));
+                while scope.is_some() {
+                    self.add_items(scope.unwrap(), name.start, prefix, distance, &seen, &result);
+                    for imported in self.scopes().get(scope.unwrap()).star_imports {
+                        self.add_items(imported, name.start, prefix, distance + 1, &seen, &result);
+                    }
+                    scope = self.scopes().get(scope.unwrap()).parent;
+                    distance += 1;
+                }
+                if !prefix.is_empty() {
+                    self.add_imports(prefix, &seen, &result);
+                }
+            }
+        }
+        result
+    }
+
+    /// Functions can be called like methods of their first argument.
+    fn add_functions_on(
+        self: &Analysis, ty: &IrTy, offset: u32, prefix: &[u8], seen: &mut HashSet<&[u8]>, result: &mut Vector<Completion>
+    ) {
+        let paths: HashSet<&[u8]> = HashSet::new();
+        defer paths.free();
+        for (idx, scope) in self.scopes().scopes.iter_ref().enumerate() {
+            if scope.kind != ScopeKind::Module {
+                continue;
+            }
+            for (name, item) in scope.items {
+                if item.kind.tag != NamedItemTag::Function || item.span.is_empty() || seen.contains(&name)
+                    || !self.is_offered(name, item.span, prefix) {
+                    continue;
+                }
+                let function = self.ctx.fn_defs.get(&item.kind.id()._value);
+                if function.is_none() || function.unwrap().params.is_empty()
+                    || !is_written_as(function.unwrap().params[0].ty, ty) {
+                    continue;
+                }
+                // Those that can be used already
+                let visible = self.scopes().resolve_path(self.scope_at(offset), &[name]);
+                if visible.is_some() && visible.unwrap().kind.tag == NamedItemTag::Function
+                    && visible.unwrap().kind.id()._value == item.kind.id()._value {
+                    seen.insert(name);
+                    result.push(Completion { target: self.target(item), import_path: "", distance: 1 });
+                    continue;
+                }
+                let path = aluminac::suggest::item_path(self.scopes(), idx as u32, item);
+                if path.is_none() || !self.is_public(path.unwrap(), item)
+                    || item.span.file_id == self.file_id || !paths.insert(path.unwrap()) {
+                    continue;
+                }
+                result.push(Completion { target: self.target(item), import_path: path.unwrap(), distance: 100 });
+            }
+        }
+    }
+
+    /// Where the `{` is that is open at some place
+    fn enclosing_brace(self: &Analysis, offset: u32) -> u32 {
+        let depth = 0;
+        while offset > 0 {
+            offset -= 1;
+            switch self.source[offset as usize] {
+                '}' => depth += 1,
+                '{' => {
+                    if depth == 0 {
+                        return offset;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn marked_name(self: &Analysis) -> Option<&Name> {
+        for name in self.names.iter_ref() {
+            if name.text().contains(MARKER) {
+                return Option::some(name);
+            }
+        }
+        Option::none()
+    }
+
+    /// Whether to offer something. Names that start with `_` are for internal use.
+    fn is_offered(self: &Analysis, name: &[u8], span: Span, prefix: &[u8]) -> bool {
+        !name.is_empty() && !name.contains(MARKER)
+            && (name[0] != '_' || prefix.starts_with("_") || !span.is_empty() && span.file_id == self.file_id && name.len() > 1)
+    }
+
+    fn add_methods(self: &Analysis, scope_idx: u32, prefix: &[u8], result: &mut Vector<Completion>) {
+        for (_name, item) in self.scopes().get(scope_idx).items {
+            if item.kind.tag != NamedItemTag::Method || self.scopes().is_required_method(scope_idx, item)
+                || !self.is_offered(item.name, item.span, prefix) {
+                continue;
+            }
+            let target = self.target(item);
+            let function = target.function;
+            if function.is_some() && !function.unwrap().params.is_empty() && function.unwrap().params[0].name == "self" {
+                result.push(Completion { target: target, import_path: "", distance: 0 });
+            }
+        }
+    }
+
+    fn add_items(
+        self: &Analysis, scope_idx: u32, offset: u32, prefix: &[u8], distance: u32,
+        seen: &mut HashSet<&[u8]>, result: &mut Vector<Completion>
+    ) {
+        for (_name, item) in self.scopes().get(scope_idx).items {
+            if is_variable(item) {
+                // (There may be one of the same name that was declared before the cursor.)
+                let declared = self.variable_at(scope_idx, item.name, offset);
+                if declared.is_none() {
+                    continue;
+                }
+                item = declared.unwrap();
+            }
+            if !self.is_offered(item.name, item.span, prefix) || seen.contains(&item.name) {
+                continue;
+            }
+            // Under the name that it has here
+            let name = item.name;
+            let resolved = self.scopes().follow_use_alias(item);
+            if resolved.is_none() || resolved.unwrap().kind.tag == NamedItemTag::Module && self.is_internal(name) {
+                continue;
+            }
+            if item.kind.tag == NamedItemTag::UseAlias && !item.span.is_empty() && item.span.file_id != self.file_id
+                && distance == 0 && !self.is_reexport(item, resolved.unwrap()) {
+                continue;
+            }
+            seen.insert(name);
+            let target = self.target(resolved.unwrap());
+            target.name = name;
+            result.push(Completion { target: target, import_path: "", distance: distance });
+        }
+    }
+
+    /// Whether a module of the standard library has a `use` for others to use, and not for itself:
+    /// if it is of something in a module within it.
+    fn is_reexport(self: &Analysis, alias: NamedItem, item: NamedItem) -> bool {
+        if item.span.is_empty() || item.span.file_id == alias.span.file_id {
+            return true;
+        }
+        let module = self.front.sources[alias.span.file_id as usize].module_path;
+        let other = self.front.sources[item.span.file_id as usize].module_path;
+        other.starts_with(module)
+    }
+
+    fn is_internal(self: &Analysis, module: &[u8]) -> bool {
+        module == "tests" || module == "internal" || module == self.front.sources[self.file_id as usize].module_path
+    }
+
+    /// Whether something in the standard library is meant to be imported.
+    fn is_public(self: &Analysis, path: &[u8], item: NamedItem) -> bool {
+        // (What the documentation has no page for is not.)
+        path.starts_with("std::") && !path.contains("::_") && !path.starts_with("std::intrinsics::")
+            && !path.contains("::ryu::") && !path.contains("::dec2flt::") && !path.contains("::xxhash::")
+            && !self.front.diag.files[item.span.file_id as usize].contents.starts_with("#![docs(no_index)]")
+    }
+
+    /// Items that would have to be imported first
+    fn add_imports(self: &Analysis, prefix: &[u8], seen: &mut HashSet<&[u8]>, result: &mut Vector<Completion>) {
+        let paths: HashSet<&[u8]> = HashSet::new();
+        defer paths.free();
+        for (idx, scope) in self.scopes().scopes.iter_ref().enumerate() {
+            if scope.kind != ScopeKind::Module || result.len() > 2000 {
+                continue;
+            }
+            // (Decided once for all of the items, as this takes a while.)
+            let is_type: Option<bool> = Option::none();
+            for (name, item) in scope.items {
+                let is_importable = switch item.kind.tag {
+                    NamedItemTag::Struct, NamedItemTag::Enum, NamedItemTag::Protocol, NamedItemTag::Function,
+                    NamedItemTag::Macro, NamedItemTag::TypeAlias, NamedItemTag::Const => true,
+                    _ => false,
+                };
+                if !is_importable || item.span.is_empty() || item.span.file_id == self.file_id
+                    || seen.contains(&name) || !starts_with_ignoring_case(name, prefix)
+                    || !self.is_offered(name, item.span, prefix) {
+                    continue;
+                }
+                if is_type.is_none() {
+                    is_type = Option::some(aluminac::suggest::scope_type(self.scopes(), idx as u32).is_some());
+                }
+                if is_type.unwrap() {
+                    break;
+                }
+                let path = aluminac::suggest::item_path(self.scopes(), idx as u32, item);
+                if path.is_none() || !self.is_public(path.unwrap(), item) || !paths.insert(path.unwrap()) {
+                    continue;
+                }
+                result.push(Completion { target: self.target(item), import_path: path.unwrap(), distance: 100 });
+            }
+        }
+    }
+
+    // -- Calls --
+
+    /// The call whose arguments the marker is in, or none
+    fn marked_call(self: &Analysis) -> Option<Call> {
+        let name = self.marked_name()?;
+        // Go back to the bracket that is open at the marker.
+        let depth = 0;
+        let argument = 0usize;
+        let i = name.start as usize;
+        while i > 0 {
+            i -= 1;
+            switch self.source[i] {
+                ')', ']', '}' => depth += 1,
+                '[', '{' => {
+                    if depth == 0 {
+                        return Option::none();
+                    }
+                    depth -= 1;
+                }
+                '(' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' => {
+                    if depth == 0 {
+                        argument += 1;
+                    }
+                }
+                ';' => {
+                    if depth == 0 {
+                        return Option::none();
+                    }
+                }
+                '"' => {
+                    while i > 0 && (self.source[i - 1] != '"' || i > 1 && self.source[i - 2] == '\\') {
+                        i -= 1;
+                    }
+                    if i > 0 {
+                        i -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i == 0 {
+            return Option::none();
+        }
+        while i > 0 && (self.source[i - 1] == '!' || self.source[i - 1].is_whitespace()) {
+            i -= 1;
+        }
+        // `f::<T>(`
+        if i > 0 && self.source[i - 1] == '>' {
+            let angle = 0;
+            while i > 0 {
+                i -= 1;
+                if self.source[i] == '>' { angle += 1; }
+                if self.source[i] == '<' {
+                    angle -= 1;
+                    if angle == 0 { break; }
+                }
+            }
+            if i >= 2 && self.source[i - 2..i] == "::" {
+                i -= 2;
+            }
+        }
+        for callee in self.names.iter_ref() {
+            if callee.end as usize == i {
+                let target = self.resolve(callee)?;
+                if target.function.is_none() && target.kind != TargetKind::Macro {
+                    return Option::none();
+                }
+                return Option::some(Call { target: target, argument: argument + (callee.role == Role::Field) as usize });
+            }
+        }
+        Option::none()
+    }
+
+    /// Where to insert a `use`, on a line of its own
+    fn import_offset(self: &Analysis) -> usize {
+        let result = 0usize;
+        let line = 0usize;
+        while line < self.source.len() {
+            let rest = self.source[line..];
+            let end = rest.find("\n").unwrap_or(rest.len());
+            let text = rest[..end];
+            let next = std::cmp::min(line + end + 1, self.source.len());
+            if text.starts_with("use ") {
+                // (It can have several lines.)
+                let semicolon = rest.find(";").unwrap_or(end);
+                next = line + semicolon + rest[semicolon..].find("\n").unwrap_or(0usize) + 1;
+                result = next;
+            } else if text.starts_with("//!") || text.starts_with("#!") {
+                result = next;
+            } else if !text.is_empty() && !text.starts_with("//") {
+                break;
+            }
+            line = next;
+        }
+        std::cmp::min(result, self.source.len())
+    }
+}
+
+/// Whether a type as it is written can only be this one, without a type parameter that stands for
+/// all of it. (Through all pointers, as `ty` is.)
+fn is_written_as(written: &Ty, ty: &IrTy) -> bool {
+    while written.tag == TyTag::Pointer {
+        written = written.inner();
+    }
+    switch written.tag {
+        TyTag::Slice => ty.tag == IrTyTag::Slice
+            && (written.inner().tag == TyTag::Placeholder || is_written_as(written.inner(), ty.inner())),
+        TyTag::Builtin => ty.tag == IrTyTag::Builtin && ty.builtin() == written.builtin(),
+        TyTag::Named => ty.tag == IrTyTag::Struct && ty.struct_ref().id._value == written.id()._value,
+        TyTag::Generic => is_written_as(written.inner(), ty),
+        _ => false,
+    }
+}
+
+fn is_variable(item: NamedItem) -> bool {
+    item.kind.tag == NamedItemTag::Local || item.kind.tag == NamedItemTag::Param || item.kind.tag == NamedItemTag::BoundValue
+}
+
+fn line_start(source: &[u8], offset: usize) -> usize {
+    while offset > 0 && source[offset - 1] != '\n' {
+        offset -= 1;
+    }
+    offset
+}
+
+/// Code without the lines that are only comments or attributes, and without the indentation that
+/// all lines have
+fn without_comments(code: &[u8]) -> &[u8] {
+    let result = StringBuf::new();
+    for line in std::string::split(code, "\n") {
+        let text = line.trim();
+        if text.starts_with("//") || text.starts_with("#[") {
+            continue;
+        }
+        if result.len() > 0 {
+            result.push('\n');
+        }
+        result.extend_from_slice(line);
+    }
+    result[..].trim()
+}
+
+fn starts_with_ignoring_case(name: &[u8], prefix: &[u8]) -> bool {
+    if name.len() < prefix.len() {
+        return false;
+    }
+    std::string::equals_ignore_case(name[..prefix.len()], prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    fn completed(source: &[u8]) -> StringBuf {
+        let cursor = source.find("|").unwrap();
+        let text = StringBuf::from_slice(source[..cursor]);
+        defer text.free();
+        text.extend_from_slice(source[cursor + 1..]);
+        complete_source(text[..], cursor)
+    }
+
+    #[test]
+    fn test_divide() {
+        let parts = divide("//! Docs\n\nuse a;\n#[x]\nfn f() {\n    a\n}\n\n/// Doc\nstruct S {\n}\n");
+        defer parts.free();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].1, 17);
+        assert_eq!(parts[1].1, 40);
+    }
+
+    #[test]
+    fn test_without_errors() {
+        let result = without_errors("fn f() {}\nfn g( {}\nfn h() {}\n");
+        defer result.free();
+        assert_eq!(result[..], "fn f() {}\n        \nfn h() {}\n");
+    }
+
+    #[test]
+    fn test_complete_source() {
+        for source in [
+            "fn main() { x.| }",
+            "fn main() {\n    x.fo|\n    let y = 1;\n}\n",
+            "fn main() {\n    let y = x.|\n    y();\n}\n",
+            "fn main() {\n    foo(a, |",
+            "fn main() {\n    if x.| {\n    }\n}\n",
+            "fn main() {\n    for x in y.|\n}\n",
+            "fn f(a: |",
+            "use std::|",
+            "use std::collections::{HashMap, |};",
+            "fn main() {\n    let x: |;\n}\n",
+            "fn main() {\n    Foo { a: 1, | }\n}\n",
+            "fn main() {\n    x.map(|x: i32| -> i32 { x.|",
+        ] {
+            // (The last `|` is the cursor.)
+            let cursor = std::string::rfind(source, "|").unwrap();
+            let text = StringBuf::from_slice(source[..cursor]);
+            text.extend_from_slice(source[cursor + 1..]);
+            let result = complete_source(text[..], cursor);
+            assert!(result[..].contains(MARKER));
+            assert!(!has_syntax_error(result[..]));
+            text.free();
+            result.free();
+        }
+    }
+
+    const LIBRARY: &[u8] = "/// A place\nstruct Point {\n    x: i32,\n    y: i32,\n}\n\nimpl Point {\n    /// How far away it is\n    fn distance(self: &Point, other: &Point) -> i32 {\n        self.x - other.x\n    }\n}\n\n/// Where everything starts\nfn origin() -> Point {\n    Point { x: 0, y: 0 }\n}\n";
+
+    /// Look at a program at the place of the (first) `|` in it, with `LIBRARY` as the module `shapes`.
+    fn analyze<F: Fn(&Analysis, u32)>(program: &[u8], is_completed: bool, look: F) {
+        let cursor = program.find("|").unwrap();
+        let source = if is_completed {
+            completed(program)
+        } else {
+            let source = StringBuf::from_slice(program[..cursor]);
+            source.extend_from_slice(program[cursor + 1..]);
+            source.move()
+        };
+        defer source.free();
+
+        let cfg = aluminac::cfg::CfgSet::new();
+        defer cfg.free();
+        let front = Frontend::new(cfg, aluminac::diagnostics::LintAction::Allow, false);
+        defer front.free();
+        front.add_source("shapes.alu", true, LIBRARY, "shapes");
+        front.parse();
+        look(&Analysis::new(&front, "main.alu", "main", source[..]), cursor as u32);
+    }
+
+    #[test]
+    fn test_definition() {
+        analyze("fn main() {\n    let p = shapes::origin();\n    p.dis|tance(&p);\n}\n", false, |analysis: &Analysis, cursor: u32| {
+            let target = analysis.resolve(analysis.name_at(cursor).unwrap()).unwrap();
+            assert!(target.kind == TargetKind::Method);
+            assert_eq!(target.span.start as usize, LIBRARY.find("fn distance").unwrap());
+            assert_eq!(analysis.describe(&target), "fn distance(self: &Point, other: &Point) -> i32");
+            let docs = analysis.documentation(target.span);
+            defer docs.free();
+            assert_eq!(docs[..].trim(), "How far away it is");
+        });
+    }
+
+    #[test]
+    fn test_type_of_variable() {
+        analyze("fn main() {\n    let |p = shapes::origin();\n    let d = p.x;\n}\n", false, |analysis: &Analysis, cursor: u32| {
+            let target = analysis.resolve(analysis.name_at(cursor).unwrap()).unwrap();
+            assert!(target.kind == TargetKind::Variable);
+            assert_eq!(analysis.describe(&target), "let p: Point");
+            let names = analysis.occurrences(cursor);
+            defer names.free();
+            assert_eq!(names.len(), 2);
+        });
+    }
+
+    #[test]
+    fn test_completions() {
+        analyze("fn main() {\n    let p = shapes::origin();\n    p.|\n}\n", true, |analysis: &Analysis, _cursor: u32| {
+            let completions = analysis.completions();
+            defer completions.free();
+            for name in ["x", "y", "distance"] {
+                assert!(completions.iter().any(|=name, c: Completion| -> bool { c.target.name == name }));
+            }
+        });
+    }
+
+    #[test]
+    fn test_call() {
+        analyze("fn main() {\n    let p = shapes::origin();\n    p.distance(|\n}\n", true, |analysis: &Analysis, _cursor: u32| {
+            let call = analysis.marked_call().unwrap();
+            assert_eq!(call.target.name, "distance");
+            // (After `self`)
+            assert_eq!(call.argument, 1);
+        });
+    }
+}

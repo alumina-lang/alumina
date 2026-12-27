@@ -4,6 +4,7 @@ use ast::{Id, Span, IdGen, Item, ItemRef, Ty, GenericParam, FnDef, StructDef, En
           ProtocolDef, TypeAlias, StaticDef,
           BuiltinType, BoundType};
 use aluminac_common::arena::Arena;
+use aluminac::trace::Trace;
 use std::collections::{HashMap, Vector};
 
 // What kind of thing a name refers to
@@ -206,6 +207,8 @@ struct ScopeArena {
     bodyless: std::collections::HashSet<usize>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
+    /// For tools that work with source code.
+    trace: Option<&mut Trace>,
 }
 
 impl ScopeArena {
@@ -225,6 +228,7 @@ impl ScopeArena {
             mixed_in: std::collections::Vector::new(),
             bodyless: std::collections::HashSet::new(),
             has_all_modules: false,
+            trace: Option::none(),
         }
     }
 
@@ -332,7 +336,17 @@ impl ScopeArena {
         &self.scopes[idx as usize]
     }
 
+    /// Note which code a scope is for (see `trace`).
+    fn trace_scope(self: &mut ScopeArena, scope_idx: u32, span: ast::Span) {
+        if self.trace.is_some() && self.trace.unwrap().covers(span) {
+            self.trace.unwrap().scopes.push((span, scope_idx));
+        }
+    }
+
     fn add_item(self: &mut ScopeArena, scope_idx: u32, item: NamedItem) {
+        if self.trace.is_some() && self.trace.unwrap().covers(item.span) {
+            self.trace.unwrap().declared.push((scope_idx, item));
+        }
         let scope = self.get_mut(scope_idx);
         scope.items.insert(item.name, item);
     }

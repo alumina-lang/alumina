@@ -262,6 +262,11 @@ impl Mono {
     /// restore the enclosing body's state.
     fn leave_fn(self: &mut Mono, saved: FnState) -> &[IrLocalDef] {
         let local_defs = self.ctx.arena.alloc_slice_copy::<IrLocalDef>(self.local_defs.as_slice()) as &[IrLocalDef];
+        if self.ctx.scopes.trace.is_some() {
+            for (id, ty) in self.local_types {
+                self.ctx.scopes.trace.unwrap().add_variable(id, ty);
+            }
+        }
         self.local_types.free();
         self.local_defs.free();
         self.loop_contexts.free();
@@ -1043,6 +1048,9 @@ impl Mono {
         if expr.span.start != 0u32 || expr.span.end != 0u32 {
             let m = result as &void as &mut IrExpr;
             m.span = expr.span;
+        }
+        if self.ctx.scopes.trace.is_some() && !self.tentative {
+            self.ctx.scopes.trace.unwrap().add_type(expr.span, result.ty);
         }
         result
     }
