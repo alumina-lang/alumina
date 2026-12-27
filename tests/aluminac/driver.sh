@@ -435,6 +435,19 @@ check sent_signal 139 "" fails sent
 check no_backtrace 134 "index is 7" fails index
 if ./fails index 2>&1 | grep -q "stack backtrace"; then echo "no_backtrace: there is one"; FAIL=$((FAIL + 1)); fi
 
+# With optimization, nothing is left of the `Option`s of a chain of iterators
+# (see `is_split` in fn_codegen.alu).
+cat > chain.alu <<'EOF'
+#[export]
+fn chain(n: u64) -> u64 {
+    (0u64..n).filter(|x: u64| -> bool { x % 3 == 0 }).map(|x: u64| -> u64 { x * x }).sum()
+}
+fn main() { println!("{}", chain(10)); }
+EOF
+"$ALUMINAC" -O2 --emit-llvm chain.alu -o chain.ll
+check optimized_iterators 0 "0 structs" bash -c "echo \$(sed -n '/define.*@chain/,/^}/p' chain.ll | grep -c 'insertvalue\|extractvalue') structs"
+check optimized_result 0 "126" "$ALUMINAC" -O2 --run chain.alu
+
 # The same program is compiled to the same code each time.
 cat > type_ids.alu <<'ALU'
 use std::fmt::debug;

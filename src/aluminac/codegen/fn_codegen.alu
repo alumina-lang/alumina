@@ -378,7 +378,8 @@ impl FnCodegen {
         if self.ir_fn.body.is_some() {
             self.collect_defers(self.ir_fn.body.unwrap());
         }
-        if !self.defers.is_empty() {
+        // (Also for structs with optimization, see `is_split`.)
+        if !self.defers.is_empty() || self.ir_fn.body.is_some() && !self.sig.ret_void && self.is_split(self.sig.ret_original) {
             self.cleanup_bb = Option::some(LLVMAppendBasicBlockInContext(
                 self.ctx.context, self.llvm_fn, &"cleanup\0"[0] as &libc::c_char));
             if !self.sig.ret_void {
@@ -416,6 +417,17 @@ impl FnCodegen {
         } else {
             LLVMBuildRetVoid(self.ctx.builder);
         }
+    }
+
+    /// Whether values of LLVM type `ty` that come from several places are
+    /// merged in a stack slot: LLVM optimizes one of a struct field by field, but
+    /// not a phi of whole structs (such as the `Option`s of `Iterator::next`).
+    fn is_split(self: &FnCodegen, ty: LLVMTypeRef) -> bool {
+        if self.ctx.opt_level == main::OptLevel::O0 {
+            return false;
+        }
+        let kind = LLVMGetTypeKind(ty);
+        kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array
     }
 
     /// Return `value` (of the function's result type), as the signature
@@ -2044,6 +2056,15 @@ impl FnCodegen {
                     let else_terminator = LLVMGetBasicBlockTerminator(else_end_bb);
                     LLVMPositionBuilderBefore(self.ctx.builder, else_terminator);
                     let coerced_else = self.exact_value("`if` branch", else_val, phi_ty);
+                    if self.is_split(phi_ty) {
+                        let slot = self.entry_alloca(phi_ty, phi_ty);
+                        LLVMPositionBuilderBefore(self.ctx.builder, then_terminator);
+                        LLVMBuildStore(self.ctx.builder, coerced_then, slot);
+                        LLVMPositionBuilderBefore(self.ctx.builder, else_terminator);
+                        LLVMBuildStore(self.ctx.builder, coerced_else, slot);
+                        LLVMPositionBuilderAtEnd(self.ctx.builder, merge_bb);
+                        return LLVMBuildLoad2(self.ctx.builder, phi_ty, slot, self.temp_cname());
+                    }
                     LLVMPositionBuilderAtEnd(self.ctx.builder, merge_bb);
                     let phi = LLVMBuildPhi(self.ctx.builder, phi_ty, self.temp_cname());
                     let vals = self.ctx.arena.alloc_slice::<LLVMValueRef>(2);

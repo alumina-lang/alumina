@@ -47,6 +47,7 @@ If you have used `alumina-boot`:
 
 - Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables, or reads a variable that has no value yet.
 - An import that does not exist is an error in functions too, also if it is not used.
+- Errors and warnings are in the order of the source.
 - The compiler leaves other object files alone: `aluminac main.alu -o main` used to overwrite `main.o`.
 - The compiler takes directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.
