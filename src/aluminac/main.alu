@@ -55,6 +55,8 @@ struct CompilerOptions {
     target_triple: Option<&[u8]>,
     /// CPU given with `--target-cpu` (`native` for the host's).
     target_cpu: Option<&[u8]>,
+    /// Assembly for x86 in Intel's syntax (`-masm=intel`)
+    intel_syntax: bool,
     extra_link_args: &[u8],
     /// What to do with warnings that no attribute is about.
     warnings: LintAction,
@@ -80,6 +82,7 @@ impl CompilerOptions {
             cfg: CfgSet::new(),
             target_triple: Option::none(),
             target_cpu: Option::none(),
+            intel_syntax: false,
             extra_link_args: "",
             warnings: LintAction::Warn,
             json: false,
@@ -458,6 +461,9 @@ impl Compiler {
         }
 
         // Code generation
+        if self.options.intel_syntax {
+            aluminac::llvm::use_intel_syntax();
+        }
         let ctx = aluminac::codegen::generate(
             &self.arena,
             &self.diag,
@@ -843,6 +849,9 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "--no-sysroot" => options.sysroot = Option::some(""),
             "--target" => options.target_triple = Option::some(value!(arg)),
             "--target-cpu" => options.target_cpu = Option::some(value!(arg)),
+            // (As in GCC and Clang)
+            "-masm=intel" => options.intel_syntax = true,
+            "-masm=att" => options.intel_syntax = false,
             "--cfg" => options.cfg.add_spec(value!(arg)),
             "--test" => {
                 // `--test` implies `--cfg test`, as in alumina-boot.
@@ -1086,6 +1095,7 @@ const USAGE: &[u8] = std::concat!(
     "  --target <triple>   Target triple (default: the host)\n",
     "  --target-cpu <cpu>  CPU to compile for, `native` for the host's (default:\n",
     "                      programs run on any CPU of the architecture)\n",
+    "  -masm=<att|intel>   Syntax of assembly for x86 (default: att)\n",
     "  --cfg <key[=value]> Set a conditional compilation key\n",
     "  --test              Build the unit test runner\n",
     "  --link-args <args>  Extra arguments for the linker\n",

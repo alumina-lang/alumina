@@ -268,7 +268,7 @@ Of a directory, all files are used, and are modules named after their path in it
 - `--cfg coroutines`: coroutines (e.g. [`examples/coroutines.alu`](./examples/coroutines.alu))
 - `-Z deny-warnings`, `-Z allow-warnings`: warnings are errors, or not shown
 - `--cfg <key>[=<value>]`: conditional compilation (`#[cfg(...)]`)
-- `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly or an object file instead of a program
+- `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly (with `-masm=intel` in Intel's syntax) or an object file instead of a program
 
 `aluminac --help` lists them all.
 

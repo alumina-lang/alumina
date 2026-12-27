@@ -112,6 +112,7 @@ check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.al
 check command_as_in_other_languages 1 "there is no command or file \`run\`: use \`aluminac --run program.alu\`" "$ALUMINAC" run hello.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
 check output_directory_missing 1 "cannot write \`nowhere/hello\`" "$ALUMINAC" hello.alu -o nowhere/hello
+check intel_syntax 0 "mov	eax, 1" "$ALUMINAC" no_main.alu --target x86_64-unknown-linux-gnu -S -masm=intel -o /dev/stdout
 compile_and_run_native() {
     "$ALUMINAC" hello.alu -o native -O2 --target-cpu native && ./native
 }
