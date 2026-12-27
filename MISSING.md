@@ -9,6 +9,11 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
 - On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
+- A pointer to a variable in the initializer of a static points to memory that is gone: `static P: &i32 = { let v = 7; &v };` (pointers to literals and other values are fine)
+- A `#[thread_local]` static whose initializer calls a function that keeps a pointer to a literal (`W::new(&[1, 2, 3])`, but not a string) is an error (other statics can do that)
+- If the definition of `A` has the size of `B` in it, and `B` has a pointer to `A` (`struct A { n: [u8; size_of::<B>()] }`, `struct B { a: &A }`), it works if `A` is used first, but if `B` is, the error is "the size of `B` is needed to define it"
+- The type arguments of a generic type are ignored if its associated function is used as a value: with `type I = G<i32>;`, `I::n()` can be called, but `let f = I::n;` (or `G::<i32>::n`) is the error "type hint required". `G::n::<i32>` works
+- If a macro uses an argument twice and its type is wrong in both places, only the first error is shown
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
 
@@ -23,6 +28,9 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - `if opt.is_some { opt.inner }` and  `if res.is_ok() { res.unwrap() }` do not spark joy. Full pattern matching is overkill, but this is very common and
   deserves a better idiom.
 - a coherent story for operator overloading
+- `use` of all members of an enum (`use E::*;`)
+- Strings over several lines
+- Indexing with a range that is in a variable: `let r = 0..2; a[r]`
 - `dyn` pointers for certain builtin protocols. Specifically `dyn Callable<...>` would be very useful for being type-erased closures.
 - get rid of println! and eprintln! in const-eval, give them separate names
 
@@ -36,6 +44,8 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - extras, nice to have:
   - date/time???? this is a big can of worms
     - durations/monotonic timer are implemented
+  - removing directories that are not empty
+  - `d[i]` for `Deque`, and `<` for arrays (slices have it: `a[..] < b[..]`)
   - JSON is in [libraries](./libraries/json). Some sort of Serde-like generic serialization/deserialization would be nice to have built-in
   - vectored I/O?
 
