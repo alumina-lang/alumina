@@ -147,6 +147,20 @@ fn method(m: &mut Mono, call: &Expr, ty: &IrTy) -> Option<&[u8]> {
 
     let receiver = code_at(m, call.lhs().lhs().span, "x");
     let args = if call.args().is_empty() { "()" } else { "(...)" };
+    if ty.tag == IrTyTag::Builtin && ty.builtin().is_signed() {
+        let unsigned = m.ctx.intern_builtin_ty(ty.builtin().to_unsigned());
+        if m.find_method_in_scope(unsigned, name).is_some() {
+            // (The code of `(a+b)` is without the parentheses.)
+            let value = if call.lhs().lhs().tag == ExprTag::Binary { "x" } else { receiver };
+            let pointer = m.lower_expr_tentative(call.lhs().lhs()).ty;
+            while pointer.tag == IrTyTag::Pointer {
+                value = format!("*{}", value).unwrap().as_slice();
+                pointer = pointer.inner();
+            }
+            return Option::some(format!("`{0}` is a method of unsigned integers: `({1} as {2}).{0}{3}`",
+                name, value, m.type_name(unsigned), args).unwrap().as_slice());
+        }
+    }
     // Whether a function may be the one that is meant: one for this type, or
     // one for any type which takes that many arguments.
     let accepts = |=call, ty: &IrTy, def: &FnDef, any: bool| -> bool {

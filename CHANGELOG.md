@@ -34,6 +34,7 @@ If you have used `alumina-boot`:
 - `static X: &[i32] = &[1, 2, 3];` and the like: literals and other values that `&` is applied to in the initializer of a static or a constant last as long as it does. The pointers used to be invalid.
 - A `mixin` is an error if the type lacks a method that the protocol requires. The linker used to find that out, if the method was used.
 - `type Ints = Vector<i32>;`: `Ints::new()` makes a `Vector<i32>`, if the call does not say everything itself. This includes parameters with a default.
+- Values of `enum` members, and lengths of arrays in structs, can be blocks with variables, also with `alumina-boot`.
 - Negative values of an `enum` stay negative in casts, and the smallest integer divided by -1 is itself, also in optimized programs.
 
 ### Standard library

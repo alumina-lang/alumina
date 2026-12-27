@@ -179,7 +179,7 @@ impl<'ast> AstItemMaker<'ast> {
         let mut fields: Vec<Field<'ast>> = Vec::new();
         let code = scope.code().unwrap();
 
-        for (name, item) in scope.inner().all_items() {
+        for (name, item) in scope.cloned_items() {
             match item.kind {
                 NamedItemKind::Field => {
                     let node = item.node.unwrap();
@@ -285,7 +285,7 @@ impl<'ast> AstItemMaker<'ast> {
     ) -> Result<(), AluminaError> {
         let mut members = Vec::new();
 
-        for (name, item) in scope.inner().all_items() {
+        for (name, item) in scope.cloned_items() {
             match item.kind {
                 NamedItemKind::EnumMember(_, id) => {
                     let node = item.node.unwrap();

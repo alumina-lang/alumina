@@ -1,0 +1,21 @@
+// ALUMINAC_FLAGS: --sysroot sysroot -O2
+// The undefined value in `Option::none()` of a large type is not stored: LLVM
+// would do that for each element (which took more than ten seconds here).
+type Large = [u64; 20000];
+struct Holder { values: Option<Large>, count: i32 }
+
+fn find(from: &Large, wanted: bool) -> Option<Large> {
+    if wanted { Option::some(*from) } else { Option::none() }
+}
+
+fn main() -> i32 {
+    let large: Large = std::mem::zeroed();
+    large[19999] = 7;
+    let holder = Holder { values: find(&large, false), count: 1 };
+    if holder.values.is_some() { return 1; }
+    holder.values = find(&large, true);
+    if holder.values.unwrap()[19999] != 7 || holder.count != 1 { return 2; }
+    holder.values = Option::none();
+    if holder.values.is_some() { return 3; }
+    0
+}

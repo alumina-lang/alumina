@@ -388,6 +388,15 @@ impl<'ast, 'src> Scope<'ast, 'src> {
         }
     }
 
+    /// A copy of the items, for when more are added while they are looked at:
+    /// expressions with blocks add their variables.
+    pub fn cloned_items(&self) -> Vec<(Option<&'ast str>, NamedItem<'ast, 'src>)> {
+        self.inner()
+            .all_items()
+            .map(|(name, item)| (name, item.clone()))
+            .collect()
+    }
+
     pub fn add_item(
         &self,
         name: Option<&'ast str>,
