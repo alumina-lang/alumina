@@ -8,14 +8,9 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - Every program is compiled from source in full, including what it uses from the standard library
 - A cycle of protocol bounds (`protocol P<T: P<T>>`) is an error, "recursive protocol bounds are not supported"
 - An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
-- Compile-time evaluation:
-  - a `const _` that nothing uses is not evaluated
-  - a run-time parameter in the array or tuple of a `for const` loop is taken as 0 instead of reported
-- `return;` is accepted in a function that returns a `Result<(), E>`
-- A type is not inferred through an alias that uses its parameter more than once (`type C<T> = A<(T, T)>`)
 - A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
-- On macOS, constant data with pointers in packed structs cannot be linked if they are at odd offsets
-- Using threads without `--cfg threading` gives several errors, of which only the first names the option
+- On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
+- A stack overflow in a thread other than the main one ends the program without a message
 - Passing or returning arrays of 100,000 elements and more by value takes minutes to compile (copying them does not)
 
 [Its development log](./docs/internals/development_log.md) has more, with the history.
@@ -44,8 +39,7 @@ What is about one compiler only is in the sections "aluminac" and "alumina-boot"
 - extras, nice to have:
   - date/time???? this is a big can of worms
     - durations/monotonic timer are implemented
-  - regexes? probably not, maybe a PCRE wrapper outside stdlib
-  - JSON? Some sort of Serde-like generic serialization/deserialization would be nice to have built-in
+  - JSON is in [libraries](./libraries/json). Some sort of Serde-like generic serialization/deserialization would be nice to have built-in
   - vectored I/O?
 
 ## Diagnostics
