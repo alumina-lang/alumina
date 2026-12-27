@@ -627,24 +627,16 @@ mod internal {
                 /// ASCII character
                 let ret = self._src[start_index] as u32;
                 advance!();
-                return Option::some(Result::ok((start_index, ret)));
-            } else {
-                start_index -= 1;
+                return Option::some(Result::ok((start_index + self._consumed_front, ret)));
             }
 
-            for _ in (0..2) {
-                if start_index == 0 {
-                    advance!();
-                    return Option::some(Result::err(Error::InvalidUTF8));
-                }
-
-                if (self._src[start_index] as i8) >= -64 {
-                    // The byte is not a continuation byte, so we have found the start
-                    // of the codepoint (not necessarily valid).
+            // Go back over up to three continuation bytes to the start of the codepoint
+            // (which is not necessarily valid).
+            for _ in 0..3 {
+                if start_index == 0 || (self._src[start_index] as i8) >= -64 {
                     break;
-                } else {
-                    start_index -= 1;
                 }
+                start_index -= 1;
             }
 
             let ret = decode_utf8(self._src[start_index..]);
@@ -678,6 +670,33 @@ mod internal {
 #[docs(hide)]
 #[cfg(all(test_std, test))]
 mod tests {
+    #[test]
+    fn test_chars_backwards() {
+        use collections::Vector;
+
+        fn check(text: &[u8]) {
+            let forwards: Vector<Result<(usize, u32), Error>> = Vector::new();
+            defer forwards.free();
+            forwards.extend(&char_indices(text));
+            let i = forwards.len();
+            for ch in char_indices(text).rev() {
+                i -= 1;
+                assert_eq!(ch, forwards[i]);
+            }
+            assert_eq!(i, 0);
+        }
+
+        for text in ["é", "漢字", "aé", "éa", "😀", "a😀b", "\x80", "\x80\x80b", "a\x80b", "é\x80", "\xe6\xbc", "\x80\x80\x80\x80\x80", ""] {
+            check(text);
+        }
+
+        let it = char_indices("aéb");
+        assert_eq!(it.next(), Option::some(Result::ok::<(usize, u32), Error>((0usize, 'a' as u32))));
+        assert_eq!(it.next_back(), Option::some(Result::ok::<(usize, u32), Error>((3usize, 'b' as u32))));
+        assert_eq!(it.next_back(), Option::some(Result::ok::<(usize, u32), Error>((1usize, 0xE9u32))));
+        assert_eq!(it.next_back(), Option::none());
+    }
+
     #[test]
     fn test_utf8() {
         macro check($ch, $utf8) {

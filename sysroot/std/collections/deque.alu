@@ -1,3 +1,6 @@
+use cmp::{Comparable, Equatable, Ordering};
+use hash::{Hashable, Hasher};
+
 /// A double-ended queue (growable ring buffer).
 ///
 /// Elements can be efficiently pushed to and popped from either end of the queue.
@@ -413,6 +416,66 @@ impl Deque<T> {
     }
 }
 
+impl Deque<T: Equatable<T>> {
+    /// Returns `true` if both have the same number of elements, which are equal (which `==` and
+    /// `assert_eq!` use).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Deque;
+    /// let a: Deque<i32> = Deque::from_iter(&(0..3));
+    /// defer a.free();
+    /// let b: Deque<i32> = Deque::from_iter(&(0..3));
+    /// defer b.free();
+    ///
+    /// assert!(a == b);
+    /// b.push(3);
+    /// assert!(a != b);
+    /// ```
+    fn equals(self: &Deque<T>, other: &Deque<T>) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for (a, b) in self.iter_ref().zip(&other.iter_ref()) {
+            if a.not_equals(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    mixin Equatable<Deque<T>>;
+}
+
+impl Deque<T: Comparable<T>> {
+    /// Compares the elements one after the other: the first ones that differ decide, or else the
+    /// number of elements.
+    fn compare(self: &Deque<T>, other: &Deque<T>) -> Ordering {
+        for (a, b) in self.iter_ref().zip(&other.iter_ref()) {
+            let order = a.compare(b);
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        self.len().compare(&other.len())
+    }
+
+    mixin Comparable<Deque<T>>;
+}
+
+impl Deque<T: Hashable<T, H>, H: Hasher<H>> {
+    /// @ hash::Hashable::hash
+    fn hash(self: &Deque<T>, hasher: &mut H) {
+        // (Without regard to where in the buffer it starts)
+        self.len().hash(hasher);
+        for value in self.iter_ref() {
+            value.hash(hasher);
+        }
+    }
+
+    mixin Hashable<Deque<T>, H>;
+}
+
 #[inline]
 fn _cap_to_size(size: usize) -> usize {
     if size == 0 {
@@ -494,6 +557,34 @@ impl DequeRefIterator<Ptr> {
 #[cfg(all(test, test_std))]
 #[docs(hide)]
 mod tests {
+    #[test]
+    fn test_equals_compare_hash() {
+        use hash::hash_of;
+
+        // (That starts in the middle of its buffer)
+        let a: Deque<i32> = Deque::new();
+        defer a.free();
+        for i in 0..6 {
+            a.push(i);
+        }
+        for _ in 0..4 {
+            let _ = a.pop_front();
+        }
+        for i in 6..10 {
+            a.push(i);
+        }
+        let b: Deque<i32> = Deque::from_iter(&(4..10));
+        defer b.free();
+        assert_eq!(a, b);
+        assert_eq!(hash_of(&a), hash_of(&b));
+        assert_eq!(a.compare(&b), cmp::Ordering::Equal);
+        b.push(0);
+        assert!(a != b);
+        assert!(a < b);
+        a.push(1);
+        assert!(a > b);
+    }
+
     macro assert_deque_eq($q, $elems) {
         let vec = $q.iter().to_vector();
         defer vec.free();

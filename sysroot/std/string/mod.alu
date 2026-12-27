@@ -1014,16 +1014,14 @@ fn parse_integer<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<T> {
         return Option::none();
     }
 
-    let negative = when typing::is_signed::<T>() {
-        if s[0] == '-' {
-            s = s[1..];
-            true
-        } else {
-            false
+    // (The sign is not a number yet.)
+    let negative = typing::is_signed::<T>() && s[0] == '-';
+    if negative || s[0] == '+' {
+        s = s[1..];
+        if s.len() == 0 {
+            return Option::none();
         }
-    } else {
-        false
-    };
+    }
 
     let result: unsigned_of<T> = 0;
     let radix = radix as unsigned_of<T>;
@@ -1134,6 +1132,13 @@ mod tests {
 
     #[test]
     fn test_parse_integer() {
+        assert_eq!(i32::parse("+5"), Option::some(5));
+        assert_eq!(u8::parse("+5"), Option::some(5u8));
+        assert_eq!(u8::parse("-5"), Option::none());
+        for text in ["", "-", "+", "+-5", "--5", "-+5"] {
+            assert_eq!(i32::parse(text), Option::none());
+        }
+
         assert_eq!(parse_integer::<usize>("0", 10), Option::some(0usize));
         assert_eq!(parse_integer::<isize>("0", 10), Option::some(0isize));
 

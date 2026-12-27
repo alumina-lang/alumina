@@ -384,6 +384,26 @@ impl File {
         Result::ok(())
     }
 
+    /// Makes the file `len` bytes long: cuts off what is after them, or adds zeros at the end.
+    /// The position in the file stays the same.
+    ///
+    /// ## Example
+    /// ```no_run
+    /// use std::fs::{File, OpenOptions, Path};
+    ///
+    /// let file = File::open_with(Path::new("log"), OpenOptions::new().write(true)).unwrap();
+    /// defer file.close();
+    /// file.set_len(100).unwrap();
+    /// ```
+    fn set_len(self: &mut File, len: u64) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_env = "musl"))]
+        errno_try!(libc::ftruncate(self.fd.value, len as libc::off_t));
+        #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+        errno_try!(libc::ftruncate64(self.fd.value, len as libc::off64_t));
+
+        Result::ok(())
+    }
+
     /// Closes the file.
     fn close(self: &mut File) -> Result<()> {
         self.fd.close()
@@ -662,6 +682,22 @@ mod tests {
         ).unwrap()));
 
         tmpdir
+    }
+
+    #[test]
+    fn test_set_len() {
+        let filename = mktemp();
+        defer filename.free();
+        File::write_string(filename.as_path(), "Hello, world!").unwrap();
+
+        let file = File::open_with(filename.as_path(), OpenOptions::new().write(true)).unwrap();
+        file.set_len(5).unwrap();
+        file.set_len(7).unwrap();
+        file.close().unwrap();
+
+        let contents = File::read_to_string(filename.as_path()).unwrap();
+        defer contents.free();
+        assert_eq!(contents[..] as &[u8], "Hello\0\0");
     }
 
     #[test]

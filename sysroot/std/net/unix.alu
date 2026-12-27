@@ -117,8 +117,8 @@ impl NameLookup {
 /// sock.set_reuse_address(true).unwrap();
 /// sock.set_reuse_port(true).unwrap();
 ///
-/// // Now you can use the socket with low-level bind/listen/connect calls
-/// // or convert it to TcpListener/TcpStream/UdpSocket using from_socket()
+/// // Now bind it, listen, and make it a listener with `TcpListener::from_socket`
+/// // (see `Socket::bind`)
 /// ```
 struct Socket {
     fd: FileDescriptor,
@@ -174,6 +174,31 @@ impl Socket {
     /// enabling load balancing of incoming connections across multiple processes or threads.
     fn set_reuse_port(self: &Socket, reuse: bool) -> Result<()> {
         internal::set_opt_int(self, libc::SOL_SOCKET, libc::SO_REUSEPORT, reuse as libc::c_int)
+    }
+
+    /// Binds the socket to an address (of the family that it was created with).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::net::{Socket, SocketAddr, TcpListener};
+    ///
+    /// let socket = Socket::new(libc::AF_INET, libc::SOCK_STREAM).unwrap();
+    /// socket.set_reuse_port(true).unwrap();
+    /// socket.bind(&SocketAddr::parse("127.0.0.1:0").unwrap()).unwrap();
+    /// socket.listen(16).unwrap();
+    /// let listener = TcpListener::from_socket(socket);
+    /// defer listener.close();
+    /// ```
+    fn bind(self: &Socket, addr: &SocketAddr) -> Result<()> {
+        let (_, addr_len) = internal::addr_to_family(addr);
+        errno_try!(libc::bind(self.fd.value, &addr.inner as &libc::sockaddr, addr_len));
+        Result::ok(())
+    }
+
+    /// Starts to listen for connections, of which up to `backlog` wait until they are accepted.
+    fn listen(self: &Socket, backlog: i32) -> Result<()> {
+        errno_try!(libc::listen(self.fd.value, backlog));
+        Result::ok(())
     }
 
     fn recv_from_with_flags(
@@ -541,6 +566,9 @@ impl TcpListener {
 
     /// Creates a new TCP listener bound to the specified address.
     ///
+    /// The address can be one that connections of a program that has ended still use (it is bound
+    /// with `SO_REUSEADDR`), so that a server can be restarted.
+    ///
     /// ## Example
     /// ```no_run
     /// use std::net::{TcpListener, SocketAddr};
@@ -551,26 +579,18 @@ impl TcpListener {
     ///
     /// loop {
     ///     let (stream, peer) = listener.accept().unwrap();
-    ///     defer stream.close();
     ///     println!("Accepted connection from {}", peer);
+    ///     stream.close();
     /// }
     /// ```
     fn bind(addr: &SocketAddr) -> Result<TcpListener> {
-        let (family, addr_len) = internal::addr_to_family(addr);
+        let (family, _) = internal::addr_to_family(addr);
 
         let sock = Socket::new(family, libc::SOCK_STREAM)?;
         defer sock.close();
-
-        errno_try!(libc::bind(
-            sock.fd.value,
-            &addr.inner as &libc::sockaddr,
-            addr_len
-        ));
-
-        errno_try!(libc::listen(
-            sock.fd.value,
-            128
-        ));
+        sock.set_reuse_address(true)?;
+        sock.bind(addr)?;
+        sock.listen(128)?;
 
         Result::ok(from_socket(sock.move()))
     }

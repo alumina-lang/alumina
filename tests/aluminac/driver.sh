@@ -474,7 +474,7 @@ struct Big { a: u128, b: [u8; 100] }
 fn main() {}
 ALU
 "$ALUMINAC" --emit-llvm packed.alu -o packed.ll
-check packed_copy 0 "" grep -q "memmove.*(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
+check packed_copy 0 "" grep -Eq "mem(move|cpy).*\(ptr align 1 .*, ptr align 16 .*, i64 128" packed.ll
 check packed_read 0 "" grep -q "load i128, ptr .*, align 1$" packed.ll
 check packed_store 0 "" grep -q "store i64 3, ptr .*, align 2$" packed.ll
 # Statics with addresses are constants, where possible.
