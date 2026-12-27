@@ -1402,6 +1402,8 @@ impl Mono {
         // Now resolve field types (may recurse back to this struct via pointer fields)
         let fields = self.ctx.arena.alloc_slice::<IrField>(def.fields.len());
         let is_zst = true;
+        self.ctx.structs_in_progress.push(result);
+        defer self.ctx.structs_in_progress.pop();
         for i in 0usize..def.fields.len() {
             let field_ty = self.resolve_type(def.fields[i].ty);
             // (A field that contains the struct, not through a pointer.)
@@ -9166,6 +9168,17 @@ fn may_take(param: &Ty, ty: &IrTy) -> bool {
             || ty.tag == IrTyTag::Enum && ty.enum_ref().id._value == param.id()._value,
         TyTag::Generic => may_take(param.inner(), ty),
         _ => false,
+    }
+}
+
+/// Report it if the layout of a type is needed to define the type.
+fn check_layout_is_known(m: &mut Mono, ty: &IrTy, span: Span) {
+    for incomplete in m.ctx.structs_in_progress {
+        if contains_by_value(ty, incomplete, 0) {
+            m.emit_diag(diagnostics::CodeDiagnostic::generic_error(m.ctx.use_in_program(span),
+                std::fmt::format!("the size of `{}` is needed to define it", m.ir_type_name(incomplete)).unwrap().as_slice()));
+            return;
+        }
     }
 }
 

@@ -83,6 +83,8 @@ struct MonoCtx {
     fn_namespaces_built: bool,
     // The statics (by global index) whose initializers are being lowered.
     statics_in_progress: Vector<usize>,
+    /// The structs whose fields are being resolved.
+    structs_in_progress: Vector<&IrTy>,
     // The functions whose signatures are being resolved.
     signatures_in_progress: Vector<MonoKey>,
     struct_cache: HashMap<MonoKey, usize>,
@@ -252,6 +254,7 @@ impl MonoCtx {
             fn_namespaces: HashMap::new(),
             fn_namespaces_built: false,
             statics_in_progress: Vector::new(),
+            structs_in_progress: Vector::new(),
             signatures_in_progress: Vector::new(),
             struct_cache: HashMap::new(),
             struct_ty_cache: HashMap::new(),
@@ -709,7 +712,6 @@ impl MonoCtx {
         shown.file_id < self.diag.files.len() as u32 && self.diag.files[shown.file_id as usize].in_sysroot
     }
 
-    // Emit "note: in instantiation of 'X'" for each frame in the mono stack
     /// Where the program uses what is at `span`, if that is in the standard
     /// library.
     fn use_in_program(self: &MonoCtx, span: Span) -> Span {
@@ -723,6 +725,7 @@ impl MonoCtx {
         span
     }
 
+    // Emit "note: in instantiation of 'X'" for each frame in the mono stack
     fn emit_mono_stack_notes(self: &mut MonoCtx) {
         // Walk in reverse, limit to 10 frames to avoid flooding
         let count = self.mono_stack.len();
@@ -765,6 +768,7 @@ impl MonoCtx {
         self.const_values.free();
         self.fn_indices.free();
         self.statics_in_progress.free();
+        self.structs_in_progress.free();
         self.signatures_in_progress.free();
         self.baked_allocs.free();
         self.baked_globals.free();
