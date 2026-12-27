@@ -1536,6 +1536,48 @@ protocol IteratorExt<Self: Iterator<Self, T>, T> {
         iter.reduce(0 as T, internal::iter_plus::<T>)
     }
 
+    /// Multiplies all the values in the iterator. The product of none is 1.
+    ///
+    /// `T` must satisfy [builtins::Numeric] protocol.
+    /// ## Example
+    /// ```
+    /// let factorial = (1..=5).product();
+    ///
+    /// assert_eq!(factorial, 120);
+    /// ```
+    fn product(iter: &mut Self) -> T {
+        iter.reduce(1 as T, internal::iter_times::<T>)
+    }
+
+    /// Collects the values into two vectors: those for which `fun` returns `true`, and the others.
+    ///
+    /// ## Example
+    /// ```
+    /// let (even, odd) = (0..6).partition(|x: i32| -> bool { x % 2 == 0 });
+    /// defer even.free();
+    /// defer odd.free();
+    ///
+    /// assert_eq!(even[..], &[0, 2, 4]);
+    /// assert_eq!(odd[..], &[1, 3, 5]);
+    /// ```
+    fn partition<F: Fn(T) -> bool>(iter: &mut Self, fun: F) -> (collections::Vector<T>, collections::Vector<T>) {
+        let matching: collections::Vector<T> = collections::Vector::new();
+        let others: collections::Vector<T> = collections::Vector::new();
+        loop {
+            let next = iter.next();
+            if next.is_none() {
+                break;
+            }
+            let value = next.unwrap();
+            if fun(value) {
+                matching.push(value);
+            } else {
+                others.push(value);
+            }
+        }
+        (matching, others)
+    }
+
     /// Returns the minimum value of the iterator.
     ///
     /// `T` must satisfy [cmp::Comparable] protocol.
@@ -1968,6 +2010,11 @@ mod internal {
     // See IteratorExt::sum
     fn iter_plus<T: builtins::Numeric>(a: T, b: T) -> T {
         a + b
+    }
+
+    // See IteratorExt::product
+    fn iter_times<T: builtins::Numeric>(a: T, b: T) -> T {
+        a * b
     }
 
     // See IteratorExt::min

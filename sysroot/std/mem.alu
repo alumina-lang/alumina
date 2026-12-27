@@ -424,6 +424,22 @@ impl slice {
         if self.is_empty() { Option::none() } else { Option::some(self[self.len() - 1]) }
     }
 
+    /// Returns an iterator over all the parts of `n` elements that follow each other.
+    ///
+    /// There are none if the slice is shorter. `n` cannot be 0.
+    ///
+    /// ## Example
+    /// ```
+    /// let is_sorted = [1, 2, 2, 5][..].windows(2).all(|w: &[i32]| -> bool { w[0] <= w[1] });
+    /// assert!(is_sorted);
+    /// ```
+    fn windows<T>(self: &[T], n: usize) -> WindowsIterator<T> {
+        if n == 0 {
+            panic!("the length of a window cannot be 0");
+        }
+        WindowsIterator { rest: self, len: n }
+    }
+
     /// Reverses the order of the elements in the slice.
     ///
     /// To only iterate in reverse, use `slice.iter().rev()`.
@@ -587,6 +603,46 @@ impl SliceIterator<Ptr: builtins::Pointer> {
     mixin iter::IteratorExt<SliceIterator<Ptr>, *Ptr>;
     mixin iter::DoubleEndedIterator<SliceIterator<Ptr>, *Ptr>;
     mixin iter::DoubleEndedIteratorExt<SliceIterator<Ptr>, *Ptr>;
+}
+
+/// Iterator over the parts of a slice that have a number of elements and follow each other.
+///
+/// See [slice::windows] for usage.
+struct WindowsIterator<T> {
+    rest: &[T],
+    len: usize,
+}
+
+impl WindowsIterator<T> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut WindowsIterator<T>) -> Option<&[T]> {
+        if self.rest.len() < self.len {
+            return Option::none();
+        }
+        let window = self.rest[..self.len];
+        self.rest = self.rest[1..];
+        Option::some(window)
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    fn next_back(self: &mut WindowsIterator<T>) -> Option<&[T]> {
+        if self.rest.len() < self.len {
+            return Option::none();
+        }
+        let window = self.rest[self.rest.len() - self.len..];
+        self.rest = self.rest[..self.rest.len() - 1];
+        Option::some(window)
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &WindowsIterator<T>) -> Option<usize> {
+        Option::some(if self.rest.len() < self.len { 0usize } else { self.rest.len() - self.len + 1 })
+    }
+
+    mixin iter::Iterator<WindowsIterator<T>, &[T]>;
+    mixin iter::IteratorExt<WindowsIterator<T>, &[T]>;
+    mixin iter::DoubleEndedIterator<WindowsIterator<T>, &[T]>;
+    mixin iter::DoubleEndedIteratorExt<WindowsIterator<T>, &[T]>;
 }
 
 /// Iterator over pointers to elements of a slice
@@ -1454,6 +1510,21 @@ mod tests {
         assert_eq!(v[..1].last(), Option::some(1));
         assert_eq!(v[..0].first(), Option::none());
         assert_eq!(v[..0].last(), Option::none());
+    }
+
+    #[test]
+    fn test_windows() {
+        let v = [1, 2, 3, 4];
+        let windows = v[..].windows(2);
+        assert_eq!(windows.size_hint(), Option::some(3usize));
+        assert_eq!(windows.next().unwrap(), &[1, 2]);
+        assert_eq!(windows.next_back().unwrap(), &[3, 4]);
+        assert_eq!(windows.next().unwrap(), &[2, 3]);
+        assert!(windows.next().is_none());
+        assert!(windows.next_back().is_none());
+        assert_eq!(v[..].windows(4).count(), 1usize);
+        assert_eq!(v[..].windows(5).count(), 0usize);
+        assert_eq!(v[..].windows(5).size_hint(), Option::some(0usize));
     }
 
     #[test]

@@ -765,6 +765,47 @@ fn split(self: &[u8], sep: &[u8]) -> SplitIterator {
     SplitIterator::new(self, sep)
 }
 
+/// Iterator over the parts of a string split into at most a number of them.
+///
+/// See [splitn] for usage.
+struct SplitNIterator {
+    inner: SplitIterator,
+    remaining: usize,
+}
+
+impl SplitNIterator {
+    /// @ std::iter::Iterator::next
+    fn next(self: &mut SplitNIterator) -> Option<&[u8]> {
+        if self.remaining == 0 || self.inner.done {
+            return Option::none();
+        }
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            return Option::some(self.inner.data);
+        }
+        self.inner.next()
+    }
+
+    mixin iter::Iterator<SplitNIterator, &[u8]>;
+    mixin iter::IteratorExt<SplitNIterator, &[u8]>;
+}
+
+/// Returns an iterator over the parts of the string split by the given delimiter, but at most `n`
+/// of them: the last has the rest of the string.
+///
+/// ## Example
+/// ```
+/// use std::string::splitn;
+///
+/// let iter = "key = a = b".splitn(2, " = ");
+/// assert_eq!(iter.next(), Option::some("key"));
+/// assert_eq!(iter.next(), Option::some("a = b"));
+/// assert_eq!(iter.next(), Option::none());
+/// ```
+fn splitn(self: &[u8], n: usize, sep: &[u8]) -> SplitNIterator {
+    SplitNIterator { inner: SplitIterator::new(self, sep), remaining: n }
+}
+
 /// Splits the string at the first occurrence of the delimiter.
 ///
 /// Returns the parts before and after it, or `Option::none()` if the string does not contain it.
@@ -1114,6 +1155,22 @@ mod tests {
         assert_eq!(NOT_FOUND, Option::none());
         assert_eq!(CHAR, Option::some(4usize));
         assert_eq!(PARTS, 3);
+    }
+
+    #[test]
+    fn test_splitn() {
+        fn check(text: &[u8], n: usize, parts: &[&[u8]]) {
+            let found = text.splitn(n, ",").to_vector();
+            defer found.free();
+            assert_eq!(found.as_slice(), parts);
+        }
+        check("a,b,c", 2, &["a", "b,c"]);
+        check("a,b,c", 3, &["a", "b", "c"]);
+        check("a,b,c", 9, &["a", "b", "c"]);
+        check("a,b,c", 1, &["a,b,c"]);
+        assert_eq!("a,b,c".splitn(0, ",").count(), 0usize);
+        check("a,", 2, &["a", ""]);
+        check("", 2, &[""]);
     }
 
     #[test]

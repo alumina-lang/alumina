@@ -492,6 +492,7 @@ struct Command {
     _path: fs::Path,
     _args: &[&[u8]],
     _environ: Option<&[(&[u8], &[u8])]>,
+    _directory: Option<fs::Path>,
     _stdin: Stdio,
     _stdout: Stdio,
     _stderr: Stdio
@@ -509,6 +510,7 @@ impl Command {
             _path: path,
             _args: mem::slice::empty(),
             _environ: Option::none(),
+            _directory: Option::none(),
             _stdin: Stdio::Inherit,
             _stdout: Stdio::Inherit,
             _stderr: Stdio::Inherit
@@ -524,6 +526,29 @@ impl Command {
     /// Set environment variables.
     fn env(self: &mut Command, environ: &[(&[u8], &[u8])]) -> &mut Command {
         self._environ = Option::some(environ);
+        self
+    }
+
+    /// Set the directory that the program is run in. (It is the one of this process otherwise.)
+    ///
+    /// A path to the program with a `/` that is relative starts from there.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::process::Command;
+    /// use std::fs::Path;
+    /// use std::string::trim;
+    ///
+    /// let output = Command::new(Path::new("pwd"))
+    ///     .current_dir(Path::new("/"))
+    ///     .output()
+    ///     .unwrap();
+    /// defer output.free();
+    ///
+    /// assert_eq!(output.stdout[..].trim(), "/");
+    /// ```
+    fn current_dir(self: &mut Command, path: Path) -> &mut Command {
+        self._directory = Option::some(path);
         self
     }
 
@@ -550,6 +575,9 @@ impl Command {
         let exec_params = internal::ExecParams::new(self);
         defer exec_params.free();
 
+        let directory = ffi::CString::from_slice(self._directory.unwrap_or(Path::new("")).inner);
+        defer directory.free();
+
         let stdin = ChildStdio::new(true, self._stdin)?;
         defer stdin.close();
 
@@ -573,9 +601,11 @@ impl Command {
             if self._environ.is_some() {
                 internal::environ = exec_params.envp() as &&libc::c_char;
             }
-            libc::execvp(exec_params.name(), exec_params.argv());
+            if self._directory.is_none() || libc::chdir(directory.ptr) == 0 {
+                libc::execvp(exec_params.name(), exec_params.argv());
+            }
 
-            // If we are here, it means exec failed, send the error back to the
+            // If we are here, it means chdir or exec failed, send the error back to the
             // parrent over the pipe and exit
             let error = Error::from_errno();
             let msg = mem::slice::from_raw(&error as &u8, mem::size_of::<Error>());
@@ -616,6 +646,30 @@ impl Command {
     /// ```
     fn status(self: &Command) -> Result<ExitStatus> {
         self.spawn()?.wait()
+    }
+
+    /// Run a process and collect what it writes to its standard output and standard error, which
+    /// do not have to be set to [Stdio::Piped] for this.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::process::Command;
+    /// use std::fs::Path;
+    ///
+    /// let output = Command::new(Path::new("echo"))
+    ///     .args(&["Hello"])
+    ///     .output()
+    ///     .unwrap();
+    /// defer output.free();
+    ///
+    /// assert!(output.status.success());
+    /// assert_eq!(output.stdout[..], "Hello\n");
+    /// ```
+    fn output(self: &Command) -> Result<Output> {
+        let command = *self;
+        command._stdout = Stdio::Piped;
+        command._stderr = Stdio::Piped;
+        command.spawn()?.wait_with_output()
     }
 }
 
@@ -1018,6 +1072,22 @@ mod tests {
             assert_eq!(output.stdout.len(), 1024 * 1024);
             assert_eq!(output.stderr.len(), 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn test_command_directory() {
+        let output = Command::new(Path::new("sh"))
+            .args(&["-c", "pwd; echo problem >&2; exit 2"])
+            .current_dir(Path::new("/"))
+            .output()
+            .unwrap();
+        defer output.free();
+        assert_eq!(output.stdout[..] as &[u8], "/\n");
+        assert_eq!(output.stderr[..] as &[u8], "problem\n");
+        assert_eq!(output.status.code(), Option::some(2));
+
+        let error = Command::new(Path::new("sh")).current_dir(Path::new("/no/such/directory")).spawn();
+        assert_eq!(error.unwrap_err().as_errno(), Option::some(libc::ENOENT));
     }
 
     #[test]
