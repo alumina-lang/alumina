@@ -3482,7 +3482,15 @@ impl Mono {
         let dyn_id = self.ctx.get_lang_item("dyn");
         let coerce_to_dyn = outer_expected.tag == IrTyTag::Struct
             && dyn_id.is_some() && outer_expected.struct_ref().id._value == dyn_id.unwrap();
-        let hint = outer_expected;
+        let hint = if outer_expected.is_void() {
+            let branches = self.ctx.arena.alloc_slice::<&Expr>(arms.len());
+            for (i, arm) in arms.iter().enumerate() {
+                branches[i] = arm.body;
+            }
+            mono::infer::type_of_branches(self, branches)
+        } else {
+            outer_expected
+        };
         let bodies: Vector<&IrExpr> = Vector::new();
         defer bodies.free();
         let default_idx: Option<usize> = Option::none();
@@ -4081,9 +4089,13 @@ impl Mono {
             };
 
         // Both branches get the if's hint; lacking one, the else branch
-        // gets the then branch's type (as in alumina-boot).
+        // gets the then branch's type (as in alumina-boot), and the then
+        // branch the else branch's if it has none of its own.
         let ir_then = if propagate {
             self.lower_expr_adapted(expr.lhs(), outer_expected)
+        } else if outer_expected.is_void() && expr.opt_expr().is_some() {
+            let hint = mono::infer::type_of_branches(self, &[expr.lhs(), expr.opt_expr().unwrap()]);
+            self.lower_expr_hinted(expr.lhs(), hint)
         } else {
             self.lower_expr_hinted(expr.lhs(), outer_expected)
         };

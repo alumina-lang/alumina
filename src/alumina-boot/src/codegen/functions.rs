@@ -253,8 +253,7 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
             Value::U128(val) => {
                 w!(
                     self.fn_bodies,
-                    "(((({0}){1}ULL) << 64)|(({0}){2}ULL))",
-                    self.ctx.get_type(&Ty::Builtin(BuiltinType::U128)),
+                    "((((unsigned __int128){}ULL) << 64)|((unsigned __int128){}ULL))",
                     (val >> 64) as u64,
                     (val & 0xffff_ffff_ffff_ffff) as u64
                 );
@@ -266,8 +265,7 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
             Value::I128(val) => {
                 w!(
                     self.fn_bodies,
-                    "(((({0}){1}ULL) << 64)|(({0}){2}ULL))",
-                    self.ctx.get_type(&Ty::Builtin(BuiltinType::U128)),
+                    "((((unsigned __int128){}ULL) << 64)|((unsigned __int128){}ULL))",
                     ((val as u128) >> 64) as u64,
                     ((val as u128) & 0xffff_ffff_ffff_ffff) as u64
                 );

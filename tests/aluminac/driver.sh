@@ -110,7 +110,7 @@ check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" in
 check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
-check output_directory_missing 1 "cannot write \`nowhere/hello.o\`" "$ALUMINAC" hello.alu -o nowhere/hello
+check output_directory_missing 1 "cannot write \`nowhere/hello\`" "$ALUMINAC" hello.alu -o nowhere/hello
 compile_and_run_native() {
     "$ALUMINAC" hello.alu -o native -O2 --target-cpu native && ./native
 }
@@ -413,6 +413,20 @@ check stack_overflow 139 "stack overflow: " fails deep
 # (macOS has another signal for it in threads.)
 check stack_overflow_thread "$([ "$(uname)" = Darwin ] && echo 138 || echo 139)" "stack overflow: " fails thread_deep
 check stack_overflow_backtrace 139 "> fails::deep (" fails deep
+cat > overflow_in_test.alu <<'ALU'
+#[inline(never)] fn deep(n: i32) -> i32 { let a: [i32; 50]; a[n as usize % 50] = n; deep(n + 1) + a[1] }
+#[test] fn test_deep() { assert_eq!(deep(0), 0); }
+ALU
+"$ALUMINAC" --debug --test overflow_in_test.alu -o overflow_in_test
+check stack_overflow_test 1 "stack overflow: " ./overflow_in_test
+
+# An object file next to the program is left alone.
+echo 'int answer(void) { return 42; }' > answer.c
+cc -c answer.c -o answer.o
+echo 'extern "C" fn answer() -> i32; fn main() { println!("{}", answer()); }' > uses_object.alu
+check object_file_of_same_name 0 "42" bash -c "'$ALUMINAC' uses_object.alu --link-args answer.o -o answer && ./answer && ls answer.o"
+check no_object_file_left 1 "" bash -c 'ls | grep "aluminac\.o"'
+
 check sent_signal 139 "" fails sent
 "$ALUMINAC" --debug --cfg threading --cfg coroutines --cfg no_backtrace fails.alu -o fails
 check no_backtrace 134 "index is 7" fails index

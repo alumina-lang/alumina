@@ -1,0 +1,37 @@
+// The type of an `if` or a `switch` does not depend on the order of its
+// branches, if some only have a default type or none; and type arguments follow
+// from protocols also inside tuples.
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_QUIET
+// BOOT_DIVERGES: aluminac infers more
+
+use std::iter::Iterator;
+use std::collections::HashMap;
+
+macro type_name($value) { std::typing::type_name::<typeof($value)>() }
+
+fn check(x: i32, n: usize, m: i64, p: &i32) {
+    assert_eq!(type_name!(if x == 1 { 0 } else { n }), "usize");
+    assert_eq!(type_name!(if x == 1 { 0 } else if x == 2 { 1 } else { n }), "usize");
+    assert_eq!(type_name!(if x == 1 { 0.5 } else { 2.5f32 }), "f32");
+    assert_eq!(type_name!(switch x { 1 => 0, 2 => panic!("no"), 3 => { let k = m + 1; k }, _ => 4 }), "i64");
+    assert_eq!(type_name!(if x == 1 { 0 } else { return; }), "i32");
+    assert_eq!(type_name!(if x == 1 { 0 } else { 1 }), "i32");
+
+    let q = if x == 1 { null } else { p };
+    assert_eq!(q == null, x == 1);
+    assert_eq!(if x == 1 { 7 } else { n + 1 }, if x == 1 { 7usize } else { 5usize });
+}
+
+fn first_key<K, V, I: Iterator<I, (K, V)>>(iter: &mut I) -> K { iter.next().unwrap().0 }
+
+fn main() {
+    let v = 3;
+    check(1, 4, 5, &v);
+    check(3, 4, 5, &v);
+
+    assert_eq!(first_key(&[(1u16, 2u8)].iter()), 1u16);
+    let map = HashMap::from_iter(&[(1, 2u8), (3, 4u8)].iter());
+    defer map.free();
+    assert_eq!(map.get(&3).unwrap(), 4u8);
+}
