@@ -1671,12 +1671,25 @@ impl FnCodegen {
             },
             BinOp::Div => {
                 if is_float { LLVMBuildFDiv(self.ctx.builder, lhs_val, rhs_val, n) }
-                else if is_signed { LLVMBuildSDiv(self.ctx.builder, lhs_val, rhs_val, n) }
+                else if is_signed {
+                    // (The quotient by -1 is a negation, which wraps: the division of the smallest
+                    // number would be undefined, and is trapped by x86.)
+                    let is_minus_one = LLVMBuildICmp(self.ctx.builder, LLVMIntPredicate::EQ, rhs_val, LLVMConstAllOnes(LLVMTypeOf(rhs_val)), self.temp_cname());
+                    let divisor = LLVMBuildSelect(self.ctx.builder, is_minus_one, LLVMConstInt(LLVMTypeOf(rhs_val), 1, 0i32), rhs_val, self.temp_cname());
+                    let quotient = LLVMBuildSDiv(self.ctx.builder, lhs_val, divisor, self.temp_cname());
+                    let negated = LLVMBuildNeg(self.ctx.builder, lhs_val, self.temp_cname());
+                    LLVMBuildSelect(self.ctx.builder, is_minus_one, negated, quotient, n)
+                }
                 else { LLVMBuildUDiv(self.ctx.builder, lhs_val, rhs_val, n) }
             },
             BinOp::Rem => {
                 if is_float { LLVMBuildFRem(self.ctx.builder, lhs_val, rhs_val, n) }
-                else if is_signed { LLVMBuildSRem(self.ctx.builder, lhs_val, rhs_val, n) }
+                else if is_signed {
+                    // (As for the quotient: the remainder by -1 is that by 1.)
+                    let is_minus_one = LLVMBuildICmp(self.ctx.builder, LLVMIntPredicate::EQ, rhs_val, LLVMConstAllOnes(LLVMTypeOf(rhs_val)), self.temp_cname());
+                    let divisor = LLVMBuildSelect(self.ctx.builder, is_minus_one, LLVMConstInt(LLVMTypeOf(rhs_val), 1, 0i32), rhs_val, self.temp_cname());
+                    LLVMBuildSRem(self.ctx.builder, lhs_val, divisor, n)
+                }
                 else { LLVMBuildURem(self.ctx.builder, lhs_val, rhs_val, n) }
             },
             BinOp::BitAnd => LLVMBuildAnd(self.ctx.builder, lhs_val, rhs_val, n),
@@ -1987,10 +2000,10 @@ impl FnCodegen {
             false
         };
         let src_is_ptr = src_ty.tag == IrTyTag::Pointer || src_ty.tag == IrTyTag::FnPointer;
-        let src_is_signed = if src_ty.tag == IrTyTag::Builtin {
-            src_ty.builtin().is_signed()
-        } else {
-            false
+        let src_is_signed = switch src_ty.tag {
+            IrTyTag::Builtin => src_ty.builtin().is_signed(),
+            IrTyTag::Enum => src_ty.enum_ref().underlying.builtin().is_signed(),
+            _ => false,
         };
 
         let dst_is_int = switch target_ty.tag {

@@ -13,7 +13,8 @@ use aluminac::diagnostics::{DiagnosticContext, CodeDiagnostic, LintAction};
 use aluminac::cfg::CfgSet;
 use aluminac::target::Target;
 use tree_sitter::Tree;
-use std::collections::Vector;
+use std::collections::{HashMap, Vector};
+use std::fmt::format;
 use std::option::Option;
 use std::string::{StringBuf, starts_with, ends_with, contains, find, split};
 use std::fs::{Path, PathBuf, FileType, read_directory};
@@ -367,6 +368,8 @@ impl Compiler {
             return false;
         }
 
+        self.scopes.resolve_star_imports(&self.arena, &self.diag);
+
         // Phase 1.5a: Link #[lang(builtin_X)] struct scopes to root BuiltinType entries
         aluminac::parser::link_builtin_lang_items(contexts.as_slice(), &self.scopes, root_scope);
 
@@ -392,6 +395,7 @@ impl Compiler {
         }
 
         self.scopes.check_use_aliases(&self.diag);
+        self.check_mixins();
         self.scopes.check_unused_items(&self.diag);
         // (The tests of a program are run instead of its `main`.)
         let has_main = self.options.test_mode || self.check_main_function();
@@ -532,6 +536,33 @@ impl Compiler {
 
         ctx.free();
         success
+    }
+
+    /// The methods that a protocol only declares have to be in the types that mix it in.
+    fn check_mixins(self: &mut Compiler) {
+        let declared: HashMap<usize, &FnDef> = HashMap::new();
+        defer declared.free();
+        let names: HashMap<usize, &[u8]> = HashMap::new();
+        defer names.free();
+        for item in self.all_items.iter_ref() {
+            if item.tag == ItemTag::Protocol {
+                let protocol = item.protocol_def();
+                names.insert(protocol.id._value, protocol.name);
+                for method in protocol.methods.iter_ref() {
+                    if method.body.is_none() {
+                        declared.insert(method.id._value, method);
+                    }
+                }
+            }
+        }
+        for missing in self.scopes.mixed_in.iter() {
+            let method = declared.get(&missing.fn_id);
+            if method.is_some() {
+                self.diag.emit(CodeDiagnostic::generic_error(missing.span, format!("the method `{}` is missing, which `{}` requires",
+                    method.unwrap().name, names.get(&missing.protocol_id).unwrap_or("the protocol")).unwrap().as_slice()));
+                self.diag.hint(format!("declare it as the protocol does, but for this type: `{}`", self.diag.signature(method.unwrap().span)).unwrap().as_slice());
+            }
+        }
     }
 
     /// Whether there is a `main` function; it is an error if there are several.

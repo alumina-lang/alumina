@@ -415,6 +415,9 @@ impl Pass1 {
                 if !std::string::contains(name, "::") {
                     self.ctx.diag.emit(diagnostics::CodeDiagnostic::lint(self.ctx.make_span(meta), "unknown_attribute",
                         std::fmt::format!("unknown attribute `{}`", name).unwrap().as_slice()));
+                    if name == "derive" {
+                        self.ctx.diag.hint("methods that are the same for many types are mixed in: `mixin std::cmp::DefaultEquatable<S>;` in `impl S { ... }`; values are copied with `=`, and `println!(\"{}\", std::fmt::debug(x))` prints any");
+                    }
                 }
                 attrs.push(Attribute::custom(self.ctx.intern_str(name)));
             }
@@ -493,6 +496,9 @@ impl Pass1 {
             span: self.ctx.make_span(node),
         });
 
+        if child_by!(node, FieldKind::Body).is_none() {
+            self.ctx.scopes.bodyless.insert(id._value);
+        }
         self.ctx.pending_functions.push(PendingFunction {
             node: node,
             scope_idx: child_scope,
@@ -780,6 +786,17 @@ impl Pass1 {
         self.process_use(arg.unwrap(), &[]);
     }
 
+    /// The path of an import in a list, `use prefix::{path}`.
+    fn with_prefix(self: &Pass1, prefix: &[&[u8]], path: &[&[u8]]) -> &[&[u8]] {
+        if prefix.is_empty() {
+            return path;
+        }
+        let segments = self.ctx.arena.alloc_slice::<&[u8]>(prefix.len() + path.len());
+        prefix.copy_to_nonoverlapping(&segments[0]);
+        path.copy_to(&segments[0] + prefix.len());
+        segments
+    }
+
     fn process_use(self: &mut Pass1, node: Node, prefix: &[&[u8]]) {
         let kind = NODE_KINDS[node.symbol() as usize];
         switch kind {
@@ -791,18 +808,7 @@ impl Pass1 {
                 let own_segments = self.collect_path_segments(node);
                 if !own_segments.is_empty() {
                     let name = own_segments[own_segments.len() - 1];
-                    let segments = if !prefix.is_empty() {
-                        let combined = self.ctx.arena.alloc_slice::<&[u8]>(prefix.len() + own_segments.len());
-                        for i in 0usize..prefix.len() {
-                            combined[i] = prefix[i];
-                        }
-                        for i in 0usize..own_segments.len() {
-                            combined[prefix.len() + i] = own_segments[i];
-                        }
-                        combined as &[&[u8]]
-                    } else {
-                        own_segments
-                    };
+                    let segments = self.with_prefix(prefix, own_segments);
                     self.declare(NamedItem {
                         name: name,
                         kind: NamedItemKind::use_alias(self.current_scope, segments),
@@ -827,15 +833,8 @@ impl Pass1 {
                 // use a::*; - star import
                 let path_node = child_by!(node, FieldKind::Path);
                 if path_node.is_some() {
-                    let segments = self.collect_path_segments(path_node.unwrap());
-                    // Resolve the module path to get its scope
-                    let resolved = self.ctx.scopes.resolve_path(self.current_scope, segments);
-                    if resolved.is_some() {
-                        let item = resolved.unwrap();
-                        if item.kind.tag == scope::NamedItemTag::Module && item.kind.scope_idx != 0 {
-                            self.ctx.scopes.add_star_import(self.current_scope, item.kind.scope_idx, self.ctx.arena);
-                        }
-                    }
+                    let segments = self.with_prefix(prefix, self.collect_path_segments(path_node.unwrap()));
+                    self.ctx.scopes.add_star_import(self.current_scope, segments, self.ctx.make_span(node), self.ctx.arena, self.ctx.diag);
                 }
             },
             NodeKind::UseAsClause => {
@@ -844,10 +843,7 @@ impl Pass1 {
                 if path_node.is_some() && alias_node.is_some() {
                     // In a use list (`use a::{b as c}`) the path is relative
                     // to the list's prefix.
-                    let relative = self.collect_path_segments(path_node.unwrap());
-                    let segments = self.ctx.arena.alloc_slice::<&[u8]>(prefix.len() + relative.len());
-                    prefix.copy_to_nonoverlapping(&segments[0]);
-                    relative.copy_to_nonoverlapping(&segments[prefix.len()]);
+                    let segments = self.with_prefix(prefix, self.collect_path_segments(path_node.unwrap()));
                     let alias = self.ctx.intern_str(self.ctx.node_text(alias_node.unwrap()));
                     self.declare(NamedItem {
                         name: alias,
@@ -859,7 +855,7 @@ impl Pass1 {
             NodeKind::ScopedUseList => {
                 let path_node = child_by!(node, FieldKind::Path);
                 let new_prefix = if path_node.is_some() {
-                    self.collect_path_segments(path_node.unwrap())
+                    self.with_prefix(prefix, self.collect_path_segments(path_node.unwrap()))
                 } else {
                     prefix
                 };

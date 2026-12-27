@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, Vector};
 use std::option::Option;
 use std::string::StringBuf;
 use mono::lower::Mono;
+use mono::constants::lower_static_ref;
 
 // Frame in the monomorphization call stack for diagnostics
 struct MonoFrame {
@@ -83,6 +84,11 @@ struct MonoCtx {
     fn_namespaces_built: bool,
     // The statics (by global index) whose initializers are being lowered.
     statics_in_progress: Vector<usize>,
+    /// The `&[...]`, `&S { ... }` and `&(...)` in initializers of statics (by the static's global
+    /// index and the address) that are evaluated once: what they point to lasts as long as the
+    /// static (see `place_in_static`). With whether they are in the static's value as they are,
+    /// not just used to make it.
+    refs_in_statics: HashMap<(usize, usize), bool>,
     /// The structs whose fields are being resolved.
     structs_in_progress: Vector<&IrTy>,
     // The functions whose signatures are being resolved.
@@ -254,6 +260,7 @@ impl MonoCtx {
             fn_namespaces: HashMap::new(),
             fn_namespaces_built: false,
             statics_in_progress: Vector::new(),
+            refs_in_statics: HashMap::new(),
             structs_in_progress: Vector::new(),
             signatures_in_progress: Vector::new(),
             struct_cache: HashMap::new(),
@@ -768,6 +775,7 @@ impl MonoCtx {
         self.const_values.free();
         self.fn_indices.free();
         self.statics_in_progress.free();
+        self.refs_in_statics.free();
         self.structs_in_progress.free();
         self.signatures_in_progress.free();
         self.baked_allocs.free();

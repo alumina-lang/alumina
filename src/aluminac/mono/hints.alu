@@ -2,6 +2,10 @@
 // names and syntax, see suggest.alu.)
 
 use mono::lower::Mono;
+use mono::bounds::method_scope;
+use mono::calls::find_method_in_scope;
+use mono::operators::is_range_ty;
+use mono::types::resolve_type;
 use ast::*;
 use ir::*;
 use scope::{NamedItem, NamedItemTag};
@@ -27,51 +31,6 @@ fn code_at(m: &Mono, span: Span, otherwise: &[u8]) -> &[u8] {
 fn quoted_code_at(m: &Mono, span: Span, otherwise: &[u8]) -> &[u8] {
     let code = code_at(m, span, "");
     if code.is_empty() { otherwise } else { format!("`{}`", code).unwrap().as_slice() }
-}
-
-/// The declaration of the function at `span` (without its attributes and
-/// body), in one line.
-fn signature(m: &Mono, span: Span) -> &[u8] {
-    let code = m.ctx.diag.files[span.file_id as usize].contents[span.start as usize..span.end as usize];
-    while code.starts_with("#[") || code.starts_with("//") {
-        let end = code.find(if code[0] == '#' { "]" } else { "\n" });
-        if end.is_none() {
-            break;
-        }
-        code = code[end.unwrap() + 1..].trim();
-    }
-    let line = StringBuf::new();
-    let depth = 0;
-    let rest = code;
-    while !rest.is_empty() {
-        // (Without the comments.)
-        let comment_end: &[u8] = if rest.starts_with("//") { "\n" } else if rest.starts_with("/*") { "*/" } else { "" };
-        if !comment_end.is_empty() {
-            let end = rest.find(comment_end);
-            rest = if end.is_some() { rest[end.unwrap() + comment_end.len()..] } else { "" };
-            continue;
-        }
-        let c = rest[0];
-        rest = rest[1..];
-        if depth == 0 && (c == '{' || c == ';') {
-            break;
-        }
-        switch c {
-            '(', '[' => depth += 1,
-            ')', ']' => depth -= 1,
-            _ => {},
-        }
-        let is_space = c.is_whitespace();
-        // (No space where a parameter list on several lines begins and ends.)
-        if is_space && (line.is_empty() || line[line.len() - 1] == ' ' || line[line.len() - 1] == '(') {
-            continue;
-        }
-        if c == ')' && line[..].ends_with(", ") {
-            line.truncate(line.len() - 2);
-        }
-        line.push(if is_space { ' ' } else { c });
-    }
-    line[..].trim()
 }
 
 /// The innermost macro the code at `span` comes from, if it is one of the

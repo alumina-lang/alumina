@@ -1239,6 +1239,10 @@ impl DfaState {
     }
 }
 
+/// The most states that a DFA can have. There can be twice as many for each character more in a
+/// pattern, as in `(a|b)*a(a|b){20}`.
+const MAX_DFA_STATES: usize = 10000;
+
 /// Complete DFA
 struct Dfa {
     states: Vector<DfaState>,
@@ -1258,11 +1262,13 @@ impl Dfa {
         }
     }
 
-    /// Convert an NFA to a DFA using subset construction
-    fn from_nfa(nfa: &Nfa) -> Dfa {
+    /// Convert an NFA to a DFA using subset construction, unless it has more than
+    /// [MAX_DFA_STATES] states
+    fn from_nfa(nfa: &Nfa) -> Option<Dfa> {
         use collections::HashMap;
 
         let dfa = Dfa::new();
+        defer dfa.free();
 
         // Map from NFA state set to DFA state index
         let state_map: HashMap<u64, usize> = HashMap::new();
@@ -1270,7 +1276,12 @@ impl Dfa {
 
         // The state sets whose transitions are to be found, with the DFA states
         let work_list: Vector<(HashSet<usize>, usize)> = Vector::new();
-        defer work_list.free();
+        defer {
+            for (states, _) in work_list {
+                states.free();
+            }
+            work_list.free();
+        };
 
         let start_set: HashSet<usize> = HashSet::new();
         defer start_set.free();
@@ -1287,6 +1298,9 @@ impl Dfa {
         dfa.start = dfa._state_for(nfa, epsilon_closure(nfa, &start_set, false, false), &state_map, &work_list);
 
         while !work_list.is_empty() {
+            if dfa.states.len() > MAX_DFA_STATES {
+                return Option::none();
+            }
             let (current_set, current_idx) = work_list.pop().unwrap();
 
             // Collect all possible character classes from this state set
@@ -1305,7 +1319,7 @@ impl Dfa {
             current_set.free();
         }
 
-        dfa
+        Option::some(dfa.move())
     }
 
     /// The state for a set of NFA states (which it takes), a new one if there is none
@@ -1329,23 +1343,6 @@ impl Dfa {
         state_map.insert(key, index);
         work_list.push((states, index));
         index
-    }
-
-    /// Check if text matches (simple boolean match)
-    fn is_match(self: &Dfa, text: &[u8]) -> bool {
-        self.find(text).is_some()
-    }
-
-    /// Find first match position
-    fn find(self: &Dfa, text: &[u8]) -> Option<(usize, usize)> {
-        // Try starting the match at each position
-        for start_pos in 0usize..text.len() + 1 {
-            let result = self.match_from(text, start_pos);
-            if result.is_some() {
-                return Option::some((start_pos, result.unwrap()));
-            }
-        }
-        Option::none()
     }
 
     /// Where the longest match that starts at a position ends
@@ -1442,7 +1439,7 @@ impl Threads {
             if self.is_visited[step.state] {
                 continue;
             }
-            if step.tag.is_some() {
+            if step.tag.is_some() && self.num_tags > 0 {
                 let tag = step.tag.unwrap();
                 steps.push(Step { state: 0, is_visit: false, tag: step.tag, position: positions[tag] });
                 positions[tag] = pos;
@@ -1477,6 +1474,48 @@ impl Threads {
         self.states.free();
         self.is_visited.free();
         self.positions.free();
+    }
+}
+
+/// Where the longest match that starts at a position ends, as [Dfa::match_from], but without a DFA
+fn match_from(nfa: &Nfa, text: &[u8], start: usize) -> Option<usize> {
+    let (a, b) = (Threads::new(nfa.states.len(), 0), Threads::new(nfa.states.len(), 0));
+    defer a.free();
+    defer b.free();
+    let (current, next) = (&a, &b);
+    let steps: Vector<Step> = Vector::new();
+    defer steps.free();
+
+    current.add(nfa, nfa.start, start, text.len(), mem::slice::empty(), &steps);
+    let pos = start;
+    let last_accept: Option<usize> = Option::none();
+    loop {
+        for state in current.states {
+            if nfa.states[state].is_final {
+                last_accept = Option::some(pos);
+                break;
+            }
+        }
+        if pos == text.len() || current.states.is_empty() {
+            return last_accept;
+        }
+        let decoded = unicode::decode_utf8(text[pos..]);
+        if decoded.is_err() {
+            return last_accept;
+        }
+        let (ch, bytes) = decoded.unwrap();
+        pos += bytes;
+        for state in current.states {
+            for trans in nfa.states[state].transitions.iter_ref() {
+                if trans.on_chars.is_some() && trans.on_chars.unwrap().contains(ch) {
+                    next.add(nfa, trans.to, pos, text.len(), mem::slice::empty(), &steps);
+                }
+            }
+        }
+        current.clear();
+        let previous = current;
+        current = next;
+        next = previous;
     }
 }
 
@@ -1530,6 +1569,15 @@ fn find_tags(nfa: &Nfa, text: &[u8], start: usize, end: usize, num_tags: usize) 
 mod tests {
     use string::unicode;
     use collections::Vector;
+
+    fn is_match(dfa: &Dfa, text: &[u8]) -> bool {
+        for start in 0usize..text.len() + 1 {
+            if dfa.match_from(text, start).is_some() {
+                return true;
+            }
+        }
+        false
+    }
 
     #[test]
     fn test_interval_single() {
@@ -1651,14 +1699,14 @@ mod tests {
         nfa.add_transition(nfa.start, end_state, chars);
 
         // Convert to DFA
-        let dfa = Dfa::from_nfa(&nfa);
+        let dfa = Dfa::from_nfa(&nfa).unwrap();
         defer dfa.free();
 
         // Test matching
-        assert!(dfa.is_match("a"));
-        assert!(dfa.is_match("xax"));
-        assert!(!dfa.is_match("b"));
-        assert!(!dfa.is_match(""));
+        assert!(is_match(&dfa, "a"));
+        assert!(is_match(&dfa, "xax"));
+        assert!(!is_match(&dfa, "b"));
+        assert!(!is_match(&dfa, ""));
     }
 
     #[test]
@@ -1674,13 +1722,13 @@ mod tests {
         nfa.add_transition(middle, end_state, chars);
 
         // Convert to DFA
-        let dfa = Dfa::from_nfa(&nfa);
+        let dfa = Dfa::from_nfa(&nfa).unwrap();
         defer dfa.free();
 
         // Test matching - epsilon should be transparent
-        assert!(dfa.is_match("a"));
-        assert!(dfa.is_match("ba"));
-        assert!(!dfa.is_match("b"));
+        assert!(is_match(&dfa, "a"));
+        assert!(is_match(&dfa, "ba"));
+        assert!(!is_match(&dfa, "b"));
     }
 
     #[test]
@@ -1737,9 +1785,9 @@ mod tests {
         });
 
         // Test matching
-        assert!(dfa.is_match("ab"));
-        assert!(dfa.is_match("xabx"));
-        assert!(!dfa.is_match("ac"));
-        assert!(!dfa.is_match("a"));
+        assert!(is_match(&dfa, "ab"));
+        assert!(is_match(&dfa, "xabx"));
+        assert!(!is_match(&dfa, "ac"));
+        assert!(!is_match(&dfa, "a"));
     }
 }

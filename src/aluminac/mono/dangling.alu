@@ -1,0 +1,131 @@
+//! The lint `dangling_pointer`: a function that returns a pointer to one of its variables.
+
+use mono::*;
+use mono::lower::Mono;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::option::Option;
+
+/// Warn if what a function returns is a pointer to one of its own
+/// variables (or a slice of one), or has one in it.
+fn check_returned_pointer(self: &mut Mono, value: &Expr) {
+    if self.tentative {
+        return;
+    }
+    switch value.tag {
+        ExprTag::Block => {
+            if !value.args().is_empty() {
+                self.check_returned_pointer(value.args()[value.args().len() - 1]);
+            }
+        }
+        ExprTag::If => {
+            self.check_returned_pointer(value.lhs());
+            if value.opt_expr().is_some() {
+                self.check_returned_pointer(value.opt_expr().unwrap());
+            }
+        }
+        ExprTag::TupleLit => {
+            for item in value.args() {
+                self.check_returned_pointer(item);
+            }
+        }
+        ExprTag::StructLit => {
+            for field in value.field_inits() {
+                self.check_returned_pointer(field.value);
+            }
+        }
+        ExprTag::Call => {
+            if value.args().len() == 1 && self.is_wrapper(value.lhs()) {
+                self.check_returned_pointer(value.args()[0]);
+            } else {
+                self.check_returned_adapter(value);
+            }
+        }
+        _ => {
+            let variable = self.pointed_variable(value);
+            if variable.is_some() {
+                self.report_returned_pointer(value, variable.unwrap());
+            }
+        }
+    }
+}
+
+/// For what a method returns that has a pointer to the value it is called on, if that is one of
+/// the function, as with the iterators made from others: `xs.iter().rev()`. (These have its type
+/// as an argument. A type like `struct Cursor { node: &Node }` can point to another `Node`.)
+fn check_returned_adapter(self: &mut Mono, call: &Expr) {
+    if call.lhs().tag != ExprTag::FieldAccess {
+        return;
+    }
+    let receiver = call.lhs().lhs();
+    if receiver.tag != ExprTag::Call && receiver.tag != ExprTag::Local {
+        return;
+    }
+    let (ty, result) = (self.lower_expr_tentative(receiver).ty, self.lower_expr_tentative(call).ty);
+    if ty.tag != IrTyTag::Struct || result.tag != IrTyTag::Struct || result.same_as(ty)
+        || !result.struct_ref().type_args.iter().any(|=ty, a: &IrTy| -> bool { a.same_as(ty) })
+        || !result.struct_ref().fields.iter().any(|=ty, f: IrField| -> bool {
+        f.ty.tag == IrTyTag::Pointer && f.ty.inner().same_as(ty)
+    }) {
+        return;
+    }
+    let name = hints::quoted_code_at(self, receiver.span, "a value of the function");
+    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(call.span, "dangling_pointer",
+        std::fmt::format!("this has a pointer to {}, which is gone when the function returns", name).unwrap().as_slice()),
+        Option::some("have the caller pass a pointer to that, as in `fn f<I: Iterator<I, i32>>(it: &mut I)`"));
+}
+
+/// Whether a function is `Option::some`, `Result::ok` or `Result::err`.
+fn is_wrapper(self: &mut Mono, function: &Expr) -> bool {
+    let def = if function.tag == ExprTag::FnRef { self.ctx.fn_defs.get(&function.id()._value) } else { Option::none() };
+    if def.is_none() || !(def.unwrap().name == "some" || def.unwrap().name == "ok" || def.unwrap().name == "err") {
+        return false;
+    }
+    let namespace = self.ctx.fn_namespace(def.unwrap().id._value);
+    namespace == "std::option::Option" || namespace == "std::result::Result"
+}
+
+/// The variable of the function that `value` is a pointer to (or to a part
+/// of), or a slice of, as far as that can be told by looking at it.
+fn pointed_variable(self: &mut Mono, value: &Expr) -> Option<&Expr> {
+    while value.tag == ExprTag::Cast
+        && (value.ty().tag == TyTag::Pointer || value.ty().tag == TyTag::Slice || value.ty().tag == TyTag::Dyn) {
+        value = value.lhs();
+    }
+    let place = switch value.tag {
+        ExprTag::Ref => value.lhs(),
+        ExprTag::Index => {
+            if value.rhs().tag != ExprTag::Range || self.lower_expr_tentative(value.lhs()).ty.tag != IrTyTag::Array {
+                return Option::none();
+            }
+            value.lhs()
+        }
+        ExprTag::Local => return self.ctx.pointers_to_locals.get(&value.id()._value),
+        _ => return Option::none(),
+    };
+    while place.tag == ExprTag::FieldAccess || place.tag == ExprTag::TupleIndex || place.tag == ExprTag::Index {
+        let ty = self.lower_expr_tentative(place.lhs()).ty;
+        if ty.tag == IrTyTag::Pointer || place.tag == ExprTag::Index && ty.tag != IrTyTag::Array {
+            return Option::none();
+        }
+        place = place.lhs();
+    }
+    let id = place.id()._value;
+    if place.tag != ExprTag::Local && place.tag != ExprTag::Param || self.local_types.get(&id).is_none()
+        || self.const_replacements.contains(&id) {
+        return Option::none();
+    }
+    Option::some(place)
+}
+
+fn report_returned_pointer(self: &mut Mono, value: &Expr, variable: &Expr) {
+    let name = hints::quoted_code_at(self, variable.span, "a variable of the function");
+    self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(value.span, "dangling_pointer",
+        std::fmt::format!("this points to {}, which is gone when the function returns", name).unwrap().as_slice()),
+        Option::some(if self.ctx.loop_elements.contains(&variable.id()._value) {
+            std::fmt::format!("{} is a copy of the element; `iter_ref()` gives pointers to the elements themselves", name).unwrap().as_slice()
+        } else {
+            "return the value itself, or have the caller pass a pointer to where it goes"
+        }));
+}

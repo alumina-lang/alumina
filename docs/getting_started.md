@@ -172,7 +172,7 @@ aluminac --test main.alu words.alu -o wordcount-test
 ./wordcount-test
 ```
 
-`./wordcount-test no_words` runs only the tests with that in their names.
+`./wordcount-test no_words` runs only the tests with that in their names or paths (such as `words::tests::`).
 
 ## Check it
 

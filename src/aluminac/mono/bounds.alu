@@ -1,0 +1,1295 @@
+//! Bounds of generic parameters and protocols: whether a type satisfies them, and which types follow from them.
+
+use mono::*;
+use mono::lower::{Mono, MAX_ALIAS_DEPTH};
+use mono::operators::*;
+use mono::types::*;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::collections::Vector;
+use std::option::{Option, try};
+
+// Bind a protocol method's protocol-generic params (Self + others, in
+// declaration order) into `type_map` from a slice of concrete IR types.
+// The list of ids comes from `proto_method_proto_gp_ids` and was set when
+// the protocol was registered in `MonoCtx::build_lookup_tables`.
+//
+// Returns the number of `args` consumed (= the number of proto generics
+// bound). Callers should treat `args[returned_count..]` as remaining
+// method-own type args to forward to `mono_function`.
+//
+// For non-protocol-method FnDefs (impl methods), this is a no-op and
+// returns 0; the call flow proceeds as before.
+fn bind_proto_generics(self: &mut Mono, def: &FnDef, args: &[&IrTy]) -> usize {
+    let ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
+    if ids_opt.is_none() {
+        return 0usize;
+    }
+    let ids = ids_opt.unwrap();
+    let n = std::cmp::min(ids.len(), args.len());
+    for i in 0usize..n {
+        let id = ids[i];
+        let arg = args[i];
+        // Skip null slots only — those are "unknown slot" sentinels
+        // (used by the dyn-vtable build path for placeholders the
+        // dispatcher fills in elsewhere). DO bind to Void: it's the
+        // actual concrete unit type `()` in aluminac (`make_tuple_ty(&[])`
+        // returns `void_ty`). Skipping void here was the root cause of
+        // test_fuse's "Option<()> rendered as Option<integer>" symptom:
+        // for `from_fn(closure_returning_Option<()>).fuse()`, the
+        // mixin-args resolution produced `[FromFnIterator<...>, void]`,
+        // bind_proto_generics skipped the second slot, IteratorExt's T
+        // stayed bound to whatever a prior test's mono had left
+        // (e.g. i32 from `iter.next()` returning `Option<i32>`), and
+        // `fuse()`'s return type `FusedIterator<Self, T>` came out as
+        // `FusedIterator<FromFnIterator<...>, i32>` — propagating the
+        // wrong T through `next()` and into the assert_eq mono.
+        if arg as &void as usize == 0usize { continue; }
+        self.type_map.insert(id, arg);
+    }
+    n
+}
+
+// Infer protocol-generic bindings (Self + protocol's other generics)
+// from the actual call's receiver and argument types, binding them into
+// `type_map`. Complementary to `bind_proto_generics`:
+//
+//   - `bind_proto_generics` binds from an explicit array (the mixin's
+//     `<...>` args, or the dyn type's proto args). It's used when the
+//     bindings are statically known from the dispatch context.
+//
+//   - This function fills in bindings the explicit arrays didn't supply,
+//     by unifying the protocol method's parameter types against the
+//     call's actual argument types — the same way `infer_type_args`
+//     does for a function's own generics. Mirrors alumina-boot's model
+//     where the protocol's generics aren't on the FnDef and have to
+//     come from the call site somehow.
+//
+// No-op for non-protocol-method FnDefs.
+fn infer_proto_generics_from_call(
+    self: &mut Mono,
+    def: &FnDef,
+    receiver_ty: &IrTy,
+    args: &[&Expr],
+) {
+    let ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
+    if ids_opt.is_none() { return; }
+    let ids = ids_opt.unwrap();
+    if ids.len() == 0 { return; }
+
+    // Synthesize a GenericParam slice keyed on the proto ids so we can
+    // reuse the existing `unify_type_for_inference` machinery (which
+    // matches placeholder ids against `generic_params[i].id`).
+    let synthetic = self.ctx.arena.alloc_slice::<GenericParam>(ids.len());
+    for i in 0usize..ids.len() {
+        synthetic[i] = GenericParam::plain(Id { _value: ids[i] }, "_proto");
+    }
+    let inf = mono::infer::Inference::new(self, synthetic);
+    // The receiver, auto-(de)referenced to the self parameter's
+    // indirection (as for any method call), then the rest of the call.
+    if def.params.len() > 0 {
+        let self_param_ty = def.params[0].ty;
+        if self_param_ty.tag == TyTag::Pointer {
+            self_param_ty = self_param_ty.inner();
+        }
+        let self_arg_ty = receiver_ty;
+        while self_arg_ty.tag == IrTyTag::Pointer {
+            self_arg_ty = self_arg_ty.inner();
+        }
+        inf.unify(self, self_param_ty, self_arg_ty);
+    }
+    let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
+    mono::infer::infer_call(self, &inf, params, args, def.return_type, false, &[]);
+
+    // (Those not found, or found void, leave what the caller bound, e.g.
+    // from a mixin, as it is.)
+    for i in 0usize..ids.len() {
+        if inf.found[i] && !inf.types[i].is_void() {
+            self.type_map.insert(ids[i], inf.types[i]);
+        }
+    }
+}
+
+/// The parameter types (without a closure's environment) and the return
+/// type of a function item, closure or function pointer.
+fn callable_signature(self: &Mono, ty: &IrTy) -> Option<(&[&IrTy], &IrTy)> {
+    let fn_ref = switch ty.tag {
+        IrTyTag::FnPointer => return Option::some((ty.elems(), ty.ret_ty())),
+        IrTyTag::Fn => ty.fn_item_ref(),
+        IrTyTag::Closure => ty.closure_fn(),
+        _ => return Option::none(),
+    };
+    // Instances of a function share its id, so match the mangled name too.
+    for func in self.ctx.ir_functions.iter() {
+        if func.id._value == fn_ref.id._value && func.mangled_name == fn_ref.mangled_name {
+            let skip: usize = if ty.tag == IrTyTag::Closure { 1 } else { 0 };
+            let params = self.ctx.arena.alloc_slice::<&IrTy>(func.params.len() - skip);
+            for (i, param) in func.params[skip..].iter().enumerate() {
+                params[i] = param.ty;
+            }
+            return Option::some((params as &[&IrTy], func.return_type));
+        }
+    }
+    Option::none()
+}
+
+/// A callable argument for `F: Fn(A...) -> R` that cannot be typed on its
+/// own (e.g. a generic function) is lowered with the bound, resolved with
+/// the arguments inferred so far, as its hint; its type is then F.
+fn infer_callables_from_bounds(self: &mut Mono, generic_params: &[GenericParam], params: &[FnParam], args: &[&Expr], inferred: &mut [&IrTy], found: &mut [bool]) {
+    for (g, param) in generic_params.iter().enumerate() {
+        if found[g] { continue; }
+        let arg_idx = params.iter().find_index(|=param, p: FnParam| -> bool {
+            p.ty.tag == TyTag::Placeholder && p.ty.id()._value == param.id._value
+        });
+        if arg_idx.is_none() || arg_idx.unwrap() >= args.len() { continue; }
+        for bound in param.bounds {
+            if bound.tag != TyTag::FnPointer { continue; }
+            let outer_type_map = self.type_map;
+            self.type_map = outer_type_map.clone();
+            for (i, other) in generic_params.iter().enumerate() {
+                if found[i] {
+                    self.type_map.insert(other.id._value, inferred[i]);
+                }
+            }
+            // (The signature, as a function pointer: a lambda's hint.)
+            let hint = self.ctx.make_fn_ptr_ty(self.resolve_type_list(bound.elems()), self.resolve_type(bound.ret_ty()));
+            self.type_map.free();
+            self.type_map = outer_type_map;
+
+            let saved = self.tentative;
+            self.tentative = true;
+            let saved_incomplete = self.inference_incomplete;
+            self.inference_incomplete = false;
+            let callee = self.enter_caller();
+            let arg_ty = self.lower_expr_hinted(args[arg_idx.unwrap()], hint).ty;
+            self.leave_caller(callee);
+            let incomplete = self.inference_incomplete;
+            self.inference_incomplete = saved_incomplete;
+            self.tentative = saved;
+            if !incomplete && !arg_ty.is_void() {
+                inferred[g] = arg_ty;
+                found[g] = true;
+                break;
+            }
+        }
+    }
+}
+
+/// `F: Fn(A...) -> R` with F inferred as a callable: its signature gives
+/// A and R.
+fn infer_from_callable_bounds(
+    self: &mut Mono,
+    generic_params: &[GenericParam],
+    inferred: &mut [&IrTy],
+    found: &mut [bool],
+) {
+    for (h, param) in generic_params.iter().enumerate() {
+        if !found[h] { continue; }
+        for bound in param.bounds {
+            if bound.tag == TyTag::FnPointer {
+                self.unify_type_for_inference(bound, inferred[h], inferred, found, generic_params);
+            }
+        }
+    }
+}
+
+/// Unify a tuple's or parameter list's types with the actual ones; a
+/// `T...` spread takes the actual types it covers as the tuple `T`.
+fn unify_type_list_for_inference(
+    self: &mut Mono,
+    param_tys: &[&Ty],
+    arg_tys: &[&IrTy],
+    inferred: &mut [&IrTy],
+    found: &mut [bool],
+    generic_params: &[GenericParam],
+) {
+    let spread = param_tys.iter().find_index(|t: &Ty| -> bool { t.tag == TyTag::EtCetera });
+    if spread.is_none() {
+        if param_tys.len() != arg_tys.len() { return; }
+        for (i, param_ty) in param_tys.iter().enumerate() {
+            self.unify_type_for_inference(param_ty, arg_tys[i], inferred, found, generic_params);
+        }
+        return;
+    }
+    let at = spread.unwrap();
+    let after = param_tys.len() - at - 1;
+    if arg_tys.len() < at + after { return; }
+    let spread_end = arg_tys.len() - after;
+    for i in 0usize..at {
+        self.unify_type_for_inference(param_tys[i], arg_tys[i], inferred, found, generic_params);
+    }
+    let covered = self.ctx.make_tuple_ty(arg_tys[at..spread_end]);
+    self.unify_type_for_inference(param_tys[at].inner(), covered, inferred, found, generic_params);
+    for i in 0usize..after {
+        self.unify_type_for_inference(param_tys[at + 1 + i], arg_tys[spread_end + i], inferred, found, generic_params);
+    }
+}
+
+// Try to redirect a bodyless protocol method call to the concrete type's impl.
+// For example, when Equatable::not_equals<Point> calls Equatable::equals,
+// we redirect to Point::equals.
+fn try_protocol_redirect(self: &mut Mono, def: &FnDef, type_args: &[&IrTy]) -> Option<usize> {
+    // The type args should contain the concrete type (Self parameter of the protocol)
+    // Usually the first type arg is the Self type
+    if type_args.len() == 0 {
+        return Option::none();
+    }
+
+    let self_ty = type_args[0];
+    let scope_idx = if self_ty.tag == IrTyTag::Struct || self_ty.tag == IrTyTag::Enum { self.method_scope(self_ty) } else { 0 };
+
+    if scope_idx == 0u32 {
+        return Option::none();
+    }
+
+    // Look up the method name in the concrete type's scope
+    let method_item = self.ctx.scopes.get(scope_idx).items.get(&def.name);
+    let item = method_item?;
+    if item.kind.tag != scope::NamedItemTag::Function && item.kind.tag != scope::NamedItemTag::Method {
+        return Option::none();
+    }
+
+    // Found a concrete method - use it instead
+    // NamedItemTag::Method has fn_id in id2, NamedItemTag::Function has it in id
+    let fn_id_val = if item.kind.tag == scope::NamedItemTag::Method {
+        item.kind.id2()._value
+    } else {
+        item.kind.id()._value
+    };
+    let concrete_def = self.ctx.fn_defs.get(&fn_id_val);
+    let concrete_def_v = concrete_def?;
+
+    // Don't redirect to ourselves (same function)
+    if concrete_def_v.id._value == def.id._value {
+        return Option::none();
+    }
+
+    // Snapshot the protocol's proto-generic bindings (Self + protocol's
+    // other generics) around the concrete-impl mono call. The dispatcher
+    // bound these before reaching here, but the concrete impl method
+    // doesn't have `proto_method_proto_gp_ids` of its own — so
+    // `mono_function`'s own snapshot/restore on entry doesn't cover them.
+    // Without this, the bindings leak into the concrete method's body
+    // lowering (and from there into any nested mono triggered by it),
+    // mis-resolving Placeholders that happen to share an id, e.g.
+    // `Outer::new().map(Result::unwrap)` returns 0 instead of the
+    // unwrapped value when there's no prior direct call to warm the cache.
+    // Gather all proto-related ids that might have bindings: the
+    // proto_method_proto_gp_ids (Self + protocol's others, in order) and
+    // proto_method_self_id (just Self, sometimes set independently).
+    let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
+    let self_id_opt = self.ctx.proto_method_self_id.get(&def.id._value);
+    let n_ids: usize = 0;
+    if proto_gp_ids_opt.is_some() { n_ids = proto_gp_ids_opt.unwrap().len(); }
+    if self_id_opt.is_some() { n_ids += 1; }
+    let collected_ids = self.ctx.arena.alloc_slice::<usize>(n_ids);
+    let idx: usize = 0;
+    if proto_gp_ids_opt.is_some() {
+        let pg = proto_gp_ids_opt.unwrap();
+        for k in 0usize..pg.len() {
+            collected_ids[idx] = pg[k];
+            idx += 1;
+        }
+    }
+    if self_id_opt.is_some() {
+        collected_ids[idx] = self_id_opt.unwrap();
+        idx += 1;
+    }
+    let saved_vals = self.ctx.arena.alloc_slice::<&IrTy>(n_ids);
+    let saved_had = self.ctx.arena.alloc_slice::<bool>(n_ids);
+    for k in 0usize..n_ids {
+        let prev = self.type_map.get(&collected_ids[k]);
+        if prev.is_some() {
+            saved_vals[k] = prev.unwrap();
+            saved_had[k] = true;
+        } else {
+            saved_had[k] = false;
+        }
+        self.type_map.remove(&collected_ids[k]);
+    }
+
+    let caller_type_map = self.enter_type(self_ty);
+    let result = self.mono_function(concrete_def_v, type_args);
+    self.leave_type(caller_type_map);
+
+    // Restore the bindings the dispatcher had set, so the caller's
+    // context isn't disturbed by the redirect.
+    for k in 0usize..n_ids {
+        if saved_had[k] {
+            self.type_map.insert(collected_ids[k], saved_vals[k]);
+        }
+    }
+
+    Option::some(result)
+}
+
+/// The scope holding a type's methods: its own impl scope for a struct or
+/// enum, otherwise the `#[lang(builtin_*)]` / `#[lang(slice)]` struct the
+/// sysroot declares them on. 0 if the type has no methods.
+fn method_scope(self: &mut Mono, ty: &IrTy) -> u32 {
+    let lang_name: &[u8] = switch ty.tag {
+        IrTyTag::Struct => return ty.struct_ref().scope_idx,
+        IrTyTag::Enum => return ty.enum_ref().scope_idx,
+        IrTyTag::Builtin => ty.builtin().lang_name(),
+        IrTyTag::Slice => "slice",
+        IrTyTag::Array => "builtin_array",
+        // `()` collapses to void; it is the zero-tuple.
+        IrTyTag::Tuple, IrTyTag::Void => "builtin_tuple",
+        IrTyTag::Fn, IrTyTag::FnPointer, IrTyTag::Closure => "builtin_callable",
+        _ => "",
+    };
+    if lang_name.is_empty() {
+        return 0;
+    }
+    self.ctx.get_lang_item(lang_name)
+        .and_then(|=self, id: usize| -> Option<&StructDef> { self.ctx.struct_defs.get(&id) })
+        .map(|sd: &StructDef| -> u32 { sd.scope_idx })
+        .unwrap_or(0)
+}
+
+/// Whether `ty` has the methods of `proto` (with the arguments
+/// `proto_args`, if known), with their signatures (as alumina-boot).
+fn check_protocol_conformance(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
+    let key_args = self.ctx.arena.alloc_slice::<&IrTy>(proto_args.len() + 1);
+    key_args[0] = ty;
+    for (i, arg) in proto_args.iter().enumerate() {
+        key_args[i + 1] = arg;
+    }
+    let key = MonoKey::new(proto.id, key_args);
+    let cached = self.ctx.conformance_cache.get(&key);
+    if cached.is_some() {
+        return cached.unwrap();
+    }
+    let result = self.check_protocol_conformance_uncached(ty, proto, proto_args);
+    self.ctx.conformance_cache.insert(key, result);
+    result
+}
+
+fn check_protocol_conformance_uncached(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
+    self.protocol_mismatch(ty, proto, proto_args).is_none()
+}
+
+/// Why `ty` does not have the methods of `proto`: the method, and what is
+/// said before and after it.
+fn protocol_mismatch(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Option<(&[u8], &[u8], &[u8])> {
+    // A `dyn` conforms to its protocols (as in alumina-boot).
+    let dyn_protos = self.dyn_protocols(ty);
+    if dyn_protos.is_some() && dyn_protos.unwrap().iter().any(|=proto, p: &IrTy| -> bool {
+        p.tag == IrTyTag::Protocol && p.proto_id() == proto.id._value
+    }) {
+        return Option::none();
+    }
+    let outer_type_map = self.enter_type(ty);
+    defer self.leave_type(outer_type_map);
+    for method in proto.methods.iter_ref() {
+        let candidate = self.method_def(ty, method.name);
+        if candidate.is_none() {
+            return Option::some(("missing method ", method.name, ""));
+        }
+        let candidate = candidate.unwrap();
+        if proto_args.len() == proto.generic_params.len() && method.generic_params.is_empty() {
+            let type_args = self.protocol_method_args(candidate, method, proto, proto_args);
+            if type_args.is_err() {
+                return Option::some(("", method.name, type_args.unwrap_err()));
+            }
+        }
+        // The method's own bounds have to hold too: `Option<()>` is not
+        // `Formattable`, as its `fmt` needs a `T` that is.
+        if !self.check_method_bounds_satisfied(candidate, ty) {
+            return Option::some(("the bounds of ", method.name, " are not satisfied"));
+        }
+    }
+    Option::none()
+}
+
+/// The method (or associated function) `name` of a type.
+fn method_def(self: &mut Mono, ty: &IrTy, name: &[u8]) -> Option<&FnDef> {
+    let scope_idx = self.method_scope(ty);
+    if scope_idx == 0 {
+        return Option::none();
+    }
+    let kind = self.ctx.scopes.get(scope_idx).items.get(&name)?.kind;
+    switch kind.tag {
+        NamedItemTag::Method => self.ctx.fn_defs.get(&kind.id2()._value),
+        NamedItemTag::Function => self.ctx.fn_defs.get(&kind.id()._value),
+        _ => Option::none(),
+    }
+}
+
+/// `Ptr: PointerOf<T>` with `Ptr` inferred gives `T`.
+fn infer_from_pointer_bounds(self: &mut Mono, params: &[GenericParam], inferred: &mut [&IrTy], found: &mut [bool]) {
+    for (i, gp) in params.iter().enumerate() {
+        if !found[i] || inferred[i].tag != IrTyTag::Pointer {
+            continue;
+        }
+        for bound in gp.bounds {
+            if bound.tag == TyTag::Generic && bound.inner().tag == TyTag::Named
+                && self.ctx.is_lang_item(bound.inner().id()._value, "proto_pointer_of")
+                && bound.elems().len() == 1 {
+                self.unify_type_for_inference(bound.elems()[0], inferred[i].inner(), inferred, found, params);
+            }
+        }
+    }
+}
+
+/// The type arguments with which `candidate` (a method of a type) has the
+/// signature of the protocol's `method`, or why it has not. As in
+/// alumina-boot, they are inferred from the protocol's signature (with
+/// `Self` and the protocol's parameters bound). They are followed by those
+/// of the protocol that `candidate` is from, if it is mixed in.
+fn protocol_method_args(self: &mut Mono, candidate: &FnDef, method: &FnDef, proto: &ProtocolDef, proto_args: &[&IrTy]) -> Result<&[&IrTy], &[u8]> {
+    if candidate.id._value == method.id._value {
+        return Result::ok(proto_args);
+    }
+    if candidate.params.len() != method.params.len() {
+        return Result::err(std::fmt::format!(" has {} parameters instead of {}",
+            candidate.params.len(), method.params.len()).unwrap().as_slice());
+    }
+    // (Tentatively: resolving types, e.g. `typeof(...)`, lowers code, which
+    // must leave no diagnostics or temporaries.)
+    let saved_tentative = self.tentative;
+    let saved_locals = self.local_defs.len();
+    self.tentative = true;
+    let outer_type_map = self.type_map;
+    self.type_map = outer_type_map.clone();
+    defer {
+        self.type_map.free();
+        self.type_map = outer_type_map;
+        self.tentative = saved_tentative;
+        self.local_defs.truncate(saved_locals);
+    };
+
+    // The protocol's signature for these arguments.
+    self.bind_type_params(proto.generic_params, proto_args);
+    let expected = self.ctx.arena.alloc_slice::<&IrTy>(method.params.len());
+    for (i, param) in method.params.iter().enumerate() {
+        expected[i] = self.resolve_type(param.ty);
+    }
+    let expected_ret = self.resolve_type(method.return_type);
+
+    // The candidate's generic parameters, from it (and those of the
+    // protocol it is from, for one mixed in).
+    let params: Vector<GenericParam> = Vector::from_slice(candidate.generic_params);
+    defer params.free();
+    let proto_gp_ids = self.ctx.proto_method_proto_gp_ids.get(&candidate.id._value);
+    if proto_gp_ids.is_some() {
+        for id in proto_gp_ids.unwrap() {
+            params.push(GenericParam::plain(Id { _value: id }, ""));
+        }
+    }
+    let n = params.len();
+    let inferred = self.ctx.arena.alloc_slice::<&IrTy>(n);
+    let found = self.ctx.arena.alloc_slice::<bool>(n);
+    for i in 0usize..n {
+        inferred[i] = self.ctx.void_ty;
+        found[i] = false;
+    }
+    for (i, param) in candidate.params.iter().enumerate() {
+        self.unify_type_for_inference(param.ty, expected[i], inferred, found, params.as_slice());
+    }
+    self.unify_type_for_inference(candidate.return_type, expected_ret, inferred, found, params.as_slice());
+    self.infer_from_pointer_bounds(params.as_slice(), inferred, found);
+    for i in 0usize..n {
+        if !found[i] {
+            return Result::err(" would need a type hint");
+        }
+        self.type_map.insert(params[i].id._value, inferred[i]);
+    }
+    for (i, param) in candidate.params.iter().enumerate() {
+        let ty = self.resolve_type(param.ty);
+        if !ty.same_as(expected[i]) {
+            return Result::err(std::fmt::format!(" takes `{}` as `{}` instead of `{}`",
+                self.type_name(ty), param.name, self.type_name(expected[i])).unwrap().as_slice());
+        }
+    }
+    let ret = self.resolve_type(candidate.return_type);
+    if !ret.same_as(expected_ret) {
+        return Result::err(std::fmt::format!(" returns `{}` instead of `{}`",
+            self.type_name(ret), self.type_name(expected_ret)).unwrap().as_slice());
+    }
+    Result::ok(inferred as &[&IrTy])
+}
+
+/// Verify that `m_def`'s generic-parameter bounds (if any) are satisfiable
+/// when `m_def`'s self-parameter is bound to `receiver_ty`. Used by
+/// `check_protocol_conformance` to make the by-name check stricter — a
+/// method with a `T: Formattable<T, F>` bound only counts toward conformance
+/// if the receiver's type-arg actually conforms.
+///
+/// Caps recursion depth to prevent unbounded chains (cycle protection).
+fn check_method_bounds_satisfied(self: &mut Mono, m_def: &FnDef, receiver_ty: &IrTy) -> bool {
+    if m_def.generic_params.len() == 0 { return true; }
+    if m_def.params.len() == 0 { return true; }
+
+    // Cycle / depth guard: bound-check recursion shouldn't run away on
+    // pathologically nested types (e.g. Option<Option<...>>). 16 is deeper
+    // than any sane sysroot type and well below stack-overflow risk.
+    if self.bound_check_depth >= 16usize { return true; }
+    self.bound_check_depth += 1usize;
+
+    // Match self_param against receiver_ty to bind method generics.
+    let self_param_ty = m_def.params[0].ty;
+    let self_arg_ty = receiver_ty;
+    if self_param_ty.tag == TyTag::Pointer {
+        self_param_ty = self_param_ty.inner();
+        if self_arg_ty.tag == IrTyTag::Pointer {
+            self_arg_ty = self_arg_ty.inner();
+        }
+    }
+
+    let n = m_def.generic_params.len();
+    let inferred = self.ctx.arena.alloc_slice::<&IrTy>(n);
+    let found = self.ctx.arena.alloc_slice::<bool>(n);
+    for i in 0usize..n {
+        inferred[i] = self.ctx.void_ty;
+        found[i] = false;
+    }
+    self.unify_type_for_inference(self_param_ty, self_arg_ty, inferred, found, m_def.generic_params);
+
+    // Snapshot any prior bindings on the method's generics, install the
+    // newly-inferred ones, then check bounds.
+    let saved_vals = self.ctx.arena.alloc_slice::<&IrTy>(n);
+    let saved_had = self.ctx.arena.alloc_slice::<bool>(n);
+    for i in 0usize..n {
+        let gp_id = m_def.generic_params[i].id._value;
+        let prev = self.type_map.get(&gp_id);
+        if prev.is_some() {
+            saved_vals[i] = prev.unwrap();
+            saved_had[i] = true;
+        } else {
+            saved_had[i] = false;
+        }
+        if found[i] {
+            self.type_map.insert(gp_id, inferred[i]);
+        }
+    }
+
+    self.infer_from_pointer_bounds(m_def.generic_params, inferred, found);
+    for i in 0usize..n {
+        if found[i] {
+            self.type_map.insert(m_def.generic_params[i].id._value, inferred[i]);
+        }
+    }
+
+    // Check the bounds that can be decided: those of known parameters
+    // that mention no unknown one.
+    let result = true;
+    for i in 0usize..n {
+        if !found[i] { continue; }
+        let gp = &m_def.generic_params[i];
+        let arg = inferred[i];
+        let positive = if gp.any_bounds && !gp.bounds.is_empty() {
+            gp.bounds.iter().any(|&self, =m_def, =found, =arg, b: &Ty| -> bool {
+                self.bound_plausibly_holds(arg, b, m_def.generic_params, found)
+            })
+        } else {
+            gp.bounds.iter().all(|&self, =m_def, =found, =arg, b: &Ty| -> bool {
+                self.bound_plausibly_holds(arg, b, m_def.generic_params, found)
+            })
+        };
+        let negative = gp.negative_bounds.iter().any(|&self, =m_def, =found, =arg, b: &Ty| -> bool {
+            !mentions_unknown_param(b, m_def.generic_params, found) && self.satisfies_bound(arg, b)
+        });
+        if !positive || negative {
+            result = false;
+            break;
+        }
+    }
+
+    // Restore bindings.
+    for i in 0usize..n {
+        let gp_id = m_def.generic_params[i].id._value;
+        if saved_had[i] {
+            self.type_map.insert(gp_id, saved_vals[i]);
+        } else {
+            self.type_map.remove(&gp_id);
+        }
+    }
+
+    self.bound_check_depth -= 1usize;
+    result
+}
+
+// Bound-derived inference for `RangeOf<T>`. A signature like
+// `fn next<T: Integer, R: RangeOf<T>>(rng, range: R) -> T` can't infer
+// T from any parameter (only `R` is a param, carrying the whole range);
+// T is the range's *element* type. After arg unification has bound R to
+// a concrete range struct (e.g. Range<i32>), derive T = R's element
+// type-arg. Independent of expected_type, so it works in any call
+// context (`let i: T = ...`, `assert!(next(x..) >= 10)`, etc.).
+// Returns true if it bound at least one previously-unbound generic.
+fn infer_from_range_of_bounds(
+    self: &mut Mono,
+    generic_params: &[GenericParam],
+    inferred: &mut [&IrTy],
+    found: &mut [bool]
+) -> bool {
+    let n = generic_params.len();
+    let any = false;
+    for h in 0usize..n {
+        if !found[h] { continue; }
+        let range_ty = inferred[h];
+        if !self.is_range_ty(range_ty) { continue; }
+        let ta = range_ty.struct_ref().type_args;
+        if ta.len() < 1 { continue; }
+        for b in 0usize..generic_params[h].bounds.len() {
+            let bound_ty = generic_params[h].bounds[b];
+            if bound_ty.tag != TyTag::Generic { continue; }
+            if bound_ty.elems().len() < 1 { continue; }
+            let elem_arg = bound_ty.elems()[0];
+            if elem_arg.tag != TyTag::Placeholder { continue; }
+            let bound_ir = self.resolve_type(bound_ty);
+            if bound_ir.tag != IrTyTag::Protocol { continue; }
+            if !self.ctx.is_lang_item(bound_ir.proto_id(), "proto_range_of") { continue; }
+            let elem_gp_id = elem_arg.id()._value;
+            for g in 0usize..n {
+                // A `RangeOf<g>` bound on a concrete range struct
+                // unambiguously determines g = the range's element
+                // type. Treat a prior void binding as "not found":
+                // unify_type_for_inference can wrongly bind g to void
+                // when g also appears nested in another type-arg whose
+                // own bound references g (e.g. `&Uniform<T, Rg>` with
+                // `struct Uniform<T, Rg: RangeOf<T>>` unified against a
+                // concrete `Uniform<i32, Range<i32>>` binds T=void,
+                // found=true). RangeOf-derivation is authoritative here.
+                if found[g] && !inferred[g].is_void() { continue; }
+                if generic_params[g].id._value == elem_gp_id {
+                    inferred[g] = ta[0];
+                    found[g] = true;
+                    any = true;
+                }
+            }
+        }
+    }
+    any
+}
+
+// Recursively unify a parameter type pattern against a concrete IR type to extract
+// placeholder bindings for generic inference.
+// Walk an AST `Ty` in parallel with an IR `IrTy`, binding any
+// Placeholder encountered in the AST to the matching IR sub-type.
+// Writes go directly into `self.type_map`.
+//
+// Used by mixin-dispatch paths to bind the placeholders the mixin's
+// protocol type-arg AST uses against the concrete receiver type — the
+// impl block's generic-param ids stored at PendingMixin time aren't
+// always the same ids the mixin AST uses for placeholders, so writing
+// via those ids alone misses the AST's placeholders. Walking the AST
+// directly is robust to that mismatch.
+fn bind_placeholders_from_ast_vs_ir(self: &mut Mono, ast_ty: &Ty, ir_ty: &IrTy) {
+    if ast_ty as &void as usize == 0usize { return; }
+    if ir_ty as &void as usize == 0usize { return; }
+    if ast_ty.tag == TyTag::Placeholder {
+        self.type_map.insert(ast_ty.id()._value, ir_ty);
+        return;
+    }
+    if ast_ty.tag == TyTag::Pointer && ir_ty.tag == IrTyTag::Pointer {
+        self.bind_placeholders_from_ast_vs_ir(ast_ty.inner(), ir_ty.inner());
+        return;
+    }
+    if ast_ty.tag == TyTag::Slice && ir_ty.tag == IrTyTag::Slice {
+        self.bind_placeholders_from_ast_vs_ir(ast_ty.inner(), ir_ty.inner());
+        return;
+    }
+    if ast_ty.tag == TyTag::Array && ir_ty.tag == IrTyTag::Array {
+        self.bind_placeholders_from_ast_vs_ir(ast_ty.inner(), ir_ty.inner());
+        return;
+    }
+    if ast_ty.tag == TyTag::Tuple && ir_ty.tag == IrTyTag::Tuple {
+        let n = std::cmp::min(ast_ty.elems().len(), ir_ty.elems().len());
+        for i in 0usize..n {
+            self.bind_placeholders_from_ast_vs_ir(ast_ty.elems()[i], ir_ty.elems()[i]);
+        }
+        return;
+    }
+    if ast_ty.tag == TyTag::Generic && ir_ty.tag == IrTyTag::Struct {
+        let s_args = ir_ty.struct_ref().type_args;
+        let n = std::cmp::min(ast_ty.elems().len(), s_args.len());
+        for i in 0usize..n {
+            self.bind_placeholders_from_ast_vs_ir(ast_ty.elems()[i], s_args[i]);
+        }
+        return;
+    }
+    if ast_ty.tag == TyTag::Generic && ir_ty.tag == IrTyTag::Slice && ast_ty.elems().len() == 1 {
+        // AST `slice<Ptr>` (Generic over lang(slice) struct) vs IR Slice.
+        // Reconstruct Ptr = &elem and unify against the single AST arg.
+        let ptr_ty = self.ctx.make_ptr_ty(ir_ty.inner(), ir_ty.is_const());
+        self.bind_placeholders_from_ast_vs_ir(ast_ty.elems()[0], ptr_ty);
+        return;
+    }
+    // Other AST/IR shape mismatches: nothing to bind here — either the
+    // AST has no placeholders to bind, or the unification context isn't
+    // structural (e.g. a typeop / dyn target). Leave for resolve_type's
+    // own fallbacks.
+}
+
+/// For a parameter of the type `alias<args...>`: infer the alias's
+/// parameters from what it stands for, and from them those in `args`.
+/// Returns whether that said anything.
+fn unify_alias_for_inference(self: &mut Mono, alias: &TypeAlias, args: &[&Ty], arg_ty: &IrTy, inferred: &mut [&IrTy], found: &mut [bool], generic_params: &[GenericParam]) -> bool {
+    if alias.opaque || self.alias_depth > MAX_ALIAS_DEPTH {
+        return false;
+    }
+    let types: Vector<&IrTy> = Vector::new();
+    defer types.free();
+    let known: Vector<bool> = Vector::new();
+    defer known.free();
+    for _p in alias.generic_params {
+        types.push(self.ctx.void_ty);
+        known.push(false);
+    }
+    self.alias_depth += 1;
+    self.unify_type_for_inference(alias.target, arg_ty, types.as_slice_mut(), known.as_slice_mut(), alias.generic_params);
+    self.alias_depth -= 1;
+    for i in 0usize..std::cmp::min(args.len(), types.len()) {
+        if known[i] {
+            self.unify_type_for_inference(args[i], types[i], inferred, found, generic_params);
+        }
+    }
+    known.iter().any(|k: bool| -> bool { k })
+}
+
+fn unify_type_for_inference(
+    self: &mut Mono,
+    param_ty: &Ty,
+    arg_ty: &IrTy,
+    inferred: &mut [&IrTy],
+    found: &mut [bool],
+    generic_params: &[GenericParam],
+) {
+    if param_ty.tag == TyTag::Placeholder {
+        for g in 0usize..generic_params.len() {
+            if generic_params[g].id._value == param_ty.id()._value && !found[g] {
+                inferred[g] = arg_ty;
+                found[g] = true;
+                break;
+            }
+        }
+    } else if param_ty.tag == TyTag::Pointer {
+        if arg_ty.tag == IrTyTag::Pointer {
+            self.unify_type_for_inference(param_ty.inner(), arg_ty.inner(), inferred, found, generic_params);
+        } else {
+            // UFCS auto-take-ref: when the callee expects &T but the
+            // user passed a value of T (e.g. `value.method()` where the
+            // free function's first param is &T), match the inner T
+            // against the value's type. The actual ref-take happens in
+            // try_ufcs_call. Without this, T stays as void and the
+            // dispatch picks the wrong instantiation.
+            self.unify_type_for_inference(param_ty.inner(), arg_ty, inferred, found, generic_params);
+        }
+    } else if param_ty.tag == TyTag::Array {
+        if arg_ty.tag == IrTyTag::Array {
+            self.unify_type_for_inference(param_ty.inner(), arg_ty.inner(), inferred, found, generic_params);
+        }
+    } else if param_ty.tag == TyTag::Slice {
+        if arg_ty.tag == IrTyTag::Tuple && arg_ty.elems().len() == 2 && arg_ty.elems()[0].tag == IrTyTag::Pointer {
+            self.unify_type_for_inference(param_ty.inner(), arg_ty.elems()[0].inner(), inferred, found, generic_params);
+        } else if arg_ty.tag == IrTyTag::Slice {
+            self.unify_type_for_inference(param_ty.inner(), arg_ty.inner(), inferred, found, generic_params);
+        } else if arg_ty.tag == IrTyTag::Pointer && arg_ty.inner().tag == IrTyTag::Array {
+            // `&[T]` parameter (AST `TyTag::Slice`) vs `&[T; N]` argument
+            // (IR `Pointer<Array<T, N>>`). Array-to-slice coerces at the
+            // call site, but the type-arg inference still needs to look
+            // through to bind T. Without this, calls like
+            // `f::<T>(&[1, 2, 3])` leave T unbound and mono with T=void.
+            self.unify_type_for_inference(param_ty.inner(), arg_ty.inner().inner(), inferred, found, generic_params);
+        }
+    } else if param_ty.tag == TyTag::Generic && param_ty.elems().len() > 0 {
+        let alias = if param_ty.inner().tag == TyTag::Named {
+            self.ctx.type_aliases.get(&param_ty.inner().id()._value)
+        } else {
+            Option::none()
+        };
+        if alias.is_some() && self.unify_alias_for_inference(alias.unwrap(), param_ty.elems(), arg_ty, inferred, found, generic_params) {
+            return;
+        }
+        // (Another generic type says nothing about the arguments.)
+        if arg_ty.tag == IrTyTag::Struct && param_ty.inner().tag == TyTag::Named
+            && param_ty.inner().id()._value != arg_ty.struct_ref().id._value
+            && self.ctx.struct_defs.contains(&param_ty.inner().id()._value) {
+            return;
+        }
+        if arg_ty.tag == IrTyTag::Struct && arg_ty.struct_ref().type_args.len() >= param_ty.elems().len() {
+            for i in 0usize..param_ty.elems().len() {
+                self.unify_type_for_inference(param_ty.elems()[i], arg_ty.struct_ref().type_args[i], inferred, found, generic_params);
+            }
+        } else if arg_ty.tag == IrTyTag::Slice
+            && param_ty.inner().tag == TyTag::Named
+            && param_ty.elems().len() == 1 {
+            // AST `slice<Ptr>` (Generic over the #[lang(slice)] struct)
+            // vs IR `IrTyTag::Slice`. The IR slice doesn't store the Ptr
+            // type-arg directly — only the pointee — so reconstruct
+            // `Ptr = make_ptr_ty(arg.inner(), arg.is_const())` and unify
+            // it with the AST's single Placeholder. Without this, a
+            // 2- or 3-generic `slice::method<.., Ptr, ..>` left Ptr
+            // unbound, the slice body re-resolved to a struct slice<void>,
+            // and `self._ptr` failed to find the pseudo-field.
+            let slice_lang = self.ctx.get_lang_item("slice");
+            if slice_lang.is_some() && param_ty.inner().id()._value == slice_lang.unwrap() {
+                let ptr_ty = self.ctx.make_ptr_ty(arg_ty.inner(), arg_ty.is_const());
+                self.unify_type_for_inference(param_ty.elems()[0], ptr_ty, inferred, found, generic_params);
+            }
+        }
+    } else if param_ty.tag == TyTag::Tuple && param_ty.elems().len() > 0 {
+        // `()` collapses to void.
+        if arg_ty.tag == IrTyTag::Tuple {
+            self.unify_type_list_for_inference(param_ty.elems(), arg_ty.elems(), inferred, found, generic_params);
+        } else if arg_ty.is_void() {
+            self.unify_type_list_for_inference(param_ty.elems(), &[], inferred, found, generic_params);
+        }
+    } else if param_ty.tag == TyTag::FnPointer {
+        let sig = self.callable_signature(arg_ty);
+        if sig.is_some() {
+            let (params, ret) = sig.unwrap();
+            self.unify_type_list_for_inference(param_ty.elems(), params, inferred, found, generic_params);
+            self.unify_type_for_inference(param_ty.ret_ty(), ret, inferred, found, generic_params);
+        }
+    } else if param_ty.tag == TyTag::Dyn {
+        // AST: `&dyn Proto<...>`. The IR side is the lang(dyn) struct
+        // whose first type-arg is the protos tuple. Walk the AST
+        // protocol's type-args alongside the IR Protocol's type_args,
+        // solving any AST-side Placeholder against the matching IR
+        // type. Direct-Placeholder only — full recursion through
+        // unify_type_for_inference here regressed the panic-chain
+        // mono with a segfault whose root cause is unclear.
+        if arg_ty.tag != IrTyTag::Struct { return; }
+        let s_args = arg_ty.struct_ref().type_args;
+        if s_args.len() < 1 { return; }
+        let protos_tuple_ir = s_args[0];
+        if protos_tuple_ir.tag != IrTyTag::Tuple { return; }
+        let ir_protos = protos_tuple_ir.elems();
+        if ir_protos.len() == 0 { return; }
+        let inner_ast = param_ty.inner();
+        if inner_ast as &void as usize == 0usize { return; }
+        // Only handle the single-proto case for now (multi-proto
+        // bounds keep working through explicit turbofish or per-arg
+        // inference; structural unification of multi-proto in this
+        // path is gated on the segfault investigation).
+        if inner_ast.tag != TyTag::Generic { return; }
+        let ir_proto = ir_protos[0];
+        if ir_proto.tag != IrTyTag::Protocol { return; }
+        let ast_pargs = inner_ast.elems();
+        let ir_pargs = ir_proto.proto_type_args();
+        let pn = std::cmp::min(ast_pargs.len(), ir_pargs.len());
+        // Skip position 0 — that's the protocol's Self placeholder,
+        // and Self in the dyn return type usually refers to the
+        // outer dyn's erased Self, not the function's generic.
+        for ai in 1usize..pn {
+            let ast_a = ast_pargs[ai];
+            let ir_a = ir_pargs[ai];
+            if ast_a as &void as usize == 0usize { continue; }
+            if ast_a.tag != TyTag::Placeholder { continue; }
+            for g in 0usize..generic_params.len() {
+                if generic_params[g].id._value == ast_a.id()._value && !found[g] {
+                    inferred[g] = ir_a;
+                    found[g] = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Whether `val_ty` matches `check_ty` as in `x is check_ty` (and as a
+/// generic bound): conforms to the protocol, or is the same type.
+fn type_matches(self: &mut Mono, val_ty: &IrTy, check_ty: &Ty) -> bool {
+    let is_match = false;
+
+    // Follow non-generic TypeAlias indirections so that
+    // `type AnyOption = SameBaseAs<Option<()>>;` followed by
+    // `value is AnyOption` routes through the SameBaseAs branch
+    // below. (Generic aliases need substitution: see below.)
+    let alias_steps: usize = 0;
+    loop {
+        if alias_steps >= 8 { break; }
+        let named: &Ty = if check_ty.tag == TyTag::Named {
+            check_ty
+        } else {
+            null as &Ty
+        };
+        if named as &void == null { break; }
+        let alias_opt = self.ctx.type_aliases.get(&named.id()._value);
+        if alias_opt.is_none() { break; }
+        let alias = alias_opt.unwrap();
+        if alias.generic_params.len() > 0 { break; }
+        check_ty = alias.target;
+        alias_steps += 1;
+    }
+
+    // A generic protocol's arguments must satisfy its parameters' bounds
+    // (checked when the protocol type is resolved).
+    if check_ty.tag == TyTag::Generic && check_ty.inner().tag == TyTag::Named
+        && self.ctx.protocol_defs.get(&check_ty.inner().id()._value).is_some() {
+        self.resolve_type(check_ty);
+    }
+
+    // Resolve the protocol name to check specific protocols.
+    // Extract protocol ID from TyTag::Named, TyTag::Generic(TyTag::Named),
+    // or TyTag::Placeholder when the placeholder substitutes to a
+    // Protocol IrTy (carries proto_id).
+    let proto_id_value: usize = 0usize;
+    let has_proto_id = false;
+    // The protocol's arguments (`SameBaseAs<X>` -> [X]), however it is
+    // written.
+    let proto_args: &[&IrTy] = &[];
+    let head = if check_ty.tag == TyTag::Generic { check_ty.inner() } else { check_ty };
+    if head.tag == TyTag::Named && self.ctx.type_aliases.contains(&head.id()._value) {
+        // An alias of a protocol, with parameters.
+        let target = self.resolve_type(check_ty);
+        if target.tag == IrTyTag::Protocol {
+            proto_id_value = target.proto_id();
+            has_proto_id = true;
+            proto_args = target.proto_type_args();
+        }
+    } else if check_ty.tag == TyTag::Named {
+        proto_id_value = check_ty.id()._value;
+        has_proto_id = true;
+    } else if check_ty.tag == TyTag::Generic && check_ty.inner().tag == TyTag::Named {
+        proto_id_value = check_ty.inner().id()._value;
+        has_proto_id = true;
+        let args = self.ctx.arena.alloc_slice::<&IrTy>(check_ty.elems().len());
+        for (i, arg) in check_ty.elems().iter().enumerate() {
+            args[i] = self.resolve_type(arg);
+        }
+        proto_args = args;
+    } else if check_ty.tag == TyTag::Placeholder {
+        // Generic-call-site substitution: the AST-level type-arg may have
+        // been a protocol. resolve_named_type wraps protocols as
+        // IrTyTag::Protocol carrying the proto_id; recover it here.
+        let resolved = self.type_map.get(&check_ty.id()._value);
+        if resolved.is_some() {
+            let r = resolved.unwrap();
+            if r.tag == IrTyTag::Protocol {
+                proto_id_value = r.proto_id();
+                has_proto_id = true;
+                proto_args = r.proto_type_args();
+            }
+        }
+    }
+    if has_proto_id {
+        let protocol = self.ctx.protocol_defs.get(&proto_id_value);
+        if protocol.is_some() {
+            let proto = protocol.unwrap();
+            if self.ctx.is_lang_item(proto_id_value, "proto_zero_sized") {
+                is_match = val_ty.is_zero_sized();
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_pointer") {
+                is_match = val_ty.tag == IrTyTag::Pointer;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_primitive") {
+                is_match = val_ty.tag == IrTyTag::Builtin;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_numeric") {
+                if val_ty.tag == IrTyTag::Builtin {
+                    is_match = val_ty.builtin() != BuiltinType::Bool && val_ty.builtin() != BuiltinType::Void;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_integer") {
+                if val_ty.tag == IrTyTag::Builtin {
+                    is_match = val_ty.builtin() != BuiltinType::Bool && val_ty.builtin() != BuiltinType::Void && val_ty.builtin() != BuiltinType::F32 && val_ty.builtin() != BuiltinType::F64;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_floating_point") {
+                if val_ty.tag == IrTyTag::Builtin {
+                    is_match = val_ty.builtin() == BuiltinType::F32 || val_ty.builtin() == BuiltinType::F64;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_signed") {
+                if val_ty.tag == IrTyTag::Builtin {
+                    is_match = val_ty.builtin() == BuiltinType::I8 || val_ty.builtin() == BuiltinType::I16 || val_ty.builtin() == BuiltinType::I32 || val_ty.builtin() == BuiltinType::I64 || val_ty.builtin() == BuiltinType::I128 || val_ty.builtin() == BuiltinType::ISize;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_unsigned") {
+                if val_ty.tag == IrTyTag::Builtin {
+                    is_match = val_ty.builtin() == BuiltinType::U8 || val_ty.builtin() == BuiltinType::U16 || val_ty.builtin() == BuiltinType::U32 || val_ty.builtin() == BuiltinType::U64 || val_ty.builtin() == BuiltinType::U128 || val_ty.builtin() == BuiltinType::USize;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_struct") {
+                is_match = val_ty.tag == IrTyTag::Struct && !val_ty.struct_ref().is_union;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_union") {
+                is_match = val_ty.tag == IrTyTag::Struct && val_ty.struct_ref().is_union;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_enum") {
+                is_match = val_ty.tag == IrTyTag::Enum;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_array") {
+                is_match = val_ty.tag == IrTyTag::Array;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_tuple") {
+                // `()` collapses to void_ty in make_tuple_ty; treat
+                // Void as the zero-tuple for protocol-conformance too.
+                is_match = val_ty.tag == IrTyTag::Tuple || val_ty.tag == IrTyTag::Void;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_closure") {
+                is_match = val_ty.tag == IrTyTag::Closure;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_function_pointer") {
+                is_match = val_ty.tag == IrTyTag::FnPointer;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_named_function") {
+                is_match = val_ty.tag == IrTyTag::Fn;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_callable") {
+                is_match = self.matches_callable(val_ty, proto_args);
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_range") {
+                is_match = self.is_range_ty(val_ty);
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_any") {
+                is_match = true;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_none") {
+                is_match = false;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_array_of") {
+                // ArrayOf<T>: val_ty is an array whose element type is T.
+                if val_ty.tag == IrTyTag::Array && proto_args.len() >= 1 {
+                    let arg_ty = proto_args[0];
+                    is_match = val_ty.inner().same_as(arg_ty);
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_pointer_of") {
+                // PointerOf<T>: val_ty is a pointer (any mutability) whose pointee is T.
+                if val_ty.tag == IrTyTag::Pointer && proto_args.len() >= 1 {
+                    let arg_ty = proto_args[0];
+                    is_match = val_ty.inner().same_as(arg_ty);
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_same_layout_as") {
+                // SameLayoutAs<T>: val_ty has the same size and alignment as T.
+                if proto_args.len() >= 1 {
+                    let arg_ty = proto_args[0];
+                    let val_size = layout::compute_type_size(val_ty, self.ctx.pointer_size);
+                    let arg_size = layout::compute_type_size(arg_ty, self.ctx.pointer_size);
+                    let val_align = layout::compute_type_align(val_ty, self.ctx.pointer_size);
+                    let arg_align = layout::compute_type_align(arg_ty, self.ctx.pointer_size);
+                    is_match = val_size == arg_size && val_align == arg_align;
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_same_base_as") {
+                // SameBaseAs<T>: val_ty and T are both struct/enum monomorphizations
+                // of the same base generic def. Compare def-ids.
+                if proto_args.len() >= 1 {
+                    let arg_ty = proto_args[0];
+                    if val_ty.tag == IrTyTag::Struct && arg_ty.tag == IrTyTag::Struct {
+                        is_match = val_ty.struct_ref().id._value == arg_ty.struct_ref().id._value;
+                    } else if val_ty.tag == IrTyTag::Slice && arg_ty.tag == IrTyTag::Slice {
+                        // Slices are all instances of the lang(slice) struct.
+                        is_match = true;
+                    } else if val_ty.tag == IrTyTag::Enum && arg_ty.tag == IrTyTag::Enum {
+                        is_match = val_ty.enum_ref().id._value == arg_ty.enum_ref().id._value;
+                    }
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_meta") {
+                // Meta: val_ty is itself a protocol (declared as such in source).
+                // Aluminac wraps protocols as IrTyTag::Protocol so the check is direct.
+                is_match = val_ty.tag == IrTyTag::Protocol;
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_range_of") {
+                // RangeOf<T>: val_ty is a Range<T> / RangeInclusive<T> / etc.
+                // RangeFull has no type parameter and never matches.
+                if self.is_range_ty(val_ty) && proto_args.len() >= 1 {
+                    let arg_ty = proto_args[0];
+                    let ta = val_ty.struct_ref().type_args;
+                    if ta.len() >= 1 {
+                        is_match = ta[0].same_as(arg_ty);
+                    }
+                }
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_const") {
+                // Const: val_ty is an ItemRef whose underlying item is a const.
+                is_match = val_ty.tag == IrTyTag::ItemRef && val_ty.item_ref_is_const();
+            } else if self.ctx.is_lang_item(proto_id_value, "proto_static") {
+                // Static: val_ty is an ItemRef whose underlying item is a static.
+                is_match = val_ty.tag == IrTyTag::ItemRef && !val_ty.item_ref_is_const();
+            } else {
+                // User-defined protocol: check if type has all required methods
+                is_match = self.check_protocol_conformance(val_ty, proto, proto_args);
+            }
+        } else {
+            // Not a protocol - concrete type comparison
+            let check_ir_ty = self.resolve_type(check_ty);
+            is_match = val_ty.same_as(check_ir_ty);
+        }
+    } else {
+        // Non-named type: resolve and compare
+        let check_ir_ty = self.resolve_type(check_ty);
+        is_match = val_ty.same_as(check_ir_ty);
+    }
+
+    is_match
+}
+
+/// Check a new instantiation's type arguments against its generic
+/// parameters' bounds (as alumina-boot does at every instantiation).
+/// Returns whether all bounds are satisfied.
+/// Whether `arg` satisfies `bound` as far as can be told while some of
+/// the method's generic parameters are unknown: fully if the bound
+/// mentions none of them, and otherwise by the methods of its protocol.
+fn bound_plausibly_holds(self: &mut Mono, arg: &IrTy, bound: &Ty, params: &[GenericParam], found: &[bool]) -> bool {
+    if !mentions_unknown_param(bound, params, found) {
+        return self.satisfies_bound(arg, bound);
+    }
+    let proto_id: usize = if bound.tag == TyTag::Generic && bound.inner().tag == TyTag::Named {
+        bound.inner().id()._value
+    } else if bound.tag == TyTag::Named {
+        bound.id()._value
+    } else {
+        return true;
+    };
+    let proto = self.ctx.protocol_defs.get(&proto_id);
+    proto.is_none() || self.check_protocol_conformance(arg, proto.unwrap(), &[])
+}
+
+fn check_generic_bounds(self: &mut Mono, params: &[GenericParam], args: &[&IrTy], span: Span) -> bool {
+    let ok = true;
+    for i in 0usize..std::cmp::min(params.len(), args.len()) {
+        let param = &params[i];
+        let arg = args[i];
+        // An argument that could not be inferred is reported elsewhere.
+        if arg.is_void() && !param.bounds.is_empty() {
+            continue;
+        }
+        // (A bound whose own arguments do not match its parameters, e.g.
+        // `Comparable<T>` of a `T` that is not `Equatable<T>`, has been
+        // reported as such.)
+        let errors_before = self.ctx.diag.errors.len();
+        let positive_ok = if param.any_bounds && param.bounds.len() > 0 {
+            param.bounds.iter().any(|&self, =arg, b: &Ty| -> bool { self.satisfies_bound(arg, b) })
+        } else {
+            let unsatisfied = param.bounds.iter().find(|&self, =arg, b: &Ty| -> bool { !self.satisfies_bound(arg, b) });
+            if unsatisfied.is_some() {
+                if self.ctx.diag.errors.len() == errors_before {
+                    self.report_unsatisfied_bound(arg, unsatisfied.unwrap(), false, span);
+                }
+                ok = false;
+                continue;
+            }
+            true
+        };
+        if !positive_ok {
+            if self.ctx.diag.errors.len() == errors_before {
+                self.report_unsatisfied_bound(arg, param.bounds[0], false, span);
+            }
+            ok = false;
+            continue;
+        }
+        let violated = param.negative_bounds.iter().find(|&self, =arg, b: &Ty| -> bool { self.satisfies_bound(arg, b) });
+        if violated.is_some() {
+            self.report_unsatisfied_bound(arg, violated.unwrap(), true, span);
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn satisfies_bound(self: &mut Mono, ty: &IrTy, bound: &Ty) -> bool {
+    // `Fn(A) -> R` (directly or through an alias) is sugar for the
+    // Callable protocol.
+    let is_callable = bound.tag == TyTag::FnPointer || {
+        let resolved = self.resolve_type(bound);
+        resolved.tag == IrTyTag::Protocol && self.ctx.is_lang_item(resolved.proto_id(), "proto_callable")
+    };
+    if is_callable {
+        let resolved = self.resolve_type(bound);
+        if resolved.tag == IrTyTag::Protocol {
+            return self.matches_callable(ty, resolved.proto_type_args());
+        }
+        return ty.tag == IrTyTag::Fn || ty.tag == IrTyTag::FnPointer || ty.tag == IrTyTag::Closure;
+    }
+    self.type_matches(ty, bound)
+}
+
+/// Whether `ty` is a function (a named one, a pointer or a closure) with
+/// the signature of `Callable<(A...), R>` (`Fn(A...) -> R`), given its
+/// type arguments: the same parameter and return types, as in
+/// alumina-boot.
+fn matches_callable(self: &mut Mono, ty: &IrTy, proto_args: &[&IrTy]) -> bool {
+    self.callable_mismatch(ty, proto_args).is_none()
+}
+
+/// Why `ty` does not match `Callable<(A...), R>` (see `matches_callable`).
+fn callable_mismatch(self: &mut Mono, ty: &IrTy, proto_args: &[&IrTy]) -> Option<&[u8]> {
+    let (params, ret): (&[&IrTy], &IrTy) = switch ty.tag {
+        IrTyTag::FnPointer => (ty.elems(), ty.ret_ty()),
+        IrTyTag::Fn, IrTyTag::Closure => {
+            let fn_ref = if ty.tag == IrTyTag::Fn { ty.fn_item_ref() } else { ty.closure_fn() };
+            let idx = self.ctx.fn_indices.get(&fn_ref.mangled_name);
+            if idx.is_none() {
+                // (Not lowered yet: nothing to compare.)
+                return Option::none();
+            }
+            let f = self.ctx.ir_functions[idx.unwrap()];
+            // (A closure's first parameter is its environment.)
+            let skip = if ty.tag == IrTyTag::Closure && f.params.len() > 0 { 1usize } else { 0usize };
+            let types = self.ctx.arena.alloc_slice::<&IrTy>(f.params.len() - skip);
+            for i in 0usize..types.len() {
+                types[i] = f.params[i + skip].ty;
+            }
+            (types as &[&IrTy], f.return_type)
+        }
+        _ => return Option::some("not a function"),
+    };
+    if proto_args.len() != 2 {
+        return Option::none();
+    }
+    let expected: &[&IrTy] = if proto_args[0].tag == IrTyTag::Tuple {
+        proto_args[0].elems()
+    } else if proto_args[0].is_void() {
+        &[]
+    } else {
+        std::mem::slice::from_raw(&proto_args[0], 1)
+    };
+    if params.len() != expected.len() {
+        Option::some("wrong number of arguments")
+    } else if !same_types(params, expected) {
+        Option::some("argument types do not match")
+    } else if !ret.same_as(proto_args[1]) {
+        Option::some("return type does not match")
+    } else {
+        Option::none()
+    }
+}
+
+fn report_unsatisfied_bound(self: &mut Mono, ty: &IrTy, bound: &Ty, negated: bool, span: Span) {
+    let bound_ir = self.resolve_type(bound);
+    if self.is_known_unmet(ty, bound_ir, span) {
+        return;
+    }
+    if !negated && bound_ir.tag == IrTyTag::Protocol {
+        let args = bound_ir.proto_type_args();
+        let proto = self.ctx.protocol_defs.get(&bound_ir.proto_id());
+        let mismatch = if self.ctx.is_lang_item(bound_ir.proto_id(), "proto_callable") {
+            self.callable_mismatch(ty, args).map(|m: &[u8]| -> (&[u8], &[u8], &[u8]) { (m, "", "") })
+        } else if proto.is_some() {
+            // (For a user's protocol, what is wrong with which method.)
+            self.protocol_mismatch(ty, proto.unwrap(), args)
+        } else {
+            Option::none()
+        };
+        if mismatch.is_some() {
+            self.report_protocol_mismatch(ty, bound_ir, mismatch.unwrap(), span);
+            return;
+        }
+    }
+    let message = std::fmt::format!("type `{}` {} `{}`{}", self.ir_type_name(ty),
+        if negated { "matches" } else { "does not match" }, self.ir_type_name(bound_ir),
+        if negated { ", which it must not" } else { "" });
+    self.emit_unmet_bound(span, message.unwrap().as_slice(), if negated { Option::none() } else { hints::bound(self, ty, span) });
+}
+
+/// Whether this need not be said (again) about a use of `bound` in the
+/// standard library.
+fn is_known_unmet(self: &mut Mono, ty: &IrTy, bound: &IrTy, span: Span) -> bool {
+    if self.tentative {
+        return true;
+    }
+    let is_new = self.ctx.unmet_bounds.insert((ty as usize, bound as usize));
+    !is_new && self.ctx.is_in_sysroot(span)
+}
+
+/// Report a bound that does not hold, for something at `span`. For a
+/// function of the standard library, that is where the program calls it.
+fn emit_unmet_bound(self: &mut Mono, span: Span, message: &[u8], hint: Option<&[u8]>) {
+    let place = self.ctx.use_in_program(span);
+    let notes: Vector<diagnostics::CodeDiagnostic> = Vector::new();
+    defer notes.free();
+    if hint.is_some() {
+        notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));
+    }
+    if place != span {
+        notes.push(diagnostics::CodeDiagnostic::generic_note(span, "required here in the standard library"));
+    }
+    self.emit_diag_with_notes(diagnostics::CodeDiagnostic::generic_error(place, message), notes.as_slice());
+}
+
+/// Report that `ty` does not match `proto` (see `protocol_mismatch`).
+fn report_protocol_mismatch(self: &mut Mono, ty: &IrTy, proto: &IrTy, mismatch: (&[u8], &[u8], &[u8]), span: Span) {
+    if ty.is_never() && self.ctx.diag.error_count() > 0 {
+        // (What had an error does not have to match.)
+        return;
+    }
+    let (before, method, after) = mismatch;
+    let quote = if method.is_empty() { "" } else { "`" };
+    let message = std::fmt::format!("type `{}` does not match `{}` ({}{}{}{}{})",
+        self.ir_type_name(ty), self.ir_type_name(proto), before, quote, method, quote, after);
+    self.emit_unmet_bound(span, message.unwrap().as_slice(), hints::protocol(self, ty, proto));
+}

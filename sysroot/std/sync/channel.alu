@@ -28,7 +28,9 @@
 /// ```
 struct Channel<T> {
     mutex: Mutex,
-    cond: CondVar,
+    // (Signalled when there is something to receive, and when there is space.)
+    not_empty: CondVar,
+    not_full: CondVar,
     buffer: &mut [T],
     closed: bool,
     reader: usize,
@@ -45,7 +47,8 @@ impl Channel<T> {
 
         Channel {
             mutex: Mutex::new(),
-            cond: CondVar::new(),
+            not_empty: CondVar::new(),
+            not_full: CondVar::new(),
             buffer: mem::slice::alloc::<T>(capacity + 1),
             closed: false,
             reader: 0,
@@ -57,7 +60,7 @@ impl Channel<T> {
     ///
     /// This function will block if the channel is full.
     fn send(self: &mut Channel<T>, value: T) -> Result<(), ChannelError> {
-        self._wait(Channel::_send_cond::<T>);
+        self._wait(&self.not_full, Channel::_send_cond::<T>);
         self._do_send(value)
     }
 
@@ -73,7 +76,7 @@ impl Channel<T> {
     ///
     /// If the channel is full, this function will return [ChannelError::WouldBlock].
     fn send_timeout(self: &mut Channel<T>, value: T, timeout: Duration) -> Result<(), ChannelError> {
-        self._wait_timeout(Channel::_send_cond::<T>, timeout)?;
+        self._wait_timeout(&self.not_full, Channel::_send_cond::<T>, timeout)?;
         self._do_send(value)
     }
 
@@ -81,7 +84,7 @@ impl Channel<T> {
     ///
     /// This function will block if the channel is empty.
     fn recv(self: &mut Channel<T>) -> Result<T, ChannelError> {
-        self._wait(Channel::_recv_cond::<T>);
+        self._wait(&self.not_empty, Channel::_recv_cond::<T>);
         self._do_recv()
     }
 
@@ -97,7 +100,7 @@ impl Channel<T> {
     ///
     /// If the channel is empty, this function will return [ChannelError::WouldBlock].
     fn recv_timeout(self: &mut Channel<T>, timeout: Duration) -> Result<T, ChannelError> {
-        self._wait_timeout(Channel::_recv_cond::<T>, timeout)?;
+        self._wait_timeout(&self.not_empty, Channel::_recv_cond::<T>, timeout)?;
         self._do_recv()
     }
 
@@ -110,7 +113,8 @@ impl Channel<T> {
         self.closed = true;
         self.mutex.unlock();
 
-        self.cond.notify_all();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
     }
 
     fn _recv_cond(self: &Channel<T>) -> bool {
@@ -130,15 +134,8 @@ impl Channel<T> {
 
         let value = self.buffer[self.reader];
         self.reader = (self.reader + 1) % self.buffer.len();
-        let wake_all = self.closed && self.reader == self.writer;
         self.mutex.unlock();
-
-        if wake_all {
-            // Wake all the remaining readers
-            self.cond.notify_all();
-        } else {
-            self.cond.notify_one();
-        }
+        self.not_full.notify_one();
 
         Result::ok(value)
     }
@@ -153,7 +150,7 @@ impl Channel<T> {
         self.writer = (self.writer + 1) % self.buffer.len();
 
         self.mutex.unlock();
-        self.cond.notify_one();
+        self.not_empty.notify_one();
         Result::ok(())
     }
 
@@ -251,7 +248,7 @@ impl UnboundedChannel<T> {
     ///
     /// This function will block if the channel is empty.
     fn recv(self: &mut UnboundedChannel<T>) -> Result<T, ChannelError> {
-        self._wait(UnboundedChannel::_recv_cond::<T>);
+        self._wait(&self.cond, UnboundedChannel::_recv_cond::<T>);
         self._do_recv()
     }
 
@@ -267,7 +264,7 @@ impl UnboundedChannel<T> {
     ///
     /// If the channel is empty, this function will return [ChannelError::WouldBlock].
     fn recv_timeout(self: &mut UnboundedChannel<T>, timeout: Duration) -> Result<T, ChannelError> {
-        self._wait_timeout(UnboundedChannel::_recv_cond::<T>, timeout)?;
+        self._wait_timeout(&self.cond, UnboundedChannel::_recv_cond::<T>, timeout)?;
         self._do_recv()
     }
 
@@ -295,15 +292,7 @@ impl UnboundedChannel<T> {
         }
 
         let value = self.deque.pop_front().unwrap();
-        let wake_all = self.closed && self.deque.is_empty();
         self.mutex.unlock();
-
-        if wake_all {
-            // Wake all the remaining readers
-            self.cond.notify_all();
-        } else {
-            self.cond.notify_one();
-        }
 
         Result::ok(value)
     }
@@ -379,10 +368,10 @@ mod internal {
     protocol ConditionExt<Self> {
         use time::{Instant, Duration};
 
-        fn _wait<F: Fn(&Self) -> bool>(self: &mut Self, cond: F) {
+        fn _wait<F: Fn(&Self) -> bool>(self: &mut Self, signal: &mut CondVar, cond: F) {
             self.mutex.lock();
             while !cond(self) {
-                self.cond.wait(&self.mutex);
+                signal.wait(&self.mutex);
             }
         }
 
@@ -396,7 +385,7 @@ mod internal {
             Result::ok(())
         }
 
-        fn _wait_timeout<F: Fn(&Self) -> bool>(self: &mut Self, cond: F, timeout: Duration) -> Result<(), ChannelError> {
+        fn _wait_timeout<F: Fn(&Self) -> bool>(self: &mut Self, signal: &mut CondVar, cond: F, timeout: Duration) -> Result<(), ChannelError> {
             let start = Instant::now();
             self.mutex.lock();
 
@@ -409,7 +398,7 @@ mod internal {
                     self.mutex.unlock();
                     return Result::err(ChannelError::WouldBlock);
                 }
-                self.cond.wait_timeout(&self.mutex, remaining);
+                signal.wait_timeout(&self.mutex, remaining);
             }
 
             Result::ok(())
@@ -428,6 +417,32 @@ mod tests {
         let chan: Channel<i32> = Channel::new(3);
         assert_eq!(chan.send(42), Result::ok(()));
         assert_eq!(chan.recv(), Result::ok(42));
+    }
+
+    #[test]
+    fn test_channel_many_threads() {
+        // (Senders and receivers wait at the same time: each has to wake one of the others.)
+        let chan: Channel<u64> = Channel::new(1);
+        let sum = sync::Atomic::new(0u64);
+        let senders: [thread::JoinHandle<()>; 4];
+        let receivers: [thread::JoinHandle<()>; 4];
+        for i in 0usize..4 {
+            senders[i] = thread::spawn(|&chan| {
+                for v in 1u64..=2000 {
+                    chan.send(v).unwrap();
+                }
+            });
+            receivers[i] = thread::spawn(|&chan, &sum| {
+                for v in chan {
+                    sum.fetch_add(v, sync::Ordering::Relaxed);
+                }
+            });
+        }
+        for t in senders { t.join().unwrap(); }
+        chan.close();
+        for t in receivers { t.join().unwrap(); }
+        chan.free();
+        assert_eq!(sum.load(sync::Ordering::Relaxed), 4 * 2001000);
     }
 
     #[test]

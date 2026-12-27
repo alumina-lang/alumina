@@ -265,7 +265,7 @@ impl ExprParser {
                     NodeKind::StaticDeclaration,
                     NodeKind::ConstDeclaration,
                     NodeKind::MacroDefinition => {
-                        segment_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(segment_scope));
+                        segment_scope = self.ctx.scopes.continue_block(segment_scope);
                         segments.push((stmt.start_byte(), segment_scope));
                         let pass1 = Pass1::new(self.ctx, segment_scope);
                         pass1.run(inner);
@@ -612,6 +612,11 @@ impl ExprParser {
                 "type arguments in expressions follow `::`, at the end: `{0}::new::<i32>()`, or as a type `let x: {0}<i32> = {0}::new();`", path
             ).unwrap().as_slice());
         }
+        // (`when T is Protocol`)
+        if span.expansion == 0 && item.kind.tag == scope::NamedItemTag::GenericParam && source[end..].starts_with(" is ") {
+            self.ctx.diag.hint(std::fmt::format!("`is` is for the type of a value, `when x is ...`; for that of a type parameter, there is `std::typing::matches::<{}, ...>()`",
+                path).unwrap().as_slice());
+        }
         // (`Point(1, 2)`)
         if span.expansion == 0 && end < source.len() && source[end] == '(' && item.kind.tag == scope::NamedItemTag::Struct {
             self.ctx.diag.hint(std::fmt::format!("the value of a struct is written with the names of its fields: `{} {{ x: 1, ... }}`",
@@ -657,6 +662,7 @@ impl ExprParser {
 
     fn find_anchor_in_parent_chain(self: &ExprParser, scope_idx: u32, name: &[u8]) -> Option<_AnchorWalk> {
         let cur = scope_idx;
+        let waiting: Option<&[u32]> = Option::none();
         loop {
             let scope = self.ctx.scopes.get(cur);
             let found = scope.items.get(&name);
@@ -667,7 +673,7 @@ impl ExprParser {
                 // target at this level (e.g. Method, Local). Keep walking up.
             }
             // Star imports use module-style lookup (no parent walk needed).
-            for import_idx in scope.star_imports {
+            for import_idx in self.ctx.scopes.star_imports_after(cur, &waiting) {
                 let imp_found = self.ctx.scopes.get(import_idx).items.get(&name);
                 if imp_found.is_some() {
                     let res = self.classify_anchor_item(imp_found.unwrap());
@@ -750,13 +756,14 @@ impl ExprParser {
             cur_scope = 0u32;
             i = 1;
         }
+        let waiting: Option<&[u32]> = Option::none();
         loop {
             let scope = self.ctx.scopes.get(cur_scope);
             let found = scope.items.get(&segments[i]);
             if found.is_none() {
                 // Try star imports
                 let imp_found_opt: Option<scope::NamedItem> = Option::none();
-                for import_idx in scope.star_imports {
+                for import_idx in self.ctx.scopes.star_imports_after(cur_scope, &waiting) {
                     let imp_found = self.ctx.scopes.get(import_idx).items.get(&segments[i]);
                     if imp_found.is_some() {
                         imp_found_opt = imp_found;

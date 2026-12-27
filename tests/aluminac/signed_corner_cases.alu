@@ -1,0 +1,39 @@
+// ALUMINAC_FLAGS: --sysroot sysroot -O2
+// BOOT_DIVERGES: the division is undefined in C
+//! Division of the smallest number by -1, and casts of enums with negative values.
+
+enum Small { Negative = -5i8, Positive = 7i8 }
+enum Large { Negative = -3000000000i64 }
+
+fn hide<T>(x: T) -> T { std::mem::read_volatile(&x) }
+
+const NEGATIVE: i64 = Small::Negative as i64;
+
+macro check($t, $min) {
+    let (min, one) = (hide($min), hide(-1 as typeof($t)));
+    assert_eq!(min / one, min);
+    assert_eq!(min % one, 0 as typeof($t));
+    assert_eq!(min / hide(2 as typeof($t)), min / 2);
+    assert_eq!(hide(7 as typeof($t)) / one, -7 as typeof($t));
+    assert_eq!(hide(-7 as typeof($t)) % hide(2 as typeof($t)), -1 as typeof($t));
+    let x = min;
+    x /= one;
+    assert_eq!(x, min);
+    x %= one;
+    assert_eq!(x, 0 as typeof($t));
+}
+
+fn main() {
+    check!(0i8, i8::min_value());
+    check!(0i16, i16::min_value());
+    check!(0i32, i32::min_value());
+    check!(0i64, i64::min_value());
+    check!(0i128, i128::min_value());
+
+    assert_eq!(hide(Small::Negative) as i32, -5);
+    assert_eq!(hide(Small::Negative) as i128, -5i128);
+    assert_eq!(hide(Small::Positive) as i64, 7i64);
+    assert_eq!(hide(Small::Negative) as f64, -5.0);
+    assert_eq!(hide(Large::Negative) as i128, -3000000000i128);
+    assert_eq!(NEGATIVE, -5i64);
+}

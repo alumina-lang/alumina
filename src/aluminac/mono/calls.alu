@@ -1,0 +1,1575 @@
+//! Calls: of functions, methods, protocol methods, `&dyn` objects and intrinsics.
+
+use mono::*;
+use mono::lower::Mono;
+use mono::bounds::*;
+use mono::coercions::*;
+use mono::constants::*;
+use mono::types::*;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::collections::Vector;
+use std::option::{Option, try};
+
+/// Whether a generic call's type arguments (after the `explicit` ones)
+/// are missing one that inference did not find and that has no default.
+fn has_uninferred_generics(self: &Mono, def: &FnDef, type_args: &[&IrTy], explicit: usize) -> bool {
+    for (i, param) in def.generic_params.iter().enumerate() {
+        if i < explicit || param.default_ty.is_some() {
+            continue;
+        }
+        let found = i < self.inferred_found.len() && self.inferred_found[i];
+        if i >= type_args.len() || (type_args[i].is_void() && !found) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Report a call whose type arguments do not follow from its use (`receiver`
+/// tells how many parameters are not for `expr`'s arguments): maybe it does
+/// not have all arguments.
+fn uninferred_call(self: &mut Mono, def: &FnDef, expr: &Expr, receiver: usize) -> &IrExpr {
+    let params = std::cmp::max(def.params.len(), receiver) - receiver;
+    let args = expr.args().len();
+    let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+    if !tuple_args && !def.is_variadic && args != params {
+        return self.wrong_arg_count(expr.span, params, args, def.span);
+    }
+    self.type_hint_required(expr.span)
+}
+
+/// Lower `arg`, an argument of `call`, which calls `def`, for a parameter
+/// of a type.
+fn lower_argument(self: &mut Mono, call: &Expr, def: &FnDef, arg: &Expr, expected_ty: &IrTy) -> &IrExpr {
+    let val = self.lower_expr_adapted(arg, expected_ty);
+    let coerced = self.try_coerce(val, expected_ty);
+    if coerced.is_some() {
+        return coerced.unwrap();
+    }
+    let hint = hints::argument(self, call, def, arg, val.ty, expected_ty);
+    self.report_mismatch(val.ty, expected_ty, arg.span, if hint.is_some() { hint } else { hints::mismatch(self, arg, val.ty, expected_ty) })
+}
+
+// Try to call an operator overload for a binary comparison on struct types.
+// Looks up the appropriate method (equals, less_than, etc.) directly on the type's scope,
+// creates references to both operands, and emits a call.
+// Look up a method by name in a type's scope and return its FnDef if found.
+fn find_method_in_scope(self: &mut Mono, ty: &IrTy, method_name: &[u8]) -> Option<&FnDef> {
+    let scope_idx = self.method_scope(ty);
+    if scope_idx == 0u32 {
+        return Option::none();
+    }
+
+    let method_item = self.ctx.scopes.get(scope_idx).items.get(&method_name);
+    let item = method_item?;
+    let fn_id_val = if item.kind.tag == scope::NamedItemTag::Method {
+        item.kind.id2()._value
+    } else if item.kind.tag == scope::NamedItemTag::Function {
+        item.kind.id()._value
+    } else {
+        return Option::none();
+    };
+
+    self.ctx.fn_defs.get(&fn_id_val)
+}
+
+// Call a method on a type, monomorphizing it with the type's type args.
+fn call_method_on_type(self: &mut Mono, def: &FnDef, ty: &IrTy, ir_lhs: &IrExpr, ir_rhs: &IrExpr, ret_ty: &IrTy) -> &IrExpr {
+    let caller_type_map = self.enter_type(ty);
+    defer self.leave_type(caller_type_map);
+
+    // The type's scope has the mixin info.
+    let scope_idx = self.method_scope(ty);
+
+    // Mixin'd protocol methods (e.g. Equatable's `not_equals` reached via
+    // `mixin Equatable<RangeFull<T>>`) take the protocol's generic args,
+    // not the impl struct's own type args. Resolve them from the mixin
+    // AST args, mapping the impl's generic-param ids to the struct's
+    // concrete type args.
+    let mixin_args_opt: Option<&[&Ty]> = if scope_idx != 0u32 {
+        self.ctx.scopes.get_mixin_type_args(scope_idx, def.id._value)
+    } else {
+        Option::none()
+    };
+
+    let type_args: &[&IrTy] = if mixin_args_opt.is_some() {
+        let ast_args = mixin_args_opt.unwrap();
+        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, def.id._value);
+        if impl_gp_ids.is_some() {
+            let ids = impl_gp_ids.unwrap();
+            for i in 0usize..std::cmp::min(ids.len(), ty.type_args().len()) {
+                self.type_map.insert(ids[i]._value, ty.type_args()[i]);
+            }
+            if ty.tag == IrTyTag::Tuple && ids.len() == 1 {
+                // Tuple's impl is `impl tuple<Tup: Tuple>` — the single
+                // impl-generic Tup binds to the whole tuple type.
+                self.type_map.insert(ids[0]._value, ty);
+            }
+        }
+        let resolved = self.resolve_types(ast_args);
+        // Bind protocol generics (Self + others) via type_map; the
+        // remaining slots after that are the method's own generics that
+        // mono_function will assign positionally to def.generic_params.
+        let consumed = self.bind_proto_generics(def, resolved);
+        resolved[consumed..] as &[&IrTy]
+    } else {
+        // Infer from the operands, as for an ordinary call. Generics that
+        // appear in no parameter fall back positionally to the receiver
+        // struct's own type args (an `impl Foo<T>` method's T).
+        let operand_ty = self.ctx.make_ptr_ty(ty, true);
+        self.infer_type_args_from_ir(def, &[operand_ty, operand_ty], ty.type_args())
+    };
+
+    // For protocol methods, also bind Self in type_map to the underlying type
+    // so calls like `Self::equals(...)` inside default method bodies resolve.
+    let self_id_opt = self.ctx.proto_method_self_id.get(&def.id._value);
+    if self_id_opt.is_some() {
+        self.type_map.insert(self_id_opt.unwrap(), ty);
+    }
+
+    let fn_idx = self.mono_function(def, type_args);
+    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+
+    let args = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    args[0] = self.mk_ref(ir_lhs, true);
+    args[1] = self.mk_ref(ir_rhs, true);
+    let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+    self.mk_call(fn_ref, args, ret_ty)
+}
+
+// Lower a deferred call: T::method(args) where T was a generic type param or type alias.
+// At mono time, T has been resolved to a concrete type via type_map or type_aliases.
+/// The type a deferred path (`T::f`) is on: the generic parameter's
+/// argument, or a type alias's target.
+fn defered_target(self: &mut Mono, defered: &Expr) -> Option<&IrTy> {
+    let concrete_ty: &IrTy = self.ctx.void_ty;
+    let resolved = self.type_map.get(&defered.id()._value);
+    if resolved.is_some() {
+        concrete_ty = resolved.unwrap();
+    } else {
+        // Try type alias
+        let ta = self.ctx.type_aliases.get(&defered.id()._value);
+        if ta.is_some() {
+            let alias = ta.unwrap();
+            // Save and clear the alias's generic params from type_map so resolve
+            // produces void slots for type inference. Without this, stale type_map
+            // entries from prior monomorphizations would pollute the resolution
+            // (e.g. Result<T> resolving T to usize instead of u8).
+            let saved_params = self.ctx.arena.alloc_slice::<&IrTy>(alias.generic_params.len());
+            let had_params = self.ctx.arena.alloc_slice::<bool>(alias.generic_params.len());
+            for gi in 0usize..alias.generic_params.len() {
+                let gp_id = alias.generic_params[gi].id._value;
+                let old = self.type_map.get(&gp_id);
+                if old.is_some() {
+                    saved_params[gi] = old.unwrap();
+                    had_params[gi] = true;
+                    self.type_map.remove(&gp_id);
+                } else {
+                    had_params[gi] = false;
+                }
+            }
+            // As in alumina-boot, `Alias::f` is the target's `f` with its
+            // generic parameters inferred afresh: the alias's arguments
+            // are not applied (so with `type Result<T> = Result<T, Error>`,
+            // `Result::ok(())` can still be a `Result<(), fmt::Error>`).
+            let target = if alias.target.tag == TyTag::Generic { alias.target.inner() } else { alias.target };
+            // (`Vector::new()`: its arguments are inferred.)
+            concrete_ty = if target.tag == TyTag::Named {
+                self.resolve_named_type(ItemRef { id: target.id() }, &[])
+            } else {
+                self.resolve_type(target)
+            };
+            // Restore saved type_map entries
+            for gi in 0usize..alias.generic_params.len() {
+                if had_params[gi] {
+                    self.type_map.insert(alias.generic_params[gi].id._value, saved_params[gi]);
+                }
+            }
+        } else {
+            return Option::none();
+        }
+    }
+    Option::some(concrete_ty)
+}
+
+/// `T::f` as a value: a path to the associated function.
+fn lower_defered_value(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let target = self.defered_target(expr);
+    let def = if target.is_some() { self.find_method_in_scope(target.unwrap(), expr.str_val()) } else { Option::none() };
+    if def.is_none() {
+        self.emit_diag(diagnostics::CodeDiagnostic::unresolved_function(expr.span, expr.str_val()));
+        return self.mk_error();
+    }
+    let path = *expr;
+    path.tag = ExprTag::FnRef;
+    path._data.id_ref.id = def.unwrap().id;
+    path._data.id_ref.id2 = Id { _value: 0 };
+    self.lower_variable(self.ctx.arena.alloc(path))
+}
+
+fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
+    let defered = expr.lhs();
+    let method_name = defered.str_val();
+    let concrete_ty = self.defered_target(defered)?;
+
+    // Find the method on the concrete type
+    let method_def = self.find_method_in_scope(concrete_ty, method_name);
+    let def = method_def?;
+
+    let caller_type_map = self.enter_type(concrete_ty);
+    defer self.leave_type(caller_type_map);
+
+    // Build type args from the concrete type's struct type args.
+    // Only use them when the count matches the method's generic params,
+    // indicating the method's generics correspond to the struct's type params
+    // (e.g. `impl Option<T> { fn foo(self: &Option<T>) }`).
+    // When counts differ, the method has its own generic params independent
+    // of the struct (e.g. `impl Option { fn transpose<T, E>(...) }`).
+    let method_type_args: &[&IrTy] = &[];
+    if concrete_ty.type_args().len() == def.generic_params.len() {
+        method_type_args = concrete_ty.type_args();
+    }
+
+    // Handle turbofish type args on the call itself (e.g. T::method::<U>(args))
+    if expr.type_args().len() > 0 {
+        let extra = self.ctx.arena.alloc_slice::<&IrTy>(method_type_args.len() + expr.type_args().len());
+        for i in 0usize..method_type_args.len() {
+            extra[i] = method_type_args[i];
+        }
+        for i in 0usize..expr.type_args().len() {
+            extra[method_type_args.len() + i] = self.resolve_type(expr.type_args()[i]);
+        }
+        method_type_args = extra;
+    }
+
+    // Pad method_type_args with void if shorter than needed, so inference
+    // can fill in the missing generic params.
+    if method_type_args.len() < def.generic_params.len() {
+        let padded = self.ctx.arena.alloc_slice::<&IrTy>(def.generic_params.len());
+        for i in 0usize..method_type_args.len() {
+            padded[i] = method_type_args[i];
+        }
+        for i in method_type_args.len()..def.generic_params.len() {
+            padded[i] = self.ctx.void_ty;
+        }
+        method_type_args = padded as &[&IrTy];
+    }
+
+    // The rest are inferred from the call (those the type implies and
+    // those given explicitly bound first).
+    if method_type_args.iter().any(|e: &IrTy| -> bool { e.is_void() }) {
+        let inf = mono::infer::Inference::new(self, def.generic_params);
+        for (i, ty) in method_type_args.iter().enumerate() {
+            if !ty.is_void() {
+                inf.bind(i, ty);
+            }
+        }
+        let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+        self.caller_type_map = caller_type_map;
+        mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
+        self.caller_type_map = Option::none();
+        for (i, param) in def.generic_params.iter().enumerate() {
+            if !inf.found[i] && param.default_ty.is_none() {
+                return Option::some(self.uninferred_call(def, expr, 0));
+            }
+        }
+        method_type_args = inf.types;
+    }
+
+    // For mixin'd protocol methods on a known receiver type (e.g.
+    // `T::infinity()` where T resolves to f64), bind the protocol's
+    // generics from the receiver's scope's mixin args. Without this,
+    // static calls with no args (no receiver to infer Self from) leave
+    // Self unbound and the body lowers to void. Mirrors the cfg(boot)-side
+    // dispatch in lower_call's non-generic-fn branch.
+    let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
+    if proto_gp_ids_opt.is_some() {
+        let receiver_scope_idx = self.method_scope(concrete_ty);
+        if receiver_scope_idx != 0u32 {
+            let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(receiver_scope_idx, def.id._value);
+            if mixin_ast_args.is_some() {
+                let ast_args = mixin_ast_args.unwrap();
+                // Walk the mixin's first AST arg against the receiver
+                // type and bind every placeholder encountered. See
+                // `bind_placeholders_from_ast_vs_ir` for why this is
+                // more robust than looking up impl_generic_param_ids:
+                // the parser creates fresh placeholder ids while
+                // parsing the mixin's protocol type-args, so those
+                // ids don't always match the impl block's gp ids.
+                if ast_args.len() > 0 {
+                    self.bind_placeholders_from_ast_vs_ir(ast_args[0], concrete_ty);
+                }
+                let resolved = self.resolve_types(ast_args);
+                let _ = self.bind_proto_generics(def, resolved);
+            }
+        }
+    }
+
+    let fn_idx = self.mono_function(def, method_type_args);
+    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+    self.leave_type(caller_type_map);
+    caller_type_map = Option::none();
+
+    // Lower call arguments, coercing to parameter types
+    let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+    for i in 0usize..expr.args().len() {
+        if i < ir_fn.params.len() {
+            call_args[i] = self.lower_expr_coerced(expr.args()[i], ir_fn.params[i].ty);
+        } else {
+            call_args[i] = self.lower_expr(expr.args()[i]);
+        }
+    }
+
+    let fn_ref = IrFnRef {
+        id: ir_fn.id,
+        mangled_name: ir_fn.mangled_name,
+    };
+    Option::some(self.mk_call(fn_ref, call_args, ir_fn.return_type))
+}
+
+// Resolve a method call on a known IR type, returning the call result
+fn resolve_method_call_on_type(self: &mut Mono, ty: &IrTy, method_name: &[u8], self_arg: &IrExpr, args: &[&IrExpr]) -> Option<&IrExpr> {
+    let resolved_ty = ty;
+    if resolved_ty.tag == IrTyTag::Pointer {
+        resolved_ty = resolved_ty.inner();
+    }
+    let scope_idx = self.method_scope(resolved_ty);
+    let method_type_args: &[&IrTy] = &[];
+    if resolved_ty.tag != IrTyTag::Slice {
+        method_type_args = resolved_ty.type_args();
+    } else if scope_idx != 0 {
+        let type_args = self.ctx.arena.alloc_slice::<&IrTy>(1);
+        type_args[0] = self.ctx.make_ptr_ty(resolved_ty.inner(), false);
+        method_type_args = type_args;
+    }
+    if scope_idx == 0u32 {
+        return Option::none();
+    }
+
+    let method_item = self.ctx.scopes.get(scope_idx).items.get(&method_name);
+    let item = method_item?;
+
+    let fn_id = switch item.kind.tag {
+        NamedItemTag::Function => item.kind.id(),
+        NamedItemTag::Method => item.kind.id2(),
+        _ => {
+            return Option::none();
+        }
+    };
+
+    let fn_def = self.ctx.fn_defs.get(&fn_id._value);
+    let def = fn_def?;
+
+    let caller_types = self.enter_type(resolved_ty);
+    defer self.leave_type(caller_types);
+
+    // The protocol bindings are for instantiating this method only (see
+    // try_lower_method_call).
+    let caller_type_map = self.type_map.clone();
+
+    // For mixin'd methods, resolve the mixin's type args.
+    // The mixin type args contain Placeholder refs to the IMPL's generic params,
+    // so we must map those impl param IDs to concrete types from the struct's type_args.
+    let mixin_args = self.ctx.scopes.get_mixin_type_args(scope_idx, fn_id._value);
+    if mixin_args.is_some() {
+        let ast_args = mixin_args.unwrap();
+        // Same AST-vs-IR placeholder binding as in try_lower_method_call —
+        // the impl-gp-ids fallback doesn't reliably catch the placeholder
+        // ids the mixin AST actually uses (see bind_placeholders_from_ast_vs_ir).
+        if ast_args.len() > 0 {
+            self.bind_placeholders_from_ast_vs_ir(ast_args[0], resolved_ty);
+        }
+        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
+        if impl_gp_ids.is_some() {
+            let ids = impl_gp_ids.unwrap();
+            for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
+                self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
+            }
+        }
+        let resolved = self.resolve_types(ast_args);
+        // Bind protocol generics (Self + others) from the mixin's args via
+        // type_map; what remains is the method's own.
+        let consumed = self.bind_proto_generics(def, resolved);
+        method_type_args = resolved[consumed..];
+    }
+
+    // For protocol methods, also set Self type from resolved_ty (covers
+    // direct-call paths where there is no mixin info recording Self).
+    let self_id_opt = self.ctx.proto_method_self_id.get(&fn_id._value);
+    if self_id_opt.is_some() {
+        self.type_map.insert(self_id_opt.unwrap(), resolved_ty);
+    }
+
+    // Infer type args from self parameter if the method has its own generics
+    let all_type_args = method_type_args;
+    if def.generic_params.len() > 0 {
+        let inf = mono::infer::Inference::new(self, def.generic_params);
+        // Infer from self parameter
+        if def.params.len() > 0 {
+            let self_param_ty = def.params[0].ty;
+            let self_arg_ty = self_arg.ty;
+            // Strip matching pointer/ref layers for unification
+            while self_param_ty.tag == TyTag::Pointer && self_arg_ty.tag == IrTyTag::Pointer {
+                self_param_ty = self_param_ty.inner();
+                self_arg_ty = self_arg_ty.inner();
+            }
+            // Also strip IR pointer if AST is not a pointer (autoref will handle it)
+            while self_param_ty.tag != TyTag::Pointer && self_arg_ty.tag == IrTyTag::Pointer {
+                self_arg_ty = self_arg_ty.inner();
+            }
+            inf.unify(self, self_param_ty, self_arg_ty);
+        }
+        let arg_tys = self.ctx.arena.alloc_slice::<&IrTy>(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            arg_tys[i] = arg.ty;
+        }
+        let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
+        mono::infer::infer_from_types(self, &inf, params, arg_tys, method_type_args);
+        all_type_args = inf.types;
+    }
+
+    let fn_idx = self.mono_function(def, all_type_args);
+    self.type_map.free();
+    self.type_map = caller_type_map;
+    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+
+    // Build call args: self_arg + args
+    let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(1 + args.len());
+    // Autoref/autoderef self_arg to match method's self parameter
+    let self_param_ty = if ir_fn.params.len() > 0 { ir_fn.params[0].ty } else { self_arg.ty };
+    call_args[0] = self.autoref(self_arg, self_param_ty);
+    for i in 0usize..args.len() {
+        call_args[1 + i] = args[i];
+    }
+
+    let fn_ref = IrFnRef {
+        id: ir_fn.id,
+        mangled_name: ir_fn.mangled_name,
+    };
+    Option::some(self.mk_call(fn_ref, call_args, ir_fn.return_type))
+}
+
+/// A `dyn` value with the same protocols but different mutability.
+fn rebuild_dyn(self: &mut Mono, val: &IrExpr, target: &IrTy) -> &IrExpr {
+    // { let tmp = val; dyn { _ptr: tmp._ptr as &void, _vtable: tmp._vtable } }
+    let tmp_id = self.ctx.id_gen.next_id();
+    self.local_defs.push(IrLocalDef { id: tmp_id, ty: val.ty, name: "_dyn", span: val.span });
+    let fields = val.ty.struct_ref().fields;
+    let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    items[0] = self.mk_cast(self.mk_field(self.mk_local(tmp_id, val.ty), 0u32, fields[0].ty),
+        target.struct_ref().fields[0].ty);
+    items[1] = self.mk_field(self.mk_local(tmp_id, val.ty), 1u32, fields[1].ty);
+    let lit = IrExpr::void_expr(target);
+    lit.tag = IrTag::StructLit;
+    lit._data.struct_lit.ir_ty = target;
+    lit._data.struct_lit.items = items;
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    stmts[0] = self.mk_let(tmp_id, val.ty, val);
+    stmts[1] = self.alloc(lit);
+    self.mk_block(stmts)
+}
+
+/// Lower a method call on a `dyn Proto` value to vtable dispatch.
+///
+/// `ir_obj` is the dyn struct value (the call's receiver). Builds:
+///   - a typed fn-pointer for `dyn_val._ptr` + `dyn_val._vtable[idx]`,
+///   - a Call with (data_ptr, args...) where data_ptr = dyn_val._ptr.
+///
+/// Returns None if the method isn't found in any of the dyn's protocols
+/// (caller falls back to the historical Unreachable lowering).
+fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
+                          dyn_struct_ty: &IrTy, method_name: &[u8]) -> Option<&IrExpr> {
+    let type_args = dyn_struct_ty.struct_ref().type_args;
+    if type_args.len() < 1 {
+        return Option::none();
+    }
+    let protos_tuple = type_args[0];
+    if protos_tuple.tag != IrTyTag::Tuple {
+        return Option::none();
+    }
+
+    // Find the method's index in the concatenated method list across protos,
+    // and recover the protocol method's FnDef for its signature.
+    let method_idx: usize = 0;
+    let proto_method_def: Option<&FnDef> = Option::none();
+    let method_proto: &IrTy = self.ctx.void_ty;
+    let method_proto_def: &ProtocolDef = null;
+    let cumulative: usize = 0;
+    let elems = protos_tuple.elems();
+    for proto_ty in elems.iter() {
+        if proto_ty.tag != IrTyTag::Protocol { continue; }
+        let pdef = self.ctx.protocol_defs.get(&proto_ty.proto_id());
+        if pdef.is_none() { continue; }
+        let proto = pdef.unwrap();
+        for mi in 0usize..proto.methods.len() {
+            if proto.methods[mi].name == method_name {
+                method_idx = cumulative + mi;
+                proto_method_def = Option::some(&proto.methods[mi]);
+                method_proto = proto_ty;
+                method_proto_def = proto;
+                break;
+            }
+        }
+        if proto_method_def.is_some() { break; }
+        cumulative += proto.methods.len();
+    }
+    if proto_method_def.is_none() {
+        return Option::none();
+    }
+    let proto_method = proto_method_def.unwrap();
+    // (Its first parameter is the receiver.)
+    let params = proto_method.params.len() - 1;
+    if expr.args().len() != params {
+        return Option::some(self.wrong_arg_count(expr.span, params, expr.args().len(), proto_method.span));
+    }
+
+    let self_ty = proto_method.params[0].ty;
+    if type_args.len() > 1 && type_args[1].is_const() && self_ty.tag == TyTag::Pointer && !self_ty.is_const() {
+        let mutable = self.ctx.arena.alloc_slice_copy::<&IrTy>(type_args);
+        mutable[1] = self.ctx.make_ptr_ty(type_args[1].inner(), false);
+        let dyn_def = self.ctx.struct_defs.get(&dyn_struct_ty.struct_ref().id._value).unwrap();
+        self.emit_diag(diagnostics::CodeDiagnostic::type_mismatch(expr.lhs().lhs().span,
+            self.ir_type_name(self.mono_struct(dyn_def, mutable)), self.ir_type_name(dyn_struct_ty)));
+        return Option::some(self.mk_error());
+    }
+
+    // The dyn struct value: deref if ir_obj is a pointer.
+    let dyn_val = if ir_obj.ty.tag == IrTyTag::Pointer {
+        self.mk_deref(ir_obj, dyn_struct_ty)
+    } else {
+        ir_obj
+    };
+    // (Both of its fields are used, but it is evaluated once.)
+    let receiver: Option<&IrExpr> = Option::none();
+    if !dyn_val.is_pure() {
+        let (define, local) = self.temporary("_dyn", dyn_val);
+        receiver = Option::some(define);
+        dyn_val = local;
+    }
+
+    // Field 0 = _ptr (void pointer); field 1 = _vtable (&fn()).
+    let void_ty = self.ctx.void_ty;
+    let void_ptr_ty = self.ctx.make_ptr_ty(void_ty, true);
+    let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], void_ty);
+    let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
+
+    let data_ptr = self.mk_field(dyn_val, 0u32, void_ptr_ty);
+    let vtable_ptr = self.mk_field(dyn_val, 1u32, opaque_fn_ptr_ty);
+
+    // Index into vtable: `vtable_ptr[method_idx]` — the fn pointer slot.
+    let idx_lit = self.mk_int_lit(self.ctx.usize_ty, method_idx as u64);
+    let fn_at_idx = self.mk_index(vtable_ptr, idx_lit, opaque_fn_ty);
+
+    // Build the typed fn pointer signature for the call. proto_method
+    // has self: &Self + extra params. Substitute Self → &void at the
+    // type level by using void_ptr_ty for the first param.
+    let n_call_args = expr.args().len();
+    let n_params: usize = 1usize + n_call_args;
+    let typed_param_tys = self.ctx.arena.alloc_slice::<&IrTy>(n_params);
+    typed_param_tys[0] = void_ptr_ty;
+    // The signature is the protocol's with its parameters bound to the
+    // `dyn` protocol's arguments (e.g. `T = i32` in `Iterator<Self, i32>`).
+    let outer_type_map = self.type_map;
+    self.type_map = outer_type_map.clone();
+    let proto_args = method_proto.proto_type_args();
+    for (i, param) in method_proto_def.generic_params.iter().enumerate() {
+        if i < proto_args.len() {
+            self.type_map.insert(param.id._value, proto_args[i]);
+        }
+    }
+    // Resolve the proto method's tail params using the current type_map.
+    // proto_method.params[0] is `self: &Self` — skip; resolve the rest.
+    for ai in 0usize..n_call_args {
+        let param_idx = 1usize + ai;
+        typed_param_tys[param_idx] = self.resolve_type(proto_method.params[param_idx].ty);
+    }
+    let ret_ty = self.resolve_type(proto_method.return_type);
+    self.type_map.free();
+    self.type_map = outer_type_map;
+    let typed_fn_ty = self.ctx.make_fn_ptr_ty(typed_param_tys, ret_ty);
+
+    // Cast the opaque fn ptr to the typed signature.
+    let typed_fn = self.mk_cast(fn_at_idx, typed_fn_ty);
+
+    // Build call args: [data_ptr, lowered_args...].
+    let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(n_params);
+    call_args[0] = data_ptr;
+    for ai in 0usize..n_call_args {
+        let dst_idx: usize = 1usize + ai;
+        call_args[dst_idx] = self.lower_expr_coerced(expr.args()[ai], typed_param_tys[dst_idx]);
+    }
+
+    // Build IrTag::Call with an indirect call target (callee = typed_fn).
+    let call_e = IrExpr::void_expr(ret_ty);
+    call_e.tag = IrTag::Call;
+    call_e._data.call.call_target = IrCallTarget {
+        tag: CallKind::Indirect,
+        fn_ref: IrFnRef::empty(),
+        callee: typed_fn,
+    };
+    call_e._data.call.items = call_args;
+    let call = self.alloc(call_e);
+    if receiver.is_none() {
+        return Option::some(call);
+    }
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    stmts[0] = receiver.unwrap();
+    stmts[1] = call;
+    Option::some(self.mk_block(stmts))
+}
+
+/// Build a vtable for `impl_ty` against the protocols in `protos_tuple`,
+/// emit it as a private const global, and return an IrExpr that evaluates
+/// to `&VTABLE[0]` (the start of the array) cast to `&fn()`. Caches by
+/// (protos_tuple ptr, impl_ty ptr) so repeated coercions reuse the same
+/// vtable global.
+///
+/// The vtable is laid out as `[fn(); total_methods]` where the methods
+/// from each protocol appear in the order they're declared in the
+/// protocol, concatenated in the order of the protos tuple. Each entry
+/// is the impl's typed function pointer, bitcast to opaque `fn()`.
+///
+/// None if the protos tuple has no recognisable protocol entries (the
+/// caller falls back to a null vtable).
+fn build_dyn_vtable_ref(self: &mut Mono, impl_ty: &IrTy, protos_tuple: &IrTy) -> Option<&IrExpr> {
+    if protos_tuple.tag != IrTyTag::Tuple {
+        return Option::none();
+    }
+    if self.dyn_protocols(impl_ty).is_some() {
+        // (A `dyn` of a `dyn`: its functions would dispatch virtually.)
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(self.type_span,
+            "indirect `dyn` pointers are not supported"));
+        return Option::none();
+    }
+    // Cache key: pointer-identity of protos_tuple + impl_ty.
+    let cache_key = (protos_tuple as &void as usize, impl_ty as &void as usize);
+    let cached = self.ctx.dyn_vtable_cache.get(&cache_key);
+    if cached.is_some() {
+        return cached;
+    }
+
+    // Opaque `fn()` element type for the vtable array.
+    let opaque_fn_ty = self.ctx.make_fn_ptr_ty(&[], self.ctx.void_ty);
+
+    let outer_types = self.enter_type(impl_ty);
+    defer self.leave_type(outer_types);
+
+    // Collect a fn pointer for each method in each protocol of the tuple.
+    let entries: Vector<&IrExpr> = Vector::new();
+    defer entries.free();
+
+    for proto_ty in protos_tuple.elems().iter() {
+        if proto_ty.tag != IrTyTag::Protocol {
+            continue;
+        }
+        let proto_id = proto_ty.proto_id();
+        let proto_def_opt = self.ctx.protocol_defs.get(&proto_id);
+        if proto_def_opt.is_none() {
+            continue;
+        }
+        let proto = proto_def_opt.unwrap();
+
+        // The protocol, of this type.
+        let proto_args = self.ctx.arena.alloc_slice_copy::<&IrTy>(proto_ty.proto_type_args());
+        if !proto_args.is_empty() {
+            proto_args[0] = impl_ty;
+        }
+        let mismatch = self.protocol_mismatch(impl_ty, proto, proto_args);
+        if mismatch.is_some() {
+            self.report_protocol_mismatch(impl_ty, self.ctx.make_protocol_ty(proto_id, proto_args), mismatch.unwrap(), self.type_span);
+            return Option::none();
+        }
+
+        for proto_method in proto.methods.iter_ref() {
+            let fn_def = self.method_def(impl_ty, proto_method.name).unwrap();
+            let matched = self.protocol_method_args(fn_def, proto_method, proto, proto_args);
+            if matched.is_err() {
+                // (Already reported, by the conversion to the `dyn` type.)
+                return Option::none();
+            }
+            let type_args = matched.unwrap();
+            let own = if fn_def.id._value == proto_method.id._value { 0usize } else { fn_def.generic_params.len() };
+            let method_type_args = type_args[..own];
+            self.bind_proto_generics(fn_def, type_args[own..]);
+
+            // Self may be referenced indirectly by the impl's method body
+            // (e.g. `Self::foo(...)`). The proto-method case binds it via
+            // `bind_proto_generics`; for plain impl methods, also wire it
+            // up so legacy default-body code keeps resolving.
+            let self_id_opt = self.ctx.proto_method_self_id.get(&fn_def.id._value);
+            if self_id_opt.is_some() {
+                self.type_map.insert(self_id_opt.unwrap(), impl_ty);
+            }
+
+            let fn_idx = self.mono_function(fn_def, method_type_args);
+            let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+            let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+
+            // Build a typed FnRef expr, then cast to opaque fn().
+            // Compute the typed FnPointer type from ir_fn's params + return.
+            let typed_param_tys = self.ctx.arena.alloc_slice::<&IrTy>(ir_fn.params.len());
+            for pp in 0usize..ir_fn.params.len() {
+                typed_param_tys[pp] = ir_fn.params[pp].ty;
+            }
+            let typed_fn_ty = self.ctx.make_fn_ptr_ty(typed_param_tys, ir_fn.return_type);
+
+            let fn_ref_expr = self.alloc(IrExpr::of_fn(typed_fn_ty, fn_ref));
+
+            // Cast to opaque fn() and push.
+            entries.push(self.mk_cast(fn_ref_expr, opaque_fn_ty));
+        }
+    }
+
+    if entries.len() == 0usize {
+        return Option::none();
+    }
+
+    // Build the array literal initializer.
+    let arr_items = self.ctx.arena.alloc_slice_copy::<&IrExpr>(entries.as_slice());
+    let arr_ty = self.ctx.arena.alloc(IrTy::mk_array(opaque_fn_ty, arr_items.len())) as &IrTy;
+    let arr_lit_expr = self.alloc(IrExpr::list(IrTag::ArrayLit, arr_ty, arr_items));
+
+    // The address of the array (which is also the address of element 0)
+    // is what dyn._vtable should hold; cast to &fn() so callers can do
+    // pointer arithmetic.
+    let arr_addr = self.mk_ref(self.mk_const_global("_dyn_vtable", arr_ty, arr_lit_expr), true);
+    let opaque_fn_ptr_ty = self.ctx.make_ptr_ty(opaque_fn_ty, true);
+    let result = self.mk_cast(arr_addr, opaque_fn_ptr_ty);
+
+    self.ctx.dyn_vtable_cache.insert(cache_key, result);
+    Option::some(result)
+}
+
+/// Call the lang-item function `name` (e.g. `slice_index`) with explicit
+/// type args. None if the sysroot does not define it.
+fn call_lang_fn(self: &mut Mono, name: &[u8], type_args: &[&IrTy], args: &[&IrExpr], span: Span) -> Option<&IrExpr> {
+    let fn_id = self.ctx.get_lang_item(name)?;
+    let def = self.ctx.fn_defs.get(&fn_id)?;
+    let fn_idx = self.mono_function(def, type_args);
+    let ir_fn = self.ctx.ir_functions[fn_idx];
+    if ir_fn.params.len() != args.len() {
+        return Option::none();
+    }
+    let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(args.len());
+    for i in 0usize..args.len() {
+        ir_args[i] = self.check_and_coerce(args[i], ir_fn.params[i].ty, span);
+    }
+    let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+    Option::some(self.track_call(self.mk_call(fn_ref, ir_args, ir_fn.return_type), span))
+}
+
+/// A call at `span` of a `#[track_caller]` function as one that passes
+/// its location; other calls as they are.
+fn track_call(self: &mut Mono, call: &IrExpr, span: Span) -> &IrExpr {
+    let target = call.call_target();
+    if target.tag != CallKind::Direct {
+        return call;
+    }
+    let idx = self.ctx.fn_indices.get(&target.fn_ref.mangled_name);
+    if idx.is_none() || self.ctx.ir_functions[idx.unwrap()].tracked == 0 {
+        return call;
+    }
+    let tracked = &self.ctx.ir_functions[self.ctx.ir_functions[idx.unwrap()].tracked - 1];
+    let args = call.items();
+    if args.len() + 1 != tracked.params.len() {
+        return call;
+    }
+    self.mk_tracked_call(tracked, args, self.location(span))
+}
+
+fn mk_tracked_call(self: &mut Mono, tracked: &IrFunction, args: &[&IrExpr], location: &IrExpr) -> &IrExpr {
+    let all = self.ctx.arena.alloc_slice::<&IrExpr>(args.len() + 1);
+    args.copy_to_nonoverlapping(&all[0]);
+    all[args.len()] = location;
+    self.mk_call(IrFnRef { id: tracked.id, mangled_name: tracked.mangled_name }, all, tracked.return_type)
+}
+
+/// The location of the code at `span`, for a `#[track_caller]` function
+/// that it calls: a pointer to a file, line and column. In another such
+/// function, it is the location of the call of that one.
+fn location(self: &mut Mono, span: Span) -> &IrExpr {
+    if self.caller_location.is_some() {
+        return self.caller_location.unwrap();
+    }
+    let cache_key = (span.file_id, span.start, span.expansion);
+    let cached = self.ctx.locations.get(&cache_key);
+    if cached.is_some() {
+        return cached.unwrap();
+    }
+    let (file, line, column) = self.ctx.diag.location(span);
+    let ty = self.location_type().inner();
+    let name = IrExpr::void_expr(ty.elems()[0]);
+    name.tag = IrTag::StringLit;
+    name._data.lit.str_val = file;
+    let items = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+    items[0] = self.alloc(name);
+    items[1] = self.mk_int_lit(ty.elems()[1], line as u64);
+    items[2] = self.mk_int_lit(ty.elems()[2], column as u64);
+    let place = self.mk_const_global("_location", ty, self.alloc(IrExpr::list(IrTag::TupleLit, ty, items)));
+    let result = self.mk_ref(place, true);
+    self.ctx.locations.insert(cache_key, result);
+    result
+}
+
+/// `&(&[u8], i32, i32)`
+fn location_type(self: &mut Mono) -> &IrTy {
+    let i32_ty = self.ctx.intern_builtin_ty(BuiltinType::I32);
+    let elems = self.ctx.arena.alloc_slice::<&IrTy>(3);
+    elems[0] = self.ctx.make_slice_ty(self.ctx.intern_builtin_ty(BuiltinType::U8), true);
+    elems[1] = i32_ty;
+    elems[2] = i32_ty;
+    self.ctx.make_ptr_ty(self.ctx.make_tuple_ty(elems), true)
+}
+
+/// Infer `def`'s type arguments by unifying its parameter types with the
+/// (already lowered) argument types. Generics that appear in no parameter
+/// fall back positionally to `fallback`, and otherwise stay unbound (void).
+fn infer_type_args_from_ir(self: &mut Mono, def: &FnDef, arg_tys: &[&IrTy], fallback: &[&IrTy]) -> &[&IrTy] {
+    let inf = mono::infer::Inference::new(self, def.generic_params);
+    mono::infer::infer_from_types(self, &inf, def.params, arg_tys, fallback);
+    inf.types
+}
+
+// Infer type arguments for a generic function call from the argument types.
+// Recursively unifies parameter types against argument types to extract
+// placeholder bindings, supporting arbitrarily nested generic types.
+fn infer_type_args(self: &mut Mono, def: &FnDef, args: &[&Expr]) -> &[&IrTy] {
+    let inf = mono::infer::Inference::new(self, def.generic_params);
+    let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+    mono::infer::infer_call(self, &inf, def.params, args, def.return_type, tuple_args, &[]);
+    self.inferred_found = inf.found;
+    if inf.found_count() > 0 {
+        inf.types as &[&IrTy]
+    } else {
+        // (None: the caller may still have other evidence.)
+        self.ctx.arena.alloc_slice::<&IrTy>(0usize)
+    }
+}
+
+// UFCS fallback: try calling a free function with the object as first argument.
+// obj.func(args) -> func(obj, args) or func(&obj, args)
+fn try_ufcs_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr, fn_id: Id) -> Option<&IrExpr> {
+    let fn_def = self.ctx.fn_defs.get(&fn_id._value);
+    let def = fn_def?;
+
+    let total_args = 1usize + expr.args().len();
+    // (What is missing may be what the type arguments follow from.)
+    let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+    if !tuple_args && !def.params.is_empty() && (total_args < def.params.len() || total_args > def.params.len() && !def.is_variadic) {
+        return Option::some(self.wrong_arg_count(expr.span, def.params.len() - 1, expr.args().len(), def.span));
+    }
+
+    // Resolve type args from explicit turbofish
+    let type_args: &[&IrTy] = &[];
+    if expr.type_args().len() > 0 {
+        let resolved = self.resolve_types(expr.type_args());
+        type_args = resolved;
+    }
+
+    // Infer type args if needed using AST-level args
+    if def.generic_params.len() > 0 && type_args.len() == 0 {
+        let ast_args = self.ctx.arena.alloc_slice::<&Expr>(total_args);
+        ast_args[0] = expr.lhs().lhs();  // Original object expression from FieldAccess
+        for i in 0usize..expr.args().len() {
+            ast_args[1 + i] = expr.args()[i];
+        }
+        type_args = self.infer_type_args(def, ast_args);
+        if self.has_uninferred_generics(def, type_args, 0) {
+            let hint = hints::receiver(self, expr, ir_obj.ty, def);
+            return Option::some(self.type_hint_required_with(expr.span, hint));
+        }
+    }
+
+    // Build IR args: use already-lowered ir_obj, lower remaining args
+    let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(total_args);
+
+    // Monomorphize and call. Use `ir_fn.return_type` rather than
+    // re-resolving `def.return_type` here: `mono_function`
+    // snapshot/restores `type_map` bindings on the def's generic params,
+    // so by this point a prior instantiation's binding may have been
+    // restored. The mono'd function's `return_type` was computed under
+    // *this* call's bindings, so it's the right thing to put on the
+    // call's IR node. Without this, `read_volatile<()>` called via
+    // UFCS after a prior `read_volatile<i32>` mono'd the body with
+    // void-return but kept the i32 binding on the call site — codegen
+    // then named the void call's result and the verifier rejected it.
+    let fn_idx = self.mono_function(def, type_args);
+    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+    ir_args[0] = if ir_fn.params.is_empty() {
+        ir_obj
+    } else {
+        let self_param_ty = ir_fn.params[0].ty;
+        self.check_and_coerce(self.autoref(ir_obj, self_param_ty), self_param_ty, expr.lhs().lhs().span)
+    };
+    // The other arguments are expected to have the parameters' types.
+    for i in 0usize..expr.args().len() {
+        ir_args[1 + i] = if i + 1 < ir_fn.params.len() {
+            self.lower_argument(expr, def, expr.args()[i], ir_fn.params[1 + i].ty)
+        } else {
+            self.lower_expr(expr.args()[i])
+        };
+    }
+    let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+    Option::some(self.mk_call(fn_ref, ir_args, ir_fn.return_type))
+}
+
+// Try to resolve a method call: obj.method(args) -> Type::method(&obj, args)
+fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
+    // expr is ExprTag::Call, expr.lhs is ExprTag::FieldAccess
+    let field_expr = expr.lhs();
+    let ir_obj = self.lower_expr(field_expr.lhs());
+    let method_name = field_expr.str_val();
+
+    // The receiver's type, through any number of pointers (auto-deref).
+    let resolved_ty = ir_obj.ty;
+    while resolved_ty.tag == IrTyTag::Pointer {
+        resolved_ty = resolved_ty.inner();
+    }
+
+    if resolved_ty.tag == IrTyTag::Struct {
+        // A `&dyn Proto` is the lang(dyn) struct: its methods are called
+        // through its vtable.
+        if self.ctx.is_lang_item(resolved_ty.struct_ref().id._value, "dyn") {
+            let dispatch = self.lower_dyn_method_call(expr, ir_obj, resolved_ty, method_name);
+            if dispatch.is_some() {
+                return dispatch;
+            }
+        }
+        // As in alumina-boot, a field takes precedence over a method of
+        // the same name: `s.f(...)` calls the field's value.
+        let (_idx, _ty, is_field) = self.resolve_field(resolved_ty, method_name);
+        if is_field {
+            return Option::none();
+        }
+    }
+
+    // (A slice's type arguments follow from the receiver: the self
+    // parameter `slice<Ptr>` gives Ptr.)
+    let method_type_args = resolved_ty.type_args();
+    let scope_idx = self.method_scope(resolved_ty);
+    let method_item = if scope_idx != 0 {
+        self.ctx.scopes.get(scope_idx).items.get(&method_name)
+    } else {
+        Option::none()
+    };
+    // (What an `impl` block only has a `use` for is no method.)
+    if method_item.is_none() || method_item.unwrap().kind.tag == NamedItemTag::UseAlias {
+        // Try a function of that name, if there is one where it is called.
+        return if field_expr.id2()._value != 0 {
+            self.try_ufcs_call(expr, ir_obj, Id { _value: field_expr.id2()._value - 1usize })
+        } else {
+            Option::none()
+        };
+    }
+    let item = method_item.unwrap();
+
+    // Get the function id
+    let fn_id = switch item.kind.tag {
+        NamedItemTag::Function => item.kind.id(),
+        NamedItemTag::Method => item.kind.id2(),
+        _ => {
+            return Option::none();
+        }
+    };
+
+    // Look up the FnDef
+    let fn_def = self.ctx.fn_defs.get(&fn_id._value);
+    let def = fn_def?;
+
+    let caller_types = self.enter_type(resolved_ty);
+
+    // The protocol bindings below are for instantiating this method only:
+    // they must not leak into the caller's context (e.g. an `IteratorExt`
+    // `T` bound for an argument's `.map(...)` becoming the `T` of the
+    // outer `.chain(...)`), so the caller's type map is restored after.
+    let caller_type_map = self.type_map.clone();
+
+    // For mixin'd methods, resolve the mixin's type args. The mixin
+    // records `proto_args` for the protocol it injects (Self + protocol's
+    // other generics, in declaration order). Bind those into `type_map`
+    // via `bind_proto_generics` and forward whatever remains as the
+    // method's own type args.
+    //
+    // The mixin type args contain Placeholder refs to the IMPL's generic
+    // params (and to the mixin's own generic params). We must first map
+    // those impl param IDs to concrete types from the struct's type_args
+    // so subsequent `resolve_type` calls produce concrete IR types.
+    let mixin_args = self.ctx.scopes.get_mixin_type_args(scope_idx, fn_id._value);
+    if mixin_args.is_some() {
+        let ast_args = mixin_args.unwrap();
+        // Unify the mixin's first AST arg (which conventionally is the
+        // shape of the impl type, e.g. `MapIterator<It,F,T,U>`) against
+        // the actual receiver IR type to bind the placeholders directly
+        // from the receiver's concrete type-args. This is more robust
+        // than `get_mixin_impl_generic_ids` because the impl block's
+        // generic-param ids stored at parse time don't always match
+        // the ids the mixin AST actually uses for placeholders (the
+        // parser creates fresh placeholder ids while parsing the
+        // mixin's protocol type-args).
+        if ast_args.len() > 0 {
+            self.bind_placeholders_from_ast_vs_ir(ast_args[0], resolved_ty);
+        }
+        // Legacy: also bind the impl_generic_param_ids list directly to
+        // the receiver's struct type_args, in case some other path
+        // depends on the same ids being bound. Cheap (4 inserts) and
+        // strictly additive.
+        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
+        if impl_gp_ids.is_some() {
+            let ids = impl_gp_ids.unwrap();
+            for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
+                self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
+            }
+        }
+        let resolved = self.resolve_types(ast_args);
+        let consumed = self.bind_proto_generics(def, resolved);
+        method_type_args = resolved[consumed..];
+    }
+
+    // Combine struct type args with method turbofish type args
+    // e.g. for Container<i32>.transform::<String>(), struct args=[i32], turbofish=[String]
+    // The function's generic_params are [K, V], so combined = [i32, String]
+    let combined_type_args = method_type_args;
+    if expr.type_args().len() > 0 {
+        let resolved_turbofish = self.resolve_types(expr.type_args());
+        if method_type_args.len() > 0 {
+            // Combine: struct type args first, then turbofish type args
+            let total = method_type_args.len() + expr.type_args().len();
+            let merged = self.ctx.arena.alloc_slice::<&IrTy>(total);
+            for j in 0usize..method_type_args.len() {
+                merged[j] = method_type_args[j];
+            }
+            for k in 0usize..expr.type_args().len() {
+                merged[method_type_args.len() + k] = resolved_turbofish[k];
+            }
+            combined_type_args = merged;
+        } else {
+            combined_type_args = resolved_turbofish;
+        }
+    }
+
+    // Infer type args from the actual call arguments (including self).
+    // For methods in non-generic impl blocks (e.g. `impl Option { fn transpose<T, E>(...) }`),
+    // the struct's type_args don't correspond to the method's generic params, so we must
+    // infer from the self parameter via recursive type unification.
+    if def.generic_params.len() > 0 {
+        let inf = mono::infer::Inference::new(self, def.generic_params);
+        // The type arguments given explicitly: after those the receiver's
+        // type implies, or all of them.
+        let explicit = combined_type_args[method_type_args.len()..];
+        let offset = if explicit.len() >= def.generic_params.len() { 0usize } else { method_type_args.len() };
+        for (i, ty) in explicit.iter().enumerate() {
+            inf.bind(offset + i, ty);
+        }
+        // The receiver, auto-(de)referenced to the self parameter's
+        // indirection.
+        if def.params.len() > 0 {
+            let self_param_ty = def.params[0].ty;
+            if self_param_ty.tag == TyTag::Pointer {
+                self_param_ty = self_param_ty.inner();
+            }
+            inf.unify(self, self_param_ty, resolved_ty);
+        }
+        let implied = combined_type_args[0..std::cmp::min(method_type_args.len(), combined_type_args.len())];
+        self.caller_type_map = caller_types;
+        let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
+        mono::infer::infer_call(self, &inf, params, expr.args(), def.return_type, false, implied);
+        self.caller_type_map = Option::none();
+
+        // A generic parameter that nothing determines needs a type hint.
+        for (i, param) in def.generic_params.iter().enumerate() {
+            if !inf.found[i] && param.default_ty.is_none() {
+                return Option::some(self.uninferred_call(def, expr, 1));
+            }
+        }
+        combined_type_args = inf.types;
+    }
+
+    // For protocol methods (from mixins), set up Self type substitution
+    let self_id_opt = self.ctx.proto_method_self_id.get(&fn_id._value);
+    if self_id_opt.is_some() {
+        self.type_map.insert(self_id_opt.unwrap(), resolved_ty);
+    }
+
+    // For protocol methods, also infer the protocol's other generics
+    // (e.g. `F` in `Formattable<Self, F>`) from the call's actual
+    // receiver and arg types. The mixin's `<...>` args may have left
+    // them unbound — see `infer_proto_generics_from_call`.
+    self.infer_proto_generics_from_call(def, ir_obj.ty, expr.args());
+
+    // Monomorphize the method with type args (for generic impls + turbofish)
+    let fn_idx = self.mono_function(def, combined_type_args);
+    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+    self.type_map.free();
+    self.type_map = caller_type_map;
+    self.leave_type(caller_types);
+
+    // Build args: &obj as first arg, then the call args
+    let total_args = 1usize + expr.args().len();
+    let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(total_args);
+
+    // Autoref/autoderef: match receiver indirection level to method's self parameter
+    // (A `&mut` self parameter needs a mutable place or pointer.)
+    let self_param_ty = if ir_fn.params.len() > 0 { ir_fn.params[0].ty } else { ir_obj.ty };
+    ir_args[0] = self.check_and_coerce(self.autoref(ir_obj, self_param_ty), self_param_ty, expr.lhs().lhs().span);
+
+    // Rest of the args
+    for i in 0usize..expr.args().len() {
+        // Propagate the parameter type as expected_type so nested call
+        // inference can solve free generics from context (e.g.
+        // `slice::empty()` infers `Ptr` from `&mut [u8]`).
+        if (1usize + i) < ir_fn.params.len() {
+            let pty = ir_fn.params[1usize + i].ty;
+            ir_args[1 + i] = self.lower_argument(expr, def, expr.args()[i], pty);
+        } else {
+            ir_args[1 + i] = self.lower_expr(expr.args()[i]);
+        }
+    }
+
+    // Build direct call
+    let fn_ref = IrFnRef { id: ir_fn.id, mangled_name: ir_fn.mangled_name };
+    Option::some(self.mk_call(fn_ref, ir_args, ir_fn.return_type))
+}
+
+fn lower_intrinsic(self: &mut Mono, name: &[u8], type_args: &[&Ty], ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
+    mono::intrinsics::lower_intrinsic(self, name, type_args, ir_type_args, expr)
+}
+
+/// A call must pass as many arguments as the function takes (at least as
+/// many for varargs functions).
+fn check_arg_count(self: &mut Mono, call: &IrExpr, expr: &Expr) {
+    let target = call.call_target();
+    let env = 0usize;
+    let declaration = Span::empty();
+    let (params, variadic) = if target.tag == CallKind::Direct {
+        let idx = self.ctx.fn_indices.get(&target.fn_ref.mangled_name);
+        if idx.is_none() { return; }
+        let f = &self.ctx.ir_functions[idx.unwrap()];
+        // (A closure's environment, its first parameter, is not counted.)
+        if f.params.len() > 0 && f.params[0].name == "__self" {
+            env = 1;
+        }
+        declaration = f.span;
+        (f.params.len(), f.is_variadic)
+    } else if target.callee.ty.tag == IrTyTag::FnPointer {
+        (target.callee.ty.elems().len(), false)
+    } else {
+        return;
+    };
+    let args = call.items().len();
+    if args == params || variadic && args > params {
+        return;
+    }
+    args -= env;
+    params -= env;
+    // (A method's receiver is not counted, as in alumina-boot.)
+    if expr.lhs().tag == ExprTag::FieldAccess && args == expr.args().len() + 1 {
+        if params == 0 {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot be called as a method"));
+            return;
+        }
+        args -= 1;
+        params -= 1;
+    }
+    self.wrong_arg_count(expr.span, params, args, declaration);
+}
+
+/// `declaration` is that of the function, if it has one.
+fn wrong_arg_count(self: &mut Mono, span: Span, expected: usize, found: usize, declaration: Span) -> &IrExpr {
+    let error = diagnostics::CodeDiagnostic::generic_error(span,
+        std::fmt::format!("expected {} argument{}, found {}", expected, if expected == 1 { "" } else { "s" }, found).unwrap().as_slice());
+    if declaration.is_empty() || self.tentative {
+        self.emit_diag(error);
+    } else {
+        let message = std::fmt::format!("the function is `{}`", self.ctx.diag.signature(declaration)).unwrap();
+        self.emit_diag_with_notes(error, &[diagnostics::CodeDiagnostic::generic_note(declaration, message.as_slice())]);
+    }
+    self.mk_error()
+}
+
+fn lower_call(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // Check for intrinsic calls first
+    if expr.lhs().tag == ExprTag::FnRef {
+        let fn_def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
+        if fn_def.is_some() {
+            let def = fn_def.unwrap();
+            if def.abi.is_some() && def.abi.unwrap() == "intrinsic" {
+                // Resolve type args for intrinsics
+                let ir_type_args = self.resolve_types(expr.type_args());
+                return self.lower_intrinsic(def.name, expr.type_args(), ir_type_args, expr);
+            }
+        }
+    }
+
+    // Check for deferred call: T::method(args) where T is a generic type param
+    if expr.lhs().tag == ExprTag::Defered {
+        let defered_result = self.lower_defered_call(expr);
+        if defered_result.is_some() {
+            return defered_result.unwrap();
+        }
+    }
+
+    // Check for method call: obj.method(args)
+    if expr.lhs().tag == ExprTag::FieldAccess {
+        let method_result = self.try_lower_method_call(expr);
+        if method_result.is_some() {
+            return method_result.unwrap();
+        }
+        // Fall through to normal field access (function pointer in struct field)
+        // Suppress field error since method error will be reported if this also fails
+        self.suppress_field_error = true;
+    }
+
+    // Turbofish-value reference to a generic const/static: `MY_CONST::<T>`.
+    // Bind the const's generic_params to the resolved type args, lower
+    // the init expression with those bindings, and (for consts) inline
+    // the const-evaluated value. For non-generic statics the normal
+    // StaticRef path handles it; we only intercept when there are
+    // generic params to substitute.
+    if expr.tag == ExprTag::TurbofishValue && expr.lhs().tag == ExprTag::StaticRef {
+        let sd_opt = self.ctx.static_defs.get(&expr.lhs().id()._value);
+        if sd_opt.is_some() && sd_opt.unwrap().generic_params.len() > 0 {
+            let type_args = self.resolve_types(expr.type_args());
+            let params = sd_opt.unwrap().generic_params;
+            return self.lower_static_ref(sd_opt.unwrap(), self.check_generic_arity(0, params, type_args, expr.span));
+        }
+    }
+
+    // Check for turbofish generic calls: func::<T>(args)
+    if expr.type_args().len() > 0 && expr.lhs().tag == ExprTag::FnRef {
+        // Resolve type args
+        let resolved_type_args = self.resolve_types(expr.type_args());
+
+        // Look up the function definition
+        let fn_def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
+        if fn_def.is_some() {
+            let def = fn_def.unwrap();
+
+            // Check for #[lang(slice_new)] intrinsic
+            let is_slice_new = false;
+            for attr in def.attributes {
+                if attr.tag == AttrTag::Lang && attr.str_val() == "slice_new" {
+                    is_slice_new = true;
+                }
+            }
+
+            if is_slice_new && expr.args().len() == 2 {
+                // #[lang(slice_new)] intrinsic: construct slice from (ptr, len)
+                let ir_ptr = self.lower_expr(expr.args()[0]);
+                let ir_len = self.lower_expr_coerced(expr.args()[1], self.ctx.usize_ty);
+
+                // Build proper IrTyTag::Slice type from the pointer's element type
+                let elem_ty = if ir_ptr.ty.tag == IrTyTag::Pointer {
+                    ir_ptr.ty.inner()
+                } else {
+                    self.ctx.intern_builtin_ty(BuiltinType::U8)
+                };
+                let is_const = ir_ptr.ty.is_const();
+                let slice_ty = self.ctx.make_slice_ty(elem_ty, is_const);
+
+                let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+                items[0] = ir_ptr;
+                items[1] = ir_len;
+
+                let result = IrExpr::void_expr(slice_ty);
+                result.tag = IrTag::TupleLit;
+                result._data.block.items = items;
+                return self.alloc(result);
+            }
+
+            // Explicit generic arguments are all or nothing (as in
+            // alumina-boot); only defaulted trailing ones may be left out.
+            resolved_type_args = self.check_generic_arity(0, def.generic_params, resolved_type_args, expr.span);
+
+            // If fewer explicit type args than generic params, infer the rest
+            let call_ta = resolved_type_args;
+            if resolved_type_args.len() < def.generic_params.len() {
+                let full_ta = self.ctx.arena.alloc_slice::<&IrTy>(def.generic_params.len());
+                for i in 0usize..resolved_type_args.len() {
+                    full_ta[i] = resolved_type_args[i];
+                }
+                // Set up partial type map so we can resolve param types for inference
+                for i in 0usize..resolved_type_args.len() {
+                    self.type_map.insert(def.generic_params[i].id._value, resolved_type_args[i]);
+                }
+                // Infer remaining from arguments
+                let inferred = self.infer_type_args(def, expr.args());
+                for i in resolved_type_args.len()..def.generic_params.len() {
+                    let inf_idx = i;
+                    if inf_idx < inferred.len() && !inferred[inf_idx].is_void() {
+                        full_ta[i] = inferred[inf_idx];
+                    } else {
+                        full_ta[i] = self.ctx.void_ty;
+                    }
+                }
+                call_ta = full_ta;
+                if self.has_uninferred_generics(def, call_ta, resolved_type_args.len()) {
+                    return self.uninferred_call(def, expr, 0);
+                }
+            }
+
+            // Monomorphize the function with type args
+            let fn_idx = self.mono_function(def, call_ta);
+            let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+
+            // Turbofish value (func::<T> as value): produce Fn type, not a call
+            if expr.tag == ExprTag::TurbofishValue {
+                let fn_ref = IrFnRef {
+                    id: ir_fn.id,
+                    mangled_name: ir_fn.mangled_name,
+                };
+                let fn_ty = self.ctx.make_fn_ty(fn_ref);
+                return self.alloc(IrExpr::of_fn(fn_ty, fn_ref));
+            }
+
+            // Lower arguments
+            let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+            for i in 0usize..expr.args().len() {
+                if i < ir_fn.params.len() {
+                    ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
+                } else {
+                    ir_args[i] = self.lower_expr(expr.args()[i]);
+                }
+            }
+
+            let fn_ref = IrFnRef {
+                id: ir_fn.id,
+                mangled_name: ir_fn.mangled_name,
+            };
+            return self.mk_call(fn_ref, ir_args, ir_fn.return_type);
+        }
+    }
+
+    // Handle function calls by name (ExprTag::FnRef)
+    if expr.type_args().len() == 0 && expr.lhs().tag == ExprTag::FnRef {
+        let fn_def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
+        if fn_def.is_some() {
+            let def = fn_def.unwrap();
+            if def.generic_params.len() > 0 {
+                // Check for #[lang(slice_new)] intrinsic (inferred type args path)
+                let is_slice_new = false;
+                for attr in def.attributes {
+                    if attr.tag == AttrTag::Lang && attr.str_val() == "slice_new" {
+                        is_slice_new = true;
+                    }
+                }
+                if is_slice_new && expr.args().len() == 2 {
+                    let ir_ptr = self.lower_expr(expr.args()[0]);
+                    let ir_len = self.lower_expr_coerced(expr.args()[1], self.ctx.usize_ty);
+                    let elem_ty = if ir_ptr.ty.tag == IrTyTag::Pointer {
+                        ir_ptr.ty.inner()
+                    } else {
+                        self.ctx.intern_builtin_ty(BuiltinType::U8)
+                    };
+                    let is_const = ir_ptr.ty.is_const();
+                    let slice_ty = self.ctx.make_slice_ty(elem_ty, is_const);
+                    let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+                    items[0] = ir_ptr;
+                    items[1] = ir_len;
+                    return self.alloc(IrExpr::list(IrTag::TupleLit, slice_ty, items));
+                }
+
+                // Infer type args from argument types
+                // (The expected type is part of the evidence.)
+                let call_ta = self.infer_type_args(def, expr.args());
+                if self.has_uninferred_generics(def, call_ta, 0) {
+                    return self.uninferred_call(def, expr, 0);
+                }
+                if call_ta.len() > 0usize {
+                    let fn_idx = self.mono_function(def, call_ta);
+                    let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+
+                    let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+                    for i in 0usize..expr.args().len() {
+                        if i < ir_fn.params.len() {
+                            ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
+                        } else {
+                            ir_args[i] = self.lower_expr(expr.args()[i]);
+                        }
+                    }
+
+                    let fn_ref = IrFnRef {
+                        id: ir_fn.id,
+                        mangled_name: ir_fn.mangled_name,
+                    };
+                    return self.mk_call(fn_ref, ir_args, ir_fn.return_type);
+                }
+            } else {
+                // Non-generic function call: emit as CallKind::Direct
+                // For protocol methods, set up Self type from first argument
+                let self_param_opt = self.ctx.proto_method_self_id.get(&def.id._value);
+                // A *static path-call* to a mixin'd protocol method
+                // (`Type::method(args)`, e.g. `u16::parse(s)` or
+                // `f64::nan()`) — the path resolver stashed the
+                // impl_scope_idx in lhs.id2 (set in process_mixins).
+                // Self must come from the *path type* (the mixin's
+                // type-args), NOT the first value argument. This must
+                // take precedence over the first-arg heuristic below:
+                // for `u16::parse(s: &[u8])` the first-arg rule would
+                // wrongly bind Self=&[u8] (surfaced via net's
+                // address parser → parse_integer::<&[u8]>).
+                let did_mixin_self = false;
+                if self.ctx.proto_method_proto_gp_ids.get(&def.id._value).is_some()
+                    && expr.lhs().tag == ExprTag::FnRef
+                    && expr.lhs().id2()._value != 0usize {
+                    let impl_scope_idx = expr.lhs().id2()._value as u32;
+                    let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
+                    if mixin_ast_args.is_some() {
+                        let ast_args = mixin_ast_args.unwrap();
+                        let resolved = self.resolve_types(ast_args);
+                        let _ = self.bind_proto_generics(def, resolved);
+                        did_mixin_self = true;
+                    }
+                }
+                if !did_mixin_self && self_param_opt.is_some() && expr.args().len() > 0 {
+                    // Receiver-style call (e.g. UFCS / value call where
+                    // the first arg IS the receiver): infer Self from
+                    // the first argument's type.
+                    let first_arg_ir = self.lower_expr(expr.args()[0]);
+                    let self_ty = if first_arg_ir.ty.tag == IrTyTag::Pointer {
+                        first_arg_ir.ty.inner()
+                    } else {
+                        first_arg_ir.ty
+                    };
+                    self.type_map.insert(self_param_opt.unwrap(), self_ty);
+                }
+                let fn_idx = self.mono_function(def, &[]);
+                let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
+
+                let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+                for i in 0usize..expr.args().len() {
+                    if i < ir_fn.params.len() {
+                        ir_args[i] = self.lower_argument(expr, def, expr.args()[i], ir_fn.params[i].ty);
+                    } else {
+                        ir_args[i] = self.lower_expr(expr.args()[i]);
+                    }
+                }
+
+                let fn_ref = IrFnRef {
+                    id: ir_fn.id,
+                    mangled_name: ir_fn.mangled_name,
+                };
+                return self.mk_call(fn_ref, ir_args, ir_fn.return_type);
+            }
+        }
+    }
+
+    let ir_callee = self.lower_expr(expr.lhs());
+    self.suppress_field_error = false;
+    // Arguments are expected to have the callee's parameter types.
+    let signature = self.callable_signature(ir_callee.ty);
+    let ir_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+    for i in 0usize..expr.args().len() {
+        ir_args[i] = if signature.is_some() && i < signature.unwrap().0.len() {
+            let param_ty = signature.unwrap().0[i];
+            self.lower_expr_coerced(expr.args()[i], param_ty)
+        } else {
+            self.lower_expr(expr.args()[i])
+        };
+    }
+
+    // Determine return type from callee
+    if ir_callee.ty.tag == IrTyTag::Fn {
+        // Direct call through Fn type (ZST function item).
+        // Match on (id, mangled_name) and break: multiple monos of the
+        // same source function share `id`, so id-only matching can pick
+        // up an unrelated mono's return_type.
+        let fn_ref = ir_callee.ty.fn_item_ref();
+        let ret_ty = self.ctx.void_ty;
+        for i in 0usize..self.ctx.ir_functions.len() {
+            if self.ctx.ir_functions[i].id._value == fn_ref.id._value
+                && self.ctx.ir_functions[i].mangled_name == fn_ref.mangled_name {
+                ret_ty = self.ctx.ir_functions[i].return_type;
+                break;
+            }
+        }
+        self.mk_after(ir_callee, self.mk_call(fn_ref, ir_args, ret_ty))
+    } else if ir_callee.ty.tag == IrTyTag::FnPointer {
+        // Indirect call through function pointer
+        let ret_ty = ir_callee.ty.ret_ty();
+        let result = IrExpr::void_expr(ret_ty);
+        result.tag = IrTag::Call;
+        result._data.call.call_target = IrCallTarget { tag: CallKind::Indirect, fn_ref: IrFnRef::empty(), callee: ir_callee };
+        result._data.call.items = ir_args;
+        self.alloc(result)
+    } else if ir_callee.ty.tag == IrTyTag::Closure {
+        // Closure call: take &callee, get fn from closure type, prepend self arg
+        let closure_ty = ir_callee.ty;
+        let fn_ref = closure_ty.closure_fn();
+
+        // Same (id, mangled_name) + break rule as above.
+        let ret_ty = self.ctx.void_ty;
+        for i in 0usize..self.ctx.ir_functions.len() {
+            if self.ctx.ir_functions[i].id._value == fn_ref.id._value
+                && self.ctx.ir_functions[i].mangled_name == fn_ref.mangled_name {
+                ret_ty = self.ctx.ir_functions[i].return_type;
+                break;
+            }
+        }
+
+        // Take a reference to the closure struct
+        let ref_expr = self.mk_ref(ir_callee, false);
+
+        // Build args: [&closure, arg0, arg1, ...]
+        let all_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len() + 1usize);
+        all_args[0] = ref_expr;
+        for i in 0usize..expr.args().len() {
+            all_args[i + 1usize] = ir_args[i];
+        }
+
+        self.mk_call(fn_ref, all_args, ret_ty)
+    } else {
+        // Not a function pointer or closure - method resolution failed
+        if ir_callee.tag == IrTag::FieldAccess && !ir_callee.ty.is_void() {
+            // A field of that name exists, and it takes precedence.
+            let ty_name = self.ir_type_name(ir_callee.ty);
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+                expr.span,
+                std::fmt::format!(
+                    "`{}` is not callable (hint: fields take precedence over methods; call the method as `Type::method(...)`)",
+                    ty_name,
+                ).unwrap().as_slice(),
+            ));
+        } else if expr.lhs().tag == ExprTag::FieldAccess && expr.lhs().str_val().len() > 0usize {
+            // Recover the receiver's type for the error message. The
+            // FieldAccess was already lowered (into ir_callee, which
+            // is now void / not-callable); re-lower the receiver with
+            // suppress_field_error set so we don't double-emit. After
+            // auto-deref through pointer layers we have the type the
+            // method was actually looked up on.
+            let prev_suppress = self.suppress_field_error;
+            self.suppress_field_error = true;
+            let recv = self.lower_expr(expr.lhs().lhs());
+            self.suppress_field_error = prev_suppress;
+            if recv.ty.is_never() {
+                // (There is no receiver, so the call is never made.)
+                return self.mk_never(recv);
+            }
+            let recv_ty = recv.ty;
+            while recv_ty.tag == IrTyTag::Pointer {
+                recv_ty = recv_ty.inner();
+            }
+            let ty_name = self.ir_type_name(recv_ty);
+            let name = expr.lhs().str_val();
+            let error = if !hints::in_try(self, expr.span) {
+                diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
+            } else if name == "is_ok" || name == "is_some" {
+                diagnostics::CodeDiagnostic::generic_error(expr.span,
+                    std::fmt::format!("`?` cannot be used on `{}` here", ty_name).unwrap().as_slice())
+            } else if self.ctx.diag.has_errors {
+                // (The first method that `?` calls was reported.)
+                return self.mk_error();
+            } else {
+                diagnostics::CodeDiagnostic::unresolved_method(expr.span, name, ty_name)
+            };
+            self.emit_diag_with_hint(error, hints::method(self, expr, recv_ty));
+        } else if ir_callee.ty.is_never() {
+            // (Reported, or the call is never made.)
+            return self.mk_never(ir_callee);
+        } else {
+            self.emit_diag(diagnostics::CodeDiagnostic::not_callable(expr.span));
+        }
+        self.mk_error()
+    }
+}

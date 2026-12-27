@@ -1,0 +1,1155 @@
+//! Branches, loops, `return`, `defer` and coroutines.
+
+use mono::*;
+use mono::lower::{Mono, LoopContext, StaticForVariable};
+use mono::calls::*;
+use mono::coercions::*;
+use mono::constants::*;
+use mono::dangling::*;
+use mono::operators::*;
+use ast::*;
+use ir::*;
+use scope::*;
+use std::collections::{HashMap, Vector};
+use std::option::Option;
+
+/// The body of a coroutine (`fn*`) instance, as in alumina-boot: the
+/// written body becomes a function of its own that returns `()` (with
+/// the yielded and received types in scope for `yield`), and the
+/// instance calls the sysroot's `#[lang(coroutine_new)]` with it and its
+/// arguments, which returns the `Coroutine<YieldT, RecvT>`.
+fn lower_coroutine(self: &mut Mono, def: &FnDef, body: &Expr, params: &[IrParam]) -> &IrExpr {
+    let coroutine_id = self.ctx.get_lang_item("coroutine");
+    let ret = self.return_type;
+    if coroutine_id.is_none() || ret.tag != IrTyTag::Struct || ret.struct_ref().id._value != coroutine_id.unwrap()
+        || ret.struct_ref().type_args.len() < 2 {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            def.span, "a coroutine must return a `std::runtime::Coroutine`"));
+        return self.mk_error();
+    }
+    let (yield_ty, recv_ty) = (ret.struct_ref().type_args[0], ret.struct_ref().type_args[1]);
+
+    // The body function.
+    self.yield_type = Option::some(yield_ty);
+    self.recv_type = recv_ty;
+    self.return_type = self.ctx.void_ty;
+    let body_ir = self.lower_expr_coerced(body, self.ctx.void_ty);
+    self.yield_type = Option::none();
+    self.return_type = ret;
+    let body_fn = IrFunction {
+        id: self.ctx.id_gen.next_id(),
+        name: def.name,
+        mangled_name: self.ctx.mangle_name("coroutine_body"),
+        params: params,
+        return_type: self.ctx.void_ty,
+        body: Option::some(body_ir),
+        local_defs: self.ctx.arena.alloc_slice_copy::<IrLocalDef>(self.local_defs.as_slice()),
+        attributes: &[],
+        is_variadic: false,
+        abi: Option::none(),
+        span: def.span,
+        type_args: &[],
+        namespace: self.ctx.fn_namespace(def.id._value),
+        outer: self.current_fn_idx,
+        tracked: 0,
+    };
+    self.local_defs.clear();
+    self.ctx.fn_indices.insert(body_fn.mangled_name, self.ctx.ir_functions.len());
+    self.ctx.ir_functions.push(body_fn);
+
+    // coroutine_new::<body, (A...), YieldT, RecvT>((a, ...))
+    let arg_tys = self.ctx.arena.alloc_slice::<&IrTy>(params.len());
+    let items = self.ctx.arena.alloc_slice::<&IrExpr>(params.len());
+    for (i, param) in params.iter().enumerate() {
+        arg_tys[i] = param.ty;
+        items[i] = self.mk_local(param.id, param.ty);
+    }
+    let args_ty = self.ctx.make_tuple_ty(arg_tys);
+    let args = IrExpr::void_expr(args_ty);
+    args.tag = IrTag::TupleLit;
+    args._data.block.items = items;
+    let body_fn_ty = self.ctx.make_fn_ty(IrFnRef { id: body_fn.id, mangled_name: body_fn.mangled_name });
+    let call = self.call_lang_fn("coroutine_new", &[body_fn_ty, args_ty, yield_ty, recv_ty], &[self.alloc(args)], def.span);
+    if call.is_none() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(def.span, "coroutines need the sysroot's `coroutine_new`"));
+        return self.mk_error();
+    }
+    call.unwrap()
+}
+
+/// `yield v` in a coroutine's body, as in alumina-boot:
+///     { let tmp = v; let out: RecvT; if coroutine_yield(&tmp, &out) { return; } else { out } }
+/// (`coroutine_yield` is true when the coroutine is being cancelled).
+fn lower_yield(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if self.in_defer {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot yield inside a deferred expression"));
+        return self.mk_error();
+    }
+    if self.yield_type.is_none() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "`yield` outside of a coroutine"));
+        return self.mk_error();
+    }
+    let (yield_ty, recv_ty) = (self.yield_type.unwrap(), self.recv_type);
+    let value = if expr.opt_expr().is_some() {
+        let v = expr.opt_expr().unwrap();
+        self.lower_expr_coerced(v, yield_ty)
+    } else {
+        self.check_and_coerce(self.mk_void(), yield_ty, expr.span)
+    };
+    if value.ty.is_never() {
+        return value;
+    }
+    let tmp_id = self.ctx.id_gen.next_id();
+    self.local_defs.push(IrLocalDef { id: tmp_id, ty: yield_ty, name: "_yielded", span: expr.span });
+    let out_id = self.ctx.id_gen.next_id();
+    self.local_defs.push(IrLocalDef { id: out_id, ty: recv_ty, name: "_received", span: expr.span });
+    let cond = self.call_lang_fn(
+        "coroutine_yield",
+        &[yield_ty, recv_ty],
+        &[self.mk_ref(self.mk_local(tmp_id, yield_ty), false), self.mk_ref(self.mk_local(out_id, recv_ty), false)],
+        expr.span,
+    );
+    if cond.is_none() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "coroutines need the sysroot's `coroutine_yield`"));
+        return self.mk_error();
+    }
+    let ret = IrExpr::void_expr(self.ctx.never_ty);
+    ret.tag = IrTag::Return;
+    let chosen = self.mk_if(cond.unwrap(), self.alloc(ret), Option::some(self.mk_local(out_id, recv_ty)));
+    (chosen as &mut IrExpr).ty = recv_ty;
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+    stmts[0] = self.mk_let(tmp_id, yield_ty, value);
+    stmts[1] = self.mk_let_uninit(out_id, recv_ty);
+    stmts[2] = chosen;
+    self.mk_block(stmts)
+}
+
+/// The type of an expression with several branches (`if`, `switch`),
+/// which must agree on it (as in alumina-boot): diverging branches take
+/// any type, and otherwise a branch must coerce to the others' type
+/// (e.g. `&[T; 0]` to `&[T]`, or `&mut T` to `&T`), in which case it is
+/// coerced in place, so that all of them produce the same representation.
+/// `unit_note` explains where an implicit `()` branch comes from.
+fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: Span, unit_hint: &[u8]) -> &IrTy {
+    let result_ty = self.ctx.never_ty;
+    if !branches.iter().all(|b: &IrExpr| -> bool { b.ty.is_never() }) {
+        for b in branches.iter_mut() {
+            *b = self.mk_never(*b);
+        }
+    }
+    for (i, branch) in branches.iter().enumerate() {
+        if branch.ty.is_never() || branch.ty == result_ty {
+            continue;
+        }
+        if result_ty.is_never() {
+            result_ty = branch.ty;
+            continue;
+        }
+        let coerced = self.try_coerce(branch, result_ty);
+        if coerced.is_some() {
+            branches[i] = coerced.unwrap();
+            continue;
+        }
+        // Maybe the earlier branches coerce to this one's type instead.
+        let all_coerce = true;
+        for earlier in branches[..i] {
+            if !earlier.ty.is_never() && self.try_coerce(earlier, branch.ty).is_none() {
+                all_coerce = false;
+            }
+        }
+        if all_coerce {
+            result_ty = branch.ty;
+            for j in 0usize..i {
+                if !branches[j].ty.is_never() {
+                    branches[j] = self.try_coerce(branches[j], result_ty).unwrap();
+                }
+            }
+            continue;
+        }
+        // Otherwise they may all coerce to the type the context expects
+        // (as in alumina-boot, e.g. arrays of different lengths to a
+        // slice, or pointers to different types to a `dyn`).
+        if hint != self.ctx.no_hint && !hint.is_void()
+            && branches.iter().all(|=self, =hint, b: &IrExpr| -> bool {
+                b.ty.is_never() || self.try_coerce(b, hint).is_some()
+            }) {
+            for j in 0usize..branches.len() {
+                if !branches[j].ty.is_never() {
+                    branches[j] = self.try_coerce(branches[j], hint).unwrap();
+                }
+            }
+            return hint;
+        }
+        let are_numbers = hints::is_number(result_ty) && hints::is_number(branch.ty);
+        let float = if are_numbers && result_ty.builtin().is_float() { result_ty } else { branch.ty };
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
+            span,
+            std::fmt::format!(
+                "branches have incompatible types: `{}` and `{}`",
+                self.type_name(result_ty),
+                self.type_name(branch.ty),
+            ).unwrap().as_slice(),
+        ), if are_numbers {
+            Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(float)).unwrap().as_slice())
+        } else if !unit_hint.is_empty() && (result_ty.is_void() || branch.ty.is_void()) {
+            Option::some(unit_hint)
+        } else if hint.tag == IrTyTag::FnPointer && branches.iter().any(|b: &IrExpr| -> bool { b.tag == IrTag::NullLit }) {
+            Option::some(std::fmt::format!("a null pointer to a function is `null as {}`", self.type_name(hint)).unwrap().as_slice())
+        } else {
+            Option::none()
+        });
+        // (An error, which the uses of the value need not repeat.)
+        return self.ctx.never_ty;
+    }
+    result_ty
+}
+
+/// Lower the body of a `while` or `for` loop (whose `break`s have no
+/// value).
+fn lower_loop_body(self: &mut Mono, body: &Expr) -> &IrExpr {
+    self.loop_contexts.push(LoopContext {
+        result_slot_id: Id { _value: 0 },
+        break_value_ty: self.ctx.void_ty,
+        has_value: false,
+        allows_value: false,
+        has_break: false,
+    });
+    let result = self.lower_expr(body);
+    self.loop_contexts.pop();
+    result
+}
+
+/// Lower a switch (as alumina-boot, sugar for a chain of `==` tests in
+/// arm order):
+///     { let _switch = value; if _switch == p1 || _switch == p2 { a1 } else if ... else { default } }
+/// A missing default arm is `()`, and the arms must agree on a type.
+fn lower_switch_arms(self: &mut Mono, ir_value: &IrExpr, arms: &[SwitchArm], span: Span) -> &IrExpr {
+    // Evaluate the value once.
+    let tmp_id = self.ctx.id_gen.next_id();
+    self.local_defs.push(IrLocalDef { id: tmp_id, ty: ir_value.ty, name: "_switch", span: Span::empty() });
+    let ir_let = self.mk_let(tmp_id, ir_value.ty, ir_value);
+    let tmp_read = self.mk_local(tmp_id, ir_value.ty);
+
+    // Arms get the switch's hint or, lacking one, the first arm's type
+    // (as `else` gets the `then` branch's). With a `&dyn` hint, each arm
+    // is coerced to it, since the arms' pointees usually differ.
+    let outer_expected = self.expected_type;
+    let dyn_id = self.ctx.get_lang_item("dyn");
+    let coerce_to_dyn = outer_expected.tag == IrTyTag::Struct
+        && dyn_id.is_some() && outer_expected.struct_ref().id._value == dyn_id.unwrap();
+    let hint = if outer_expected.is_void() {
+        let branches = self.ctx.arena.alloc_slice::<&Expr>(arms.len());
+        for (i, arm) in arms.iter().enumerate() {
+            branches[i] = arm.body;
+        }
+        mono::infer::type_of_branches(self, branches)
+    } else {
+        outer_expected
+    };
+    let bodies: Vector<&IrExpr> = Vector::new();
+    defer bodies.free();
+    let default_idx: Option<usize> = Option::none();
+    for (i, arm) in arms.iter().enumerate() {
+        let body = if coerce_to_dyn {
+            self.lower_expr_adapted(arm.body, outer_expected)
+        } else {
+            self.lower_expr_hinted(arm.body, hint)
+        };
+        if hint.is_void() && !body.ty.is_never() {
+            hint = body.ty;
+        }
+        bodies.push(body);
+        if arm.pattern.is_empty() {
+            default_idx = Option::some(i);
+        }
+    }
+    if default_idx.is_none() {
+        default_idx = Option::some(bodies.len());
+        bodies.push(self.mk_void());
+    }
+    let has_default = default_idx.unwrap() < arms.len();
+    let result_ty = self.unify_branches(bodies.as_slice_mut(), outer_expected, span, if has_default {
+        ""
+    } else {
+        "a `switch` without a default arm has no value: if the others are all there are, add `_ => unreachable!()`"
+    });
+
+    // Build the chain from the innermost `else` (the default) outwards.
+    let chain = bodies[default_idx.unwrap()];
+    let i = arms.len();
+    while i > 0 {
+        i -= 1;
+        let arm = &arms[i];
+        if arm.pattern.is_empty() {
+            continue;
+        }
+        // cond: _switch == p1 || _switch == p2 || ...
+        let cond: &IrExpr = null;
+        for pat in arm.pattern {
+            if pat.tag == ExprTag::Binary && pat.bin_op() == BinOp::BitOr && pat.lhs().tag == ExprTag::IntLit && pat.rhs().tag == ExprTag::IntLit {
+                self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(pat.span, "bit_or_in_case",
+                    "this is one case, the bitwise `|` of two numbers"), Option::some("cases are separated by `,`: `1, 2 => ...`"));
+            }
+            // Patterns are compared with the value, so they get its type as hint.
+            let pat_val = self.lower_expr_hinted(pat, ir_value.ty);
+            let eq = self.lower_binary_op(BinOp::Eq, tmp_read, pat_val, pat.span, Option::none());
+            cond = if cond as &void == null { eq } else { self.mk_binary(BinOp::Or, cond, eq, self.ctx.bool_ty) };
+        }
+        chain = self.mk_if(cond, bodies[i], Option::some(chain));
+        if !chain.diverges() { (chain as &mut IrExpr).ty = result_ty; }
+    }
+
+    let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    block_stmts[0] = ir_let;
+    block_stmts[1] = chain;
+    self.mk_block(block_stmts)
+}
+
+/// The condition of an `if` or `while` (a `bool`).
+fn lower_condition(self: &mut Mono, cond: &Expr) -> &IrExpr {
+    self.lower_expr_coerced(cond, self.ctx.bool_ty)
+}
+
+fn lower_if(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let ir_cond = self.lower_condition(expr.cond());
+    self.check_condition(ir_cond, expr.span, false);
+
+    // If the if is in an rvalue position with a known expected_type
+    // (e.g. `let p: &dyn Foo = if cond { &Quux{} } else { &Frob{} };`),
+    // propagate that expectation into both arms so each arm's value
+    // gets coerced individually. Without this, the arms unify on the
+    // "most structured" type (often the first arm's, e.g. `&Quux`),
+    // and the else-arm's `&Frob` gets misdispatched. Particularly
+    // load-bearing for dyn coercion where each arm needs its own
+    // vtable.
+    let outer_expected = self.expected_type;
+    let propagate = !outer_expected.is_void()
+        && !outer_expected.is_never()
+        && outer_expected.tag == IrTyTag::Struct
+        && {
+            let dyn_id = self.ctx.get_lang_item("dyn");
+            dyn_id.is_some() && outer_expected.struct_ref().id._value == dyn_id.unwrap()
+        };
+
+    // Both branches get the if's hint; lacking one, the else branch
+    // gets the then branch's type (as in alumina-boot), and the then
+    // branch the else branch's if it has none of its own.
+    let ir_then = if propagate {
+        self.lower_expr_adapted(expr.lhs(), outer_expected)
+    } else if outer_expected.is_void() && expr.opt_expr().is_some() {
+        let hint = mono::infer::type_of_branches(self, &[expr.lhs(), expr.opt_expr().unwrap()]);
+        self.lower_expr_hinted(expr.lhs(), hint)
+    } else {
+        self.lower_expr_hinted(expr.lhs(), outer_expected)
+    };
+    let ir_else: Option<&IrExpr> = if expr.opt_expr().is_some() {
+        let else_expr = expr.opt_expr().unwrap();
+        let else_result = if propagate {
+            self.lower_expr_adapted(else_expr, outer_expected)
+        } else if !outer_expected.is_void() || ir_then.ty.is_never() {
+            self.lower_expr_hinted(else_expr, outer_expected)
+        } else {
+            self.lower_expr_hinted(else_expr, ir_then.ty)
+        };
+        Option::some(else_result)
+    } else {
+        Option::none()
+    };
+    // The branches must agree on a type; a missing else is `()`.
+    let branches: [&IrExpr; 2] = [ir_then, ir_else.unwrap_or(self.mk_void())];
+    let result_ty = self.unify_branches(&branches, outer_expected, expr.span, if ir_else.is_some() {
+        ""
+    } else {
+        "an `if` without `else` has type `()`"
+    });
+    ir_then = branches[0];
+    if ir_else.is_some() {
+        ir_else = Option::some(branches[1]);
+    }
+    let result = IrExpr::void_expr(result_ty);
+    result.tag = IrTag::If;
+    result._data.if_data.cond = ir_cond;
+    result._data.if_data.lhs = ir_then;
+    result._data.if_data.opt_expr = ir_else;
+    // (Only the branch taken at run time is compiled, if known.)
+    let at_run_time: Option<bool> = if self.tentative { Option::none() } else { self.try_bool_at_run_time(ir_cond) };
+    result._data.if_data.run_time_cond = if at_run_time.is_none() { 0u8 } else if at_run_time.unwrap() { 2u8 } else { 1u8 };
+    self.alloc(result)
+}
+
+fn lower_while(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    let ir_cond = self.lower_condition(expr.cond());
+    self.check_condition(ir_cond, expr.span, true);
+    let ir_body = self.lower_loop_body(expr.lhs());
+    let result = IrExpr::void_expr(self.ctx.void_ty);
+    result.tag = IrTag::While;
+    result._data.if_data.cond = ir_cond;
+    result._data.if_data.lhs = ir_body;
+    self.alloc(result)
+}
+
+fn lower_loop(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // `loop { break value; }` produces `value` as the loop's
+    // result. To support that without restructuring the IR's
+    // Loop node, we allocate a fresh local that each `break
+    // value;` assigns into, then wrap the loop in a block whose
+    // trailing expression loads that local. Mirrors alumina-boot's
+    // `lower_loop` (src/alumina-boot/src/ir/mono/mod.rs:4523) —
+    // it uses `local_types` keyed on a synthesized `loop_result`
+    // id and reads the slot after the break label.
+    //
+    // The break-value type is committed on the FIRST break-with-
+    // value seen during body lowering; subsequent breaks must
+    // match (they typically do — same fn writing the same shape).
+    // A loop with no break-value lowers to the existing void Loop.
+    let slot_id = self.ctx.id_gen.next_id();
+    self.loop_contexts.push(LoopContext {
+        result_slot_id: slot_id,
+        // Until the first break commits it, the loop's hint.
+        break_value_ty: self.expected_type,
+        has_value: false,
+        allows_value: true,
+        has_break: false,
+    });
+    let ir_body = self.lower_expr(expr.lhs());
+    let ctx_popped = self.loop_contexts.pop().unwrap();
+
+    // A loop that is never broken out of diverges.
+    let loop_expr = IrExpr::void_expr(if ctx_popped.has_break { self.ctx.void_ty } else { self.ctx.never_ty });
+    loop_expr.tag = IrTag::Loop;
+    loop_expr._data.single.lhs = ir_body;
+    let loop_alloc = self.alloc(loop_expr);
+
+    if !ctx_popped.has_value || ctx_popped.break_value_ty.is_void() {
+        loop_alloc
+    } else {
+        let break_ty = ctx_popped.break_value_ty;
+        // Register the result slot as a local of the break type.
+        self.local_types.insert(slot_id._value, break_ty);
+        self.local_defs.push(IrLocalDef {
+            id: slot_id,
+            ty: break_ty,
+            name: "",
+            span: Span::empty(),
+        });
+        // { Let _slot; Loop { body }; _slot }
+        let let_slot = self.mk_let_uninit(slot_id, break_ty);
+        let load_slot = self.mk_local(slot_id, break_ty);
+        let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+        stmts[0] = let_slot;
+        stmts[1] = loop_alloc;
+        stmts[2] = load_slot;
+        let block = IrExpr::void_expr(break_ty);
+        block.tag = IrTag::Block;
+        block._data.block.items = stmts;
+        self.alloc(block)
+    }
+}
+
+fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // `for i in a..b { body }` (with both bounds; any other range is an
+    // iterator) is
+    //   { let _i = a; let _end = b; while _i < _end { let i = _i; _i += 1; body } }
+    // so that `i` holds the element, as with the range's iterator (as in
+    // alumina-boot, where it is the last element after the loop).
+    let range_expr = expr.lhs();
+    if range_expr.tag != ExprTag::Range || range_expr.flag()
+        || range_expr.lhs() as &void as usize == 0 || range_expr.rhs() as &void as usize == 0 {
+        return self.lower_for_iterator(expr);
+    }
+
+    if self.ctx.index_variables.contains(&expr.id()._value) {
+        self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
+    }
+    let (ir_start, ir_end, iter_ty) = self.lower_range_bounds(range_expr);
+
+    let loop_var_id = expr.id();
+    let counter_id = self.ctx.id_gen.next_id();
+    let end_var_id = self.ctx.id_gen.next_id();
+    self.local_types.insert(loop_var_id._value, iter_ty);
+    self.local_defs.push(IrLocalDef { id: loop_var_id, ty: iter_ty, name: expr.for_name(), span: expr.span });
+    for id in [counter_id, end_var_id] {
+        self.local_types.insert(id._value, iter_ty);
+        self.local_defs.push(IrLocalDef { id: id, ty: iter_ty, name: "", span: Span::empty() });
+    }
+
+    let ir_let_counter = self.mk_let(counter_id, iter_ty, ir_start);
+    let ir_let_end = self.mk_let(end_var_id, iter_ty, ir_end);
+    let ir_cond = self.mk_binary(BinOp::Lt, self.mk_local(counter_id, iter_ty), self.mk_local(end_var_id, iter_ty), self.ctx.bool_ty);
+
+    // let i = _i; _i += 1; (before the body, so that `continue` needs
+    // nothing else)
+    let ir_let_i = self.mk_let(loop_var_id, iter_ty, self.mk_local(counter_id, iter_ty));
+    let ir_counter = self.mk_local(counter_id, iter_ty);
+    let ir_incr = self.mk_assign(ir_counter, self.mk_binary(BinOp::Add, ir_counter, self.mk_int_lit(iter_ty, 1), iter_ty));
+    let ir_body = self.lower_loop_body(expr.rhs());
+    let body_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+    body_stmts[0] = ir_let_i;
+    body_stmts[1] = ir_incr;
+    body_stmts[2] = ir_body;
+
+    let while_expr = IrExpr::void_expr(self.ctx.void_ty);
+    while_expr.tag = IrTag::While;
+    while_expr._data.if_data.cond = ir_cond;
+    while_expr._data.if_data.lhs = self.mk_block_void(body_stmts);
+    let ir_while = self.alloc(while_expr);
+
+    let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+    block_stmts[0] = ir_let_counter;
+    block_stmts[1] = ir_let_end;
+    block_stmts[2] = ir_while;
+    self.mk_block_void(block_stmts)
+}
+
+fn lower_switch(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // An if-else chain of `==` tests, as alumina-boot (LLVM turns it
+    // into a jump table where that pays off).
+    let ir_value = self.lower_expr(expr.lhs());
+    self.lower_switch_arms(ir_value, expr.switch_arms(), expr.span)
+}
+
+fn lower_break(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if self.loop_contexts.is_empty() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "break outside of loop"));
+        return self.mk_error();
+    }
+    let ctx_idx = self.loop_contexts.len() - 1usize;
+    let ctx = &self.loop_contexts[ctx_idx];
+    let mk_break = |=self| -> &IrExpr { self.alloc(IrExpr::of(IrTag::Break, self.ctx.never_ty)) };
+    if expr.opt_expr().is_none() {
+        ctx.has_break = true;
+        if ctx.has_value && !ctx.break_value_ty.is_void() && !ctx.break_value_ty.is_never() {
+            self.report_mismatch(self.ctx.void_ty, ctx.break_value_ty, expr.span, Option::none());
+        }
+        // (`()` is the type of the loop.)
+        if ctx.allows_value && (!ctx.has_value || ctx.break_value_ty.is_never()) {
+            ctx.break_value_ty = self.ctx.void_ty;
+            ctx.has_value = true;
+        }
+        return mk_break();
+    }
+    // `break value;` is `{ _slot = value; break; }`: the loop's value is
+    // read from the slot after it. The first value which has a type (not
+    // `break return;`) decides what it is, with the loop's hint.
+    let value = expr.opt_expr().unwrap();
+    let ty = ctx.break_value_ty;
+    let allows_value = ctx.allows_value;
+    let ir_val = if ctx.has_value && !ty.is_never() {
+        self.lower_expr_coerced(value, ty)
+    } else if !ty.is_void() {
+        self.lower_expr_adapted(value, ty)
+    } else {
+        self.lower_expr(value)
+    };
+    if ir_val.diverges() {
+        return ir_val;
+    }
+    if !allows_value {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
+            expr.span, "`break` with a value is only allowed in `loop`"));
+        return self.mk_error();
+    }
+    // (Not before: `break return;` does not leave the loop here. Lowering
+    // the value may have grown the contexts.)
+    ctx = &self.loop_contexts[ctx_idx];
+    ctx.has_break = true;
+    if !ctx.has_value || ctx.break_value_ty.is_never() {
+        ctx.break_value_ty = ir_val.ty;
+        ctx.has_value = true;
+    }
+    let slot = self.mk_local(ctx.result_slot_id, ctx.break_value_ty);
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    stmts[0] = if ir_val.ty.is_void() { ir_val } else { self.mk_assign(slot, ir_val) };
+    stmts[1] = mk_break();
+    self.mk_block(stmts)
+}
+
+fn lower_continue(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if self.loop_contexts.is_empty() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "continue outside of loop"));
+        return self.mk_error();
+    }
+    let result = IrExpr::void_expr(self.ctx.never_ty);
+    result.tag = IrTag::Continue;
+    self.alloc(result)
+}
+
+fn lower_return(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if !self.fn_scope {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "can only do that in function scope"));
+        return self.mk_error();
+    }
+    if expr.opt_expr().is_some() {
+        let ret_expr = expr.opt_expr().unwrap();
+        let ir_val = self.lower_expr_coerced(ret_expr, self.return_type);
+        self.check_returned_pointer(ret_expr);
+        let result = IrExpr::void_expr(self.ctx.never_ty);
+        result.tag = IrTag::Return;
+        result._data.ret.opt_expr = Option::some(ir_val);
+        self.alloc(result)
+    } else {
+        // (Without a value, it is `()`.)
+        if !self.return_type.is_void() {
+            let is_result = self.return_type.tag == IrTyTag::Struct && self.return_type.struct_ref().name == "Result";
+            self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(expr.span, self.ir_type_name(self.return_type), "()"),
+                if is_result { Option::some("return `Result::ok(...)`, or `Result::err(...)` for an error") } else { Option::none() });
+        }
+        let result = IrExpr::void_expr(self.ctx.never_ty);
+        result.tag = IrTag::Return;
+        self.alloc(result)
+    }
+}
+
+// Lower iterator-based for loop:
+//   for item in iterator_expr { body }
+// Desugars to:
+//   { let _iter = iterator_expr;
+//     loop { let _opt = _iter.next();
+//            if _opt.is_none() { break; }
+//            let item = _opt.unwrap();
+//            body } }
+fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if expr.lhs().tag == ExprTag::Range && self.ctx.index_variables.contains(&expr.id()._value) {
+        self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
+    }
+    let iterable_ir = self.lower_expr(expr.lhs());
+    let iterable_ty = iterable_ir.ty;
+
+    if iterable_ty.is_never() {
+        return self.mk_never(iterable_ir);
+    }
+
+    if !self.is_range_ty(iterable_ty) {
+        self.ctx.loop_elements.insert(expr.id()._value);
+    }
+
+    // Try calling .iter() on the iterable to get an iterator.
+    let iter_ir = iterable_ir;
+    let iter_ty = iterable_ty;
+    let iter_let_stmt: Option<&IrExpr> = Option::none();
+
+    {
+        // `for x in e` calls `e.iter()` on `e` itself (as alumina-boot
+        // does): iterating a copy would be wrong for anything whose
+        // identity matters (e.g. a channel's mutex). Only an rvalue is
+        // first stored in a local, to take its address.
+        let iterable_var_id = self.ctx.id_gen.next_id();
+        let ir_iterable_ref = if iterable_ir.is_place() {
+            self.mk_ref(iterable_ir, false)
+        } else {
+            self.local_types.insert(iterable_var_id._value, iterable_ty);
+            self.local_defs.push(IrLocalDef {
+                id: iterable_var_id,
+                ty: iterable_ty,
+                name: "_iterable",
+                span: Span::empty(),
+            });
+            self.mk_ref(self.mk_local(iterable_var_id, iterable_ty), false)
+        };
+
+        let iter_call = self.resolve_method_call_on_type(iterable_ty, "iter", ir_iterable_ref, &[]);
+        if iter_call.is_some() {
+            // let _iterable = iterable_expr; (rvalues only)
+            iter_let_stmt = if iterable_ir.is_place() {
+                Option::none()
+            } else {
+                Option::some(self.mk_let(iterable_var_id, iterable_ty, iterable_ir))
+            };
+
+            let iter_result = iter_call.unwrap();
+            iter_ir = iter_result;
+            iter_ty = iter_result.ty;
+
+            // If .iter() returned a slice, call .iter() on the slice to get a SliceIterator
+            if iter_ty.tag == IrTyTag::Slice {
+                let slice_var_id = self.ctx.id_gen.next_id();
+                self.local_types.insert(slice_var_id._value, iter_ty);
+                self.local_defs.push(IrLocalDef {
+                    id: slice_var_id,
+                    ty: iter_ty,
+                    name: "_iter_slice",
+                    span: Span::empty(),
+                });
+                let slice_let = self.mk_let(slice_var_id, iter_ty, iter_ir);
+                let slice_local = self.mk_local(slice_var_id, iter_ty);
+                let slice_ref = self.mk_ref(slice_local, false);
+                let slice_iter_call = self.resolve_method_call_on_type(iter_ty, "iter", slice_ref, &[]);
+                if slice_iter_call.is_some() {
+                    // Chain: let _iter_slice = iterable.iter(); let _iter = _iter_slice.iter();
+                    iter_ir = slice_iter_call.unwrap();
+                    iter_ty = iter_ir.ty;
+                    // The slice let goes into the preamble too (after
+                    // the iterable's let, if there is one).
+                    let block_items = if iter_let_stmt.is_some() {
+                        let items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+                        items[0] = iter_let_stmt.unwrap();
+                        items[1] = slice_let;
+                        items
+                    } else {
+                        let items = self.ctx.arena.alloc_slice::<&IrExpr>(1);
+                        items[0] = slice_let;
+                        items
+                    };
+                    iter_let_stmt = Option::some(self.alloc(IrExpr::list(IrTag::Block, self.ctx.void_ty, block_items)));
+                }
+            }
+        }
+    }
+
+    // Create local for the iterator (mutable so .next() works)
+    let iter_var_id = self.ctx.id_gen.next_id();
+    self.local_types.insert(iter_var_id._value, iter_ty);
+    self.local_defs.push(IrLocalDef {
+        id: iter_var_id,
+        ty: iter_ty,
+        name: "_iter",
+        span: Span::empty(),
+    });
+
+    // let _iter = iterator_expr
+    let ir_let_iter = self.mk_let(iter_var_id, iter_ty, iter_ir);
+
+    // Reference to the iterator for method calls.
+    // If iter_ty is already a pointer (e.g. &mut Counter from .iter()), use it directly.
+    // Otherwise, take a reference (&_iter) for the method call.
+    let ir_iter_ref = if iter_ty.tag == IrTyTag::Pointer {
+        self.mk_local(iter_var_id, iter_ty)
+    } else {
+        self.mk_ref(self.mk_local(iter_var_id, iter_ty), false)
+    };
+
+    // _iter.next() - resolve via method call on the iterator type
+    let next_result = self.resolve_method_call_on_type(iter_ty, "next", ir_iter_ref, &[]);
+
+    if next_result.is_none() {
+        let is_number = iterable_ty.tag == IrTyTag::Builtin && iterable_ty.builtin().is_integer();
+        self.emit_diag_with_hint(
+            diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)),
+            if is_number { Option::some("to count up to a number, use a range: `0..n`") } else { Option::none() });
+        return self.mk_error();
+    }
+    let ir_next_call = next_result.unwrap();
+    let opt_ty = ir_next_call.ty; // Option<T>
+    if !self.check_yields_option(iter_ty, opt_ty, expr.lhs().span) {
+        return self.mk_error();
+    }
+
+    // Create local for the option
+    let opt_var_id = self.ctx.id_gen.next_id();
+    self.local_types.insert(opt_var_id._value, opt_ty);
+    self.local_defs.push(IrLocalDef {
+        id: opt_var_id,
+        ty: opt_ty,
+        name: "_opt",
+        span: Span::empty(),
+    });
+
+    // let _opt = _iter.next()
+    let ir_let_opt = self.mk_let(opt_var_id, opt_ty, ir_next_call);
+
+    // &_opt (for method calls)
+    let ir_opt_ref = self.mk_ref(self.mk_local(opt_var_id, opt_ty), true);
+
+    // _opt.is_none()
+    let is_none_result = self.resolve_method_call_on_type(opt_ty, "is_none", ir_opt_ref, &[]);
+    let ir_is_none = if is_none_result.is_some() {
+        is_none_result.unwrap()
+    } else {
+        // Fallback: check _is_some field == false
+        let bool_ty = self.ctx.intern_builtin_ty(BuiltinType::Bool);
+        let field0_val = self.mk_field(self.mk_local(opt_var_id, opt_ty), 0u32, bool_ty);
+        let not_expr = IrExpr::void_expr(bool_ty);
+        not_expr.tag = IrTag::Unary;
+        not_expr._data.un.un_op = UnOp::Not;
+        not_expr._data.un.lhs = field0_val;
+        self.alloc(not_expr)
+    };
+
+    // break
+    let ir_break = IrExpr::void_expr(self.ctx.void_ty);
+    ir_break.tag = IrTag::Break;
+    let ir_break_val = self.alloc(ir_break);
+
+    // if _opt.is_none() { break; }
+    let if_break = IrExpr::void_expr(self.ctx.void_ty);
+    if_break.tag = IrTag::If;
+    if_break._data.if_data.cond = ir_is_none;
+    if_break._data.if_data.lhs = ir_break_val;
+    let ir_if_break = self.alloc(if_break);
+
+    // _opt.unwrap() - get the inner value (field 1 of Option)
+    // Since Option<T> = { _is_some: bool, _inner: T }, just access field 1
+    let elem_ty = if opt_ty.tag == IrTyTag::Struct && opt_ty.struct_ref().fields.len() > 1 {
+        opt_ty.struct_ref().fields[1].ty
+    } else {
+        self.ctx.void_ty
+    };
+    let ir_unwrap = self.mk_field(self.mk_local(opt_var_id, opt_ty), 1u32, elem_ty);
+
+    // let item = _opt.unwrap()  (or tuple unpacking bindings)
+    let binding_stmts = self.make_for_loop_bindings(expr, ir_unwrap, elem_ty);
+
+    // Lower the body
+    let ir_body = self.lower_loop_body(expr.rhs());
+
+    // Loop body: { let _opt = _iter.next(); if is_none break; [bindings...]; body }
+    let body_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2 + binding_stmts.len() + 1);
+    body_stmts[0] = ir_let_opt;
+    body_stmts[1] = ir_if_break;
+    for j in 0usize..binding_stmts.len() {
+        body_stmts[2 + j] = binding_stmts[j];
+    }
+    body_stmts[2 + binding_stmts.len()] = ir_body;
+    let ir_loop_body = self.mk_block_void(body_stmts);
+
+    // loop { ... }
+    let loop_expr = IrExpr::void_expr(self.ctx.void_ty);
+    loop_expr.tag = IrTag::Loop;
+    loop_expr._data.single.lhs = ir_loop_body;
+    let ir_loop = self.alloc(loop_expr);
+
+    // Full block: { [let _iterable = ...;] let _iter = ...; loop { ... } }
+    if iter_let_stmt.is_some() {
+        let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(3);
+        block_stmts[0] = iter_let_stmt.unwrap();
+        block_stmts[1] = ir_let_iter;
+        block_stmts[2] = ir_loop;
+        self.mk_block_void(block_stmts)
+    } else {
+        let block_stmts = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+        block_stmts[0] = ir_let_iter;
+        block_stmts[1] = ir_loop;
+        self.mk_block_void(block_stmts)
+    }
+}
+
+/// The condition of a `when`, which must be known when compiling.
+fn evaluate_condition(self: &mut Mono, cond: &Expr) -> bool {
+    let errors_before = self.ctx.diag.errors_found;
+    let ir_cond = self.lower_constant(cond, Option::some(self.ctx.intern_builtin_ty(BuiltinType::Bool)));
+    let outcome = self.evaluate(ir_cond, false);
+    let value = outcome.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
+    if value.is_none() && self.ctx.diag.errors_found == errors_before {
+        self.report_const_outcome(outcome, cond.span, Option::some("a `when` is decided when compiling; an `if` while the program runs"));
+    }
+    value.unwrap_or(false)
+}
+
+// Lower "when" (static if) expression: evaluate condition at compile time
+fn lower_when(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // The chosen branch is the value, so it gets the hint.
+    if self.evaluate_condition(expr.cond()) {
+        self.lower_expr_hinted(expr.lhs(), self.expected_type)
+    } else {
+        if expr.opt_expr().is_some() {
+            self.lower_expr_hinted(expr.opt_expr().unwrap(), self.expected_type)
+        } else {
+            self.mk_void()
+        }
+    }
+}
+
+// Lower static for: compile-time loop unrolling driven by const-evaluating
+// the iterator protocol (.iter() / .next()), same as a regular for loop but
+// with the loop variable available as a compile-time constant.
+fn lower_static_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    // 1. Lower the iterable
+    let iterable_ir = self.lower_constant(expr.lhs(), Option::none());
+    let iterable_ty = iterable_ir.ty;
+
+    if iterable_ty.is_never() {
+        return self.mk_never(iterable_ir);
+    }
+    if iterable_ty.is_void() {
+        // (It may be one because of an error.)
+        if !self.ctx.diag.has_errors {
+            self.emit_diag(diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)));
+        }
+        return self.mk_error();
+    }
+
+    // (The evaluator lets variables that it does not know pass, as those
+    // whose value is not needed.)
+    if iterable_ir.lists_variable() {
+        self.report_const_failure(Option::some(const_eval::ConstEvalFailure::run_time(expr.lhs().span)), expr.lhs().span, Option::none());
+        return self.mk_error();
+    }
+
+    // 2. Store iterable in a local, call .iter() — same as lower_for_iterator
+    let iterable_var_id = self.ctx.id_gen.next_id();
+    self.local_types.insert(iterable_var_id._value, iterable_ty);
+    self.local_defs.push(IrLocalDef { id: iterable_var_id, ty: iterable_ty, name: "_sf_iterable", span: Span::empty() });
+    let ir_let_iterable = self.mk_let(iterable_var_id, iterable_ty, iterable_ir);
+
+    let ir_iterable_ref = self.mk_ref(self.mk_local(iterable_var_id, iterable_ty), false);
+    let iter_call = self.resolve_method_call_on_type(iterable_ty, "iter", ir_iterable_ref, &[]);
+    let iter_ir: &IrExpr;
+    let iter_ty: &IrTy;
+    if iter_call.is_some() {
+        iter_ir = iter_call.unwrap();
+        iter_ty = iter_ir.ty;
+    } else {
+        // No .iter() — use the value directly (e.g. it IS the iterator)
+        iter_ir = self.mk_local(iterable_var_id, iterable_ty);
+        iter_ty = iterable_ty;
+    }
+
+    // 3. Store iterator in a local
+    let iter_var_id = self.ctx.id_gen.next_id();
+    self.local_types.insert(iter_var_id._value, iter_ty);
+    self.local_defs.push(IrLocalDef { id: iter_var_id, ty: iter_ty, name: "_sf_iter", span: Span::empty() });
+    let ir_let_iter = self.mk_let(iter_var_id, iter_ty, iter_ir);
+
+    // 4. Build .next() call IR (will be const-evaluated repeatedly)
+    let ir_iter_ref = if iter_ty.tag == IrTyTag::Pointer {
+        self.mk_local(iter_var_id, iter_ty)
+    } else {
+        self.mk_ref(self.mk_local(iter_var_id, iter_ty), false)
+    };
+    let next_call = self.resolve_method_call_on_type(iter_ty, "next", ir_iter_ref, &[]);
+    if next_call.is_none() {
+        // Report against the receiver type so the user sees which iterator
+        // shape lacks .next() — not just "could not resolve 'next'".
+        let unwrapped_iter_ty = iter_ty;
+        while unwrapped_iter_ty.tag == IrTyTag::Pointer {
+            unwrapped_iter_ty = unwrapped_iter_ty.inner();
+        }
+        let ty_name = self.ir_type_name(unwrapped_iter_ty);
+        self.emit_diag(diagnostics::CodeDiagnostic::unresolved_method(expr.span, "next", ty_name));
+        return self.mk_error();
+    }
+    let ir_next_call = next_call.unwrap();
+    if !self.check_yields_option(iter_ty, ir_next_call.ty, expr.lhs().span) {
+        return self.mk_error();
+    }
+
+    // 5. Build initialization block and const-evaluate it
+    let init_block_items = self.ctx.arena.alloc_slice::<&IrExpr>(2);
+    init_block_items[0] = ir_let_iterable;
+    init_block_items[1] = ir_let_iter;
+    let init_block = self.mk_block_void(init_block_items);
+
+    // The iterator's state lives in `sf_vars` and a heap across steps. Each step
+    // gets a fresh evaluator: lowering the body in between may grow
+    // ir_functions / ir_globals, which the evaluator holds slices of.
+    let sf_vars: HashMap<usize, ConstValue> = HashMap::new();
+    defer sf_vars.free();
+    let init = self.const_evaluator(&sf_vars).outcome(init_block);
+    if init.value.is_none() {
+        self.report_const_outcome(init, expr.lhs().span, Option::none());
+        return self.mk_void();
+    }
+
+    // `next` returns an Option<T>: its fields are `_is_some` and `_inner`.
+    let elem_ty = ir_next_call.ty.struct_ref().fields[1].ty;
+    let names = expr.args();
+    if !names.is_empty() {
+        let message = if elem_ty.tag != IrTyTag::Tuple {
+            std::fmt::format!("type mismatch: expected 'tuple', got '{}'", self.type_name(elem_ty)).unwrap().as_slice()
+        } else if names.len() > elem_ty.elems().len() {
+            std::fmt::format!("too many loop variables (iterator yields `{}`)", self.type_name(elem_ty)).unwrap().as_slice()
+        } else {
+            ""
+        };
+        if !message.is_empty() {
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, message));
+            return self.mk_error();
+        }
+    }
+
+    // 6. Drive iteration: const-eval .next() repeatedly, lower body per value
+    let stmts: Vector<&IrExpr> = Vector::new();
+    let diverges = false;
+
+    loop {
+        let evaluator = self.const_evaluator(&sf_vars);
+        evaluator.heap = init.heap;
+        let next = evaluator.outcome(ir_next_call);
+        if next.value.is_none() || next.value.unwrap().tag != CValTag::Struct {
+            self.report_const_outcome(next, expr.lhs().span, Option::none());
+            break;
+        }
+
+        let is_some = false;
+        let value = ConstValue::make_void();
+        for field in next.value.unwrap().fields() {
+            switch field.field_idx {
+                0 => is_some = field.value.int_val() != 0,
+                1 => value = field.value,
+                _ => {},
+            }
+        }
+        if !is_some { break; }
+
+        self.adopt_baked(next.heap);
+        if !self.only_constant_pointers(value) {
+            self.report_const_failure(Option::some(const_eval::ConstEvalFailure::pointer_to_local(expr.lhs().span)), expr.lhs().span, Option::none());
+            break;
+        }
+
+        if names.is_empty() {
+            self.const_replacements.insert(expr.id()._value, StaticForVariable { value: value, ty: elem_ty });
+        }
+        for i in 0usize..names.len() {
+            let elem = if value.tag == CValTag::Tuple { value.elems()[i] } else { ConstValue::make_uninitialized() };
+            self.const_replacements.insert(names[i].id()._value, StaticForVariable { value: elem, ty: elem_ty.elems()[i] });
+        }
+        // Lambdas in the body can differ per iteration.
+        self.lambda_cache.clear();
+
+        // Track local_defs before this iteration
+        let iter_defs_start = self.local_defs.len();
+
+        // Lower the body
+        let body_ir = self.lower_expr(expr.rhs());
+
+        // Remap new locals to fresh IDs so iterations don't collide
+        if stmts.len() > 0 {
+            let remap: HashMap<usize, usize> = HashMap::new();
+            for di in iter_defs_start..self.local_defs.len() {
+                let old_id = self.local_defs[di].id._value;
+                let new_id = self.ctx.id_gen.next_id();
+                remap.insert(old_id, new_id._value);
+                self.local_defs[di].id = new_id;
+                self.local_types.insert(new_id._value, self.local_defs[di].ty);
+            }
+            if remap.len() > 0 {
+                body_ir.remap_locals(&remap);
+            }
+        }
+
+        stmts.push(body_ir);
+
+        // (Nothing after an iteration that does not complete runs.)
+        if body_ir.diverges() {
+            diverges = true;
+            break;
+        }
+    }
+
+    self.const_replacements.remove(&expr.id()._value);
+    for name in names {
+        self.const_replacements.remove(&name.id()._value);
+    }
+
+    if stmts.len() == 0 {
+        return self.mk_void();
+    }
+
+    let result_items = self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice());
+    if diverges { self.mk_block(result_items) } else { self.mk_block_void(result_items) }
+}
+
+// Generate tuple unpacking let-bindings for `for (a, b, ...) in iterable` loops.
+// Returns a slice of IR statements: [let _tuple = elem_ir, let a = _tuple.(0), let b = _tuple.(1), ...]
+// For non-tuple loops (expr.args is empty), returns [let item = elem_ir].
+fn make_for_loop_bindings(self: &mut Mono, expr: &Expr, elem_ir: &IrExpr, elem_ty: &IrTy) -> &[&IrExpr] {
+    let loop_var_id = expr.id();
+
+    if expr.args().len() == 0 {
+        // Simple case: for item in iterable
+        self.local_types.insert(loop_var_id._value, elem_ty);
+        self.local_defs.push(IrLocalDef { id: loop_var_id, ty: elem_ty, name: expr.for_name(), span: expr.span });
+        let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(1);
+        stmts[0] = self.mk_let(loop_var_id, elem_ty, elem_ir);
+        return stmts;
+    }
+
+    // Tuple unpacking: for (a, b, ...) in iterable
+    // let _tuple = elem_ir;
+    self.local_types.insert(loop_var_id._value, elem_ty);
+    self.local_defs.push(IrLocalDef { id: loop_var_id, ty: elem_ty, name: "_tuple", span: Span::empty() });
+
+    let n = expr.args().len();
+    let arity = switch elem_ty.tag {
+        IrTyTag::Tuple => elem_ty.elems().len(),
+        IrTyTag::Struct => elem_ty.struct_ref().fields.len(),
+        _ => 0usize,
+    };
+    if n > arity && !elem_ty.is_never() {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span,
+            std::fmt::format!("too many loop variables (iterator yields `{}`)", self.type_name(elem_ty)).unwrap().as_slice()));
+    }
+    let stmts = self.ctx.arena.alloc_slice::<&IrExpr>(1 + n);
+    stmts[0] = self.mk_let(loop_var_id, elem_ty, elem_ir);
+
+    // For each tuple element: let a = _tuple.(idx)
+    for i in 0usize..n {
+        let elem_arg = expr.args()[i];
+        let elem_id = elem_arg.id();
+
+        // Get the tuple element type
+        let field_ty = if elem_ty.tag == IrTyTag::Tuple && i < elem_ty.elems().len() {
+            elem_ty.elems()[i]
+        } else if elem_ty.tag == IrTyTag::Struct && i < elem_ty.struct_ref().fields.len() {
+            elem_ty.struct_ref().fields[i].ty
+        } else {
+            self.ctx.void_ty
+        };
+
+        self.local_types.insert(elem_id._value, field_ty);
+        self.local_defs.push(IrLocalDef { id: elem_id, ty: field_ty, name: elem_arg.str_val(), span: elem_arg.span });
+
+        let ir_field = self.mk_field(self.mk_local(loop_var_id, elem_ty), i as u32, field_ty);
+        stmts[1 + i] = self.mk_let(elem_id, field_ty, ir_field);
+    }
+
+    stmts
+}
+
+/// Whether `ty`, what `next` of the iterator returns, is an `Option`
+/// (whose fields are `_is_some` and `_inner`).
+fn check_yields_option(self: &mut Mono, iter_ty: &IrTy, ty: &IrTy, span: Span) -> bool {
+    if ty.tag == IrTyTag::Struct && ty.struct_ref().fields.len() == 2 {
+        return true;
+    }
+    self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+        std::fmt::format!("`{}` is not an iterator: its `next` returns `{}`, not an `Option`",
+            self.ir_type_name(iter_ty), self.ir_type_name(ty)).unwrap().as_slice()));
+    false
+}
+
+/// The lint for a condition that is always the same (as alumina-boot's:
+/// `when` decides at compile time, `loop` loops forever). Conditions
+/// on `in_const_context()` are not the same at compile time and run
+/// time.
+fn check_condition(self: &mut Mono, cond: &IrExpr, span: Span, is_loop: bool) {
+    if self.tentative || cond.mentions_const_context() {
+        return;
+    }
+    let value = self.try_const_eval_bool(cond);
+    if value.is_none() {
+        return;
+    }
+    let span = self.ctx.diag.written_span(span);
+    if is_loop && value.unwrap() {
+        self.emit_diag(diagnostics::CodeDiagnostic::lint(span, "while_true",
+            "loop condition is always `true` (hint: `loop { ... }` is the idiomatic way of expressing infinite loops)"));
+    } else {
+        self.emit_diag(diagnostics::CodeDiagnostic::lint(span, "constant_condition",
+            std::fmt::format!("condition is always `{}`, did you mean to use `when`?", value.unwrap()).unwrap().as_slice()));
+    }
+}
+
+fn lower_defer(self: &mut Mono, expr: &Expr) -> &IrExpr {
+    if !self.fn_scope {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "can only do that in function scope"));
+        return self.mk_error();
+    }
+    if self.in_defer {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span, "cannot defer inside a deferred expression"));
+        return self.mk_error();
+    }
+    if !self.loop_contexts.is_empty() && !self.tentative {
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
+            "defer inside a loop: this deferred statement will only be executed once"),
+            Option::some("it runs when the function returns: move the body of the loop to a function of its own"));
+    }
+    self.in_defer = true;
+    let ir_inner = self.lower_expr(expr.lhs());
+    self.in_defer = false;
+    let result = IrExpr::void_expr(self.ctx.void_ty);
+    result.tag = IrTag::Defer;
+    result._data.single.lhs = ir_inner;
+    self.alloc(result)
+}
