@@ -13,10 +13,22 @@ type Result<T> = std::result::Result<T, u8>;
 struct Pair<A, B> { a: A, b: B }
 
 impl Pair<A, B> {
+    fn from_first(a: A) -> Pair<A, B> { Pair { a: a, b: std::mem::zeroed() } }
     fn size() -> usize { std::mem::size_of::<A>() + std::mem::size_of::<B>() }
 }
 
 type SmallPair = Pair<u8, u8>;
+type LongFirst = Pair<u64, u8>;
+
+struct First {}
+struct Second {}
+struct Defaults<T, A = First> { value: T }
+impl Defaults<T, A = First> {
+    fn of(value: T) -> Defaults<T, A> { Defaults { value: value } }
+    fn name() -> &[u8] { std::typing::type_name::<A>() }
+    fn with<U>(_x: U) -> usize { std::mem::size_of::<T>() + std::mem::size_of::<U>() }
+}
+type Special = Defaults<i32, Second>;
 
 fn main() {
     let ints = Ints::new();
@@ -25,6 +37,17 @@ fn main() {
     assert_eq!(SameInts::with_capacity(3).as_slice().len(), 0);
     assert_eq!(Names::new().len(), 0);
     assert_eq!(SmallPair::size(), 2);
+
+    // Also those with a default, or that an argument could give.
+    assert_eq!(Special::name(), "alias_arguments::Second");
+    assert_eq!(Defaults::name::<i32>(), "alias_arguments::First");
+    let first = LongFirst::from_first(1);
+    assert_eq!(std::mem::size_of::<typeof(first)>(), 16);
+    // `U` is not one of the alias.
+    assert_eq!(Special::with(1u8), 5);
+    // The call says it all.
+    let whole: Defaults<i32> = Special::of(1);
+    assert_eq!(whole.value, 1);
 
     let table: Table<i32> = Table::new();
     defer table.free();

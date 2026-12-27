@@ -203,7 +203,7 @@ fn alias_argument(self: &mut Mono, defered: &Expr, def: &FnDef, i: usize) -> Opt
         return Option::none();
     }
     let args = self.resolve_type(alias.target).type_args();
-    if args.len() == def.generic_params.len() { Option::some(args[i]) } else { Option::none() }
+    if args.len() == def.impl_params && i < def.impl_params { Option::some(args[i]) } else { Option::none() }
 }
 
 /// `T::f` as a value: a path to the associated function.
@@ -282,14 +282,21 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         self.caller_type_map = caller_type_map;
         mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
         self.caller_type_map = Option::none();
-        for (i, param) in def.generic_params.iter().enumerate() {
-            if !inf.found[i] && param.default_ty.is_none() {
-                let implied = self.alias_argument(defered, def, i);
+        let is_missing = |=def, i: usize, inf: &mono::infer::Inference| -> bool {
+            !inf.found[i] && def.generic_params[i].default_ty.is_none()
+        };
+        // If the call does not say it all, those of the alias are meant: also instead of the
+        // defaults, and of what was only inferred from the arguments (a `1` is any integer).
+        if (0usize..def.generic_params.len()).any(|=is_missing, &inf, i: usize| -> bool { is_missing(i, &inf) }) {
+            for i in 0usize..def.generic_params.len() {
+                let implied = if method_type_args[i].is_void() { self.alias_argument(defered, def, i) } else { Option::none() };
                 if implied.is_some() {
+                    inf.found[i] = false;
                     inf.bind(i, implied.unwrap());
-                    continue;
                 }
-                return Option::some(self.uninferred_call(def, expr, 0));
+                if is_missing(i, &inf) {
+                    return Option::some(self.uninferred_call(def, expr, 0));
+                }
             }
         }
         method_type_args = inf.types;
