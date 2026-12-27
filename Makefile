@@ -392,9 +392,9 @@ install-boot: $(BOOT)
 #
 # Releases are made by .github/workflows/release.yml: for Linux in the `dist`
 # stage of the Dockerfile, on an old distribution, as they need its glibc or a
-# newer one.
+# newer one, and in the `dist-musl` stage, for distributions with musl.
 VERSION := $(shell sed -n 's/^const VERSION: .* = "\(.*\)";/\1/p' src/aluminac/main.alu)
-DIST_PLATFORM := $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))
+DIST_PLATFORM = $(subst arm64,aarch64,$(shell uname -m))-$(subst Darwin,macos,$(subst Linux,linux,$(HOST_OS)))$(if $(findstring musl,$(shell (ldd --version) 2>&1)),-musl)
 DIST_NAME = aluminac-$(VERSION)-$(DIST_PLATFORM)
 DIST_DIR = $(BUILD_ROOT)/dist
 

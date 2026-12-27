@@ -151,7 +151,7 @@ Full list of missing features, open questions, bugs and ideas for the future is 
 
 Don't want to install anything? Try https://play.alumina-lang.net, an online compiler playground.
 
-On Linux (x86_64 and aarch64, with glibc 2.35 or newer) and macOS 15 or newer (arm64):
+On Linux (x86_64 and aarch64, with glibc 2.35 or newer, or with musl, such as Alpine) and macOS 15 or newer (arm64):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alumina-lang/alumina/master/install.sh | sh
@@ -187,7 +187,7 @@ The program is linked in the container (Ubuntu 24.04), so it runs on Linux with 
 
 # Building from source
 
-This is for working on the compiler, or for systems without releases (such as musl-based Linux distributions).
+This is for working on the compiler, or for systems without releases.
 
 ## Prerequisites
 

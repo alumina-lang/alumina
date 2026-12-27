@@ -532,6 +532,12 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
             "a string for C ends with a zero byte: `std::ffi::CString::from_slice(x)` makes a copy with one, and has a field `ptr`"
         });
     }
+    if expected.tag != IrTyTag::FnPointer {
+        let hint = uncalled(m, expr, ty);
+        if hint.is_some() {
+            return hint;
+        }
+    }
     if expected.tag == IrTyTag::Builtin && expected.builtin() == BuiltinType::USize && ty.tag == IrTyTag::Fn {
         return Option::some(format!("a function is converted to its address with `as usize`: `{} as usize`", code_at(m, expr.span, "f")).unwrap().as_slice());
     }
@@ -619,8 +625,29 @@ fn no_return_type(m: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
     Option::some(format!("a function that returns something has a return type: `-> {}`", m.type_name(ty)).unwrap().as_slice())
 }
 
+/// For a function without parameters where its result may be meant.
+fn uncalled(m: &mut Mono, expr: &Expr, ty: &IrTy) -> Option<&[u8]> {
+    if ty.tag != IrTyTag::Fn || expr.tag == ExprTag::Lambda {
+        return Option::none();
+    }
+    let def = m.ctx.fn_defs.get(&ty.fn_item_ref().id._value);
+    if def.is_none() || !def.unwrap().params.is_empty() {
+        return Option::none();
+    }
+    Option::some(format!("it is a function: `{}()` calls it", code_at(m, expr.span, "f")).unwrap().as_slice())
+}
+
 /// For an operator that is not there for its operands, by how they are written.
 fn operands(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, operands: Option<(&Expr, &Expr)>) -> Option<&[u8]> {
+    if operands.is_some() {
+        let hint = uncalled(m, operands.unwrap().0, lhs);
+        if hint.is_none() {
+            hint = uncalled(m, operands.unwrap().1, rhs);
+        }
+        if hint.is_some() {
+            return hint;
+        }
+    }
     if operands.is_none() || !is_number(lhs) || !is_number(rhs) || op.is_shift() || op.is_logical() {
         return Option::none();
     }

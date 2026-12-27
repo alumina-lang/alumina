@@ -44,6 +44,30 @@ RUN make -j4 dist
 FROM scratch AS dist
 COPY --from=dist-builder /alumina/build/dist/*.tar.gz* /
 
+# A release archive for distributions with musl instead of glibc:
+#
+#   docker build --target dist-musl --output build/dist .
+FROM alpine:latest AS dist-musl-builder
+
+RUN apk add --no-cache gcc g++ musl-dev make bash coreutils curl git nodejs python3 clang-libclang \
+    llvm22-dev llvm22-static zstd-dev zstd-static zlib-dev zlib-static
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+ENV LLVM_CONFIG=/usr/lib/llvm22/bin/llvm-config
+
+# (npm's program is for glibc.)
+RUN RUSTFLAGS=-Ctarget-feature=-crt-static cargo install tree-sitter-cli@0.26.5
+WORKDIR /alumina/deps
+RUN curl -fsSL https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.5.tar.gz | tar -xz
+RUN cd tree-sitter-* && make -j8 && make install
+
+WORKDIR /alumina
+ADD . .
+RUN make -j4 dist
+
+FROM scratch AS dist-musl
+COPY --from=dist-musl-builder /alumina/build/dist/*.tar.gz* /
+
 FROM environment AS builder
 
 WORKDIR /alumina

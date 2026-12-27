@@ -48,11 +48,13 @@ jobs:
           fi
 
   linux:
-    name: Build (Linux ${{ matrix.arch }})
+    name: Build (Linux ${{ matrix.arch }}${{ matrix.libc == 'musl' && ', musl' || '' }})
     needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        arch: [x86_64, aarch64]
+        libc: [glibc, musl]
         include:
           - arch: x86_64
             os: ubuntu-24.04
@@ -62,10 +64,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         timeout-minutes: 60
-        run: docker build --build-arg UBUNTU=22.04 --target dist --output build/dist .
+        run: docker build --build-arg UBUNTU=22.04 --target ${{ matrix.libc == 'musl' && 'dist-musl' || 'dist' }} --output build/dist .
       - uses: actions/upload-artifact@v4
         with:
-          name: aluminac-${{ matrix.arch }}-linux
+          name: aluminac-${{ matrix.arch }}-linux-${{ matrix.libc }}
           path: build/dist/*.tar.gz*
           if-no-files-found: error
 
@@ -108,12 +110,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-        image: ["ubuntu:22.04", "debian:12", "fedora:latest"]
+        image: ["ubuntu:22.04", "debian:12", "fedora:latest", "alpine:latest"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: aluminac-${{ matrix.arch }}-linux
+          name: aluminac-${{ matrix.arch }}-linux-${{ startsWith(matrix.image, 'alpine') && 'musl' || 'glibc' }}
           path: release
       - name: Install and compile a program
         run: docker run --rm -v "$PWD:/alumina:ro" ${{ matrix.image }} /alumina/tests/install.sh /alumina/release

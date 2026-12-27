@@ -40,7 +40,7 @@ main() {
         *) fail "there are no releases for $(uname -s) on $(uname -m); $build_it" ;;
     esac
     if [ "$(uname -s)" = Linux ] && ldd --version 2>&1 | grep -qi musl; then
-        fail "the releases for Linux need glibc, not musl; $build_it"
+        platform="$platform-musl"
     fi
 
     mkdir -p "$HOME_DIR/bin" "$HOME_DIR/share" "$BIN_DIR"
