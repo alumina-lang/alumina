@@ -269,6 +269,7 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "min_by" => "min_by_key",
         "fold" => "reduce",
         "resume" => "send",
+        "local_addr" => "socket_addr",
         "trim_left" => "trim_start",
         "trim_right" => "trim_end",
         // (That of a `Vector` does something else.)
@@ -480,6 +481,9 @@ fn mismatch(m: &mut Mono, expr: &Expr, ty: &IrTy, expected: &IrTy) -> Option<&[u
         && m.ctx.static_defs.get(&expr.id()._value).map(|d: &StaticDef| -> bool { d.is_const }).unwrap_or(false) {
         let name = code_at(m, expr.span, "A");
         return Option::some(format!("a constant cannot be changed: copy it, with `let copy = {};`, and give a slice of that: `copy[..]`", name).unwrap().as_slice());
+    }
+    if expr.tag == ExprTag::Ref && ty.tag == IrTyTag::Pointer && ty.inner().same_as(expected) {
+        return Option::some("remove the `&`");
     }
     if ty.tag == IrTyTag::Builtin && expected.tag == IrTyTag::Builtin {
         if is_literal && expected.builtin().is_float() && expr.type_suffix().is_none() {
