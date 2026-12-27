@@ -712,7 +712,7 @@ impl ConstEvaluator {
         }
         if lhs.tag == CValTag::Pointer && rhs.tag == CValTag::Int {
             if lhs.is_punned(expr.lhs().ty) {
-                return Result::err(EvalError::PunnedPointer);
+                return self.field_at(lhs, rhs, expr);
             }
             return self.pointer_int_bin_op(lhs, rhs, expr.bin_op());
         }
@@ -832,6 +832,30 @@ impl ConstEvaluator {
             CLVTag::Index, CLVTag::TupleIndex => a.index() == b.index() && self.same_lvalue(a.inner(), b.inner()),
             _ => false,
         }
+    }
+
+    /// `(p as &u8) + offset` for a pointer to a struct or a tuple: the pointer to the
+    /// field at that offset (as in `std::typing::Field::as_ptr`).
+    fn field_at(self: &ConstEvaluator, pointer: ConstValue, offset: ConstValue, expr: &IrExpr) -> Result<ConstValue, EvalError> {
+        let ty = pointer.place_ty();
+        let elem = expr.lhs().ty.inner();
+        let is_struct = ty.tag == IrTyTag::Struct && !ty.struct_ref().is_union;
+        if expr.bin_op() != BinOp::Add || !is_struct && ty.tag != IrTyTag::Tuple || compute_type_size(elem, self.pointer_size) != 1 {
+            return Result::err(EvalError::PunnedPointer);
+        }
+        let aggregate = if is_struct { AggregateLayout::of_struct(&ty.struct_ref()) } else { AggregateLayout::new(false, false, 1) };
+        let count = if is_struct { ty.struct_ref().fields.len() } else { ty.elems().len() };
+        let found: Option<ConstValue> = Option::none();
+        for i in 0usize..count {
+            let field_ty = if is_struct { ty.struct_ref().fields[i].ty } else { ty.elems()[i] };
+            let at = aggregate.add(layout_of(field_ty, self.pointer_size));
+            // (One without a size can be where the next one is.)
+            if at as u64 == offset.int_val() && (found.is_none() || !field_ty.is_zero_sized()) {
+                let place = ConstLValue::mk_field(pointer.lvalue(), i as u32, false);
+                found = Option::some(ConstValue::make_pointer(self.arena.alloc(place), field_ty));
+            }
+        }
+        found.ok_or(EvalError::PunnedPointer)
     }
 
     fn pointer_int_bin_op(self: &ConstEvaluator, lhs: ConstValue, rhs: ConstValue, op: BinOp) -> Result<ConstValue, EvalError> {

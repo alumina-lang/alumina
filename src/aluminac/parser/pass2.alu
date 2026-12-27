@@ -421,6 +421,9 @@ impl Pass2 {
         } else {
             &[]
         };
+        if attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Test }) && (!params.is_empty() || !(return_type.tag == TyTag::Builtin && return_type.builtin() == BuiltinType::Void)) {
+            self.ctx.error(node, "a `#[test]` has no parameters and returns nothing");
+        }
         let fn_def = FnDef {
             id: pending.id,
             name: pending.name,
@@ -949,6 +952,10 @@ impl Pass2 {
                 let buf = self.ctx.arena.alloc_slice::<u8>("unresolved type path: ".len() + text.len());
                 let msg = std::fmt::format_in!(buf, "unresolved type path: {}", text).unwrap();
                 self.ctx.error(node, msg);
+                let hint = suggest::path_hint(self.ctx.scopes, scope_idx, segments[..], suggest::Wanted::Type);
+                if hint.is_some() {
+                    self.ctx.diag.hint(hint.unwrap());
+                }
                 self.ctx.alloc_ty(Ty::unresolved())
             },
             NodeKind::GenericTypeWithTurbofish => {

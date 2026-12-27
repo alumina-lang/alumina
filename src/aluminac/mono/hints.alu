@@ -288,7 +288,14 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
     // What it is called here, if the type has that.
     let method: &[u8] = switch name {
         "size", "length" => "len",
-        "push_str", "append" => "extend_from_slice",
+        "push_str" => "extend_from_slice",
+        "append" => {
+            let is_element = call.args().len() == 1 && {
+                let arg = m.lower_expr_tentative(call.args()[0]).ty;
+                arg.tag != IrTyTag::Slice && arg.tag != IrTyTag::Pointer && slice_type(m, arg).is_none()
+            };
+            if is_element { "push" } else { "extend_from_slice" }
+        }
         "as_str" => "as_slice",
         "contains_key" => "contains",
         "unwrap_or_default" => "unwrap_or",
@@ -568,6 +575,9 @@ fn conversion(m: &mut Mono, ty: &IrTy, expected: &IrTy, span: Span) -> Option<&[
             "`?` returns the error as it is: convert it before, with `.map_err(...)?`"
         });
     }
+    if expected.tag == IrTyTag::FnPointer && ty.tag == IrTyTag::Pointer && ty.inner().is_void() {
+        return Option::some(format!("a null pointer to a function is `null as {}`", m.type_name(expected)).unwrap().as_slice());
+    }
     if expected.tag == IrTyTag::Pointer && expected.inner().same_as(ty) {
         return Option::some("take its address with `&`");
     }
@@ -668,6 +678,9 @@ fn operands(m: &mut Mono, op: BinOp, lhs: &IrTy, rhs: &IrTy, operands: Option<(&
         if hint.is_some() {
             return hint;
         }
+    }
+    if op.is_equality() && lhs.tag == IrTyTag::FnPointer && rhs.tag == IrTyTag::Pointer && rhs.inner().is_void() {
+        return Option::some(format!("a null pointer to a function is `null as {}`", m.type_name(lhs)).unwrap().as_slice());
     }
     if operands.is_none() || !is_number(lhs) || !is_number(rhs) || op.is_shift() || op.is_logical() {
         return Option::none();

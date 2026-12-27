@@ -426,6 +426,14 @@ cc -c answer.c -o answer.o
 echo 'extern "C" fn answer() -> i32; fn main() { println!("{}", answer()); }' > uses_object.alu
 echo 'struct json {}' > json.alu
 echo 'use json::json; fn main() { let _j: json; }' > uses_json.alu
+cat > error_at_lint.alu <<'ALU'
+#![allow(unnecessary_cast, index_out_of_bounds)]
+const TABLE: [i32; 2] = [1, 2];
+const LAST: i32 = TABLE[2] as i32;
+fn main() { println!("{}", LAST); }
+ALU
+check error_at_allowed_lint 1 "not evaluable at compile time" "$ALUMINAC" --check error_at_lint.alu
+check error_without_warnings 1 "not evaluable at compile time" "$ALUMINAC" --check -Z allow-warnings error_at_lint.alu
 echo 'struct json {} struct other {}' > json.alu
 echo 'use json::{json, other}; fn main() { let _j: json; let _o: other; }' > uses_both.alu
 check import_next_to_same_name 1 'write `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu

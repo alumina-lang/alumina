@@ -612,6 +612,11 @@ impl ExprParser {
                 "type arguments in expressions follow `::`, at the end: `{0}::new::<i32>()`, or as a type `let x: {0}<i32> = {0}::new();`", path
             ).unwrap().as_slice());
         }
+        // (`Point(1, 2)`)
+        if span.expansion == 0 && end < source.len() && source[end] == '(' {
+            self.ctx.diag.hint(std::fmt::format!("the value of a struct is written with the names of its fields: `{} {{ x: 1, ... }}`",
+                path).unwrap().as_slice());
+        }
         self.alloc_void(span)
     }
 
@@ -2280,7 +2285,11 @@ impl ExprParser {
         if error.is_some() {
             self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span,
                 std::fmt::format!("invalid format string ({})", error.unwrap()).unwrap().as_slice()));
-            if in_braces {
+            let shown = self.ctx.diag.shown_span(span);
+            let code = self.ctx.diag.files[shown.file_id as usize].contents[shown.start as usize..shown.end as usize];
+            if std::string::contains(code, "...") && !std::string::contains(code, "$...") {
+                self.ctx.diag.hint("the arguments of a macro are given to another one with `$args$...`");
+            } else if in_braces {
                 self.ctx.diag.hint("only `{}` and `{0}` stand for arguments, which follow the string (e.g. `\"{}\", x`); other formats are functions, e.g. `std::fmt::hex(x)`, and a brace itself is `{{` or `}}`");
             }
             return self.alloc_void(span);
@@ -2481,6 +2490,9 @@ impl ExprParser {
         };
         defer message.free();
         self.ctx.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, self.ctx.intern_str(message.as_slice())));
+        if call_args.len() > params && (entry.name == "assert" || entry.name == "assert_eq" || entry.name == "assert_ne") {
+            self.ctx.diag.hint("it has no message of its own: write `if !(...) { panic!(\"...\"); }`");
+        }
         false
     }
 
