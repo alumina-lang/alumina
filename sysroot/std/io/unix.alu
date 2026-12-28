@@ -91,8 +91,13 @@ impl Error {
         switch self.kind {
             ErrorKind::UnexpectedEof => f.write_str("unexpected end of file"),
             ErrorKind::GetAddrInfo => {
-                f.write_str("failed to lookup address information: ")?;
-                f.write_str(ffi::CString::from_raw(libc::gai_strerror(self.inner.gai_err))[..])
+                #[cfg(target_os = "wasi")]
+                fmt::write!(f, "failed to lookup address information: {}", self.inner.gai_err)?;
+                #[cfg(not(target_os = "wasi"))] {
+                    f.write_str("failed to lookup address information: ")?;
+                    f.write_str(ffi::CString::from_raw(libc::gai_strerror(self.inner.gai_err))[..])?;
+                }
+                Result::ok(())
             }
             ErrorKind::UserDefined => {
                 f.write_str(self.inner.message)
@@ -206,6 +211,7 @@ impl FileDescriptor {
     }
 
     /// Sets whether the file descriptor is closed on exec.
+    #[cfg(not(target_os = "wasi"))]
     fn set_cloexec(self: &mut FileDescriptor) -> Result<()> {
         #[cfg(not(target_os = "linux"))] {
             errno_try!(libc::ioctl(self.value, libc::FIOCLEX));
@@ -287,10 +293,12 @@ impl StdioStream {
 }
 
 /// A FIFO pipe.
+#[cfg(not(target_os = "wasi"))]
 struct Pipe {
     fd: FileDescriptor
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Pipe {
     /// Create an anonymous pipe pair.
     fn anonymous() -> Result<(Pipe, Pipe)> {

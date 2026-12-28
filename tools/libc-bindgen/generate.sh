@@ -18,6 +18,7 @@ TARGETS=(
     aarch64-unknown-linux-musl
     riscv64gc-unknown-linux-gnu
     riscv64gc-unknown-linux-musl
+    wasm32-wasip1
     x86_64-apple-darwin
     x86_64-unknown-linux-gnu
     x86_64-unknown-linux-musl

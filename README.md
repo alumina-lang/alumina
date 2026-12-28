@@ -114,7 +114,7 @@ Alumina has two compilers:
 - [`aluminac`](./src/aluminac), the compiler, is written in Alumina itself and compiles to native code with LLVM 22, with source-level debug information. It compiles itself (the bootstrap is checked to reach a fixpoint) and everything in this repository: the standard library, its tests and documentation examples, the tools and the examples.
 - [`alumina-boot`](./src/alumina-boot), the original compiler, is written in Rust and compiles to C11 with GCC extensions (Clang works too). It bootstraps `aluminac`, and its C output runs on more platforms than `aluminac` targets.
 
-`aluminac` targets Linux (x86_64 and aarch64) and macOS (arm64). The standard library works on Unixes; with `alumina-boot` it has also been used on riscv64 Linux and Android.
+`aluminac` targets Linux (x86_64 and aarch64), macOS (arm64) and [WebAssembly](#webassembly). The standard library works on Unixes; with `alumina-boot` it has also been used on riscv64 Linux and Android.
 
 Finished:
 
@@ -272,6 +272,17 @@ Of a directory, all files are used, and are modules named after their path in it
 - `--emit-llvm`, `-S`, `-c`: LLVM IR, assembly (with `-masm=intel` in Intel's syntax) or an object file instead of a program
 
 `aluminac --help` lists them all.
+
+## WebAssembly
+
+With `--target wasm32-wasip1`, programs run in WebAssembly runtimes that have [WASI](https://wasi.dev), such as Wasmtime and Node.js. They are linked by the clang of [wasi-sdk](https://github.com/WebAssembly/wasi-sdk):
+
+```bash
+CC=/opt/wasi-sdk/bin/clang aluminac --target wasm32-wasip1 hello.alu -o hello.wasm
+wasmtime hello.wasm
+```
+
+The standard library works there, apart from what WASI does not have: threads, processes, sockets, coroutines, and `catch_panic`. `node tests/wasi.mjs tests.wasm` runs the unit tests of a program compiled with `--test`.
 
 ## Debugging
 

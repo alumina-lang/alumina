@@ -105,8 +105,8 @@ extern "C" fn trunc(x: f64) -> f64;
 extern "C" fn truncf(x: f32) -> f32;
 
 /// Returns a pointer to the thread-local `errno` value.
-/// Platform-specific: wraps `__errno_location` (Linux), `__error` (macOS), or `__errno` (Android).
-#[cfg(target_os = "linux")]
+/// Platform-specific: wraps `__errno_location` (Linux, WASI), `__error` (macOS), or `__errno` (Android).
+#[cfg(any(target_os = "linux", target_os = "wasi"))]
 #[inline(always)]
 fn errno_location() -> &mut c_int {
     __errno_location()
@@ -137,72 +137,75 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
 
 // The macros of C that the bindings do not have (these are used instead of those in them).
 
-/// Makes a set of file descriptors, for `select`, empty.
-fn FD_ZERO(set: &mut fd_set) {
-    *set = std::mem::zeroed();
-}
-
-/// Adds a file descriptor, which is smaller than `FD_SETSIZE`, to a set.
-fn FD_SET(fd: c_int, set: &mut fd_set) {
-    let byte = set as &mut u8 + (fd / 8) as usize;
-    *byte = *byte | (1u8 << (fd % 8) as usize);
-}
-
-/// Removes a file descriptor from a set.
-fn FD_CLR(fd: c_int, set: &mut fd_set) {
-    let byte = set as &mut u8 + (fd / 8) as usize;
-    *byte = *byte & ~(1u8 << (fd % 8) as usize);
-}
-
-/// Whether a file descriptor is in a set.
-fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
-    // (The first ones are in the lowest bits, and all platforms are little-endian.)
-    *(set as &u8 + (fd / 8) as usize) & (1u8 << (fd % 8) as usize) != 0
-}
-
-/// The size of `length` bytes with the padding after them, in control messages.
-fn _cmsg_align(length: usize) -> usize {
-    #[cfg(target_os = "macos")]
-    let align = 4usize;
-    #[cfg(not(target_os = "macos"))]
-    let align = std::mem::size_of::<usize>();
-
-    (length + align - 1) / align * align
-}
-
-/// The `cmsg_len` of a control message with `length` bytes of data.
-fn CMSG_LEN(length: c_uint) -> c_uint {
-    _cmsg_align(std::mem::size_of::<cmsghdr>()) as c_uint + length
-}
-
-/// The space that a control message with `length` bytes of data takes.
-fn CMSG_SPACE(length: c_uint) -> c_uint {
-    (_cmsg_align(std::mem::size_of::<cmsghdr>()) + _cmsg_align(length as usize)) as c_uint
-}
-
-/// The data of a control message (see `sendmsg`).
-fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
-    cmsg as &mut c_uchar + CMSG_LEN(0) as usize
-}
-
-/// The first control message, or null.
-fn CMSG_FIRSTHDR(mhdr: &msghdr) -> &mut cmsghdr {
-    #[allow(unnecessary_cast)]
-    if mhdr.msg_controllen as usize >= std::mem::size_of::<cmsghdr>() {
-        mhdr.msg_control as &mut cmsghdr
-    } else {
-        null
+#[cfg(not(target_os = "wasi"))]
+{
+    /// Makes a set of file descriptors, for `select`, empty.
+    fn FD_ZERO(set: &mut fd_set) {
+        *set = std::mem::zeroed();
     }
-}
 
-/// The control message after `cmsg`, or null.
-fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
-    // (It is after its padding.)
-    #[allow(unnecessary_cast)]
-    let next = cmsg as usize + CMSG_SPACE((cmsg.cmsg_len as usize - CMSG_LEN(0) as usize) as c_uint) as usize;
-    #[allow(unnecessary_cast)]
-    let end = mhdr.msg_control as usize + mhdr.msg_controllen as usize;
-    if next + std::mem::size_of::<cmsghdr>() <= end { next as &mut cmsghdr } else { null }
+    /// Adds a file descriptor, which is smaller than `FD_SETSIZE`, to a set.
+    fn FD_SET(fd: c_int, set: &mut fd_set) {
+        let byte = set as &mut u8 + (fd / 8) as usize;
+        *byte = *byte | (1u8 << (fd % 8) as usize);
+    }
+
+    /// Removes a file descriptor from a set.
+    fn FD_CLR(fd: c_int, set: &mut fd_set) {
+        let byte = set as &mut u8 + (fd / 8) as usize;
+        *byte = *byte & ~(1u8 << (fd % 8) as usize);
+    }
+
+    /// Whether a file descriptor is in a set.
+    fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
+        // (The first ones are in the lowest bits, and all platforms are little-endian.)
+        *(set as &u8 + (fd / 8) as usize) & (1u8 << (fd % 8) as usize) != 0
+    }
+
+    /// The size of `length` bytes with the padding after them, in control messages.
+    fn _cmsg_align(length: usize) -> usize {
+        #[cfg(target_os = "macos")]
+        let align = 4usize;
+        #[cfg(not(target_os = "macos"))]
+        let align = std::mem::size_of::<usize>();
+
+        (length + align - 1) / align * align
+    }
+
+    /// The `cmsg_len` of a control message with `length` bytes of data.
+    fn CMSG_LEN(length: c_uint) -> c_uint {
+        _cmsg_align(std::mem::size_of::<cmsghdr>()) as c_uint + length
+    }
+
+    /// The space that a control message with `length` bytes of data takes.
+    fn CMSG_SPACE(length: c_uint) -> c_uint {
+        (_cmsg_align(std::mem::size_of::<cmsghdr>()) + _cmsg_align(length as usize)) as c_uint
+    }
+
+    /// The data of a control message (see `sendmsg`).
+    fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
+        cmsg as &mut c_uchar + CMSG_LEN(0) as usize
+    }
+
+    /// The first control message, or null.
+    fn CMSG_FIRSTHDR(mhdr: &msghdr) -> &mut cmsghdr {
+        #[allow(unnecessary_cast)]
+        if mhdr.msg_controllen as usize >= std::mem::size_of::<cmsghdr>() {
+            mhdr.msg_control as &mut cmsghdr
+        } else {
+            null
+        }
+    }
+
+    /// The control message after `cmsg`, or null.
+    fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
+        // (It is after its padding.)
+        #[allow(unnecessary_cast)]
+        let next = cmsg as usize + CMSG_SPACE((cmsg.cmsg_len as usize - CMSG_LEN(0) as usize) as c_uint) as usize;
+        #[allow(unnecessary_cast)]
+        let end = mhdr.msg_control as usize + mhdr.msg_controllen as usize;
+        if next + std::mem::size_of::<cmsghdr>() <= end { next as &mut cmsghdr } else { null }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -273,9 +276,22 @@ fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
     }
 }
 
+// What wasi-libc has, but Rust's crate does not.
+#[cfg(target_os = "wasi")]
+{
+    const PTHREAD_CREATE_JOINABLE: c_int = 0;
+    const PTHREAD_CREATE_DETACHED: c_int = 1;
+    const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = std::mem::zeroed();
+    const PTHREAD_COND_INITIALIZER: pthread_cond_t = std::mem::zeroed();
+    const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = std::mem::zeroed();
+
+    extern "C" fn memmem(haystack: &c_void, haystacklen: size_t, needle: &c_void, needlelen: size_t) -> &mut c_void;
+    extern "C" fn qsort(base: &mut c_void, num: size_t, size: size_t, compar: fn(&c_void, &c_void) -> c_int);
+}
+
 use libc::bindings::*;
 
-#[cfg(all(test, test_std))]
+#[cfg(all(test, test_std, not(target_os = "wasi")))]
 #[docs(hide)]
 mod tests {
     #[test]

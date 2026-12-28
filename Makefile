@@ -259,7 +259,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide check-sysroot cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide test-wasi check-sysroot cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -307,6 +307,24 @@ test-docs: $(BUILD_DIR)/doctest
 # The programs in docs, run.
 test-guide: $(ALUMINAC)
 	python3 tests/aluminac/guide_check.py $(ALUMINAC) $(wildcard docs/*.md)
+
+# The tests of the standard library and the language in WebAssembly, with Node.js
+# and wasi-sdk (https://github.com/WebAssembly/wasi-sdk). They are not a part of
+# `make test`, as few have the latter.
+WASI_SDK ?= /opt/wasi-sdk
+WASI_CMD = CC=$(WASI_SDK)/bin/clang $(ALUMINAC) --target wasm32-wasip1 --sysroot $(SYSROOT) -g --debug --test
+
+$(TESTS_DIR)/std.wasm: $(ALUMINAC) $(SYSROOT_FILES)
+	@mkdir -p $(@D)
+	$(WASI_CMD) --cfg test_std -o $@
+
+$(TESTS_DIR)/lang.wasm: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES)
+	@mkdir -p $(@D)
+	$(WASI_CMD) -o $@ $(call alumina_modules,$(LANG_TEST_FILES),tests/,)
+
+test-wasi: $(TESTS_DIR)/std.wasm $(TESTS_DIR)/lang.wasm
+	node tests/wasi.mjs $(TESTS_DIR)/std.wasm $(TEST_FILTER)
+	node tests/wasi.mjs $(TESTS_DIR)/lang.wasm $(TEST_FILTER)
 
 test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide check-sysroot
 

@@ -332,10 +332,10 @@ impl File {
     fn attributes(self: &File) -> Result<FileAttr> {
         let result: FileAttr;
 
-        #[cfg(any(target_os = "macos", target_env = "musl"))]
+        #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
         errno_try!(libc::fstat(self.fd.value, &result.inner));
 
-        #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+        #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
         errno_try!(libc::fstat64(self.fd.value, &result.inner));
 
         Result::ok(result)
@@ -385,9 +385,9 @@ impl File {
 
     /// @ io::Seekable::seek
     fn seek(self: &mut File, whence: SeekFrom, offset: i64) -> Result<u64> {
-        #[cfg(any(target_os = "macos", target_env = "musl"))]
+        #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
         let ret = errno_try!(libc::lseek(self.fd.value, offset, whence as libc::c_int));
-        #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+        #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
         let ret = errno_try!(libc::lseek64(self.fd.value, offset, whence as libc::c_int));
 
         Result::ok(ret as u64)
@@ -416,9 +416,9 @@ impl File {
     /// file.set_len(100).unwrap();
     /// ```
     fn set_len(self: &mut File, len: u64) -> Result<()> {
-        #[cfg(any(target_os = "macos", target_env = "musl"))]
+        #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
         errno_try!(libc::ftruncate(self.fd.value, len as libc::off_t));
-        #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+        #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
         errno_try!(libc::ftruncate64(self.fd.value, len as libc::off64_t));
 
         Result::ok(())
@@ -454,9 +454,9 @@ impl DirIterator {
         loop {
             *libc::errno_location() = 0;
 
-            #[cfg(any(target_os = "macos", target_env = "musl"))]
+            #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
             let ent = libc::readdir(self.inner);
-            #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+            #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
             let ent = libc::readdir64(self.inner);
 
             if ent == null {
@@ -492,16 +492,23 @@ impl DirIterator {
 
 /// Directory entry
 struct DirEntry {
-    #[cfg(any(target_os = "macos", target_env = "musl"))]
+    #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
     inner: &mut libc::dirent,
-    #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+    #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
     inner: &mut libc::dirent64,
 }
 
 impl DirEntry {
     /// Return the name of the item in directory
     fn name(self: &DirEntry) -> &[u8] {
-        std::ffi::CString::from_raw(&self.inner.d_name[0])[..]
+        {
+            // (Of any length, so there is no more than its place in the bindings: after the type.)
+            #[cfg(target_os = "wasi")]
+            let name = &self.inner.d_type as &libc::c_char + 1;
+            #[cfg(not(target_os = "wasi"))]
+            let name = &self.inner.d_name[0];
+            std::ffi::CString::from_raw(name)[..]
+        }
     }
 
     /// Returns the file type
@@ -627,9 +634,9 @@ impl FileType {
 
 /// File attributes (`stat`)
 struct FileAttr {
-    #[cfg(any(target_os = "macos", target_env = "musl"))]
+    #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
     inner: libc::stat_t,
-    #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+    #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
     inner: libc::stat64_t,
 }
 
@@ -641,10 +648,10 @@ impl FileAttr {
 
         let result: FileAttr;
 
-        #[cfg(any(target_os = "macos", target_env = "musl"))]
+        #[cfg(any(target_os = "macos", target_os = "wasi", target_env = "musl"))]
         errno_try!(libc::stat(path.ptr, &result.inner));
 
-        #[cfg(not(any(target_os = "macos", target_env = "musl")))]
+        #[cfg(not(any(target_os = "macos", target_os = "wasi", target_env = "musl")))]
         errno_try!(libc::stat64(path.ptr, &result.inner));
 
         Result::ok(result)
@@ -672,7 +679,11 @@ impl FileAttr {
     /// assert!(attributes.modified() <= unix_time());
     /// ```
     fn modified(self: &FileAttr) -> time::Duration {
-        time::Duration::new(util::cast(self.inner.st_mtime), util::cast(self.inner.st_mtime_nsec))
+        #[cfg(target_os = "wasi")]
+        let result = time::Duration::new(util::cast(self.inner.st_mtim.tv_sec), util::cast(self.inner.st_mtim.tv_nsec));
+        #[cfg(not(target_os = "wasi"))]
+        let result = time::Duration::new(util::cast(self.inner.st_mtime), util::cast(self.inner.st_mtime_nsec));
+        result
     }
 }
 
