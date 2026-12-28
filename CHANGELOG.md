@@ -49,6 +49,10 @@ If you have used `alumina-boot`:
 - Regular expressions find the leftmost match, and the longest of those that begin there; `^` and `$` can be anywhere in a pattern, `\d` and the like in `[...]`, and groups are those of the match. A number of patterns matched something else.
 - Regular expressions that would need a very large table are matched without one.
 - `precision(n)` formats floating point numbers with a number of digits.
+- `scientific()` formats them as `1.5e3`, `center` pads on both sides, `.hex().uppercase()` and `.hex().with_prefix()` write `FF` and `0xff`, and `.debug().pretty()` writes each field and element on its own line.
+- `parse_prefix` of numbers parses the one that a string begins with, and returns the rest: `f64::parse_prefix("1.5em")`. `f64::parse` accepts `infinity`, `+inf` and any mix of upper and lower case.
+- `zero_pad(n)` counts the sign: `(-5).zero_pad(4)` is `-005`. It was `-0005`.
+- `debug()` prints text that is not ASCII as it is. Only bytes that are not valid UTF-8, and control characters, are escaped.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.

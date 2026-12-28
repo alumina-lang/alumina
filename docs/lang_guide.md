@@ -1983,8 +1983,11 @@ Floating point numbers are printed with as many digits as it takes to read the s
 ```rust
 use std::fmt::hex;
 
-println!("The number is {}", 0xdeadbeefu32.hex());
+println!("The number is {}", 0xdeadbeefu32.hex()); // The number is deadbeef
+println!("The number is {}", 0xdeadbeefu32.hex().uppercase().with_prefix()); // The number is 0xDEADBEEF
 ```
+
+Like the other functions for strings, the adapters work with bytes, not with characters. [`pad_with`](https://docs.alumina-lang.net/std/fmt/pad_with.html), [`pad_end`](https://docs.alumina-lang.net/std/fmt/pad_end.html) and [`center`](https://docs.alumina-lang.net/std/fmt/center.html) count the length in bytes too, so columns with text that is not ASCII do not line up.
 
 There is a built-in adapter [debug](https://docs.alumina-lang.net/std/builtins/fmt.html#item.debug) that can print most values without them needing to implement the `Formattable` protocol. This is useful for debugging and logging, but may not always be the canonical or most user-friendly output.
 
@@ -1999,6 +2002,8 @@ struct Point3D {
 
 println!("{}", Point3D { x: 1, y: 2, z: 3 }.debug()); // "Point3D { x: 1, y: 2, z: 3 }"
 ```
+
+With `.debug().pretty()`, each field and element is on its own line.
 
 ## Type coercion
 

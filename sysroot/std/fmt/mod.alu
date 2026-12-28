@@ -376,34 +376,37 @@ mod internal {
         )
     }
 
-    fn format_integer<T: builtins::Integer, F: Formatter<F>>(val: T, radix: u16, pad: usize, fmt: &mut F) -> Result {
+    /// Writes the digits of a number, without its sign, at the end of `buf`, and returns them.
+    fn integer_digits<T: builtins::Integer>(val: T, radix: u16, buf: &mut [u8; 128]) -> &mut [u8] {
         assert!(radix >= 2 && radix <= 36);
 
-        let buf: [u8; 128];
+        let val_u = math::widening_abs(val);
+        let start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = string::RADIX_DIGITS[util::cast(val_u % (radix as builtins::unsigned_of<T>))];
+            val_u /= radix as builtins::unsigned_of<T>;
+            if val_u == 0 {
+                return buf[start..];
+            }
+        }
+    }
 
+    fn format_integer<T: builtins::Integer, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+        let buf: [u8; 128];
+        let digits = integer_digits(val, 10, &buf);
         when val is builtins::Signed {
             if val < 0 {
                 fmt.write_byte('-')?;
             }
         }
+        fmt.write_str(digits)
+    }
 
-        let val_u = math::widening_abs(val);
-        let i: usize = 0;
-        loop {
-            buf[buf.len() - i - 1] = string::RADIX_DIGITS[util::cast(val_u % (radix as builtins::unsigned_of<T>))];
-            val_u /= radix as builtins::unsigned_of<T>;
-
-            if val_u == 0 {
-                while i + 1 < pad {
-                    fmt.write_byte('0')?;
-                    pad -= 1;
-                }
-                fmt.write_str(buf[(buf.len() - i - 1)..])?;
-                break;
-            }
-            i += 1;
+    fn write_repeated<F: Formatter<F>>(byte: u8, times: usize, fmt: &mut F) -> Result {
+        for _ in 0usize..times {
+            fmt.write_byte(byte)?;
         }
-
         Result::ok(())
     }
 
@@ -434,118 +437,232 @@ mod internal {
         fmt.write_str(buf[..written])
     }
 
+    /// Writes the shortest decimal number that is read back as the same value, as `1.5e3`.
+    fn format_float_scientific<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+        if !val.is_finite() {
+            return format_non_finite(val, fmt);
+        }
+        if val.is_sign_negative() {
+            fmt.write_byte('-')?;
+        }
+        if val == 0.0 {
+            return fmt.write_str("0e0");
+        }
+
+        let buf: [u8; 128];
+        let (digits, exponent) = when val is f64 {
+            let bits = val.to_bits();
+            let decimal = ryu::d2s::d2d(bits & ((1u64 << 52) - 1), ((bits >> 52) & 0x7ff) as u32);
+            (integer_digits(decimal.mantissa, 10, &buf), decimal.exponent)
+        } else {
+            let bits = val.to_bits();
+            let decimal = ryu::f2s::f2d(bits & ((1u32 << 23) - 1), (bits >> 23) & 0xff);
+            (integer_digits(decimal.mantissa, 10, &buf), decimal.exponent)
+        };
+        exponent += digits.len() as i32 - 1;
+
+        let len = digits.len();
+        while len > 1 && digits[len - 1] == '0' {
+            len -= 1;
+        }
+        write_scientific(digits[..len], exponent, fmt)
+    }
+
+    /// Writes digits with a decimal point after the first one, and an exponent.
+    fn write_scientific<F: Formatter<F>>(digits: &[u8], exponent: i32, fmt: &mut F) -> Result {
+        fmt.write_byte(digits[0])?;
+        if digits.len() > 1 {
+            fmt.write_byte('.')?;
+            fmt.write_str(digits[1..])?;
+        }
+        fmt.write_byte('e')?;
+        format_integer(exponent, fmt)
+    }
+
     // A finite f64 has up to 309 digits before the decimal point and 1074 after it, and here they
     // are in groups of 9.
     const INTEGER_GROUPS: usize = 35;
     const FRACTION_GROUPS: usize = 120;
 
-    /// Writes a number with the given number of digits after the decimal point, correctly rounded
-    /// (if it is exactly between two, to the one with an even last digit).
-    fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, precision: u16, fmt: &mut F) -> Result {
+    /// All of the digits of a floating point number.
+    struct FloatDigits {
+        /// The first one is a 0 that may become a 1 when rounding.
+        digits: [u8; 1 + 9 * (INTEGER_GROUPS + FRACTION_GROUPS)],
+        len: usize,
+        /// How many of them are before the decimal point.
+        point: usize
+    }
+
+    impl FloatDigits {
+        /// Set it to the digits of a finite number, without its sign.
+        fn set<T: builtins::FloatingPoint>(self: &mut FloatDigits, val: T) {
+            // The value is `mantissa * 2^exponent`.
+            #[allow(unnecessary_cast)]
+            let bits = (val as f64).to_bits();
+            let mantissa = bits & ((1u64 << 52) - 1);
+            let exponent = ((bits >> 52) & 0x7ff) as i32;
+            if exponent == 0 {
+                exponent = 1;
+            } else {
+                mantissa += 1u64 << 52;
+            }
+            exponent -= 1075;
+
+            // Numbers with 9 digits each: those in `first..last`, of which the ones from
+            // `INTEGER_GROUPS` on are after the decimal point. (The others are 0.)
+            let groups: [u32; INTEGER_GROUPS + FRACTION_GROUPS];
+            let first = INTEGER_GROUPS;
+            let last = INTEGER_GROUPS;
+            while mantissa > 0 {
+                first -= 1;
+                groups[first] = (mantissa % 1000000000) as u32;
+                mantissa /= 1000000000;
+            }
+            while exponent > 0 {
+                let shift = cmp::min(exponent, 29) as u32;
+                let carry = 0u64;
+                for i in (first..last).rev() {
+                    let group = ((groups[i] as u64) << shift) + carry;
+                    groups[i] = (group % 1000000000) as u32;
+                    carry = group / 1000000000;
+                }
+                if carry > 0 {
+                    first -= 1;
+                    groups[first] = carry as u32;
+                }
+                exponent -= shift as i32;
+            }
+            while exponent < 0 {
+                // (10^9 can be halved 9 times.)
+                let shift = cmp::min(-exponent, 9) as u32;
+                let carry = 0u32;
+                for i in first..last {
+                    let group = groups[i];
+                    groups[i] = (group >> shift) + carry;
+                    carry = (group & ((1u32 << shift) - 1)) * (1000000000u32 >> shift);
+                }
+                if carry > 0 {
+                    groups[last] = carry;
+                    last += 1;
+                }
+                exponent += shift as i32;
+            }
+
+            self.digits[0] = '0';
+            self.len = 1;
+            for i in first..last {
+                let group = groups[i];
+                for j in (0usize..9).rev() {
+                    self.digits[self.len + j] = '0' + (group % 10) as u8;
+                    group /= 10;
+                }
+                self.len += 9;
+            }
+            self.point = 1 + 9 * (INTEGER_GROUPS - first);
+        }
+
+        /// Keep the first `end` digits, correctly rounded (if it is exactly between two numbers,
+        /// to the one with an even last digit).
+        fn round(self: &mut FloatDigits, end: usize) {
+            if end >= self.len {
+                return;
+            }
+            let round_up = if self.digits[end] != '5' {
+                self.digits[end] > '5'
+            } else {
+                self.digits[end + 1..self.len].iter().any(|d: u8| -> bool { d != '0' })
+                    || self.digits[end - 1] % 2 == 1
+            };
+            self.len = end;
+            if round_up {
+                let i = end - 1;
+                while self.digits[i] == '9' {
+                    self.digits[i] = '0';
+                    i -= 1;
+                }
+                self.digits[i] += 1;
+            }
+        }
+
+        /// The index of the first digit that is not 0, or `len`.
+        fn first_nonzero(self: &FloatDigits) -> usize {
+            let i = 0usize;
+            while i < self.len && self.digits[i] == '0' {
+                i += 1;
+            }
+            i
+        }
+    }
+
+    /// Writes a number with the given number of digits after the decimal point, and zeros on the
+    /// left if it is shorter than `width`.
+    fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
+        val: T, precision: u16, width: usize, fmt: &mut F
+    ) -> Result {
         if !val.is_finite() {
             return format_non_finite(val, fmt);
         }
 
-        // The value is `mantissa * 2^exponent`.
-        #[allow(unnecessary_cast)]
-        let bits = (val as f64).to_bits();
-        let mantissa = bits & ((1u64 << 52) - 1);
-        let exponent = ((bits >> 52) & 0x7ff) as i32;
-        if exponent == 0 {
-            exponent = 1;
-        } else {
-            mantissa += 1u64 << 52;
-        }
-        exponent -= 1075;
+        let decimal: FloatDigits;
+        decimal.set(val);
+        let end = decimal.point + precision as usize;
+        decimal.round(end);
 
-        // All of its digits, as numbers with 9 each: those in `first..last`, of which the ones
-        // from `INTEGER_GROUPS` on are after the decimal point. (The others are 0.)
-        let groups: [u32; INTEGER_GROUPS + FRACTION_GROUPS];
-        let first = INTEGER_GROUPS;
-        let last = INTEGER_GROUPS;
-        while mantissa > 0 {
-            first -= 1;
-            groups[first] = (mantissa % 1000000000) as u32;
-            mantissa /= 1000000000;
+        let start = cmp::min(decimal.first_nonzero(), decimal.point - 1);
+        let written = end - start;
+        if val.is_sign_negative() {
+            fmt.write_byte('-')?;
+            written += 1;
         }
-        while exponent > 0 {
-            let shift = cmp::min(exponent, 29) as u32;
-            let carry = 0u64;
-            for i in (first..last).rev() {
-                let group = ((groups[i] as u64) << shift) + carry;
-                groups[i] = (group % 1000000000) as u32;
-                carry = group / 1000000000;
-            }
-            if carry > 0 {
-                first -= 1;
-                groups[first] = carry as u32;
-            }
-            exponent -= shift as i32;
+        if precision > 0 {
+            written += 1;
         }
-        while exponent < 0 {
-            // (10^9 can be halved 9 times.)
-            let shift = cmp::min(-exponent, 9) as u32;
-            let carry = 0u32;
-            for i in first..last {
-                let group = groups[i];
-                groups[i] = (group >> shift) + carry;
-                carry = (group & ((1u32 << shift) - 1)) * (1000000000u32 >> shift);
-            }
-            if carry > 0 {
-                groups[last] = carry;
-                last += 1;
-            }
-            exponent += shift as i32;
+        if written < width {
+            write_repeated('0', width - written, fmt)?;
         }
 
-        // The digits themselves, after a 0 that may become a 1 when rounding.
-        let digits: [u8; 1 + 9 * (INTEGER_GROUPS + FRACTION_GROUPS)];
-        digits[0] = '0';
-        let len = 1usize;
-        for i in cmp::min(first, INTEGER_GROUPS)..last {
-            let group = groups[i];
-            for j in (0usize..9).rev() {
-                digits[len + j] = '0' + (group % 10) as u8;
-                group /= 10;
-            }
-            len += 9;
+        fmt.write_str(decimal.digits[start..decimal.point])?;
+        if precision > 0 {
+            fmt.write_byte('.')?;
+            fmt.write_str(decimal.digits[decimal.point..decimal.len])?;
+            write_repeated('0', end - decimal.len, fmt)?;
         }
-        let point = 1 + 9 * (INTEGER_GROUPS - first);
+        Result::ok(())
+    }
 
-        let end = point + precision as usize;
-        if end < len {
-            let round_up = if digits[end] != '5' {
-                digits[end] > '5'
-            } else {
-                digits[end + 1..len].iter().any(|d: u8| -> bool { d != '0' }) || digits[end - 1] % 2 == 1
-            };
-            len = end;
-            if round_up {
-                let i = end - 1;
-                while digits[i] == '9' {
-                    digits[i] = '0';
-                    i -= 1;
-                }
-                digits[i] += 1;
-            }
+    /// Writes a number as `1.50e3`, with the given number of digits after the decimal point.
+    fn format_float_scientific_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
+        val: T, precision: u16, fmt: &mut F
+    ) -> Result {
+        if !val.is_finite() {
+            return format_non_finite(val, fmt);
         }
 
+        let decimal: FloatDigits;
+        decimal.set(val);
+        let exponent = 0;
         let start = 0usize;
-        while start + 1 < point && digits[start] == '0' {
-            start += 1;
+        if val != 0.0 {
+            start = decimal.first_nonzero();
+            decimal.round(start + 1 + precision as usize);
+            // (9.99 can become 10.0.)
+            start = decimal.first_nonzero();
+            exponent = decimal.point as i32 - 1 - start as i32;
         }
+        let end = start + 1 + precision as usize;
+        let last = cmp::min(end, decimal.len);
+
         if val.is_sign_negative() {
             fmt.write_byte('-')?;
         }
-        fmt.write_str(digits[start..point])?;
+        fmt.write_byte(decimal.digits[start])?;
         if precision > 0 {
             fmt.write_byte('.')?;
-            fmt.write_str(digits[point..len])?;
-            for _ in len..end {
-                fmt.write_byte('0')?;
-            }
+            fmt.write_str(decimal.digits[start + 1..last])?;
+            write_repeated('0', end - last, fmt)?;
         }
-        Result::ok(())
+        fmt.write_byte('e')?;
+        format_integer(exponent, fmt)
     }
 
     fn write_fmt<F: Formatter<F>>(parts: &[&dyn Formattable<Self, F>], f: &mut F) -> Result {
@@ -556,41 +673,125 @@ mod internal {
     }
 
     struct NumFormatAdapter<T: builtins::Integer> {
-        radix: u16,
-        _pad: usize,
+        _radix: u16,
+        _width: usize,
+        _uppercase: bool,
+        _prefix: bool,
         value: T
     }
 
     impl NumFormatAdapter<T: builtins::Integer> {
+        fn new(value: T, radix: u16) -> NumFormatAdapter<T> {
+            NumFormatAdapter { _radix: radix, _width: 0, _uppercase: false, _prefix: false, value: value }
+        }
+
         fn fmt<F: Formatter<F>>(self: &NumFormatAdapter<T>, fmt: &mut F) -> Result {
-            format_integer(self.value, self.radix, self._pad, fmt)
+            let buf: [u8; 128];
+            let digits = integer_digits(self.value, self._radix, &buf);
+            if self._uppercase {
+                for i in 0usize..digits.len() {
+                    digits[i] = string::to_upper(digits[i]);
+                }
+            }
+            let prefix = if !self._prefix {
+                ""
+            } else {
+                switch self._radix {
+                    16 => "0x",
+                    8 => "0o",
+                    2 => "0b",
+                    _ => ""
+                }
+            };
+
+            let written = prefix.len() + digits.len();
+            when self.value is builtins::Signed {
+                if self.value < 0 {
+                    fmt.write_byte('-')?;
+                    written += 1;
+                }
+            }
+            fmt.write_str(prefix)?;
+            if written < self._width {
+                write_repeated('0', self._width - written, fmt)?;
+            }
+            fmt.write_str(digits)
         }
 
+        /// Write it as a hexadecimal number.
         fn hex(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
-            NumFormatAdapter { radix: 16, _pad: self._pad, value: self.value }
+            self._radix = 16;
+            self
         }
 
+        /// Write it as an octal number.
         fn oct(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
-            NumFormatAdapter { radix: 8, _pad: self._pad, value: self.value }
+            self._radix = 8;
+            self
         }
 
+        /// Write it as a binary number.
         fn bin(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
-            NumFormatAdapter { radix: 2, _pad: self._pad, value: self.value }
+            self._radix = 2;
+            self
         }
 
-        fn zero_pad(self: NumFormatAdapter<T>, pad: usize) -> NumFormatAdapter<T> {
-            NumFormatAdapter { radix: self.radix, _pad: pad, value: self.value }
+        /// Write zeros before the digits if it is shorter than `width`, with its sign and prefix.
+        fn zero_pad(self: NumFormatAdapter<T>, width: usize) -> NumFormatAdapter<T> {
+            self._width = width;
+            self
+        }
+
+        /// Write the digits after 9 as `A`, `B`, ...
+        fn uppercase(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
+            self._uppercase = true;
+            self
+        }
+
+        /// Write `0x`, `0o` or `0b` before the digits (or nothing, if it is a decimal number).
+        fn with_prefix(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
+            self._prefix = true;
+            self
         }
     }
 
     struct FloatFormatAdapter<T: builtins::FloatingPoint> {
-        precision: u16,
+        _precision: u16,
+        _width: usize,
         value: T
     }
 
     impl FloatFormatAdapter<T: builtins::FloatingPoint> {
         fn fmt<F: Formatter<F>>(self: &FloatFormatAdapter<T>, fmt: &mut F) -> Result {
-            format_float_fixed::<T, F>(self.value, self.precision, fmt)
+            format_float_fixed::<T, F>(self.value, self._precision, self._width, fmt)
+        }
+
+        /// Write zeros before the digits if it is shorter than `width`, with its sign. (This does
+        /// not change infinity and NaN.)
+        fn zero_pad(self: FloatFormatAdapter<T>, width: usize) -> FloatFormatAdapter<T> {
+            self._width = width;
+            self
+        }
+    }
+
+    struct ScientificAdapter<T: builtins::FloatingPoint> {
+        _precision: Option<u16>,
+        value: T
+    }
+
+    impl ScientificAdapter<T: builtins::FloatingPoint> {
+        fn fmt<F: Formatter<F>>(self: &ScientificAdapter<T>, fmt: &mut F) -> Result {
+            if self._precision.is_some() {
+                format_float_scientific_fixed::<T, F>(self.value, self._precision.unwrap(), fmt)
+            } else {
+                format_float_scientific::<T, F>(self.value, fmt)
+            }
+        }
+
+        /// Write a fixed number of digits after the decimal point.
+        fn precision(self: ScientificAdapter<T>, prec: u16) -> ScientificAdapter<T> {
+            self._precision = Option::some(prec);
+            self
         }
     }
 
@@ -608,10 +809,17 @@ mod internal {
         }
     }
 
+    /// Where a value that is shorter than its padding is.
+    enum Alignment {
+        Left,
+        Center,
+        Right
+    }
+
     struct GenericPadAdapter<T: Formattable<T>> {
         len: usize,
         pad: u8,
-        at_end: bool,
+        alignment: Alignment,
         inner: T
     }
 
@@ -628,15 +836,15 @@ mod internal {
                 res[..]
             };
 
-            if self.at_end {
-                fmt.write_str(s)?;
-            }
-            if s.len() < self.len {
-                for _ in (0usize..self.len - s.len()) {
-                    fmt.write_byte(self.pad)?;
-                }
-            }
-            if self.at_end { Result::ok(()) } else { fmt.write_str(s) }
+            let missing = if s.len() < self.len { self.len - s.len() } else { 0 };
+            let before = switch self.alignment {
+                Alignment::Left => 0usize,
+                Alignment::Center => missing / 2,
+                _ => missing
+            };
+            write_repeated(self.pad, before, fmt)?;
+            fmt.write_str(s)?;
+            write_repeated(self.pad, missing - before, fmt)
         }
     }
 
@@ -654,10 +862,38 @@ mod internal {
         previous: &StackGuard,
         ptr: &void,
         // (The first field of a struct has the struct's address.)
-        pointee: typing::TypeId
+        pointee: typing::TypeId,
+        // Whether each item is on its own line, and how many levels what is written now is indented.
+        pretty: bool,
+        level: usize
     }
 
     impl StackGuard {
+        /// What is before an item of a list.
+        fn begin_item<F: Formatter<F>>(self: &StackGuard, is_first: bool, f: &mut F) -> Result {
+            if !self.pretty {
+                return if is_first { Result::ok(()) } else { f.write_str(", ") };
+            }
+            f.write_str(if is_first { "\n" } else { ",\n" })?;
+            write_repeated(' ', 4 * (self.level + 1), f)
+        }
+
+        /// What is after the last item.
+        fn end_items<F: Formatter<F>>(self: &StackGuard, is_empty: bool, f: &mut F) -> Result {
+            if !self.pretty || is_empty {
+                return Result::ok(());
+            }
+            f.write_str(",\n")?;
+            write_repeated(' ', 4 * self.level, f)
+        }
+
+        /// The one for the items.
+        fn nested(self: &StackGuard) -> StackGuard {
+            let ret = *self;
+            ret.level += 1;
+            ret
+        }
+
         fn check_recursion<Ptr: builtins::Pointer>(self: &StackGuard, ptr: Ptr) -> bool {
             // (Only the values that are pointers have one.)
             let current = self;
@@ -681,6 +917,38 @@ mod internal {
 
     struct DebugAdapter<T> {
         _value: T,
+        _pretty: bool
+    }
+
+    /// Writes a string in quotes. Bytes that are not valid UTF-8, and control characters, are
+    /// escaped.
+    fn write_debug_string<F: Formatter<F>>(value: &[u8], f: &mut F) -> Result {
+        f.write_byte('"')?;
+        let i = 0usize;
+        while i < value.len() {
+            let len = 1usize;
+            switch value[i] {
+                '\n' => f.write_str("\\n")?,
+                '\r' => f.write_str("\\r")?,
+                '\t' => f.write_str("\\t")?,
+                '\\' => f.write_str("\\\\")?,
+                '"' => f.write_str("\\\"")?,
+                _ => {
+                    // (From 0x7f to 0x9f, they are control characters.)
+                    let char = string::unicode::decode_utf8(value[i..]);
+                    if char.is_ok() && char.unwrap().0 >= 0x20
+                        && (char.unwrap().0 < 0x7f || char.unwrap().0 >= 0xa0) {
+                        len = char.unwrap().1;
+                        f.write_str(value[i..i + len])?;
+                    } else {
+                        f.write_str("\\x")?;
+                        NumFormatAdapter::new(value[i], 16).zero_pad(2).fmt(f)?;
+                    }
+                }
+            }
+            i += len;
+        }
+        f.write_byte('"')
     }
 
     /// The debug representations of what an iterator's pointers point to.
@@ -688,14 +956,14 @@ mod internal {
         items: I, open: &[u8], close: &[u8], f: &mut F, stack_guard: &StackGuard
     ) -> Result {
         f.write_str(open)?;
+        let nested = stack_guard.nested();
         let is_first = true;
         for item in items {
-            if !is_first {
-                f.write_str(", ")?;
-            }
+            stack_guard.begin_item(is_first, f)?;
             is_first = false;
-            DebugAdapter::write(*item, f, stack_guard)?;
+            DebugAdapter::write(*item, f, &nested)?;
         }
+        stack_guard.end_items(is_first, f)?;
         f.write_str(close)
     }
 
@@ -703,14 +971,29 @@ mod internal {
         use collections::{Vector, Deque, BinaryHeap, HashSet, HashMap};
 
         fn fmt<F: Formatter<F>>(self: &DebugAdapter<T>, f: &mut F) -> Result {
-            DebugAdapter::write(self._value, f, null)
+            let root = StackGuard {
+                previous: null,
+                ptr: null,
+                pointee: typing::Type::new::<()>().id(),
+                pretty: self._pretty,
+                level: 0
+            };
+            DebugAdapter::write(self._value, f, &root)
+        }
+
+        /// Write each item, field and element on its own line.
+        fn pretty(self: DebugAdapter<T>) -> DebugAdapter<T> {
+            self._pretty = true;
+            self
         }
 
         fn write<F: Formatter<F>>(value: T, f: &mut F, stack_guard: &StackGuard) -> Result {
             let stack_guard = StackGuard {
                 previous: stack_guard,
                 ptr: null,
-                pointee: typing::Type::new::<()>().id()
+                pointee: typing::Type::new::<()>().id(),
+                pretty: stack_guard.pretty,
+                level: stack_guard.level
             };
 
             let ty = typing::Type::new::<T>();
@@ -749,34 +1032,15 @@ mod internal {
                 }
             } else when ty.is_tuple() {
                 f.write_str("(")?;
+                let nested = stack_guard.nested();
                 for const i in 0usize..value.len() {
-                    when i != 0 {
-                        f.write_str(", ")?;
-                    }
-                    DebugAdapter::write(value.(i), f, &stack_guard)?;
+                    stack_guard.begin_item(i == 0, f)?;
+                    DebugAdapter::write(value.(i), f, &nested)?;
                 }
+                stack_guard.end_items(value.len() == 0, f)?;
                 f.write_str(")")?;
             } else when value is &[u8] || value is &mut [u8] {
-                f.write_str("\"")?;
-                for byte in value {
-                    if byte == '\n' {
-                        f.write_str("\\n")?;
-                    } else if byte == '\r' {
-                        f.write_str("\\r")?;
-                    } else if byte == '\t' {
-                        f.write_str("\\t")?;
-                    } else if byte == '\\' {
-                        f.write_str("\\\\")?;
-                    } else if byte == '"' {
-                        f.write_str("\\\"")?;
-                    } else if byte < 0x20 || byte >= 0x7F {
-                        // TODO: Check if it is a valid UTF-8 sequence and print it as a character
-                        fmt::write!(f, "\\x{}", byte.hex().zero_pad(2))?;
-                    } else {
-                        f.write_byte(byte)?;
-                    }
-                }
-                f.write_str("\"")?;
+                write_debug_string(value, f)?;
             } else when ty.is_array() || ty.is_slice() {
                 when ty.is_slice() {
                     if stack_guard.check_recursion(value.as_ptr()) {
@@ -787,12 +1051,12 @@ mod internal {
                     stack_guard.pointee = StackGuard::type_of_pointee::<typeof(value.as_ptr())>();
                 }
                 f.write_str("[")?;
+                let nested = stack_guard.nested();
                 for i in 0usize..value.len() {
-                    if i != 0 {
-                        f.write_str(", ")?;
-                    }
-                    DebugAdapter::write(value[i], f, &stack_guard)?;
+                    stack_guard.begin_item(i == 0, f)?;
+                    DebugAdapter::write(value[i], f, &nested)?;
                 }
+                stack_guard.end_items(value.len() == 0, f)?;
                 f.write_str("]")?;
             } else when value is AnyOf<Vector<u8>> || value is AnyOf<Deque<u8>> || value is AnyOf<BinaryHeap<u8>> {
                 write_debug_items(value.iter_ref(), "[", "]", f, &stack_guard)?;
@@ -800,16 +1064,16 @@ mod internal {
                 write_debug_items(value.iter_ref(), "{", "}", f, &stack_guard)?;
             } else when value is AnyOf<HashMap<u8, u8>> {
                 f.write_str("{")?;
+                let nested = stack_guard.nested();
                 let is_first = true;
                 for (key, item) in value.iter_ref() {
-                    if !is_first {
-                        f.write_str(", ")?;
-                    }
+                    stack_guard.begin_item(is_first, f)?;
                     is_first = false;
-                    DebugAdapter::write(*key, f, &stack_guard)?;
+                    DebugAdapter::write(*key, f, &nested)?;
                     f.write_str(": ")?;
-                    DebugAdapter::write(*item, f, &stack_guard)?;
+                    DebugAdapter::write(*item, f, &nested)?;
                 }
+                stack_guard.end_items(is_first, f)?;
                 f.write_str("}")?;
             } else when ty.is_union() {
                 // We do not know which field is active, so we cannot print it.
@@ -829,21 +1093,24 @@ mod internal {
                 }
             } else when ty.is_closure() || ty.is_struct() {
                 let fields = when ty.is_closure() {
-                    f.write_str("<closure> { ")?;
+                    f.write_str("<closure> {")?;
                     ty.captures()
                 } else {
-                    fmt::write!(f, "{} {{ ", ty.name().unwrap_or("<unnamed>"))?;
+                    fmt::write!(f, "{} {{", ty.name().unwrap_or("<unnamed>"))?;
                     ty.fields()
                 };
 
+                let space = if stack_guard.pretty { "" } else { " " };
+                f.write_str(space)?;
+                let nested = stack_guard.nested();
                 for const i in 0usize..fields.len() {
-                    when i != 0 {
-                        f.write_str(", ")?;
-                    }
+                    stack_guard.begin_item(i == 0, f)?;
                     fmt::write!(f, "{}: ", fields.(i).name().unwrap_or("<unnamed>"))?;
-                    DebugAdapter::write(*fields.(i).as_ptr(&value), f, &stack_guard)?;
+                    DebugAdapter::write(*fields.(i).as_ptr(&value), f, &nested)?;
                 }
-                f.write_str(" }")?;
+                stack_guard.end_items(fields.len() == 0, f)?;
+                f.write_str(space)?;
+                f.write_str("}")?;
             } else {
                 fmt::write!(f, "{}", ty.name().unwrap_or("<unknown>"))?;
             }
@@ -869,9 +1136,12 @@ mod internal {
 ///
 /// println!("{}", Point { x: 1, y: 2 }.debug()); // prints 'Point { x: 1, y: 2 }'
 /// println!("{}", (&[1, 2, 3]).debug()); // prints '[1, 2, 3]'
+///
+/// // Each field on its own line, indented by 4 spaces
+/// println!("{}", Point { x: 1, y: 2 }.debug().pretty());
 /// ```
 fn debug<T>(value: T) -> internal::DebugAdapter<T> {
-    internal::DebugAdapter { _value: value }
+    internal::DebugAdapter { _value: value, _pretty: false }
 }
 
 
@@ -885,9 +1155,12 @@ fn debug<T>(value: T) -> internal::DebugAdapter<T> {
 /// // A negative number has a sign: for its bits, make it unsigned
 /// println!("{}", (-1).hex()); // prints '-1'
 /// println!("{}", (-1i32 as u32).hex()); // prints 'ffffffff'
+///
+/// println!("{}", 255.hex().uppercase()); // prints 'FF'
+/// println!("{}", 255.hex().with_prefix()); // prints '0xff'
 /// ```
 fn hex<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
-    internal::NumFormatAdapter { radix: 16, _pad: 0, value: val }
+    internal::NumFormatAdapter::new(val, 16)
 }
 
 /// Write value as a binary number
@@ -897,9 +1170,10 @@ fn hex<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
 /// use std::fmt::bin;
 ///
 /// println!("{}", 42.bin()); // prints '101010'
+/// println!("{}", 42.bin().with_prefix()); // prints '0b101010'
 /// ```
 fn bin<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
-    internal::NumFormatAdapter { radix: 2, _pad: 0, value: val }
+    internal::NumFormatAdapter::new(val, 2)
 }
 
 /// Write value as an octal number
@@ -909,21 +1183,26 @@ fn bin<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
 /// use std::fmt::oct;
 ///
 /// println!("{}", 42.oct()); // prints '52'
+/// println!("{}", 42.oct().with_prefix()); // prints '0o52'
 /// ```
 fn oct<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
-    internal::NumFormatAdapter { radix: 8, _pad: 0, value: val }
+    internal::NumFormatAdapter::new(val, 8)
 }
 
-/// Pads number with zeros on the left.
+/// Writes zeros before the digits of a number if it is shorter than `width`.
+///
+/// Its sign, and its prefix if it has one, count too.
 ///
 /// ## Example
 /// ```
 /// use std::fmt::zero_pad;
 ///
 /// println!("{}", 42.zero_pad(5)); // prints '00042'
+/// println!("{}", (-42).zero_pad(5)); // prints '-0042'
+/// println!("{}", 42.zero_pad(6).hex().with_prefix()); // prints '0x002a'
 /// ```
-fn zero_pad<T: builtins::Integer>(val: T, pad: usize) -> internal::NumFormatAdapter<T> {
-    internal::NumFormatAdapter { radix: 10, _pad: pad, value: val }
+fn zero_pad<T: builtins::Integer>(val: T, width: usize) -> internal::NumFormatAdapter<T> {
+    internal::NumFormatAdapter::new(val, 10).zero_pad(width)
 }
 
 /// Writes a floating point number with a fixed number of digits after the decimal point.
@@ -935,9 +1214,27 @@ fn zero_pad<T: builtins::Integer>(val: T, pad: usize) -> internal::NumFormatAdap
 /// println!("{}", 3.14159.precision(2)); // prints '3.14'
 /// println!("{}", 2.0.precision(3)); // prints '2.000'
 /// println!("{}", 0.96.precision(1)); // prints '1.0'
+/// println!("{}", (-1.5).precision(2).zero_pad(7)); // prints '-001.50'
 /// ```
 fn precision<T: builtins::FloatingPoint>(val: T, prec: u16) -> internal::FloatFormatAdapter<T> {
-    internal::FloatFormatAdapter { precision: prec, value: val }
+    internal::FloatFormatAdapter { _precision: prec, _width: 0, value: val }
+}
+
+/// Writes a floating point number with one digit before the decimal point, and an exponent.
+///
+/// It has as many digits as it takes to read the same number again, or a fixed number of them
+/// after the decimal point with `precision`.
+///
+/// ## Example
+/// ```
+/// use std::fmt::scientific;
+///
+/// println!("{}", 1234.5.scientific()); // prints '1.2345e3'
+/// println!("{}", 0.02.scientific()); // prints '2e-2'
+/// println!("{}", 1234.5.scientific().precision(1)); // prints '1.2e3'
+/// ```
+fn scientific<T: builtins::FloatingPoint>(val: T) -> internal::ScientificAdapter<T> {
+    internal::ScientificAdapter { _precision: Option::none(), value: val }
 }
 
 /// Repeats value `times` times.
@@ -954,6 +1251,8 @@ fn repeat<T: Formattable<T>>(inner: T, times: usize) -> internal::RepeatAdapter<
 
 /// Pads arbitrary formattable value on the left with a specified character.
 ///
+/// `len` is the length in bytes. A character that is not ASCII has several of them.
+///
 /// ## Example
 /// ```
 /// use std::fmt::pad_with;
@@ -961,12 +1260,14 @@ fn repeat<T: Formattable<T>>(inner: T, times: usize) -> internal::RepeatAdapter<
 /// println!("{}", "ha".pad_with(5, ' ')); // prints '   ha'
 /// ```
 ///
-/// See also [pad_end].
+/// See also [pad_end] and [center].
 fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericPadAdapter<T> {
-    internal::GenericPadAdapter { len: len, pad: pad, at_end: false, inner: val }
+    internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Right, inner: val }
 }
 
 /// Pads arbitrary formattable value on the right with a specified character.
+///
+/// `len` is the length in bytes. A character that is not ASCII has several of them.
 ///
 /// ## Example
 /// ```
@@ -978,7 +1279,23 @@ fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::Generic
 /// assert_eq!(row[..] as &[u8], "tea   |  12");
 /// ```
 fn pad_end<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericPadAdapter<T> {
-    internal::GenericPadAdapter { len: len, pad: pad, at_end: true, inner: val }
+    internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Left, inner: val }
+}
+
+/// Pads arbitrary formattable value on both sides with a specified character.
+///
+/// If the number of characters to add is odd, there is one more on the right.
+///
+/// `len` is the length in bytes. A character that is not ASCII has several of them.
+///
+/// ## Example
+/// ```
+/// use std::fmt::center;
+///
+/// println!("{}", "tea".center(8, '*')); // prints '**tea***'
+/// ```
+fn center<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericPadAdapter<T> {
+    internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Center, inner: val }
 }
 
 /// Writes a single [u8] as a character (byte).
@@ -1034,12 +1351,28 @@ mod tests {
     fn test_format_zero_pad() {
         assert_eq!(fmt!("{}", 255u32.zero_pad(4)), "0255");
         assert_eq!(fmt!("{}", 255u32.zero_pad(8)), "00000255");
+        assert_eq!(fmt!("{}", 0.zero_pad(3)), "000");
+        assert_eq!(fmt!("{}", 0.zero_pad(0)), "0");
+        // The sign counts.
+        assert_eq!(fmt!("{}", (-5).zero_pad(4)), "-005");
+        assert_eq!(fmt!("{}", (-12345).zero_pad(4)), "-12345");
+        assert_eq!(fmt!("{}", i8::min_value().zero_pad(5)), "-0128");
+        assert_eq!(fmt!("{}", (-1.5).precision(2).zero_pad(7)), "-001.50");
+        assert_eq!(fmt!("{}", 12.5.precision(0).zero_pad(4)), "0012");
+        assert_eq!(fmt!("{}", 123.0.precision(1).zero_pad(3)), "123.0");
+        assert_eq!(fmt!("{}", f64::neg_infinity().precision(1).zero_pad(8)), "-inf");
     }
 
     #[test]
     fn test_format_radix_and_pad() {
         assert_eq!(fmt!("{}", 15u8.zero_pad(2).hex()), "0f");
         assert_eq!(fmt!("{}", 15u8.hex().zero_pad(2)), "0f");
+        assert_eq!(fmt!("{}", 0xbeefu32.hex().uppercase()), "BEEF");
+        assert_eq!(fmt!("{}", 0xbeefu32.hex().uppercase().with_prefix()), "0xBEEF");
+        assert_eq!(fmt!("{}", 5.bin().with_prefix().zero_pad(8)), "0b000101");
+        assert_eq!(fmt!("{}", (-8).oct().with_prefix().zero_pad(7)), "-0o0010");
+        assert_eq!(fmt!("{}", 8.zero_pad(3).with_prefix()), "008");
+        assert_eq!(fmt!("{}", u128::max_value().bin()).len(), 128);
     }
 
     #[test]
@@ -1050,6 +1383,31 @@ mod tests {
     #[test]
     fn test_format_generic_pad() {
         assert_eq!(fmt!("{}", "world".pad_with(10, ' ')), "     world");
+        assert_eq!(fmt!("{}", "tea".center(8, '*')), "**tea***");
+        assert_eq!(fmt!("{}", "tea".center(5, '*')), "*tea*");
+        assert_eq!(fmt!("{}", "tea".center(2, '*')), "tea");
+        // Lengths are in bytes.
+        assert_eq!(fmt!("{}", "žšč".pad_end(7, '.')), "žšč.");
+    }
+
+    #[test]
+    fn test_format_scientific() {
+        assert_eq!(fmt!("{}", 1234.5.scientific()), "1.2345e3");
+        assert_eq!(fmt!("{}", (-1200.0).scientific()), "-1.2e3");
+        assert_eq!(fmt!("{}", 0.0.scientific()), "0e0");
+        assert_eq!(fmt!("{}", (-0.0).scientific()), "-0e0");
+        assert_eq!(fmt!("{}", 5.0e-324.scientific()), "5e-324");
+        assert_eq!(fmt!("{}", f64::max_value().scientific()), "1.7976931348623157e308");
+        assert_eq!(fmt!("{}", 0.1f32.scientific()), "1e-1");
+        assert_eq!(fmt!("{}", f64::nan().scientific()), "NaN");
+        assert_eq!(fmt!("{}", 1234.5.scientific().precision(1)), "1.2e3");
+        assert_eq!(fmt!("{}", 1234.5.scientific().precision(6)), "1.234500e3");
+        assert_eq!(fmt!("{}", 9.996.scientific().precision(2)), "1.00e1");
+        assert_eq!(fmt!("{}", 0.0999.scientific().precision(0)), "1e-1");
+        assert_eq!(fmt!("{}", 2.5.scientific().precision(0)), "2e0");
+        assert_eq!(fmt!("{}", 0.0.scientific().precision(2)), "0.00e0");
+        assert_eq!(fmt!("{}", 5.0e-324.scientific().precision(3)), "4.941e-324");
+        assert_eq!(fmt!("{}", f64::neg_infinity().scientific().precision(3)), "-inf");
     }
 
     #[test]
@@ -1120,7 +1478,7 @@ mod tests {
     #[test]
     fn test_debug_formatter() {
         assert_eq!(fmt!("{}", debug(42)), "42");
-        assert_eq!(fmt!("{}", debug("hello! 👋")), "\"hello! \\xf0\\x9f\\x91\\x8b\"");
+        assert_eq!(fmt!("{}", debug("hello! 👋")), "\"hello! 👋\"");
         assert_eq!(fmt!("{}", debug(true)), "true");
         assert_eq!(fmt!("{}", debug(&true)), "true");
         assert_eq!(fmt!("{}", debug((1, 2, 3))), "(1, 2, 3)");
@@ -1164,6 +1522,42 @@ mod tests {
             }
         }
         assert_eq!(fmt!("{}", debug(Custom {})), "hello");
+    }
+
+    #[test]
+    fn test_debug_strings() {
+        assert_eq!(fmt!("{}", debug("žaba\t\"\\\n")), "\"žaba\\t\\\"\\\\\\n\"");
+        // Control characters, of one byte and of two
+        assert_eq!(fmt!("{}", debug("\x01\x7f\xc2\x85\xc2\xa0")), "\"\\x01\\x7f\\xc2\\x85\xc2\xa0\"");
+        // Not UTF-8: a continuation, an incomplete character, too long an encoding
+        assert_eq!(fmt!("{}", debug("a\x80b\xe2\x82c\xc0\x80\xf0\x9f")), "\"a\\x80b\\xe2\\x82c\\xc0\\x80\\xf0\\x9f\"");
+        assert_eq!(fmt!("{}", debug("")), "\"\"");
+    }
+
+    #[test]
+    fn test_debug_pretty() {
+        use collections::{Vector, HashMap};
+
+        struct Empty {}
+        struct Inner { a: i32, b: &[u8] }
+        struct Outer { inner: Option<Inner>, list: Vector<(i32, bool)>, none: &[i32], empty: Empty }
+
+        let value = Outer {
+            inner: Option::some(Inner { a: 1, b: "x\ny" }),
+            list: Vector::from_slice(&[(1, true), (2, false)]),
+            none: &[],
+            empty: Empty {}
+        };
+        defer value.list.free();
+        assert_eq!(fmt!("{}", debug(&value).pretty()),
+            "Outer {\n    inner: some(Inner {\n        a: 1,\n        b: \"x\\ny\",\n    }),\n    list: [\n        (\n            1,\n            true,\n        ),\n        (\n            2,\n            false,\n        ),\n    ],\n    none: [],\n    empty: Empty {},\n}");
+
+        let map: HashMap<&[u8], [i32; 1]> = HashMap::new();
+        defer map.free();
+        assert_eq!(fmt!("{}", debug(map).pretty()), "{}");
+        map.insert("a", [5]);
+        assert_eq!(fmt!("{}", debug(map).pretty()), "{\n    \"a\": [\n        5,\n    ],\n}");
+        assert_eq!(fmt!("{}", debug(1).pretty()), "1");
     }
 
     #[test]
