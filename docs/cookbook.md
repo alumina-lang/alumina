@@ -265,6 +265,12 @@ println!("{}", v[..].debug()); // [10, 20, 30, 40]
 
 v[..].sort_by_key(|x: &i32| -> i32 { -*x });
 assert_eq!(v[0], 40);
+
+// Remove one element, some of them, or those that do not fulfill a condition.
+v.remove(0); // `swap_remove` is faster, and does not keep the order
+v.drain(..1);
+v.retain(|x: &i32| -> bool { *x > 10 });
+println!("{}", v[..].debug()); // [20]
 ```
 
 ## Use a map or a set
