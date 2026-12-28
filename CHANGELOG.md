@@ -58,6 +58,7 @@ If you have used `alumina-boot`:
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
 - The bindings in `libc` are those of the newest version of Rust's `libc` crate, and structs that are packed in C are packed: `epoll_event` on x86_64, and `kevent_t` and others on macOS, had the wrong size.
 - `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major` and others in `libc` work; `BufferedReader::read_exact` compiles; `print!("{{}}")` without arguments prints `{}`; a panic in a coroutine that runs in a thread is that of the thread.
+- The `json` library accepts no missing or additional commas (`[1 2]`, `[,1]`), and arrays and objects nested up to 128 deep: more was a stack overflow. The last one of several members with the same name counts, and the others are freed.
 
 ### Tools
 
