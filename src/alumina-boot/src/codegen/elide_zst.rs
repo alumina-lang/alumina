@@ -1,13 +1,15 @@
-use crate::ast::{BuiltinType, Span, UnOp};
+use crate::ast::{BinOp, BuiltinType, Span, UnOp};
 use crate::common::{
-    ice, AluminaError, ArenaAllocatable, CodeDiagnostic, CodeErrorBuilder, HashMap, HashSet,
+    AluminaError, ArenaAllocatable, CodeDiagnostic, CodeErrorBuilder, HashMap, HashSet,
 };
 use crate::diagnostics::DiagnosticsStack;
 use crate::ir::builder::{ExpressionBuilder, TypeBuilder};
 use crate::ir::const_eval::LValue;
 use crate::ir::const_eval::Value;
 use crate::ir::layout::Layouter;
-use crate::ir::{Expr, ExprKind, ExprP, FuncBody, Id, IrCtx, LocalDef, Statement, Ty, ValueType};
+use crate::ir::{
+    Expr, ExprKind, ExprP, Field, FuncBody, Id, IrCtx, LocalDef, Statement, Ty, TyP, ValueType,
+};
 use crate::ir::{IntrinsicValueKind, Item};
 
 // The purpose of ZST elider is to take all reads and writes of zero-sized types and
@@ -23,6 +25,18 @@ pub struct ZstElider<'ir> {
     diag: DiagnosticsStack,
     additional_locals: Vec<LocalDef<'ir>>,
     used_ids: HashSet<Id>,
+}
+
+/// The fields of a struct, union or closure.
+fn fields_of<'ir>(ty: TyP<'ir>) -> &'ir [Field<'ir>] {
+    match ty {
+        Ty::Item(item) => match item.get() {
+            Ok(Item::Closure(c)) => c.data.fields,
+            Ok(Item::StructLike(s)) => s.fields,
+            _ => unreachable!("not a struct"),
+        },
+        _ => unreachable!("not a struct"),
+    }
 }
 
 impl<'ir> ZstElider<'ir> {
@@ -221,12 +235,8 @@ impl<'ir> ZstElider<'ir> {
                             statements.push(Statement::Expression(arg));
                             arguments.push(builder.void(arg.ty, arg.value_type, arg.span));
                         } else {
-                            let id = self.ir.make_id();
-                            self.additional_locals.push(LocalDef { id, ty: arg.ty });
-                            self.used_ids.insert(id);
-                            let local = builder.local(id, arg.ty, arg.span);
-                            statements
-                                .push(Statement::Expression(builder.assign(local, arg, arg.span)));
+                            let (assign, local) = self.bind(arg);
+                            statements.push(assign);
                             arguments.push(local);
                         }
                     }
@@ -250,26 +260,10 @@ impl<'ir> ZstElider<'ir> {
                     .alloc_on(self.ir)
                 }
             }
-            ExprKind::Ref(inner) => {
-                let inner = self.elide_zst_expr(inner)?;
-                let layout = self
-                    .layouter
-                    .layout_of(inner.ty)
-                    .with_backtrace(&self.diag)?;
-
-                if inner.is_void() {
-                    // Special case for mutiple pointers to void
-                    builder.dangling(expr.ty, layout.align, expr.span)
-                } else if inner.ty.is_zero_sized() {
-                    builder.block(
-                        [Statement::Expression(inner)],
-                        builder.dangling(expr.ty, layout.align, expr.span),
-                        expr.span,
-                    )
-                } else {
-                    builder.r#ref(inner, expr.span)
-                }
+            ExprKind::Ref(inner) if inner.ty.is_zero_sized() => {
+                self.address_of_zst(inner, expr.ty, expr.span)?
             }
+            ExprKind::Ref(inner) => builder.r#ref(self.elide_zst_expr(inner)?, expr.span),
             ExprKind::Deref(inner) => {
                 let inner = self.elide_zst_expr(inner)?;
                 if expr.ty.is_zero_sized() {
@@ -338,30 +332,29 @@ impl<'ir> ZstElider<'ir> {
                 }
             },
             ExprKind::Cast(inner) => builder.cast(self.elide_zst_expr(inner)?, expr.ty, expr.span),
+            ExprKind::Index(lhs, rhs) if !expr.ty.is_zero_sized() && lhs.ty.is_zero_sized() => {
+                // An element of a zero-length array: there is no array in C, but an address
+                let ty = types.pointer(expr.ty, expr.is_const);
+                let address = self.address_of_zst(lhs, ty, expr.span)?;
+                let index = self.elide_zst_expr(rhs)?;
+
+                let element = if address.pure() && index.pure() {
+                    builder.binary(BinOp::Plus, address, index, ty, expr.span)
+                } else {
+                    let (assign, address) = self.bind(address);
+                    builder.block(
+                        [assign],
+                        builder.binary(BinOp::Plus, address, index, ty, expr.span),
+                        expr.span,
+                    )
+                };
+                builder.deref(element, expr.span)
+            }
             ExprKind::Index(lhs, rhs) => {
                 let indexee = self.elide_zst_expr(lhs)?;
                 let index = self.elide_zst_expr(rhs)?;
 
-                if !expr.ty.is_zero_sized() && indexee.ty.is_zero_sized() {
-                    // Special case for indexing into a zero-length array of non-ZST elements
-                    let layout = self
-                        .layouter
-                        .layout_of(expr.ty)
-                        .with_backtrace(&self.diag)?;
-
-                    builder.block(
-                        [Statement::Expression(indexee), Statement::Expression(index)],
-                        builder.deref(
-                            builder.dangling(
-                                types.pointer(expr.ty, expr.is_const),
-                                layout.align,
-                                expr.span,
-                            ),
-                            expr.span,
-                        ),
-                        expr.span,
-                    )
-                } else if expr.ty.is_zero_sized() {
+                if expr.ty.is_zero_sized() {
                     builder.block(
                         [Statement::Expression(indexee), Statement::Expression(index)],
                         builder.void(expr.ty, expr.value_type, expr.span),
@@ -426,17 +419,8 @@ impl<'ir> ZstElider<'ir> {
                     )
                 }
                 Value::Struct(fields) => {
-                    let struct_like = match expr.ty {
-                        Ty::Item(item) => match item.get().unwrap() {
-                            Item::Closure(c) => &c.data,
-                            Item::StructLike(s) => s,
-                            _ => ice!(self.diag, "expected struct-like item"),
-                        },
-                        _ => ice!(self.diag, "expected struct-like item"),
-                    };
-
                     let element_types: HashMap<_, _> =
-                        struct_like.fields.iter().map(|f| (f.id, f.ty)).collect();
+                        fields_of(expr.ty).iter().map(|f| (f.id, f.ty)).collect();
 
                     builder.r#struct(
                         fields
@@ -539,6 +523,114 @@ impl<'ir> ZstElider<'ir> {
         Ok(result)
     }
 
+    /// The address of a place of a zero-sized type, as a pointer of type `ty`.
+    ///
+    /// Such a place is not there in C, but if it is a part of something that is, or is reached
+    /// through a pointer, it has an address all the same. Otherwise (variables, temporaries, ...),
+    /// the address is the alignment of the type.
+    fn address_of_zst(
+        &mut self,
+        place: ExprP<'ir>,
+        ty: TyP<'ir>,
+        span: Option<Span>,
+    ) -> Result<ExprP<'ir>, AluminaError> {
+        let builder = ExpressionBuilder::new(self.ir);
+
+        match place.kind {
+            ExprKind::Deref(inner) => {
+                return Ok(builder.cast(self.elide_zst_expr(inner)?, ty, span));
+            }
+            ExprKind::Item(item) if matches!(item.get(), Ok(Item::Static(s)) if s.r#extern) => {
+                return Ok(builder.cast(builder.r#ref(place, span), ty, span));
+            }
+            // (A part of a temporary is a temporary.)
+            ExprKind::Field(..) | ExprKind::TupleIndex(..)
+                if matches!(place.value_type, ValueType::RValue) => {}
+            ExprKind::Field(base, _) | ExprKind::TupleIndex(base, _) if base.ty.is_zero_sized() => {
+                // (All offsets in it are 0.)
+                return self.address_of_zst(base, ty, span);
+            }
+            ExprKind::Field(base, field) => {
+                let index = fields_of(base.ty)
+                    .iter()
+                    .position(|f| f.id == field)
+                    .unwrap();
+                return self.address_in(base, index, ty, span);
+            }
+            ExprKind::TupleIndex(base, index) => return self.address_in(base, index, ty, span),
+            ExprKind::Index(base, index) => {
+                let address = self.address_of_zst(base, ty, span)?;
+                let index = self.elide_zst_expr(index)?;
+                if index.pure() {
+                    return Ok(address);
+                }
+
+                let (assign, address) = self.bind(address);
+                return Ok(builder.block([assign, Statement::Expression(index)], address, span));
+            }
+            ExprKind::Tag(tag, inner) => {
+                return Ok(builder.tag(tag, self.address_of_zst(inner, ty, span)?, span));
+            }
+            _ => {}
+        }
+
+        let layout = self
+            .layouter
+            .layout_of(place.ty)
+            .with_backtrace(&self.diag)?;
+
+        Ok(builder.block(
+            [Statement::Expression(self.elide_zst_expr(place)?)],
+            builder.dangling(ty, layout.align, span),
+            span,
+        ))
+    }
+
+    /// The address of a (zero-sized) field, by its index, of something that is not zero-sized.
+    fn address_in(
+        &mut self,
+        base: ExprP<'ir>,
+        index: usize,
+        ty: TyP<'ir>,
+        span: Option<Span>,
+    ) -> Result<ExprP<'ir>, AluminaError> {
+        let builder = ExpressionBuilder::new(self.ir);
+        let types = TypeBuilder::new(self.ir);
+
+        let offset = self
+            .layouter
+            .offset_of_field(base.ty, index)
+            .with_backtrace(&self.diag)?;
+        let bytes = types.pointer(types.builtin(BuiltinType::U8), base.is_const);
+        let start = builder.cast(builder.r#ref(self.elide_zst_expr(base)?, span), bytes, span);
+        let offset = builder.literal(
+            Value::USize(offset),
+            types.builtin(BuiltinType::USize),
+            span,
+        );
+
+        Ok(builder.cast(
+            builder.binary(BinOp::Plus, start, offset, bytes, span),
+            ty,
+            span,
+        ))
+    }
+
+    /// Assign a value to a new variable, so that something can be evaluated after it.
+    fn bind(&mut self, value: ExprP<'ir>) -> (Statement<'ir>, ExprP<'ir>) {
+        let builder = ExpressionBuilder::new(self.ir);
+
+        let id = self.ir.make_id();
+        self.additional_locals.push(LocalDef { id, ty: value.ty });
+        self.used_ids.insert(id);
+        let local = builder.local(id, value.ty, value.span);
+
+        (
+            Statement::Expression(builder.assign(local, value, value.span)),
+            local,
+        )
+    }
+
     fn elide_zst_lvalue(&mut self, value: &LValue<'ir>, span: Option<Span>) -> ExprP<'ir> {
         let builder = ExpressionBuilder::new(self.ir);
 
@@ -550,18 +642,12 @@ impl<'ir> ZstElider<'ir> {
             LValue::Variable(_) => unreachable!(),
             LValue::Field(inner, field) => {
                 let inner_expr = self.elide_zst_lvalue(inner, span);
-                if let Ty::Item(item) = inner_expr.ty {
-                    if let Item::StructLike(struct_like) = item.get().unwrap() {
-                        let field_type = struct_like
-                            .fields
-                            .iter()
-                            .find(|f| f.id == *field)
-                            .unwrap()
-                            .ty;
-                        return builder.field(inner_expr, *field, field_type, span);
-                    }
-                }
-                unreachable!()
+                let field_type = fields_of(inner_expr.ty)
+                    .iter()
+                    .find(|f| f.id == *field)
+                    .unwrap()
+                    .ty;
+                builder.field(inner_expr, *field, field_type, span)
             }
             LValue::Index(inner, idx) => {
                 let inner_expr = self.elide_zst_lvalue(inner, span);

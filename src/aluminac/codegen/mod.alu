@@ -6,7 +6,7 @@
 use llvm::*;
 use ast::*;
 use ir::*;
-use layout::{compute_type_size, layout_of, AggregateLayout, Layout};
+use layout::{compute_type_size, field_offset, layout_of, AggregateLayout, Layout};
 use aluminac_common::arena::Arena;
 use diagnostics::DiagnosticContext;
 use std::collections::HashMap;
@@ -983,6 +983,49 @@ impl CodegenCtx {
         }
     }
 
+    /// The offset of the field that a field access is to, in bytes.
+    fn offset_of_field(self: &CodegenCtx, access: &IrExpr) -> LLVMValueRef {
+        let offset = field_offset(access.lhs().ty, access.field_idx() as usize, self.pointer_size as usize);
+        LLVMConstInt(self.isize_type, offset as u64, 0i32)
+    }
+
+    /// The address of a zero-sized global: that of its symbol, if it is
+    /// defined elsewhere. Others are not in memory.
+    fn zero_sized_global(self: &mut CodegenCtx, expr: &IrExpr) -> LLVMValueRef {
+        let global = self.global_decls.get(&expr.global_ref().mangled_name);
+        if global.is_some() && LLVMGetInitializer(global.unwrap()) as &void == null {
+            global.unwrap()
+        } else {
+            self.dangling_pointer(expr.ty)
+        }
+    }
+
+    /// As `gen_const_address`, for a zero-sized place (see `gen_zero_sized_place`).
+    fn gen_zero_sized_const_address(self: &mut CodegenCtx, place: &IrExpr) -> LLVMValueRef {
+        if !place.is_place() {
+            return self.dangling_pointer(place.ty);
+        }
+        switch place.tag {
+            IrTag::GlobalRef => self.zero_sized_global(place),
+            IrTag::Deref => self.gen_const_init(place.lhs()),
+            IrTag::Index => {
+                let base = place.lhs();
+                switch base.ty.tag {
+                    IrTyTag::Array => self.gen_const_address(base),
+                    IrTyTag::Pointer => self.gen_const_init(base),
+                    _ => std::mem::zeroed::<LLVMValueRef>(),
+                }
+            }
+            IrTag::FieldAccess => {
+                let base = self.gen_const_address(place.lhs());
+                if (base as usize) == 0 { return base; }
+                let offset = self.offset_of_field(place);
+                LLVMConstInBoundsGEP2(self.i8_type, base, &offset, 1)
+            }
+            _ => self.dangling_pointer(place.ty),
+        }
+    }
+
     /// A dangling pointer for a zero-sized type: its alignment as address.
     fn dangling_pointer(self: &mut CodegenCtx, ty: &IrTy) -> LLVMValueRef {
         let align = layout_of(ty, self.pointer_size as usize).align;
@@ -992,6 +1035,9 @@ impl CodegenCtx {
     /// The constant address of a place in a global (e.g. `&A[2]` or
     /// `&S.field` in a constant's initializer), or null if it is not one.
     fn gen_const_address(self: &mut CodegenCtx, place: &IrExpr) -> LLVMValueRef {
+        if place.ty.is_zero_sized() {
+            return self.gen_zero_sized_const_address(place);
+        }
         switch place.tag {
             IrTag::GlobalRef => {
                 let global = self.global_decls.get(&place.global_ref().mangled_name);
@@ -1080,9 +1126,6 @@ impl CodegenCtx {
             LLVMConstStructInContext(self.context, &fields[0], 2u32, 0i32)
         }
         IrTag::Ref => {
-            if expr.lhs().ty.is_zero_sized() && expr.lhs().tag != IrTag::Deref {
-                return self.dangling_pointer(expr.lhs().ty);
-            }
             self.gen_const_address(expr.lhs())
         }
         IrTag::FieldAccess => {

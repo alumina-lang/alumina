@@ -1238,6 +1238,27 @@ assert_eq!(size_of::<S2>(), 8); // size has to be a multiple of alignment, so pa
 assert_eq!(align_of::<S2>(), 8);
 ```
 
+### References to zero-sized values
+
+A zero-sized field or element is not stored, but it has a place in the struct, tuple, union or array that it is in, and a reference points there. Similarly, `&*p` is `p`, and a reference to a zero-sized `extern` static has the address of the linker's symbol.
+
+Variables, parameters, constants, statics and temporary values of zero-sized types are not anywhere. The address of a reference to one is the alignment of the type, which is also what [`std::mem::dangling`](https://docs.alumina-lang.net/std/mem/dangling.html) returns.
+
+```rust
+use std::mem::dangling;
+
+struct Entry { key: u32, value: () }
+
+let entry = Entry { key: 1, value: () };
+assert_eq!(&entry.value as usize, &entry as usize + 4);
+
+let nothing: [u64; 0] = [];
+assert_eq!(&nothing as usize, 8);
+assert_eq!(&nothing, dangling::<&mut [u64; 0]>());
+```
+
+Different values can have the same address, such as all elements of a `[(); 3]`.
+
 # Macros
 
 Alumina supports expression macros that are usually used to encapsulate code that affects the program flow on the caller side. They are invoked like functions, but with the `!` suffix.

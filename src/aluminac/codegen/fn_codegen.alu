@@ -689,13 +689,6 @@ impl FnCodegen {
         IrTag::FieldAccess => self.gen_field(expr),
         IrTag::Index => self.gen_index(expr),
         IrTag::Ref => {
-            // A reference to a zero-sized value is a dangling pointer, the
-            // address being the type's alignment (as in alumina-boot); the
-            // value is still evaluated for its effects. (`&*p` is `p`.)
-            if expr.lhs().ty.is_zero_sized() && expr.lhs().tag != IrTag::Deref {
-                self.gen_expr(expr.lhs());
-                return self.ctx.dangling_pointer(expr.lhs().ty);
-            }
             let ptr = self.gen_lvalue(expr.lhs());
             let target_ty = self.ctx.llvm_type(expr.ty);
             self.exact_value("reference", ptr, target_ty)
@@ -1382,7 +1375,43 @@ impl FnCodegen {
         LLVMGetUndef(self.ctx.void_type)
     }
 
+    /// The address of a zero-sized value: where it is, if it is a part of
+    /// something in memory or reached through a pointer. Otherwise
+    /// (variables, temporaries, ...), it is nowhere, and its address is the
+    /// type's alignment (as in alumina-boot).
+    fn gen_zero_sized_place(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        // (A part of a temporary is a temporary.)
+        if expr.is_place() {
+            switch expr.tag {
+                IrTag::Deref => return self.gen_expr(expr.lhs()),
+                IrTag::GlobalRef => return self.ctx.zero_sized_global(expr),
+                IrTag::FieldAccess => {
+                    let base = self.gen_lvalue(expr.lhs());
+                    let offset = self.ctx.offset_of_field(expr);
+                    return LLVMBuildInBoundsGEP2(self.ctx.builder, self.ctx.i8_type, base, &offset, 1, self.temp_cname());
+                }
+                IrTag::Index => {
+                    // (The elements take no space, so all are at the first.)
+                    let base = if expr.lhs().ty.tag == IrTyTag::Array { self.gen_lvalue(expr.lhs()) } else { self.gen_expr(expr.lhs()) };
+                    self.gen_expr(expr.rhs());
+                    return if expr.lhs().ty.tag == IrTyTag::Slice {
+                        LLVMBuildExtractValue(self.ctx.builder, base, SLICE_DATA_FIELD, self.temp_cname())
+                    } else {
+                        base
+                    };
+                }
+                _ => {}
+            }
+        }
+        // (It is still evaluated for its effects.)
+        self.gen_expr(expr);
+        self.ctx.dangling_pointer(expr.ty)
+    }
+
     fn gen_lvalue(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
+        if expr.ty.is_zero_sized() {
+            return self.gen_zero_sized_place(expr);
+        }
         switch expr.tag {
         IrTag::Local => {
             let alloca = self.locals.get(&expr.id()._value);
