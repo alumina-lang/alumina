@@ -18,6 +18,9 @@
 //   ones through memory (`byval`, and for a result a buffer), as are packed
 //   ones with members that are not aligned.
 //
+// - WebAssembly: one that holds a single scalar as that scalar, all others
+//   through memory (a pointer to a copy, or a buffer for the result).
+//
 // An aggregate is passed in registers as a whole, or on the stack if fewer are
 // left than it takes, where LLVM would split it. The registers are counted for
 // this (`Registers`): on AArch64, LLVM does not split arrays (and uses no more
@@ -25,7 +28,7 @@
 // aggregate goes through memory.
 //
 // Integers of less than 32 bits are extended by who passes or returns them on
-// x86_64 and Apple's AArch64 (elsewhere on AArch64 by who uses them).
+// x86_64, WebAssembly and Apple's AArch64 (elsewhere on AArch64 by who uses them).
 
 use llvm::*;
 use ir::*;
@@ -233,14 +236,17 @@ fn classify(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, registers: &mut
     if size == 0 {
         return direct;
     }
-    let is_aarch64 = ctx.target.arch == Arch::AArch64;
     let shape = Shape { size: size, leaves: Vector::new(), has_union: false };
     defer shape.leaves.free();
     // (Larger ones are never passed in registers.)
     if size <= 32 {
         shape.add(ctx, ir_ty, 0);
     }
-    if is_aarch64 { classify_aarch64(ctx, ir_ty, ty, &shape, registers) } else { classify_x86_64(ctx, ty, &shape, registers) }
+    switch ctx.target.arch {
+        Arch::AArch64 => classify_aarch64(ctx, ir_ty, ty, &shape, registers),
+        Arch::Wasm32 => classify_wasm32(ctx, &shape),
+        _ => classify_x86_64(ctx, ty, &shape, registers),
+    }
 }
 
 /// Take the registers of a value that is no aggregate. (LLVM passes those as C
@@ -360,6 +366,15 @@ fn classify_aarch64(ctx: &mut CodegenCtx, ir_ty: &IrTy, ty: LLVMTypeRef, shape: 
     }
 }
 
+fn classify_wasm32(ctx: &mut CodegenCtx, shape: &Shape) -> PassInfo {
+    // (Not with padding around it, nor in a union with something else.)
+    if shape.leaves.len() == 1 && LLVMABISizeOfType(ctx.target_data, shape.leaves[0].1) == shape.size {
+        PassInfo::new(Pass::Coerce, shape.leaves[0].1)
+    } else {
+        PassInfo::new(Pass::Indirect, ctx.ptr_type)
+    }
+}
+
 fn classify_x86_64(ctx: &mut CodegenCtx, ty: LLVMTypeRef, shape: &Shape, registers: &mut Registers) -> PassInfo {
     let size = shape.size;
     // (A result too: LLVM would return one of up to four integers or
@@ -468,7 +483,7 @@ impl Shape {
             }
             IrTyTag::Slice => {
                 self.leaves.push((offset, ctx.ptr_type));
-                self.leaves.push((offset + pointer_size as u64, ctx.i64_type));
+                self.leaves.push((offset + pointer_size as u64, ctx.isize_type));
             }
             _ => {
                 if layout_of(ty, pointer_size).size > 0 {

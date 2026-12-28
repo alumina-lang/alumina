@@ -803,7 +803,7 @@ impl IrExpr {
     /// Whether there may be an address in it that is not aligned, as it is in a
     /// packed struct (the linker of macOS does not store such).
     fn has_packed_address(self: &IrExpr) -> bool {
-        self.tag == IrTag::StructLit && self.ty.tag == IrTyTag::Struct && layout::compute_type_align(self.ty, 8) < 8 && self.has_address()
+        self.tag == IrTag::StructLit && self.ty.tag == IrTyTag::Struct && layout::compute_type_align(self.ty, ast::pointer_size()) < ast::pointer_size() && self.has_address()
             || self.children().any(IrExpr::has_packed_address)
     }
 
@@ -833,19 +833,19 @@ impl IrExpr {
                 let place = self.lhs();
                 let offset = 0i128;
                 while place.tag == IrTag::Index && place.lhs().ty.tag == IrTyTag::Array && place.rhs().tag == IrTag::IntLit {
-                    offset += place.rhs().signed_literal() * layout::compute_type_size(place.ty, 8) as i128;
+                    offset += place.rhs().signed_literal() * layout::compute_type_size(place.ty, ast::pointer_size()) as i128;
                     place = place.lhs();
                 }
                 if place.tag == IrTag::GlobalRef && !place._data.global_ref.is_thread_local { Option::some(offset) } else { Option::none() }
             }
             IrTag::Cast => {
                 let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
-                    || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() == 64;
+                    || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() as usize == ast::pointer_width();
                 if has_room { self.lhs().linked_address_offset() } else { Option::none() }
             }
             IrTag::Binary => {
                 // (That of a pointer is in elements.)
-                let unit = if self.ty.tag == IrTyTag::Pointer { layout::compute_type_size(self.ty.inner(), 8) as i128 } else { 1i128 };
+                let unit = if self.ty.tag == IrTyTag::Pointer { layout::compute_type_size(self.ty.inner(), ast::pointer_size()) as i128 } else { 1i128 };
                 if self.bin_op() == BinOp::Add && self.lhs().tag == IrTag::IntLit {
                     Option::some(self.rhs().linked_address_offset()? + self.lhs().signed_literal() * unit)
                 } else if self.bin_op() == BinOp::Add && self.rhs().tag == IrTag::IntLit {

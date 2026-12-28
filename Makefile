@@ -74,7 +74,7 @@ ALUMINAC_SOURCES := $(shell find src/aluminac -type f -name '*.alu')
 # (Evaluated only where used, so that targets not needing LLVM do not either.)
 HOST_OS := $(shell uname -s)
 ifdef LLVM_STATIC
-	LLVM_COMPONENTS = core passes bitwriter aarch64 x86
+	LLVM_COMPONENTS = core passes bitwriter aarch64 webassembly x86
 	LLVM_LIBS = $(shell $(LLVM_CONFIG) --link-static --ldflags --libs $(LLVM_COMPONENTS)) $(LLVM_SYSTEM_LIBS)
 	TREE_SITTER_LIBS ?= /usr/local/lib/libtree-sitter.a
 ifeq ($(HOST_OS),Darwin)
