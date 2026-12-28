@@ -1,0 +1,1801 @@
+use option::{Option, try};
+use iter::{Iterator, Iterable};
+use cmp::{Comparable, Equatable, Ordering};
+use builtins::RangeOf;
+use range::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
+
+// A B-tree: each node has a sorted array of keys with their values, and an inner node also has a
+// child before, between and after them. Every key is in exactly one place. (Inner nodes of a B+ tree
+// have copies of keys, which could point to what has been freed with the key that was removed.)
+//
+// - All leaves are at the same depth.
+// - All nodes but the root have at least MIN_LENGTH items; the root has at least one. An empty map
+//   does not have any node.
+// - Nodes know their parent and which of its children they are, so an item is found from the one
+//   before or after it without a stack.
+const MIN_LENGTH: usize = 5;
+const CAPACITY: usize = 2 * MIN_LENGTH + 1;
+
+/// A map (dictionary) with its keys in ascending order, implemented as a B-tree.
+///
+/// Keys must satisfy the [Comparable] protocol. There are no restrictions on the value type.
+///
+/// Looking for a key takes longer than in a [collections::HashMap], in return the items are iterated
+/// over in the order of their keys, from both ends, and those in a [range] of keys are found quickly.
+///
+/// ## Example
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// let map: BTreeMap<&[u8], i32> = BTreeMap::new();
+/// defer map.free();
+///
+/// map.insert("pear", 3);
+/// map.insert("apple", 1);
+/// map.insert("cherry", 2);
+///
+/// assert_eq!(map.get(&"cherry"), Option::some(2));
+/// assert_eq!(map.first(), Option::some(("apple", 1)));
+///
+/// for (name, number) in map {
+///     println!("{} {}", name, number); // prints "apple 1", "cherry 2" and "pear 3"
+/// }
+/// ```
+struct BTreeMap<K: Comparable<K>, V> {
+    _root: &mut Node<K, V>,
+    _length: usize
+}
+
+impl BTreeMap<K: Comparable<K>, V> {
+    /// Creates an empty map
+    ///
+    /// Will not allocate until the first element is inserted.
+    fn new() -> BTreeMap<K, V> {
+        BTreeMap::<K, V> { _root: null, _length: 0 }
+    }
+
+    /// Inserts a value into the map under a given key.
+    ///
+    /// If there is a value under an equal key already, it is replaced and returned. The map keeps
+    /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, i32> = BTreeMap::new();
+    /// defer map.free();
+    ///
+    /// assert_eq!(map.insert(1, 2), Option::none());
+    /// assert_eq!(map.insert(1, 3), Option::some(2));
+    /// assert_eq!(map.get(&1), Option::some(3));
+    /// ```
+    fn insert(self: &mut BTreeMap<K, V>, key: K, value: V) -> Option<V> {
+        let place = self._find(&key);
+        if place.found {
+            Option::some(mem::replace(place.position.value(), value))
+        } else {
+            self._insert_at(place.position, key, value);
+            Option::none()
+        }
+    }
+
+    /// Returns a pointer to the value under a given key, after inserting `value` if there is none.
+    ///
+    /// The pointer is valid until the map is modified.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let counts: BTreeMap<u8, i32> = BTreeMap::new();
+    /// defer counts.free();
+    ///
+    /// for c in "hello" {
+    ///     *counts.get_or_insert(c, 0) += 1;
+    /// }
+    ///
+    /// assert_eq!(counts.get(&'l'), Option::some(2));
+    /// assert_eq!(counts.get(&'o'), Option::some(1));
+    /// ```
+    fn get_or_insert(self: &mut BTreeMap<K, V>, key: K, value: V) -> &mut V {
+        self.entry(key).or_insert(value)
+    }
+
+    /// Returns a pointer to the value under a given key. If there is none, what `make` returns is
+    /// inserted first.
+    ///
+    /// The pointer is valid until the map is modified. `make` must not modify it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::{BTreeMap, Vector};
+    ///
+    /// let by_length: BTreeMap<usize, Vector<&[u8]>> = BTreeMap::new();
+    /// defer by_length.free_all();
+    ///
+    /// for word in ["one", "two", "three"] {
+    ///     by_length.get_or_insert_with(word.len(), || -> Vector<&[u8]> { Vector::new() }).push(word);
+    /// }
+    ///
+    /// assert_eq!(by_length.get_ref(&3).unwrap().len(), 2);
+    /// ```
+    fn get_or_insert_with<F: Fn() -> V>(self: &mut BTreeMap<K, V>, key: K, make: F) -> &mut V {
+        self.entry(key).or_insert_with(make)
+    }
+
+    /// Looks for a key, and returns its place in the map: that of its value, or where it can be
+    /// inserted. This way, a key is only searched for once.
+    ///
+    /// See [BTreeMapEntry].
+    fn entry(self: &mut BTreeMap<K, V>, key: K) -> BTreeMapEntry<K, V> {
+        BTreeMapEntry::<K, V> { _map: self, _place: self._find(&key), _key: key }
+    }
+
+    /// Retrieves the value by given key.
+    fn get(self: &BTreeMap<K, V>, key: &K) -> Option<V> {
+        Option::some(*self._find(key).existing()?.value())
+    }
+
+    /// Returns `true` if the map contains an entry with the given key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, i32> = BTreeMap::new();
+    /// defer map.free();
+    ///
+    /// map.insert(1, 2);
+    ///
+    /// assert!(map.contains(&1));
+    /// assert!(!map.contains(&2));
+    /// ```
+    fn contains(self: &BTreeMap<K, V>, key: &K) -> bool {
+        self._find(key).found
+    }
+
+    /// Retrieves a pointer to the value by given key.
+    fn get_ref(self: &BTreeMap<K, V>, key: &K) -> Option<&V> {
+        Option::some(self._find(key).existing()?.value() as &V)
+    }
+
+    /// Retrieves a mutable pointer to the value by given key.
+    fn get_mut(self: &mut BTreeMap<K, V>, key: &K) -> Option<&mut V> {
+        Option::some(self._find(key).existing()?.value())
+    }
+
+    /// Removes the element from the map.
+    ///
+    /// If the element with the given key was present in the map, the corresponding value is
+    /// returned. Otherwise, `Option::none()` is returned.
+    fn remove(self: &mut BTreeMap<K, V>, key: &K) -> Option<V> {
+        let position = self._find(key).existing()?;
+        let value = *position.value();
+        self._remove_at(position);
+        Option::some(value)
+    }
+
+    /// Returns the element with the lowest key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, &[u8]> = BTreeMap::from_iter(&[(2, "two"), (3, "three"), (1, "one")].iter());
+    /// defer map.free();
+    ///
+    /// assert_eq!(map.first(), Option::some((1, "one")));
+    /// assert_eq!(map.last(), Option::some((3, "three")));
+    /// ```
+    fn first(self: &BTreeMap<K, V>) -> Option<(K, V)> {
+        self.iter().next()
+    }
+
+    /// Returns the element with the highest key.
+    fn last(self: &BTreeMap<K, V>) -> Option<(K, V)> {
+        self.iter().next_back()
+    }
+
+    /// Removes the element with the lowest key and returns it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// // Deadlines, and what is due then.
+    /// let tasks: BTreeMap<i32, &[u8]> = BTreeMap::new();
+    /// defer tasks.free();
+    ///
+    /// tasks.insert(20, "water the plants");
+    /// tasks.insert(10, "make tea");
+    ///
+    /// assert_eq!(tasks.pop_first(), Option::some((10, "make tea")));
+    /// assert_eq!(tasks.pop_first(), Option::some((20, "water the plants")));
+    /// assert_eq!(tasks.pop_first(), Option::none());
+    /// ```
+    fn pop_first(self: &mut BTreeMap<K, V>) -> Option<(K, V)> {
+        if self.is_empty() {
+            return Option::none();
+        }
+        let position = Position::<K, V> { node: self._root.first_leaf(), index: 0 };
+        let item = (*position.key(), *position.value());
+        self._remove_at(position);
+        Option::some(item)
+    }
+
+    /// Removes the element with the highest key and returns it.
+    fn pop_last(self: &mut BTreeMap<K, V>) -> Option<(K, V)> {
+        if self.is_empty() {
+            return Option::none();
+        }
+        let leaf = self._root.last_leaf();
+        let position = Position::<K, V> { node: leaf, index: leaf.len() - 1 };
+        let item = (*position.key(), *position.value());
+        self._remove_at(position);
+        Option::some(item)
+    }
+
+    /// Returns the number of elements in the map.
+    #[inline]
+    fn len(self: &BTreeMap<K, V>) -> usize {
+        self._length
+    }
+
+    /// Returns `true` if the map is empty, `false` otherwise.
+    #[inline]
+    fn is_empty(self: &BTreeMap<K, V>) -> bool {
+        self._length == 0
+    }
+
+    /// Removes all elements from the map, and frees its memory.
+    ///
+    /// The keys and values are not freed, see [free_all].
+    fn clear(self: &mut BTreeMap<K, V>) {
+        self.free();
+    }
+
+    /// Returns an iterator over the keys and values, in ascending order of the keys. (Use
+    /// [iter::DoubleEndedIteratorExt::rev] for descending order.)
+    ///
+    /// The map must not be modified while it is iterated over, other than its values. See [retain] too.
+    fn iter(self: &BTreeMap<K, V>) -> BTreeMapIterator<K, V> {
+        BTreeMapIterator::<K, V> { _items: self._items() }
+    }
+
+    /// @ iter::IterableRef::iter_ref
+    fn iter_ref(self: &BTreeMap<K, V>) -> BTreeMapRefIterator<K, V> {
+        BTreeMapRefIterator::<K, V> { _items: self._items() }
+    }
+
+    /// @ iter::IterableMut::iter_mut
+    fn iter_mut(self: &mut BTreeMap<K, V>) -> BTreeMapMutIterator<K, V> {
+        BTreeMapMutIterator::<K, V> { _items: self._items() }
+    }
+
+    /// An iterator over the keys, in ascending order.
+    fn keys(self: &BTreeMap<K, V>) -> BTreeMapKeys<K, V> {
+        BTreeMapKeys::<K, V> { _items: self._items() }
+    }
+
+    /// An iterator over the values, in ascending order of the keys.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<&[u8], i32> = BTreeMap::new();
+    /// defer map.free();
+    ///
+    /// map.insert("a", 1);
+    /// map.insert("b", 2);
+    /// assert_eq!(map.values().sum(), 3);
+    /// ```
+    fn values(self: &BTreeMap<K, V>) -> BTreeMapValues<K, V> {
+        BTreeMapValues::<K, V> { _items: self._items() }
+    }
+
+    /// Returns an iterator over the elements whose keys are in a range, in ascending order.
+    ///
+    /// The iterator is double-ended, so the last element before a key is `map.range(..key).next_back()`,
+    /// and the first one from it on is `map.range(key..).next()`. Finding the first and the last
+    /// element takes as long as looking for a key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<&[u8], i32> = BTreeMap::from_iter(
+    ///     &[("apple", 1), ("banana", 2), ("cherry", 3), ("date", 4)].iter()
+    /// );
+    /// defer map.free();
+    ///
+    /// for (name, number) in map.range("b".."d") {
+    ///     println!("{} {}", name, number); // prints "banana 2" and "cherry 3"
+    /// }
+    ///
+    /// assert_eq!(map.range(..="cherry").next_back(), Option::some(("cherry", 3)));
+    /// assert_eq!(map.range(.."cherry").next_back(), Option::some(("banana", 2)));
+    /// assert_eq!(map.range("coconut"..).next(), Option::some(("date", 4)));
+    /// ```
+    fn range<R: RangeOf<K>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapIterator<K, V> {
+        BTreeMapIterator::<K, V> { _items: self._range(range) }
+    }
+
+    /// Like [range], with pointers to the keys and values.
+    fn range_ref<R: RangeOf<K>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapRefIterator<K, V> {
+        BTreeMapRefIterator::<K, V> { _items: self._range(range) }
+    }
+
+    /// Like [range], with mutable pointers to the values.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, i32> = BTreeMap::from_iter(&[(1, 10), (2, 20), (3, 30)].iter());
+    /// defer map.free();
+    ///
+    /// for (_, value) in map.range_mut(2..) {
+    ///     *value += 1;
+    /// }
+    ///
+    /// assert_eq!(map.values().sum(), 10 + 21 + 31);
+    /// ```
+    fn range_mut<R: RangeOf<K>>(self: &mut BTreeMap<K, V>, range: R) -> BTreeMapMutIterator<K, V> {
+        BTreeMapMutIterator::<K, V> { _items: self._range(range) }
+    }
+
+    /// Removes the elements not matching the given predicate, which is called in ascending order of
+    /// the keys.
+    ///
+    /// This is more efficient than calling [remove] for each element.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, i32> = BTreeMap::from_iter(&[(1, 1), (2, 100), (3, 100), (4, 4)].iter());
+    /// defer map.free();
+    ///
+    /// map.retain(|k: &i32, v: &i32| -> bool { *k == *v });
+    ///
+    /// assert_eq!(map.len(), 2);
+    /// assert!(map.contains(&1) && map.contains(&4));
+    /// ```
+    fn retain<F: Fn(&K, &V) -> bool>(self: &mut BTreeMap<K, V>, func: F) {
+        if self.is_empty() {
+            return;
+        }
+        let position = Position::<K, V> { node: self._root.first_leaf(), index: 0 };
+        while !position.is_none() {
+            if func(position.key(), position.value()) {
+                position = position.next();
+                continue;
+            }
+            let was_inner = !position.node._is_leaf;
+            let after = self._remove_at(position);
+            position = after.item_after();
+            if was_inner {
+                // (That is the item before, which replaced the one that was removed.)
+                position = position.next();
+            }
+        }
+    }
+
+    /// @ std::mem::Freeable::free
+    fn free(self: &mut BTreeMap<K, V>) {
+        if self._root != null {
+            self._root.free_tree();
+        }
+        self._root = null;
+        self._length = 0;
+    }
+
+    /// Helper for collections that own heap-allocated objects. This is used to
+    /// be able to do `defer col.free_all()` without much boilerplate.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use std::string::StringBuf;
+    /// use std::fmt::format;
+    ///
+    /// let v: BTreeMap<StringBuf, StringBuf> = BTreeMap::new();
+    /// defer v.free_all();
+    ///
+    /// for i in 1..10 {
+    ///     v.insert(
+    ///         "{} + {}".format!(i, i).unwrap(),
+    ///         "{}".format!(i + i).unwrap()
+    ///     );
+    /// }
+    /// ```
+    fn free_all(self: &mut BTreeMap<K, V>) {
+        use typing::matches;
+        use mem::Freeable;
+
+        when matches::<K, Freeable<K>>() || matches::<V, Freeable<V>>() {
+            for (key, value) in self {
+                when matches::<K, Freeable<K>>() {
+                    key.free();
+                }
+                when matches::<V, Freeable<V>>() {
+                    value.free();
+                }
+            }
+        }
+
+        self.free();
+    }
+
+    /// @ std::mem::Movable::move
+    fn move(self: &mut BTreeMap<K, V>) -> BTreeMap<K, V> {
+        let ret = *self;
+        *self = BTreeMap::new();
+        ret
+    }
+
+    /// @ mem::Clonable::clone
+    fn clone(self: &BTreeMap<K, V>) -> BTreeMap<K, V> {
+        BTreeMap::<K, V> {
+            _root: if self._root == null { null } else { self._root.clone_tree() },
+            _length: self._length
+        }
+    }
+
+    #[inline]
+    fn _find(self: &BTreeMap<K, V>, key: &K) -> Place<K, V> {
+        find(self._root, |=key, k: &K| -> Ordering { k.compare(key) })
+    }
+
+    fn _items(self: &BTreeMap<K, V>) -> Items<K, V> {
+        if self.is_empty() {
+            return Items::empty();
+        }
+        let last = self._root.last_leaf();
+        Items::<K, V> {
+            front: Position::<K, V> { node: self._root.first_leaf(), index: 0 },
+            back: Position::<K, V> { node: last, index: last.len() - 1 },
+            remaining: Option::some(self._length)
+        }
+    }
+
+    fn _range<R: RangeOf<K>>(self: &BTreeMap<K, V>, range: R) -> Items<K, V> {
+        items_between(
+            self._root,
+            |&range, key: &K| -> bool { is_before_range(key, &range) },
+            |&range, key: &K| -> bool { !is_after_range(key, &range) }
+        )
+    }
+
+    /// Inserts a key that the map does not have, where [_find] said. Returns its position.
+    fn _insert_at(self: &mut BTreeMap<K, V>, position: Position<K, V>, key: K, value: V) -> Position<K, V> {
+        self._length += 1;
+        if self._root == null {
+            self._root = Node::new(true);
+            position.node = self._root;
+        }
+        if position.node.len() < CAPACITY {
+            position.node.insert(position.index, key, value);
+            return position;
+        }
+        self._insert_and_split(position, key, value)
+    }
+
+    #[inline(never)]
+    fn _insert_and_split(self: &mut BTreeMap<K, V>, position: Position<K, V>, key: K, value: V) -> Position<K, V> {
+        let ret: Position<K, V> = Position::none();
+        // What is inserted into `node`, with the child after it unless that is a leaf.
+        let node = position.node;
+        let index = position.index;
+        let child: &mut Node<K, V> = null;
+        loop {
+            let is_full = node.len() == CAPACITY;
+            let right: &mut Node<K, V> = null;
+            let into = Position::<K, V> { node: node, index: index };
+            let middle: (K, V);
+            if is_full {
+                // The item in the middle goes to the parent. It is chosen so that both halves have at
+                // least MIN_LENGTH items when the new one is in them.
+                let at = if index < MIN_LENGTH {
+                    MIN_LENGTH - 1
+                } else if index <= MIN_LENGTH + 1 {
+                    MIN_LENGTH
+                } else {
+                    MIN_LENGTH + 1
+                };
+                middle = (*node.key(at), *node.value(at));
+                right = node.split_off(at);
+                if index > at {
+                    into = Position::<K, V> { node: right, index: index - at - 1 };
+                }
+            }
+            into.node.insert(into.index, key, value);
+            if child == null {
+                ret = into;
+            } else {
+                into.node.insert_child(into.index + 1, child);
+            }
+            if !is_full {
+                return ret;
+            }
+
+            if node._parent == null {
+                self._root = Node::new(false);
+                self._root.set_child(0, node);
+            }
+            index = node._position as usize;
+            node = node._parent;
+            key = middle.0;
+            value = middle.1;
+            child = right;
+        }
+    }
+
+    /// Removes an item. Returns the gap it leaves, or, if it was in an inner node, the one that the
+    /// item before it leaves, which replaces it.
+    fn _remove_at(self: &mut BTreeMap<K, V>, position: Position<K, V>) -> Position<K, V> {
+        let gap = position;
+        if !position.node._is_leaf {
+            let leaf = position.node.child(position.index).last_leaf();
+            gap = Position::<K, V> { node: leaf, index: leaf.len() - 1 };
+            *position.key() = *gap.key();
+            *position.value() = *gap.value();
+        }
+        gap.node.remove(gap.index);
+        self._length -= 1;
+        if gap.node.len() < MIN_LENGTH { self._refill(gap) } else { gap }
+    }
+
+    /// Restores the minimum length of a leaf that an item has been removed from. Returns where a gap
+    /// in it is afterwards.
+    #[inline(never)]
+    fn _refill(self: &mut BTreeMap<K, V>, gap: Position<K, V>) -> Position<K, V> {
+        let node = gap.node;
+        while node.len() < MIN_LENGTH {
+            let parent = node._parent;
+            if parent == null {
+                if node.len() == 0 {
+                    self._root = if node._is_leaf { null } else { node.child(0) };
+                    if self._root != null {
+                        self._root._parent = null;
+                    } else {
+                        gap = Position::none();
+                    }
+                    node.free();
+                }
+                break;
+            }
+
+            let at = node._position as usize;
+            if at > 0 && parent.child(at - 1).len() > MIN_LENGTH {
+                // The last item of the node before it goes to the parent, whose one goes here.
+                let left = parent.child(at - 1);
+                let last = left.len() - 1;
+                node.insert(0, *parent.key(at - 1), *parent.value(at - 1));
+                if !node._is_leaf {
+                    node.insert_child(0, left.child(last + 1));
+                }
+                *parent.key(at - 1) = *left.key(last);
+                *parent.value(at - 1) = *left.value(last);
+                left._length -= 1;
+                if node == gap.node {
+                    gap.index += 1;
+                }
+                break;
+            }
+            if at < parent.len() && parent.child(at + 1).len() > MIN_LENGTH {
+                // The same with the first item of the node after it.
+                let right = parent.child(at + 1);
+                let length = node.len();
+                node.insert(length, *parent.key(at), *parent.value(at));
+                if !node._is_leaf {
+                    node.insert_child(length + 1, right.child(0));
+                }
+                *parent.key(at) = *right.key(0);
+                *parent.value(at) = *right.value(0);
+                right.remove(0);
+                if !right._is_leaf {
+                    right.remove_child(0);
+                }
+                break;
+            }
+
+            // Both neighbors are as short as possible, so there is space for one of them, this node
+            // and the item between them in a single one.
+            if at > 0 {
+                let left = parent.child(at - 1);
+                if node == gap.node {
+                    gap = Position::<K, V> { node: left, index: left.len() + 1 + gap.index };
+                }
+                left.append(at - 1);
+            } else {
+                node.append(at);
+            }
+            node = parent;
+        }
+        gap
+    }
+}
+
+impl BTreeMap<K: Comparable<K>, V: Equatable<V>> {
+    /// Returns `true` if both have the same keys with the same values (which `==` and `assert_eq!`
+    /// use).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// let a: BTreeMap<&[u8], i32> = BTreeMap::from_iter(&[("one", 1), ("two", 2)].iter());
+    /// defer a.free();
+    /// let b: BTreeMap<&[u8], i32> = BTreeMap::from_iter(&[("two", 2), ("one", 1)].iter());
+    /// defer b.free();
+    ///
+    /// assert!(a == b);
+    /// b.insert("two", 3);
+    /// assert!(a != b);
+    /// ```
+    fn equals(self: &BTreeMap<K, V>, other: &BTreeMap<K, V>) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let others = other.iter_ref();
+        for (key, value) in self.iter_ref() {
+            let (other_key, other_value) = others.next().unwrap();
+            if key.compare(other_key) != Ordering::Equal || !value.equals(other_value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    mixin Equatable<BTreeMap<K, V>>;
+}
+
+// (`B` is the last one, as it follows from the arguments and not from the type of the map.)
+impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
+    /// Retrieves the value by given borrowing of a key. (Keys must be in the same order as what is
+    /// borrowed from them.)
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: BTreeMap<StringBuf, i32> = BTreeMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    ///
+    /// assert_eq!(map.get_borrowed("one"), Option::some(1));
+    /// ```
+    fn get_borrowed(self: &BTreeMap<K, V>, key: B) -> Option<V> {
+        Option::some(*self._find_borrowed(&key).existing()?.value())
+    }
+
+    /// Returns `true` if there is a value under a key, given a borrowing of it.
+    fn contains_borrowed(self: &BTreeMap<K, V>, key: B) -> bool {
+        self._find_borrowed(&key).found
+    }
+
+    /// Retrieves a pointer to the value by given borrowing of a key.
+    fn get_borrowed_ref(self: &BTreeMap<K, V>, key: B) -> Option<&V> {
+        Option::some(self._find_borrowed(&key).existing()?.value() as &V)
+    }
+
+    /// Retrieves a mutable pointer to the value by given borrowing of a key.
+    fn get_borrowed_mut(self: &mut BTreeMap<K, V>, key: B) -> Option<&mut V> {
+        Option::some(self._find_borrowed(&key).existing()?.value())
+    }
+
+    /// Removes the element from the map by given borrowing of a key.
+    ///
+    /// If the element with the given key was present in the map, the corresponding value is
+    /// returned along with the key. Otherwise, `Option::none()` is returned.
+    fn remove_borrowed(self: &mut BTreeMap<K, V>, key: B) -> Option<(K, V)> {
+        let position = self._find_borrowed(&key).existing()?;
+        let item = (*position.key(), *position.value());
+        self._remove_at(position);
+        Option::some(item)
+    }
+
+    /// Like [range], with a range of borrowings of keys.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: BTreeMap<StringBuf, i32> = BTreeMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    /// map.insert(StringBuf::from_slice("two"), 2);
+    /// map.insert(StringBuf::from_slice("three"), 3);
+    ///
+    /// for (name, _) in map.range_borrowed("p"..) {
+    ///     println!("{}", name); // prints "three" and "two"
+    /// }
+    /// ```
+    fn range_borrowed<R: RangeOf<B>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapIterator<K, V> {
+        BTreeMapIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
+    }
+
+    /// Like [range_borrowed], with pointers to the keys and values.
+    fn range_borrowed_ref<R: RangeOf<B>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapRefIterator<K, V> {
+        BTreeMapRefIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
+    }
+
+    /// Like [range_borrowed], with mutable pointers to the values.
+    fn range_borrowed_mut<R: RangeOf<B>>(self: &mut BTreeMap<K, V>, range: R) -> BTreeMapMutIterator<K, V> {
+        BTreeMapMutIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
+    }
+
+    #[inline]
+    fn _find_borrowed(self: &BTreeMap<K, V>, key: &B) -> Place<K, V> {
+        find(self._root, |=key, k: &K| -> Ordering { k.borrow().compare(key) })
+    }
+
+    fn _range_borrowed<R: RangeOf<B>>(self: &BTreeMap<K, V>, range: R) -> Items<K, V> {
+        items_between(
+            self._root,
+            |&range, key: &K| -> bool { let key = key.borrow(); is_before_range(&key, &range) },
+            |&range, key: &K| -> bool { let key = key.borrow(); !is_after_range(&key, &range) }
+        )
+    }
+}
+
+impl BTreeMap<K: Comparable<K>, V, I: Iterator<I, (K, V)>> {
+    /// Creates a map from an iterator of key-value pairs, in any order.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// let map: BTreeMap<i32, i32> = BTreeMap::from_iter(
+    ///     &[(3, 5), (1, 2), (2, 4)].iter()
+    /// );
+    /// defer map.free();
+    ///
+    /// assert!(map.len() == 3);
+    /// assert!(map.first() == Option::some((1, 2)));
+    /// ```
+    fn from_iter(iter: &mut I) -> BTreeMap<K, V> {
+        let map = BTreeMap::new::<K, V>();
+        map.extend(iter);
+        map
+    }
+
+    /// Inserts additional elements into the map from an iterator
+    /// of key-value pairs.
+    fn extend(self: &mut BTreeMap<K, V>, iter: &mut I) {
+        for (key, value) in iter {
+            self.insert(key, value);
+        }
+    }
+}
+
+/// The place of a key in a [BTreeMap], see [BTreeMap::entry].
+///
+/// The entry is valid until the map is modified by other means.
+///
+/// ## Example
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::string::StringBuf;
+///
+/// let stock: BTreeMap<StringBuf, i32> = BTreeMap::new();
+/// defer stock.free_all();
+///
+/// for name in ["apple", "pear", "apple"] {
+///     let key = StringBuf::from_slice(name);
+///     let entry = stock.entry(key);
+///     if entry.is_occupied() {
+///         // The map has an equal key already, and keeps it.
+///         *entry.get_mut().unwrap() += 1;
+///         key.free();
+///     } else {
+///         entry.insert(1);
+///     }
+/// }
+///
+/// assert_eq!(stock.get_borrowed("apple"), Option::some(2));
+/// assert_eq!(stock.get_borrowed("pear"), Option::some(1));
+/// ```
+struct BTreeMapEntry<K: Comparable<K>, V> {
+    _map: &mut BTreeMap<K, V>,
+    _place: Place<K, V>,
+    _key: K
+}
+
+impl BTreeMapEntry<K: Comparable<K>, V> {
+    /// Returns `true` if the map has the key.
+    #[inline]
+    fn is_occupied(self: &BTreeMapEntry<K, V>) -> bool {
+        self._place.found
+    }
+
+    /// The key: that of the map, or the one that was looked for if the map does not have it.
+    fn key(self: &BTreeMapEntry<K, V>) -> &K {
+        if self._place.found { self._place.position.key() } else { &self._key }
+    }
+
+    /// Returns the value, if the map has the key.
+    fn get(self: &BTreeMapEntry<K, V>) -> Option<V> {
+        Option::some(*self._place.existing()?.value())
+    }
+
+    /// Returns a pointer to the value, if the map has the key.
+    ///
+    /// The pointer is valid until the map is modified.
+    fn get_mut(self: &mut BTreeMapEntry<K, V>) -> Option<&mut V> {
+        Option::some(self._place.existing()?.value())
+    }
+
+    /// Sets the value. The one that the map had before under this key is returned.
+    fn insert(self: &mut BTreeMapEntry<K, V>, value: V) -> Option<V> {
+        if self._place.found {
+            return Option::some(mem::replace(self._place.position.value(), value));
+        }
+        self._insert(value);
+        Option::none()
+    }
+
+    /// Returns a pointer to the value, after inserting `value` if there is none.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let map: BTreeMap<i32, i32> = BTreeMap::new();
+    /// defer map.free();
+    ///
+    /// *map.entry(1).or_insert(10) += 1;
+    /// *map.entry(1).or_insert(10) += 1;
+    ///
+    /// assert_eq!(map.get(&1), Option::some(12));
+    /// ```
+    fn or_insert(self: &mut BTreeMapEntry<K, V>, value: V) -> &mut V {
+        if !self._place.found {
+            self._insert(value);
+        }
+        self._place.position.value()
+    }
+
+    /// Returns a pointer to the value. If there is none, what `make` returns is inserted first.
+    fn or_insert_with<F: Fn() -> V>(self: &mut BTreeMapEntry<K, V>, make: F) -> &mut V {
+        if !self._place.found {
+            self._insert(make());
+        }
+        self._place.position.value()
+    }
+
+    /// Removes the element from the map and returns it, if the map has the key.
+    fn remove(self: &mut BTreeMapEntry<K, V>) -> Option<(K, V)> {
+        let position = self._place.existing()?;
+        let item = (*position.key(), *position.value());
+        self._map._remove_at(position);
+        self._place = self._map._find(&self._key);
+        Option::some(item)
+    }
+
+    fn _insert(self: &mut BTreeMapEntry<K, V>, value: V) {
+        self._place = Place::<K, V> {
+            position: self._map._insert_at(self._place.position, self._key, value),
+            found: true
+        };
+    }
+}
+
+/// Whether a key is lower than any in a range.
+fn is_before_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool {
+    when *range is Range<K> || *range is RangeInclusive<K> || *range is RangeFrom<K> {
+        key.compare(&range.lower) == Ordering::Less
+    } else {
+        false
+    }
+}
+
+/// Whether a key is higher than any in a range.
+fn is_after_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool {
+    when *range is Range<K> || *range is RangeTo<K> {
+        key.compare(&range.upper) != Ordering::Less
+    } else when *range is RangeInclusive<K> || *range is RangeToInclusive<K> {
+        key.compare(&range.upper) == Ordering::Greater
+    } else {
+        false
+    }
+}
+
+/// Looks for a key, that `compare` compares those of the map with. If it is not there, the position
+/// is where it can be inserted.
+#[inline]
+fn find<K, V, F: Fn(&K) -> Ordering>(root: &mut Node<K, V>, compare: F) -> Place<K, V> {
+    let node = root;
+    if node == null {
+        return Place::<K, V> { position: Position::none(), found: false };
+    }
+    loop {
+        let index = 0usize;
+        let length = node.len();
+        while index < length {
+            let ordering = compare(node.key(index));
+            if ordering == Ordering::Less {
+                index += 1;
+                continue;
+            }
+            if ordering == Ordering::Equal {
+                return Place::<K, V> { position: Position::<K, V> { node: node, index: index }, found: true };
+            }
+            break;
+        }
+        if node._is_leaf {
+            return Place::<K, V> { position: Position::<K, V> { node: node, index: index }, found: false };
+        }
+        node = node.child(index);
+    }
+}
+
+/// The gap in a leaf that is after all items whose keys `is_before` holds for. (If it holds for a key,
+/// it must do so for all lower ones.)
+#[inline]
+fn find_gap<K, V, F: Fn(&K) -> bool>(root: &mut Node<K, V>, is_before: F) -> Position<K, V> {
+    let node = root;
+    loop {
+        let index = 0usize;
+        while index < node.len() && is_before(node.key(index)) {
+            index += 1;
+        }
+        if node._is_leaf {
+            return Position::<K, V> { node: node, index: index };
+        }
+        node = node.child(index);
+    }
+}
+
+/// The items after those whose keys `is_before_start` holds for, up to the last one that
+/// `is_before_end` does.
+fn items_between<K, V, F: Fn(&K) -> bool, G: Fn(&K) -> bool>(
+    root: &mut Node<K, V>,
+    is_before_start: F,
+    is_before_end: G
+) -> Items<K, V> {
+    if root == null {
+        return Items::empty();
+    }
+    let front = find_gap(root, is_before_start).item_after();
+    if front.is_none() || !is_before_end(front.key()) {
+        return Items::empty();
+    }
+    // (There is one, as `front` is before the end.)
+    let back = find_gap(root, is_before_end).item_before();
+    Items::<K, V> { front: front, back: back, remaining: Option::none() }
+}
+
+/// An item of a node. In a leaf also the gap before it, or, with the length as the index, after the
+/// last item.
+struct Position<K, V> {
+    node: &mut Node<K, V>,
+    index: usize
+}
+
+impl Position<K, V> {
+    #[inline]
+    fn none() -> Position<K, V> {
+        Position::<K, V> { node: null, index: 0 }
+    }
+
+    #[inline]
+    fn is_none(self: &Position<K, V>) -> bool {
+        self.node == null
+    }
+
+    #[inline]
+    fn key(self: &Position<K, V>) -> &mut K {
+        self.node.key(self.index)
+    }
+
+    #[inline]
+    fn value(self: &Position<K, V>) -> &mut V {
+        self.node.value(self.index)
+    }
+
+    #[inline]
+    fn is_same(self: &Position<K, V>, other: &Position<K, V>) -> bool {
+        self.node == other.node && self.index == other.index
+    }
+
+    /// The item after this one.
+    #[inline]
+    fn next(self: &Position<K, V>) -> Position<K, V> {
+        if self.node._is_leaf {
+            Position::<K, V> { node: self.node, index: self.index + 1 }.item_after()
+        } else {
+            Position::<K, V> { node: self.node.child(self.index + 1).first_leaf(), index: 0 }
+        }
+    }
+
+    /// The item before this one.
+    #[inline]
+    fn previous(self: &Position<K, V>) -> Position<K, V> {
+        if self.node._is_leaf {
+            self.item_before()
+        } else {
+            let leaf = self.node.child(self.index).last_leaf();
+            Position::<K, V> { node: leaf, index: leaf.len() - 1 }
+        }
+    }
+
+    /// The item after a gap.
+    #[inline]
+    fn item_after(self: &Position<K, V>) -> Position<K, V> {
+        let node = self.node;
+        let index = self.index;
+        while node != null && index == node.len() {
+            index = node._position as usize;
+            node = node._parent;
+        }
+        Position::<K, V> { node: node, index: index }
+    }
+
+    /// The item before a gap.
+    #[inline]
+    fn item_before(self: &Position<K, V>) -> Position<K, V> {
+        let node = self.node;
+        let index = self.index;
+        while node != null && index == 0 {
+            index = node._position as usize;
+            node = node._parent;
+        }
+        if node == null { Position::none() } else { Position::<K, V> { node: node, index: index - 1 } }
+    }
+}
+
+/// Where a key is, or, if it is not `found`, where it goes.
+struct Place<K, V> {
+    position: Position<K, V>,
+    found: bool
+}
+
+impl Place<K, V> {
+    #[inline]
+    fn existing(self: &Place<K, V>) -> Option<Position<K, V>> {
+        if self.found { Option::some(self.position) } else { Option::none() }
+    }
+}
+
+/// A node of the tree. If it is not a leaf, it is the first field of an [InnerNode].
+struct Node<K, V> {
+    _parent: &mut Node<K, V>,
+    /// Which child of its parent it is.
+    _position: u16,
+    _length: u16,
+    _is_leaf: bool,
+    _keys: [K; CAPACITY],
+    _values: [V; CAPACITY]
+}
+
+struct InnerNode<K, V> {
+    _node: Node<K, V>,
+    _children: [&mut Node<K, V>; CAPACITY + 1]
+}
+
+impl Node<K, V> {
+    fn new(is_leaf: bool) -> &mut Node<K, V> {
+        let node: &mut Node<K, V> = null;
+        if is_leaf {
+            let nodes: &mut [Node<K, V>] = mem::slice::alloc(1);
+            node = nodes.as_ptr();
+        } else {
+            let nodes: &mut [InnerNode<K, V>] = mem::slice::alloc(1);
+            node = nodes.as_ptr() as &mut Node<K, V>;
+        }
+        node._parent = null;
+        node._position = 0;
+        node._length = 0;
+        node._is_leaf = is_leaf;
+        node
+    }
+
+    fn free(self: &mut Node<K, V>) {
+        if self._is_leaf {
+            mem::slice::from_raw(self, 1).free();
+        } else {
+            mem::slice::from_raw(self as &mut InnerNode<K, V>, 1).free();
+        }
+    }
+
+    /// Frees the node and all below it.
+    fn free_tree(self: &mut Node<K, V>) {
+        if !self._is_leaf {
+            for i in 0usize..=self.len() {
+                self.child(i).free_tree();
+            }
+        }
+        self.free();
+    }
+
+    fn clone_tree(self: &Node<K, V>) -> &mut Node<K, V> {
+        let ret: &mut Node<K, V> = new(self._is_leaf);
+        ret._length = self._length;
+        mem::copy_nonoverlapping(self.key(0), ret.key(0), self.len());
+        mem::copy_nonoverlapping(self.value(0), ret.value(0), self.len());
+        if !self._is_leaf {
+            for i in 0usize..=self.len() {
+                ret.set_child(i, self.child(i).clone_tree());
+            }
+        }
+        ret
+    }
+
+    #[inline]
+    fn len(self: &Node<K, V>) -> usize {
+        self._length as usize
+    }
+
+    #[inline]
+    #[allow(zst_pointer_offset)]
+    fn key(self: &Node<K, V>, index: usize) -> &mut K {
+        &self._keys[0] as &mut K + index
+    }
+
+    #[inline]
+    #[allow(zst_pointer_offset)]
+    fn value(self: &Node<K, V>, index: usize) -> &mut V {
+        &self._values[0] as &mut V + index
+    }
+
+    #[inline]
+    fn _child_ptr(self: &Node<K, V>, index: usize) -> &mut &mut Node<K, V> {
+        &(self as &mut InnerNode<K, V>)._children[0] + index
+    }
+
+    #[inline]
+    fn child(self: &Node<K, V>, index: usize) -> &mut Node<K, V> {
+        *self._child_ptr(index)
+    }
+
+    #[inline]
+    fn set_child(self: &mut Node<K, V>, index: usize, child: &mut Node<K, V>) {
+        *self._child_ptr(index) = child;
+        child._parent = self;
+        child._position = index as u16;
+    }
+
+    fn first_leaf(self: &Node<K, V>) -> &mut Node<K, V> {
+        let node = self as &mut Node<K, V>;
+        while !node._is_leaf {
+            node = node.child(0);
+        }
+        node
+    }
+
+    fn last_leaf(self: &Node<K, V>) -> &mut Node<K, V> {
+        let node = self as &mut Node<K, V>;
+        while !node._is_leaf {
+            node = node.child(node.len());
+        }
+        node
+    }
+
+    /// Inserts an item into a node that has space for it. An inner node also needs a child for it.
+    #[inline]
+    fn insert(self: &mut Node<K, V>, index: usize, key: K, value: V) {
+        let after = self.len() - index;
+        mem::copy(self.key(index), self.key(index + 1), after);
+        mem::copy(self.value(index), self.value(index + 1), after);
+        *self.key(index) = key;
+        *self.value(index) = value;
+        self._length += 1;
+    }
+
+    /// Removes an item. That of an inner node also has a child to remove.
+    #[inline]
+    fn remove(self: &mut Node<K, V>, index: usize) {
+        self._length -= 1;
+        let after = self.len() - index;
+        mem::copy(self.key(index + 1), self.key(index), after);
+        mem::copy(self.value(index + 1), self.value(index), after);
+    }
+
+    /// Inserts the child that is missing after an item has been inserted.
+    fn insert_child(self: &mut Node<K, V>, index: usize, child: &mut Node<K, V>) {
+        let i = self.len();
+        while i > index {
+            self.set_child(i, self.child(i - 1));
+            i -= 1;
+        }
+        self.set_child(index, child);
+    }
+
+    /// Removes the child that is left over after an item has been removed.
+    fn remove_child(self: &mut Node<K, V>, index: usize) {
+        for i in index..=self.len() {
+            self.set_child(i, self.child(i + 1));
+        }
+    }
+
+    /// Moves everything after an item to a new node, and removes the item.
+    fn split_off(self: &mut Node<K, V>, index: usize) -> &mut Node<K, V> {
+        let ret: &mut Node<K, V> = new(self._is_leaf);
+        let start = index + 1;
+        let count = self.len() - start;
+        mem::copy_nonoverlapping(self.key(start), ret.key(0), count);
+        mem::copy_nonoverlapping(self.value(start), ret.value(0), count);
+        if !self._is_leaf {
+            for i in 0usize..=count {
+                ret.set_child(i, self.child(start + i));
+            }
+        }
+        ret._length = count as u16;
+        self._length = index as u16;
+        ret
+    }
+
+    /// Appends the item of the parent at `index`, which is the one after this node, and all of the
+    /// next node, which is freed.
+    fn append(self: &mut Node<K, V>, index: usize) {
+        let parent = self._parent;
+        let right = parent.child(index + 1);
+        let start = self.len() + 1;
+        *self.key(start - 1) = *parent.key(index);
+        *self.value(start - 1) = *parent.value(index);
+        mem::copy_nonoverlapping(right.key(0), self.key(start), right.len());
+        mem::copy_nonoverlapping(right.value(0), self.value(start), right.len());
+        if !self._is_leaf {
+            for i in 0usize..=right.len() {
+                self.set_child(start + i, right.child(i));
+            }
+        }
+        self._length = (start + right.len()) as u16;
+        parent.remove(index);
+        parent.remove_child(index + 1);
+        right.free();
+    }
+}
+
+/// The items from one to another, that all iterators are made of.
+struct Items<K, V> {
+    // Both are part of it. There are none left if they are not positions.
+    front: Position<K, V>,
+    back: Position<K, V>,
+    // How many there are, if known.
+    remaining: Option<usize>
+}
+
+impl Items<K, V> {
+    fn empty() -> Items<K, V> {
+        Items::<K, V> { front: Position::none(), back: Position::none(), remaining: Option::some(0usize) }
+    }
+
+    #[inline]
+    fn next(self: &mut Items<K, V>) -> Option<Position<K, V>> {
+        let ret = self.front;
+        if ret.is_none() {
+            return Option::none();
+        }
+        if ret.is_same(&self.back) {
+            *self = Items::empty();
+        } else {
+            self.front = ret.next();
+            self._count();
+        }
+        Option::some(ret)
+    }
+
+    #[inline]
+    fn next_back(self: &mut Items<K, V>) -> Option<Position<K, V>> {
+        let ret = self.back;
+        if ret.is_none() {
+            return Option::none();
+        }
+        if ret.is_same(&self.front) {
+            *self = Items::empty();
+        } else {
+            self.back = ret.previous();
+            self._count();
+        }
+        Option::some(ret)
+    }
+
+    #[inline]
+    fn _count(self: &mut Items<K, V>) {
+        if self.remaining.is_some() {
+            self.remaining = Option::some(self.remaining.unwrap() - 1);
+        }
+    }
+}
+
+/// Iterator over the keys and values of a [BTreeMap], see [BTreeMap::iter] and [BTreeMap::range].
+struct BTreeMapIterator<K, V> {
+    _items: Items<K, V>
+}
+
+impl BTreeMapIterator<K, V> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeMapIterator<K, V>) -> Option<(K, V)> {
+        let item = self._items.next()?;
+        Option::some((*item.key(), *item.value()))
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeMapIterator<K, V>) -> Option<(K, V)> {
+        let item = self._items.next_back()?;
+        Option::some((*item.key(), *item.value()))
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeMapIterator<K, V>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeMapIterator<K, V>, (K, V)>;
+    mixin iter::IteratorExt<BTreeMapIterator<K, V>, (K, V)>;
+    mixin iter::DoubleEndedIterator<BTreeMapIterator<K, V>, (K, V)>;
+    mixin iter::DoubleEndedIteratorExt<BTreeMapIterator<K, V>, (K, V)>;
+}
+
+/// Iterator over pointers to the keys and values of a [BTreeMap].
+struct BTreeMapRefIterator<K, V> {
+    _items: Items<K, V>
+}
+
+impl BTreeMapRefIterator<K, V> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeMapRefIterator<K, V>) -> Option<(&K, &V)> {
+        let item = self._items.next()?;
+        Option::some((item.key() as &K, item.value() as &V))
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeMapRefIterator<K, V>) -> Option<(&K, &V)> {
+        let item = self._items.next_back()?;
+        Option::some((item.key() as &K, item.value() as &V))
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeMapRefIterator<K, V>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeMapRefIterator<K, V>, (&K, &V)>;
+    mixin iter::IteratorExt<BTreeMapRefIterator<K, V>, (&K, &V)>;
+    mixin iter::DoubleEndedIterator<BTreeMapRefIterator<K, V>, (&K, &V)>;
+    mixin iter::DoubleEndedIteratorExt<BTreeMapRefIterator<K, V>, (&K, &V)>;
+}
+
+/// Iterator over pointers to the keys and values of a [BTreeMap], whose values can be changed.
+struct BTreeMapMutIterator<K, V> {
+    _items: Items<K, V>
+}
+
+impl BTreeMapMutIterator<K, V> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeMapMutIterator<K, V>) -> Option<(&K, &mut V)> {
+        let item = self._items.next()?;
+        Option::some((item.key() as &K, item.value()))
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeMapMutIterator<K, V>) -> Option<(&K, &mut V)> {
+        let item = self._items.next_back()?;
+        Option::some((item.key() as &K, item.value()))
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeMapMutIterator<K, V>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeMapMutIterator<K, V>, (&K, &mut V)>;
+    mixin iter::IteratorExt<BTreeMapMutIterator<K, V>, (&K, &mut V)>;
+    mixin iter::DoubleEndedIterator<BTreeMapMutIterator<K, V>, (&K, &mut V)>;
+    mixin iter::DoubleEndedIteratorExt<BTreeMapMutIterator<K, V>, (&K, &mut V)>;
+}
+
+/// Iterator over the keys of a [BTreeMap].
+struct BTreeMapKeys<K, V> {
+    _items: Items<K, V>
+}
+
+impl BTreeMapKeys<K, V> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeMapKeys<K, V>) -> Option<K> {
+        let item = self._items.next()?;
+        Option::some(*item.key())
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeMapKeys<K, V>) -> Option<K> {
+        let item = self._items.next_back()?;
+        Option::some(*item.key())
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeMapKeys<K, V>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeMapKeys<K, V>, K>;
+    mixin iter::IteratorExt<BTreeMapKeys<K, V>, K>;
+    mixin iter::DoubleEndedIterator<BTreeMapKeys<K, V>, K>;
+    mixin iter::DoubleEndedIteratorExt<BTreeMapKeys<K, V>, K>;
+}
+
+/// Iterator over the values of a [BTreeMap].
+struct BTreeMapValues<K, V> {
+    _items: Items<K, V>
+}
+
+impl BTreeMapValues<K, V> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeMapValues<K, V>) -> Option<V> {
+        let item = self._items.next()?;
+        Option::some(*item.value())
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeMapValues<K, V>) -> Option<V> {
+        let item = self._items.next_back()?;
+        Option::some(*item.value())
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeMapValues<K, V>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeMapValues<K, V>, V>;
+    mixin iter::IteratorExt<BTreeMapValues<K, V>, V>;
+    mixin iter::DoubleEndedIterator<BTreeMapValues<K, V>, V>;
+    mixin iter::DoubleEndedIteratorExt<BTreeMapValues<K, V>, V>;
+}
+
+#[cfg(all(test_std, test))]
+#[docs(hide)]
+mod tests {
+    use random::Pcg32;
+    use collections::Vector;
+
+    /// Checks what is written about the tree at the top. Returns the depth of the leaves.
+    fn check_node<K: Comparable<K>, V>(node: &mut Node<K, V>, count: &mut usize) -> usize {
+        assert!(node.len() <= CAPACITY);
+        assert!(node.len() >= if node._parent == null { 1usize } else { MIN_LENGTH });
+        for i in 1usize..node.len() {
+            assert!(node.key(i - 1).compare(node.key(i)) == Ordering::Less);
+        }
+        *count += node.len();
+        if node._is_leaf {
+            return 0;
+        }
+
+        let depth = 0usize;
+        for i in 0usize..=node.len() {
+            let child = node.child(i);
+            assert!(child._parent == node);
+            assert_eq!(child._position as usize, i);
+            if i > 0 {
+                assert!(node.key(i - 1).compare(child.key(0)) == Ordering::Less);
+            }
+            if i < node.len() {
+                assert!(child.key(child.len() - 1).compare(node.key(i)) == Ordering::Less);
+            }
+            let below = check_node(child, count);
+            assert!(i == 0 || below == depth);
+            depth = below;
+        }
+        depth + 1
+    }
+
+    fn check_tree<K: Comparable<K>, V>(map: &BTreeMap<K, V>) {
+        let count = 0usize;
+        if map._root != null {
+            assert!(map._root._parent == null);
+            check_node(map._root, &count);
+        }
+        assert_eq!(count, map.len());
+    }
+
+    /// Compares the elements in a range, from both ends, with those of an array with an optional value
+    /// for each key.
+    fn check_range<R: RangeOf<i32>>(map: &BTreeMap<i32, usize>, model: &[Option<usize>], range: R, bounds: (i32, i32), rng: &mut Pcg32) {
+        let (lower, upper) = bounds;
+        lower = cmp::max(lower, 0);
+        upper = cmp::min(upper, model.len() as i32);
+        let items = map.range(range);
+        let refs = map.range_ref(range);
+        let left = lower;
+        let right = upper;
+        loop {
+            while left < upper && model[left as usize].is_none() { left += 1; }
+            while right > lower && model[right as usize - 1].is_none() { right -= 1; }
+            let is_back = rng.next(0..3) == 0;
+            let item = if is_back { items.next_back() } else { items.next() };
+            let item_ref = if is_back { refs.next_back() } else { refs.next() };
+            if left >= right {
+                assert!(item.is_none() && item_ref.is_none());
+                assert!(items.next().is_none() && items.next_back().is_none());
+                break;
+            }
+            let key = if is_back { right - 1 } else { left };
+            assert!(item.unwrap().0 == key && item.unwrap().1 == model[key as usize].unwrap());
+            assert!(*item_ref.unwrap().0 == key && *item_ref.unwrap().1 == model[key as usize].unwrap());
+            if is_back { right -= 1; } else { left += 1; }
+        }
+    }
+
+    fn check_all(map: &BTreeMap<i32, usize>, model: &[Option<usize>], rng: &mut Pcg32) {
+        check_tree(map);
+
+        let expected: Vector<(i32, usize)> = Vector::new();
+        defer expected.free();
+        for (i, value) in model.iter().enumerate() {
+            assert_eq!(map.get(&(i as i32)), value);
+            if value.is_some() {
+                expected.push((i as i32, value.unwrap()));
+            }
+        }
+        assert_eq!(map.len(), expected.len());
+        assert_eq!(map.first().map(|x: (i32, usize)| -> i32 { x.0 }), expected.iter().next().map(|x: (i32, usize)| -> i32 { x.0 }));
+        assert_eq!(map.last().map(|x: (i32, usize)| -> i32 { x.0 }), expected.iter().next_back().map(|x: (i32, usize)| -> i32 { x.0 }));
+
+        let i = 0usize;
+        let items = map.iter();
+        loop {
+            assert_eq!(items.size_hint(), Option::some(expected.len() - i));
+            let item = items.next();
+            if item.is_none() {
+                break;
+            }
+            assert!(item.unwrap().0 == expected[i].0 && item.unwrap().1 == expected[i].1);
+            i += 1;
+        }
+        assert_eq!(i, expected.len());
+        for (key, value) in map.iter_ref().rev() {
+            i -= 1;
+            assert!(*key == expected[i].0 && *value == expected[i].1);
+        }
+        assert_eq!(i, 0);
+
+        let n = model.len() as i32;
+        for _ in 0..4 {
+            let a = rng.next(-2..n + 2);
+            let b = rng.next(-2..n + 2);
+            check_range(map, model, a..b, (a, b), rng);
+            check_range(map, model, a..=b, (a, b + 1), rng);
+            check_range(map, model, a.., (a, n), rng);
+            check_range(map, model, ..b, (0, b), rng);
+            check_range(map, model, ..=b, (0, b + 1), rng);
+            check_range(map, model, .., (0, n), rng);
+        }
+    }
+
+    /// Does random things with a map and an array with an optional value for each key. The map grows
+    /// and shrinks in turns, so that nodes are split and merged at all levels.
+    fn check_operations(seed: u64, keys: usize, operations: usize) {
+        let rng = Pcg32::from_u64(seed);
+        let map: BTreeMap<i32, usize> = BTreeMap::new();
+        defer map.free();
+        let model: Vector<Option<usize>> = Vector::new();
+        defer model.free();
+        for _ in 0usize..keys {
+            model.push(Option::none());
+        }
+
+        for i in 0usize..operations {
+            let k = rng.next(0usize..keys);
+            let key = k as i32;
+            let before = model[k];
+            let grows = (i / (keys * 3)) % 2 == 0;
+            switch rng.next(0..16) {
+                0, 1, 2, 3, 4, 5, 6, 7 => {
+                    if grows == (rng.next(0..8) != 0) {
+                        assert_eq!(map.insert(key, i), before);
+                        model[k] = Option::some(i);
+                    } else {
+                        assert_eq!(map.remove(&key), before);
+                        model[k] = Option::none();
+                    }
+                }
+                8 => {
+                    assert_eq!(*map.get_or_insert(key, i), before.unwrap_or(i));
+                    model[k] = Option::some(before.unwrap_or(i));
+                }
+                9 => {
+                    let entry = map.entry(key);
+                    assert_eq!(entry.is_occupied(), before.is_some());
+                    assert_eq!(*entry.key(), key);
+                    assert_eq!(entry.get(), before);
+                    assert_eq!(entry.remove().map(|item: (i32, usize)| -> usize { item.1 }), before);
+                    assert_eq!(entry.insert(i), Option::none());
+                    assert_eq!(entry.insert(i + 1), Option::some(i));
+                    *entry.get_mut().unwrap() += 1;
+                    model[k] = Option::some(i + 2);
+                }
+                10, 11 => {
+                    if !grows {
+                        let first = map.pop_first();
+                        let last = map.pop_last();
+                        assert!(first.is_some() || last.is_none());
+                        if first.is_some() {
+                            assert!(model[..first.unwrap().0 as usize].iter().all(|v: Option<usize>| -> bool { v.is_none() }));
+                            assert_eq!(model[first.unwrap().0 as usize], Option::some(first.unwrap().1));
+                            model[first.unwrap().0 as usize] = Option::none();
+                        }
+                        if last.is_some() {
+                            assert!(model[last.unwrap().0 as usize + 1..].iter().all(|v: Option<usize>| -> bool { v.is_none() }));
+                            assert_eq!(model[last.unwrap().0 as usize], Option::some(last.unwrap().1));
+                            model[last.unwrap().0 as usize] = Option::none();
+                        }
+                    }
+                }
+                12 => {
+                    if rng.next(0..100) == 0 {
+                        // (The predicate has to be called once for each key, in ascending order.)
+                        let percentage = rng.next(0..=100);
+                        let previous = -1;
+                        map.retain(|&rng, &previous, &model, =percentage, k: &i32, v: &usize| -> bool {
+                            assert!(*k > previous);
+                            assert_eq!(model[*k as usize], Option::some(*v));
+                            previous = *k;
+                            let stays = rng.next(0..100) < percentage;
+                            if !stays {
+                                model[*k as usize] = Option::none();
+                            }
+                            stays
+                        });
+                        check_all(&map, model[..], &rng);
+                    }
+                }
+                13 => {
+                    if rng.next(0..100) == 0 {
+                        let copy = map.clone();
+                        assert_eq!(copy, map);
+                        map.free();
+                        map = copy;
+                    }
+                }
+                _ => assert_eq!(map.get(&key), before)
+            }
+
+            if i % 64 == 0 || keys < 20 {
+                check_all(&map, model[..], &rng);
+            }
+        }
+    }
+
+    #[test]
+    fn test_random_operations() {
+        for seed in 0u64..10 {
+            check_operations(seed, 1 + seed as usize * 13, 3000);
+        }
+        check_operations(1, 1000, 12000);
+    }
+
+    #[test]
+    fn test_ascending_and_descending() {
+        let map: BTreeMap<i32, i32> = BTreeMap::new();
+        defer map.free();
+        for i in 0..2000 {
+            map.insert(i, -i);
+            map.insert(-i, i);
+        }
+        check_tree(&map);
+        for i in 0..1000 {
+            assert_eq!(map.pop_first(), Option::some((i - 1999, 1999 - i)));
+            assert_eq!(map.pop_last(), Option::some((1999 - i, i - 1999)));
+            if i % 100 == 0 {
+                check_tree(&map);
+            }
+        }
+        check_tree(&map);
+        assert_eq!(map.len(), 1999);
+        map.clear();
+        assert!(map.is_empty() && map._root == null);
+        map.clear();
+        map.insert(1, 2);
+        assert_eq!(map.get(&1), Option::some(2));
+    }
+
+    #[test]
+    fn test_empty() {
+        let map: BTreeMap<i32, i32> = BTreeMap::new();
+        assert!(map.iter().next().is_none() && map.iter().next_back().is_none());
+        assert!(map.range(1..5).next().is_none() && map.range(..).next_back().is_none());
+        assert!(map.pop_first().is_none() && map.pop_last().is_none());
+        assert!(map.first().is_none() && map.last().is_none());
+        assert!(map.remove(&1).is_none() && !map.contains(&1));
+        map.retain(|_k: &i32, _v: &i32| -> bool { false });
+        assert_eq!(map.clone(), map);
+        map.free();
+        map.free_all();
+    }
+
+    #[test]
+    fn test_values_can_be_changed() {
+        let map: BTreeMap<i32, i32> = BTreeMap::from_iter(&(0..100).map(|i: i32| -> (i32, i32) { (i, i) }));
+        defer map.free();
+
+        for (key, value) in map.iter_mut() { *value += *key; }
+        for (_, value) in map.range_mut(50..) { *value = 0; }
+        *map.get_mut(&0).unwrap() = 7;
+        assert_eq!(*map.get_ref(&0).unwrap(), 7);
+        assert_eq!(map.values().sum(), 7 + 49 * 50);
+        assert_eq!(map.keys().rev().next(), Option::some(99));
+        assert_eq!(*map.get_or_insert_with(200, || -> i32 { 5 }), 5);
+        assert_eq!(*map.get_or_insert_with(200, || -> i32 { 6 }), 5);
+    }
+
+    #[test]
+    fn test_owned_keys() {
+        use std::string::StringBuf;
+        use std::fmt::format;
+
+        let map: BTreeMap<StringBuf, StringBuf> = BTreeMap::new();
+        defer map.free_all();
+        for i in 100..300 {
+            map.insert("key {}".format!(i).unwrap(), "{}".format!(i).unwrap());
+        }
+
+        // The keys that are removed are freed at once, so none of them may be used again.
+        for i in 100..300 {
+            if i % 3 != 0 {
+                let name = "key {}".format!(i).unwrap();
+                let (key, value) = map.remove_borrowed(name[..] as &[u8]).unwrap();
+                assert_eq!(key, name);
+                mem::slice::fill(key[..], 'x');
+                key.free();
+                value.free();
+                assert!(!map.contains_borrowed(name[..] as &[u8]));
+                name.free();
+            }
+        }
+        check_tree(&map);
+        assert_eq!(map.len(), 66);
+        assert_eq!(map.get_borrowed("key 198").unwrap()[..] as &[u8], "198");
+        assert_eq!(map.get_borrowed_ref("key 198").unwrap().len(), 3);
+        assert!(map.get_borrowed_mut("key 199").is_none());
+        assert_eq!(map.range_borrowed("key 11"..="key 13").count(), 7);
+        assert_eq!(map.range_borrowed_ref(.."key 110").next_back().unwrap().0[..] as &[u8], "key 108");
+        for (_, value) in map.range_borrowed_mut("key 297"..) { value.push('!'); }
+        assert_eq!(map.last().unwrap().1[..] as &[u8], "297!");
+    }
+
+    #[test]
+    fn test_sizes_of_items() {
+        struct Large { bytes: [u8; 100] }
+        #[align(64)]
+        struct Aligned { x: i32 }
+
+        let units: BTreeMap<(), ()> = BTreeMap::new();
+        defer units.free();
+        assert!(units.insert((), ()).is_none());
+        assert!(units.insert((), ()).is_some());
+        assert_eq!(units.len(), 1);
+
+        let large: BTreeMap<u8, Large> = BTreeMap::new();
+        defer large.free();
+        let aligned: BTreeMap<u8, Aligned> = BTreeMap::new();
+        defer aligned.free();
+        for i in 0u8..200 {
+            let item: Large;
+            item.bytes[..].fill(i);
+            large.insert(i, item);
+            aligned.insert(i, Aligned { x: i as i32 });
+        }
+        for i in 0u8..200 {
+            assert!(large.get_ref(&i).unwrap().bytes[99] == i);
+            let pointer = aligned.get_ref(&i).unwrap();
+            assert!(pointer.x == i as i32 && pointer as usize % 64 == 0);
+        }
+    }
+}

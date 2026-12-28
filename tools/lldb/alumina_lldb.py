@@ -230,6 +230,62 @@ def hashset_summary(valobj, _dict):
     return hashmap_summary(inner, _dict)
 
 
+def _btree_items(raw):
+    """The keys and values of a BTreeMap, in order."""
+    left = MAX_CHILDREN
+    # Nodes to visit, and keys with their values to yield.
+    stack = [raw.GetChildMemberWithName("_root")]
+    while stack and left > 0:
+        top = stack.pop()
+        if isinstance(top, tuple):
+            left -= 1
+            yield top
+            continue
+        if top.GetValueAsUnsigned(0) == 0:
+            continue
+        length = _unsigned(top, "_length")
+        keys = top.GetChildMemberWithName("_keys")
+        values = top.GetChildMemberWithName("_values")
+        children = None
+        if _unsigned(top, "_is_leaf") == 0:
+            # An inner node has an array of pointers to its children after the node itself.
+            node_type = top.GetType()
+            address = top.GetValueAsUnsigned(0) + node_type.GetPointeeType().GetByteSize()
+            children = top.CreateValueFromAddress("children", address, node_type.GetArrayType(length + 1))
+        for i in range(length, -1, -1):
+            if i < length:
+                stack.append((keys.GetChildAtIndex(i), values.GetChildAtIndex(i)))
+            if children is not None:
+                stack.append(children.GetChildAtIndex(i))
+
+
+class BTreeMapProvider(_ListProvider):
+    """The values, each with its key as the name."""
+
+    def items(self):
+        for key, value in _btree_items(self.valobj.GetNonSyntheticValue()):
+            yield value.CreateValueFromData("[%s]" % _describe(key), value.GetData(), value.GetType())
+
+    def get_child_index(self, name):
+        names = [child.GetName() for child in self.children]
+        return names.index(name) if name in names else -1
+
+
+def btreemap_summary(valobj, _dict):
+    return "len=%d" % _unsigned(valobj.GetNonSyntheticValue(), "_length")
+
+
+class BTreeSetProvider(_ListProvider):
+    def items(self):
+        inner = self.valobj.GetNonSyntheticValue().GetChildMemberWithName("_inner").GetNonSyntheticValue()
+        for i, (key, _) in enumerate(_btree_items(inner)):
+            yield key.CreateValueFromData("[%d]" % i, key.GetData(), key.GetType())
+
+
+def btreeset_summary(valobj, _dict):
+    return btreemap_summary(valobj.GetNonSyntheticValue().GetChildMemberWithName("_inner"), _dict)
+
+
 # ------------------------------------------------------- Option and Result
 
 
@@ -299,12 +355,15 @@ class ResultProvider(_ListProvider):
 
 _FORMATTERS = [
     # (type name regex, summary function, synthetic provider class)
-    (r"^&(mut )?\[.+\]$", "slice_summary", "SliceProvider"),
+    # (Not an array of slices, which lldb calls e.g. `&[u8][3]`.)
+    (r"^&(mut )?\[.*[^0-9\[][0-9]*\]$", "slice_summary", "SliceProvider"),
     (r"^std::collections::vector::Vector<.+>$", "vector_summary", "VectorProvider"),
     (r"^std::string::StringBuf$", "stringbuf_summary", "NoChildren"),
     (r"^std::collections::deque::Deque<.+>$", "deque_summary", "DequeProvider"),
     (r"^std::collections::hashmap::HashMap<.+>$", "hashmap_summary", "HashMapProvider"),
     (r"^std::collections::hashset::HashSet<.+>$", "hashset_summary", "HashSetProvider"),
+    (r"^std::collections::btreemap::BTreeMap<.+>$", "btreemap_summary", "BTreeMapProvider"),
+    (r"^std::collections::btreeset::BTreeSet<.+>$", "btreeset_summary", "BTreeSetProvider"),
     (r"^std::option::Option<.+>$", "option_summary", "OptionProvider"),
     (r"^std::result::Result<.+>$", "result_summary", "ResultProvider"),
 ]

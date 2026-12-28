@@ -462,6 +462,11 @@ fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
         self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
     }
     let (ir_start, ir_end, iter_ty) = self.lower_range_bounds(range_expr);
+    if !iter_ty.is_never() && (iter_ty.tag != IrTyTag::Builtin || !iter_ty.builtin().is_integer()) {
+        self.emit_diag(diagnostics::CodeDiagnostic::generic_error(range_expr.span,
+            std::fmt::format!("a range of `{}` cannot be iterated over, only those of integers can", self.type_name(iter_ty)).unwrap().as_slice()));
+        return self.mk_error();
+    }
 
     let loop_var_id = expr.id();
     let counter_id = self.ctx.id_gen.next_id();
