@@ -770,27 +770,34 @@ impl<'ir, 'gen> FunctionWriter<'ir, 'gen> {
             self.ctx.register_name(id, CName::Mangled(name, id.id));
         }
 
-        if !item.ty.is_zero_sized() {
-            if item.r#extern {
-                w!(
-                    self.fn_decls,
-                    "\nextern{} {} {}{};",
-                    attributes,
-                    self.ctx.get_type(item.ty),
-                    self.ctx.get_name(id),
-                    link_name
-                );
-            } else {
-                w!(
-                    self.fn_decls,
-                    "\n{}{} {} {}{};",
-                    if should_export { "" } else { "static" },
-                    attributes,
-                    self.ctx.get_type(item.ty),
-                    self.ctx.get_name(id),
-                    if should_export { &link_name } else { "" }
-                );
-            }
+        if item.r#extern && item.ty.is_zero_sized() {
+            // Nothing to load or store, but the symbol has an address.
+            w!(
+                self.fn_decls,
+                "\nextern{} char {}[]{};",
+                attributes,
+                self.ctx.get_name(id),
+                link_name
+            );
+        } else if item.r#extern {
+            w!(
+                self.fn_decls,
+                "\nextern{} {} {}{};",
+                attributes,
+                self.ctx.get_type(item.ty),
+                self.ctx.get_name(id),
+                link_name
+            );
+        } else if !item.ty.is_zero_sized() {
+            w!(
+                self.fn_decls,
+                "\n{}{} {} {}{};",
+                if should_export { "" } else { "static" },
+                attributes,
+                self.ctx.get_type(item.ty),
+                self.ctx.get_name(id),
+                if should_export { &link_name } else { "" }
+            );
         }
 
         Ok(())

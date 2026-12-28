@@ -38,3 +38,158 @@ fn elements_of_slices() {
     let units = std::mem::slice::from_raw(64usize as &(), 4);
     assert_eq!(&units[2] as usize, 64);
 }
+
+// The rest is about places that are not reached through a pointer.
+
+struct Record { id: u64, kind: u8, unit: (), rest: [u8; 0], aligned: [u32; 0] }
+struct Nested { x: u32, inner: Record, units: [(); 3] }
+struct AllZero { unit: (), aligned: [u64; 0] }
+union Either { number: u64, unit: (), pair: (u32, ()) }
+#[packed] struct Packed { x: u8, aligned: [u64; 0], unit: () }
+struct Generic<T> { x: u64, value: T }
+
+static RECORD: Record;
+static NOTHING: [u32; 0];
+const NESTED: Nested = Nested {
+    x: 1,
+    inner: Record { id: 2, kind: 3, unit: (), rest: [], aligned: [] },
+    units: [(), (), ()]
+};
+const RECORDS: [(u16, ()); 2] = [(1, ()), (2, ())];
+const ALL_ZERO: AllZero = AllZero { unit: (), aligned: [] };
+
+fn offset<Outer, Inner>(outer: &Outer, inner: &Inner) -> isize {
+    inner as usize as isize - outer as usize as isize
+}
+
+#[test]
+fn variables_and_temporaries() {
+    fn of_parameter(x: [u32; 0]) -> usize { &x as usize }
+    fn record() -> Record { NESTED.inner }
+
+    let unit = ();
+    let array: [u32; 0] = [];
+    const UNIT: () = ();
+
+    assert_eq!(&unit as usize, 1);
+    assert_eq!(&array as usize, 4);
+    assert_eq!(&() as usize, 1);
+    assert_eq!(of_parameter(array), 4);
+    assert_eq!(&UNIT as usize, 1);
+    assert_eq!(&NOTHING as usize, 4);
+    assert_eq!(&NOTHING, std::mem::dangling::<&mut [u32; 0]>());
+
+    // A part of a temporary is a temporary.
+    assert_eq!(&record().aligned as usize, 4);
+}
+
+#[test]
+fn fields() {
+    let r = NESTED.inner;
+    let p = &r;
+    assert_eq!(offset(&r, &r.unit), 9);
+    assert_eq!(offset(&r, &r.rest), 9);
+    assert_eq!(offset(&r, &r.aligned), 12);
+    assert_eq!(offset(&r, &p.rest), 9);
+    assert_eq!(offset(&r, &r.rest as &u8), 9);
+
+    let n = NESTED;
+    assert_eq!(offset(&n.inner, &n.inner.rest), 9);
+    assert_eq!(offset(&n, &n.inner.aligned), 20);
+
+    let empty: [u16; 0] = [];
+    let t = (1u32, (), 2u8, empty);
+    assert_eq!(offset(&t, &t.1), 4);
+    assert_eq!(offset(&t, &t.3), 6);
+
+    let u = Either { number: 1 };
+    assert_eq!(offset(&u, &u.unit), 0);
+    assert_eq!(offset(&u, &u.pair.1), 4);
+
+    let s = Packed { x: 1, aligned: [], unit: () };
+    assert_eq!(offset(&s, &s.aligned), 1);
+
+    let g = Generic { x: 1, value: () };
+    assert_eq!(offset(&g, &g.value), 8);
+
+    assert_eq!(offset(&RECORD, &RECORD.rest), 9);
+}
+
+#[test]
+fn elements() {
+    let n = NESTED;
+    assert_eq!(offset(&n, &n.units), 24);
+    assert_eq!(offset(&n, &n.units[2]), 24);
+}
+
+#[test]
+fn parts_of_zero_sized_places() {
+    let z = ALL_ZERO;
+    assert_eq!(&z as usize, 8);
+    assert_eq!(&z.unit as usize, 8);
+    assert_eq!(&z.aligned as usize, 8);
+
+    let units = [(), (), ()];
+    assert_eq!(&units[1] as usize, 1);
+
+    let in_pair = (1u8, z);
+    assert_eq!(offset(&in_pair, &in_pair.1.unit), 8);
+}
+
+#[test]
+fn constants() {
+    const REST: &[u8; 0] = &NESTED.inner.rest;
+    const ELEMENT: &() = &NESTED.units[1];
+    const SECOND: &() = &RECORDS[1].1;
+    const PART: &() = &ALL_ZERO.unit;
+
+    assert_eq!(offset(&NESTED, REST), 17);
+    assert_eq!(offset(&NESTED, ELEMENT), 24);
+    assert_eq!(offset(&RECORDS, SECOND), 4);
+    assert_eq!(PART as usize, 8);
+}
+
+#[test]
+fn evaluated_once_and_in_order() {
+    let n = [NESTED, NESTED];
+    let calls = 0;
+    let base = |&n, &calls| -> &mut [Nested; 2] { calls = calls * 10 + 1; &n };
+    let index = |&calls, i: usize| -> usize { calls = calls * 10 + 2; i };
+
+    assert_eq!(offset(&n, &(*base())[index(1)].inner.rest), 41);
+    assert_eq!(calls, 12);
+    assert_eq!(offset(&n, &(*base())[0].units[index(1)]), 24);
+    assert_eq!(calls, 1212);
+}
+
+#[test]
+fn loads_and_stores_do_nothing() {
+    let n = NESTED;
+    n.units[1] = ();
+    n.inner.rest = [];
+    let unit = n.units[1];
+    let p: &mut () = null;
+    *p = unit;
+
+    assert_eq!(n.x, 1);
+    assert_eq!(n.inner.kind, 3);
+    assert_eq!(std::mem::size_of::<Record>(), 16);
+}
+
+#[cfg(target_os = "linux")]
+mod linker_symbols {
+    // Both are the same symbol: the end of the program's data.
+    #[link_name("end")] extern "C" static end_byte: u8;
+    #[link_name("end")] extern "C" static end_marker: [u8; 0];
+    #[link_name("end")] extern "C" static end_unit: ();
+    #[link_name("end")] extern "C" static end_units: ((), [(); 3]);
+
+    #[test]
+    fn extern_statics() {
+        let end = &end_byte as usize;
+        assert!(end > 4096);
+        assert_eq!(&end_marker as usize, end);
+        assert_eq!(&end_unit as usize, end);
+        assert_eq!(&end_units.1[2] as usize, end);
+    }
+}

@@ -47,7 +47,7 @@ impl<'ir> DeadCodeEliminator<'ir> {
 
     pub fn visit_item(&mut self, item: ItemP<'ir>) -> Result<(), AluminaError> {
         match item.get().with_no_span()? {
-            Item::Static(s) if s.ty.is_zero_sized() => {
+            Item::Static(s) if s.ty.is_zero_sized() && !s.r#extern => {
                 return Ok(());
             }
             Item::Const(c) if c.ty.is_zero_sized() => {

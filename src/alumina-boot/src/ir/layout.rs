@@ -1,7 +1,7 @@
 use crate::ast::{Attribute, BuiltinType};
 use crate::common::{CodeDiagnostic, CycleGuardian};
 use crate::global_ctx::GlobalCtx;
-use crate::ir::{Item, ItemP, Ty, TyP};
+use crate::ir::{Item, ItemP, StructLike, Ty, TyP};
 
 use super::Closure;
 
@@ -180,6 +180,57 @@ impl<'ir> Layouter<'ir> {
         Ok((Layout::new(final_size, align), result))
     }
 
+    /// The alignment a struct is given by its attributes, and whether it is packed.
+    fn attributes_of(s: &StructLike<'ir>) -> (Option<usize>, bool) {
+        let mut custom_align = None;
+        let mut is_packed = false;
+
+        for attr in s.attributes {
+            match attr {
+                Attribute::Align(a) => custom_align = Some(*a),
+                Attribute::Packed(a) => {
+                    custom_align = Some(*a);
+                    is_packed = true;
+                }
+                _ => {}
+            }
+        }
+
+        (custom_align, is_packed)
+    }
+
+    /// The offset of a field, by its index, of a struct, union, closure or tuple.
+    pub fn offset_of_field(&self, ty: TyP<'ir>, index: usize) -> Result<usize, CodeDiagnostic> {
+        let ((custom_align, is_packed), is_union, fields) = match ty {
+            Ty::Tuple(elems) => ((None, false), false, elems.to_vec()),
+            Ty::Item(item) => match item.get()? {
+                Item::StructLike(s) | Item::Closure(Closure { data: s, .. }) => (
+                    Self::attributes_of(s),
+                    s.is_union,
+                    s.fields.iter().map(|f| f.ty).collect(),
+                ),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        if is_union {
+            return Ok(0);
+        }
+
+        let (_, fields) = self.field_layout_of_aggregate(
+            custom_align,
+            is_union,
+            is_packed,
+            fields.into_iter().enumerate(),
+        )?;
+
+        Ok(fields
+            .iter()
+            .take_while(|(field, _)| *field != Some(index))
+            .map(|(_, layout)| layout.size)
+            .sum())
+    }
+
     pub fn layout_of_item(&self, item: ItemP<'ir>) -> Result<Layout, CodeDiagnostic> {
         let _guard = self
             .cycle_guardian
@@ -188,20 +239,7 @@ impl<'ir> Layouter<'ir> {
 
         let ret = match item.get()? {
             Item::StructLike(s) | Item::Closure(Closure { data: s, .. }) => {
-                let mut custom_align = None;
-                let mut is_packed = false;
-
-                for attr in s.attributes {
-                    match attr {
-                        Attribute::Align(a) => custom_align = Some(*a),
-                        Attribute::Packed(a) => {
-                            custom_align = Some(*a);
-                            is_packed = true;
-                        }
-                        Attribute::Transparent => {}
-                        _ => {}
-                    }
-                }
+                let (custom_align, is_packed) = Self::attributes_of(s);
                 self.layout_of_aggregate(
                     custom_align,
                     s.is_union,
