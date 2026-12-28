@@ -14,11 +14,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use clap::Parser;
-use rustc_driver::{run_compiler, Compilation};
+use rustc_driver::{compiler_entrypoint, Compilation};
 use rustc_hir::def_id::DefId;
+use rustc_hir::{self as hir, Expr, ExprKind};
 use rustc_interface::interface::Compiler;
 use rustc_middle::mir::ConstValue;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{self, TyCtxt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ItemKind {
@@ -75,6 +76,36 @@ fn build_all_type_names(type_names: &HashSet<String>, renames: &Renames) -> Hash
         .collect()
 }
 
+/// The names of types of `core::ffi` (`c_int` and the like) that the crate passes on, and what they
+/// are on this target.
+fn reexported_aliases(tcx: TyCtxt<'_>, tree: &hir::UseTree, out: &mut Vec<(String, String)>) {
+    match tree.kind {
+        hir::UseKind::Single(ident) => {
+            let Some(hir::def::Res::Def(hir::def::DefKind::TyAlias, def_id)) =
+                tree.prefix.res.type_ns
+            else {
+                return;
+            };
+            let ty = tcx.type_of(def_id).skip_binder();
+            if !def_id.is_local() && (ty.is_integral() || ty.is_floating_point()) {
+                out.push((ident.as_str().to_string(), ty.to_string()));
+            }
+        }
+        hir::UseKind::Nested { items } => {
+            for (tree, _, _) in items {
+                reexported_aliases(tcx, tree, out);
+            }
+        }
+        hir::UseKind::Glob => {}
+    }
+}
+
+/// Whether a field is only there for Rust: `()` for structs that may get more of them, and
+/// `PhantomData`.
+fn is_marker(ty: ty::Ty<'_>) -> bool {
+    ty.is_unit() || ty.is_phantom_data()
+}
+
 /// First pass: collect all names to detect conflicts.
 fn collect_names(
     tcx: TyCtxt<'_>,
@@ -85,6 +116,11 @@ fn collect_names(
 ) {
     use rustc_hir::ItemKind as HIRItemKind;
     match &item.kind {
+        HIRItemKind::Use(tree) => {
+            let mut aliases = Vec::new();
+            reexported_aliases(tcx, tree, &mut aliases);
+            type_names.extend(aliases.into_iter().map(|(name, _)| name));
+        }
         HIRItemKind::Mod(_ident, module) => {
             for &item_id in module.item_ids {
                 let child = tcx.hir_item(item_id);
@@ -132,7 +168,7 @@ fn collect_names(
                         type_names.insert(ident.as_str().to_string());
                     }
                 }
-                HIRItemKind::Const(ident, ..) => {
+                HIRItemKind::Const(ident, ..) | HIRItemKind::Static(_, ident, ..) => {
                     value_names.insert(ident.as_str().to_string());
                 }
                 HIRItemKind::Fn { ident, .. } => {
@@ -168,51 +204,9 @@ fn resolve_name(name: &str, renames: &Renames) -> String {
 fn format_ty(tcx: TyCtxt<'_>, renames: &Renames, ty: &rustc_hir::Ty) -> String {
     use rustc_hir::TyKind;
     match &ty.kind {
-        TyKind::Ptr(mt) | TyKind::Ref(_, mt) => {
-            let inner = format_ty(tcx, renames, mt.ty);
-            match mt.mutbl {
-                rustc_hir::Mutability::Mut => format!("&mut {}", inner),
-                rustc_hir::Mutability::Not => format!("&{}", inner),
-            }
-        }
-        TyKind::Slice(inner) => format!("[{}]", format_ty(tcx, renames, inner)),
-        TyKind::Array(inner, len) => {
-            let inner_str = format_ty(tcx, renames, inner);
-            let len_str = format_const_arg(tcx, renames, len);
-            format!("[{}; {}]", inner_str, len_str)
-        }
-        TyKind::FnPtr(fn_ptr_ty) => {
-            let decl = fn_ptr_ty.decl;
-            let params: Vec<String> = decl
-                .inputs
-                .iter()
-                .map(|t| format_ty(tcx, renames, t))
-                .collect();
-            let ret = format_fn_ret(tcx, renames, &decl.output);
-            format!("fn({}){}", params.join(", "), ret)
-        }
-        TyKind::Never => "!".to_string(),
-        TyKind::Tup([]) => "()".to_string(),
-        TyKind::Tup(tys) => {
-            let parts: Vec<String> = tys.iter().map(|t| format_ty(tcx, renames, t)).collect();
-            format!("({})", parts.join(", "))
-        }
-        TyKind::Path(qpath) => format_qpath(tcx, renames, qpath, false),
-        _ => "/* unknown type */".to_string(),
-    }
-}
-
-/// Format a Ty<'_, AmbigArg> (from generic args in path segments).
-fn format_ambig_ty(
-    tcx: TyCtxt<'_>,
-    renames: &Renames,
-    ty: &rustc_hir::Ty<'_, rustc_hir::AmbigArg>,
-) -> String {
-    use rustc_hir::TyKind;
-    match &ty.kind {
-        TyKind::Ptr(mt) | TyKind::Ref(_, mt) => {
-            let inner = format_ty(tcx, renames, mt.ty);
-            match mt.mutbl {
+        TyKind::Ptr(inner, mutbl) | TyKind::Ref(_, inner, mutbl) => {
+            let inner = format_ty(tcx, renames, inner);
+            match mutbl {
                 rustc_hir::Mutability::Mut => format!("&mut {}", inner),
                 rustc_hir::Mutability::Not => format!("&{}", inner),
             }
@@ -258,7 +252,7 @@ fn format_segment_generic_args(
             .iter()
             .filter_map(|arg| {
                 if let rustc_hir::GenericArg::Type(ty) = arg {
-                    Some(format_ambig_ty(tcx, renames, ty))
+                    Some(format_ty(tcx, renames, ty.as_unambig_ty()))
                 } else {
                     None
                 }
@@ -293,7 +287,7 @@ fn format_qpath(
                     if let Some(args) = seg.args {
                         for arg in args.args {
                             if let rustc_hir::GenericArg::Type(ty) = arg {
-                                return format_ambig_ty(tcx, renames, ty);
+                                return format_ty(tcx, renames, ty.as_unambig_ty());
                             }
                         }
                     }
@@ -330,7 +324,7 @@ fn ty_contains_infer(ty: &rustc_hir::Ty) -> bool {
     use rustc_hir::TyKind;
     match &ty.kind {
         TyKind::Infer(()) => true,
-        TyKind::Ptr(mt) | TyKind::Ref(_, mt) => ty_contains_infer(mt.ty),
+        TyKind::Ptr(inner, _) | TyKind::Ref(_, inner, _) => ty_contains_infer(inner),
         TyKind::Slice(inner) => ty_contains_infer(inner),
         TyKind::Array(inner, _) => ty_contains_infer(inner),
         _ => false,
@@ -361,7 +355,7 @@ fn format_const_arg(tcx: TyCtxt<'_>, renames: &Renames, c: &rustc_hir::ConstArg)
             let def_id = anon.def_id.to_def_id();
             if let Ok(ConstValue::Scalar(scalar)) = tcx.const_eval_poly(def_id) {
                 if let Ok(si) = scalar.try_to_scalar_int() {
-                    return format!("{}", si.to_u64());
+                    return format!("{}", si.to_uint(si.size()));
                 }
             }
             format_anon_const_expr(tcx, renames, anon)
@@ -390,6 +384,13 @@ fn format_expr(tcx: TyCtxt<'_>, renames: &Renames, expr: &rustc_hir::Expr) -> St
 
 /// The address that `!0`, `-1` and similar are, which Rust infers to be integers as large as one.
 fn literal_address(expr: &Expr<'_>) -> Option<String> {
+    // (`1 as *mut c_void`: likewise.)
+    if let ExprKind::Lit(lit) = &expr.kind {
+        return match lit.node {
+            rustc_ast::LitKind::Int(value, _) => Some(format!("{}usize", value)),
+            _ => None,
+        };
+    }
     let ExprKind::Unary(op, operand) = &expr.kind else {
         return None;
     };
@@ -404,6 +405,16 @@ fn literal_address(expr: &Expr<'_>) -> Option<String> {
         hir::UnOp::Neg => Some(format!("-({}isize) as usize", value)),
         _ => None,
     }
+}
+
+/// Whether a function is the constructor of a tuple struct.
+fn is_tuple_struct(func: &Expr<'_>) -> bool {
+    use hir::def::{CtorKind, CtorOf, DefKind, Res};
+    matches!(
+        &func.kind,
+        ExprKind::Path(hir::QPath::Resolved(_, path))
+            if matches!(path.res, Res::Def(DefKind::Ctor(CtorOf::Struct, CtorKind::Fn), _))
+    )
 }
 
 /// Try to format a HIR expression as .alu syntax. Returns Err for unsupported expressions.
@@ -430,7 +441,7 @@ fn try_format_expr(
                 rustc_hir::UnOp::Neg => Ok(format!("-({})", inner_str)),
                 // (All of them are of integers.)
                 rustc_hir::UnOp::Not => Ok(format!("~({})", inner_str)),
-                rustc_hir::UnOp::Deref => Ok(format!("*({})", inner_str)),
+                rustc_hir::UnOp::Deref => Ok(format!("(*{})", inner_str)),
             }
         }
         ExprKind::Binary(op, lhs, rhs) => {
@@ -462,7 +473,8 @@ fn try_format_expr(
             let inner_str = try_format_expr(tcx, renames, all_type_names, inner)?;
             if ty_contains_infer(ty) {
                 Ok(format!("std::util::cast({})", inner_str))
-            } else if let (hir::TyKind::Ptr(_), Some(address)) = (&ty.kind, literal_address(inner)) {
+            } else if let (hir::TyKind::Ptr(..), Some(address)) = (&ty.kind, literal_address(inner))
+            {
                 // (`!0 as *mut c_void`: only a `usize` can become a pointer.)
                 Ok(format!("({} as {})", address, format_ty(tcx, renames, ty)))
             } else {
@@ -473,7 +485,19 @@ fn try_format_expr(
                 ))
             }
         }
-        ExprKind::Path(qpath) => Ok(format_qpath(tcx, renames, qpath, true)),
+        ExprKind::Path(qpath) => {
+            let name = format_qpath(tcx, renames, qpath, true);
+            let is_local = matches!(
+                qpath,
+                hir::QPath::Resolved(_, path) if matches!(path.res, hir::def::Res::Local(_))
+            );
+            // (Renamed where it is declared too.)
+            Ok(if is_local {
+                format_name(all_type_names, &name)
+            } else {
+                name
+            })
+        }
         ExprKind::Block(block, _) => {
             if block.stmts.is_empty() {
                 if let Some(expr) = &block.expr {
@@ -483,7 +507,7 @@ fn try_format_expr(
             }
             // Multi-statement block as inline expression
             let mut parts = Vec::new();
-            for stmt in block.stmts {
+            for stmt in block.stmts.iter().filter(|s| !is_assertion(s)) {
                 parts.push(try_format_stmt(tcx, renames, all_type_names, stmt)?);
             }
             if let Some(tail) = &block.expr {
@@ -504,13 +528,45 @@ fn try_format_expr(
                 Ok(format!("if {} {{ {} }}", cond_str, then_str))
             }
         }
+        ExprKind::Call(func, args) if is_tuple_struct(func) => {
+            let ExprKind::Path(qpath) = &func.kind else {
+                return Err(());
+            };
+            let fields: Result<Vec<_>, _> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let value = try_format_expr(tcx, renames, all_type_names, a)?;
+                    Ok(format!("_{}: {}", i, value))
+                })
+                .collect();
+            let name = format_qpath(tcx, renames, qpath, false);
+            Ok(format!("{} {{ {} }}", name, fields?.join(", ")))
+        }
         ExprKind::Call(func, args) => {
             let func_str = try_format_expr(tcx, renames, all_type_names, func)?;
+            if let ("Padding::new", [value]) = (func_str.as_str(), args) {
+                return try_format_expr(tcx, renames, all_type_names, value);
+            }
             let args_str: Result<Vec<_>, _> = args
                 .iter()
                 .map(|a| try_format_expr(tcx, renames, all_type_names, a))
                 .collect();
             Ok(format!("{}({})", func_str, args_str?.join(", ")))
+        }
+        // Those of pointers (and `as_ptr` of arrays).
+        ExprKind::MethodCall(method, receiver, args, _) => {
+            let receiver = try_format_expr(tcx, renames, all_type_names, receiver)?;
+            match (method.ident.as_str(), args) {
+                ("cast", []) => Ok(format!("std::util::cast({})", receiver)),
+                ("is_null", []) => Ok(format!("({} == null)", receiver)),
+                ("as_ptr", []) => Ok(format!("&{}[0]", receiver)),
+                ("add" | "offset", [count]) => {
+                    let count = try_format_expr(tcx, renames, all_type_names, count)?;
+                    Ok(format!("({} + {})", receiver, count))
+                }
+                _ => Err(()),
+            }
         }
         ExprKind::Struct(qpath, fields, base) => {
             if !matches!(base, rustc_hir::StructTailExpr::None) {
@@ -519,14 +575,10 @@ fn try_format_expr(
             let name = format_qpath(tcx, renames, qpath, false);
             let fields_str: Result<Vec<_>, _> = fields
                 .iter()
+                .filter(|f| !matches!(f.expr.kind, ExprKind::Tup([])))
                 .map(|f| {
                     let val = try_format_expr(tcx, renames, all_type_names, f.expr)?;
-                    let field_name = f.ident.as_str();
-                    let field_name = if all_type_names.contains(field_name) {
-                        format!("{}_", field_name)
-                    } else {
-                        field_name.to_string()
-                    };
+                    let field_name = format_name(all_type_names, f.ident.as_str());
                     Ok(format!("{}: {}", field_name, val))
                 })
                 .collect();
@@ -546,7 +598,7 @@ fn try_format_expr(
                 let def_id = anon.def_id.to_def_id();
                 if let Ok(ConstValue::Scalar(scalar)) = tcx.const_eval_poly(def_id) {
                     if let Ok(si) = scalar.try_to_scalar_int() {
-                        let n = si.to_u64() as usize;
+                        let n = si.to_uint(si.size()) as usize;
                         let elems = vec![inner_str; n];
                         return Ok(format!("[{}]", elems.join(", ")));
                     }
@@ -603,6 +655,17 @@ fn try_format_pat(pat: &rustc_hir::Pat) -> Result<String, ()> {
     }
 }
 
+/// Whether a statement is an `assert!`. (Those in the crate are about its own constants.)
+fn is_assertion(stmt: &hir::Stmt) -> bool {
+    let (hir::StmtKind::Expr(expr) | hir::StmtKind::Semi(expr)) = &stmt.kind else {
+        return false;
+    };
+    matches!(
+        expr.span.ctxt().outer_expn_data().kind,
+        rustc_span::ExpnKind::Macro(_, name) if matches!(name.as_str(), "assert" | "debug_assert")
+    )
+}
+
 /// Try to format a statement.
 fn try_format_stmt(
     tcx: TyCtxt<'_>,
@@ -613,7 +676,7 @@ fn try_format_stmt(
     use rustc_hir::StmtKind;
     match &stmt.kind {
         StmtKind::Let(local) => {
-            let pat = try_format_pat(local.pat)?;
+            let pat = format_name(all_type_names, &try_format_pat(local.pat)?);
             let init = local
                 .init
                 .as_ref()
@@ -621,7 +684,17 @@ fn try_format_stmt(
                 .transpose()?;
             let ty_ann = local
                 .ty
-                .map(|t| format!(": {}", format_ty(tcx, renames, t)))
+                .map(|t| format_ty(tcx, renames, t))
+                // (`let mut major = 0;`: what it is depends on what follows, here and in Alumina,
+                // but not always in the same way.)
+                .or_else(|| {
+                    let ty = tcx
+                        .typeck(local.hir_id.owner.def_id)
+                        .node_type(local.pat.hir_id);
+                    let is_literal = matches!(local.init?.kind, ExprKind::Lit(_));
+                    (is_literal && ty.is_integral()).then(|| ty.to_string())
+                })
+                .map(|t| format!(": {}", t))
                 .unwrap_or_default();
             if let Some(init) = init {
                 Ok(format!("let {}{} = {};", pat, ty_ann, init))
@@ -649,7 +722,7 @@ fn try_format_fn_body(
     match &expr.kind {
         ExprKind::Block(block, _) => {
             let mut lines = Vec::new();
-            for stmt in block.stmts {
+            for stmt in block.stmts.iter().filter(|s| !is_assertion(s)) {
                 lines.push(format!(
                     "    {}",
                     try_format_stmt(tcx, renames, all_type_names, stmt)?
@@ -671,14 +744,71 @@ fn try_format_fn_body(
 }
 
 /// Try to evaluate a constant and format it as a string.
-fn eval_const(tcx: TyCtxt<'_>, def_id: DefId) -> Option<String> {
+fn eval_const(
+    tcx: TyCtxt<'_>,
+    renames: &Renames,
+    all_type_names: &HashSet<String>,
+    def_id: DefId,
+) -> Option<String> {
     let result = tcx.const_eval_poly(def_id).ok()?;
-    match result {
-        ConstValue::Scalar(scalar) => {
-            let ty = tcx.type_of(def_id).skip_binder();
-            format_scalar(scalar, ty)
-        }
-        _ => None,
+    format_const_value(
+        tcx,
+        renames,
+        all_type_names,
+        result,
+        tcx.type_of(def_id).skip_binder(),
+    )
+}
+
+/// Format a value: a number, or a struct or an array of them.
+fn format_const_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    renames: &Renames,
+    all_type_names: &HashSet<String>,
+    value: ConstValue,
+    ty: ty::Ty<'tcx>,
+) -> Option<String> {
+    let is_struct = matches!(ty.kind(), ty::Adt(def, _) if def.is_struct());
+    if !is_struct && !ty.is_array() {
+        return match value {
+            ConstValue::Scalar(scalar) => format_scalar(scalar, ty),
+            _ => None,
+        };
+    }
+
+    let constant = tcx.try_destructure_mir_constant_for_user_output(value, ty)?;
+    let values = constant.fields.iter().map(|&(value, ty)| (value, ty));
+    let ty::Adt(def, _) = ty.kind() else {
+        let elems: Option<Vec<_>> = values
+            .map(|(value, ty)| format_const_value(tcx, renames, all_type_names, value, ty))
+            .collect();
+        return Some(format!("[{}]", elems?.join(", ")));
+    };
+    let fields: Option<Vec<_>> = def
+        .non_enum_variant()
+        .fields
+        .iter()
+        .zip(values)
+        .filter(|(_, (_, ty))| !is_marker(*ty))
+        .map(|(field, (value, ty))| {
+            let value = format_const_value(tcx, renames, all_type_names, value, ty)?;
+            let name = format_name(all_type_names, field.name.as_str());
+            Some(format!("{}: {}", name, value))
+        })
+        .collect();
+    let name = resolve_name(tcx.item_name(def.did()).as_str(), renames);
+    Some(format!("{} {{ {} }}", name, fields?.join(", ")))
+}
+
+/// A field, parameter or variable, which must not have the name of a type.
+fn format_name(all_type_names: &HashSet<String>, name: &str) -> String {
+    if all_type_names.contains(name) {
+        format!("{}_", name)
+    } else if name.starts_with(|c: char| c.is_ascii_digit()) {
+        // (Alumina has no tuple structs.)
+        format!("_{}", name)
+    } else {
+        name.to_string()
     }
 }
 
@@ -697,7 +827,7 @@ fn format_scalar(
                 rustc_middle::ty::IntTy::I32 => scalar_int.to_i32() as i128,
                 rustc_middle::ty::IntTy::I64 => scalar_int.to_i64() as i128,
                 rustc_middle::ty::IntTy::I128 => scalar_int.to_i128(),
-                rustc_middle::ty::IntTy::Isize => scalar_int.to_i64() as i128,
+                rustc_middle::ty::IntTy::Isize => scalar_int.to_int(scalar_int.size()),
             };
             Some(format!("{}", val))
         }
@@ -708,7 +838,7 @@ fn format_scalar(
                 rustc_middle::ty::UintTy::U32 => scalar_int.to_u32() as u128,
                 rustc_middle::ty::UintTy::U64 => scalar_int.to_u64() as u128,
                 rustc_middle::ty::UintTy::U128 => scalar_int.to_u128(),
-                rustc_middle::ty::UintTy::Usize => scalar_int.to_u64() as u128,
+                rustc_middle::ty::UintTy::Usize => scalar_int.to_uint(scalar_int.size()),
             };
             Some(format!("{}", val))
         }
@@ -758,6 +888,25 @@ fn collect_item(
         return;
     }
 
+    if let HIRItemKind::Use(tree) = &item.kind {
+        let mut aliases = Vec::new();
+        reexported_aliases(tcx, tree, &mut aliases);
+        for (name, ty_str) in aliases {
+            // (They can be passed on several times.)
+            if !out
+                .iter()
+                .any(|i| i.kind == ItemKind::TypeAlias && i.name == name)
+            {
+                out.push(CollectedItem {
+                    text: format!("type {} = {};", name, ty_str),
+                    name,
+                    kind: ItemKind::TypeAlias,
+                });
+            }
+        }
+        return;
+    }
+
     let def_id = item.owner_id.def_id.to_def_id();
     if !seen.insert(def_id) {
         return;
@@ -778,24 +927,34 @@ fn collect_item(
                 return;
             }
             let name = resolve_name(ident.as_str(), renames);
-            let align_attr = format_align_attr(tcx, def_id);
+            let fields = variant_data.fields();
+            if !fields.is_empty() && fields.iter().all(|f| is_marker(field_ty(tcx, f))) {
+                // (Opaque, as what the crate's `extern_ty!` makes.)
+                out.push(CollectedItem {
+                    name: name.clone(),
+                    kind: ItemKind::Enum,
+                    text: format!("enum {} {{}}", name),
+                });
+                return;
+            }
+            let attrs = format_repr_attrs(tcx, def_id);
             let body =
                 format_struct_or_union(tcx, renames, all_type_names, "struct", &name, variant_data);
             out.push(CollectedItem {
                 name: name.clone(),
                 kind: ItemKind::Struct,
-                text: format!("{}{}", align_attr, body),
+                text: format!("{}{}", attrs, body),
             });
         }
         HIRItemKind::Union(ident, _generics, variant_data) => {
             let name = resolve_name(ident.as_str(), renames);
-            let align_attr = format_align_attr(tcx, def_id);
+            let attrs = format_repr_attrs(tcx, def_id);
             let body =
                 format_struct_or_union(tcx, renames, all_type_names, "union", &name, variant_data);
             out.push(CollectedItem {
                 name: name.clone(),
                 kind: ItemKind::Union,
-                text: format!("{}{}", align_attr, body),
+                text: format!("{}{}", attrs, body),
             });
         }
         HIRItemKind::Enum(ident, _generics, enum_def) => {
@@ -809,25 +968,20 @@ fn collect_item(
             }
         }
         HIRItemKind::Const(ident, _generics, ty, rhs) => {
-            let name = ident.as_str().to_string();
-            let ty_str = format_ty(tcx, renames, ty);
-            let text = if let Some(val) = eval_const(tcx, def_id) {
-                format!("const {}: {} = {};", name, ty_str, val)
-            } else if let rustc_hir::ConstItemRhs::Body(body_id) = rhs {
-                let body = tcx.hir_body(*body_id);
-                if let Ok(expr_str) = try_format_expr(tcx, renames, all_type_names, body.value) {
-                    format!("const {}: {} = {};", name, ty_str, expr_str)
-                } else {
-                    format!("// const {}: {} = /* could not evaluate */;", name, ty_str)
+            let value = eval_const(tcx, renames, all_type_names, def_id).or_else(|| match rhs {
+                rustc_hir::ConstItemRhs::Body(body_id) => {
+                    let body = tcx.hir_body(*body_id);
+                    try_format_expr(tcx, renames, all_type_names, body.value).ok()
                 }
-            } else {
-                format!("// const {}: {} = /* could not evaluate */;", name, ty_str)
-            };
-            out.push(CollectedItem {
-                name,
-                kind: ItemKind::Const,
-                text,
+                _ => None,
             });
+            collect_const(tcx, renames, ident, ty, value, out);
+        }
+        // (One that cannot change, such as WASI's `CLOCK_REALTIME`, is as good as a constant.)
+        HIRItemKind::Static(hir::Mutability::Not, ident, ty, body_id) => {
+            let body = tcx.hir_body(*body_id);
+            let value = try_format_expr(tcx, renames, all_type_names, body.value).ok();
+            collect_const(tcx, renames, ident, ty, value, out);
         }
         HIRItemKind::Fn {
             ident,
@@ -836,6 +990,13 @@ fn collect_item(
             body,
             ..
         } => {
+            let has_const_params = generics
+                .params
+                .iter()
+                .any(|p| matches!(p.kind, hir::GenericParamKind::Const { .. }));
+            if has_const_params {
+                return; // (Alumina has none, and these are only for the crate itself.)
+            }
             let name = ident.as_str().to_string();
             let body = tcx.hir_body(*body);
             let decl = sig.decl;
@@ -862,12 +1023,7 @@ fn collect_item(
                 .map(|(ty, param)| {
                     let ty_str = format_ty(tcx, renames, ty);
                     let param_name = try_format_pat(param.pat).unwrap_or_else(|_| "_".to_string());
-                    let param_name = if all_type_names.contains(param_name.as_str()) {
-                        format!("{}_", param_name)
-                    } else {
-                        param_name
-                    };
-                    format!("{}: {}", param_name, ty_str)
+                    format!("{}: {}", format_name(all_type_names, &param_name), ty_str)
                 })
                 .collect();
             let ret = format_fn_ret(tcx, renames, &decl.output);
@@ -896,14 +1052,47 @@ fn collect_item(
     }
 }
 
-fn format_align_attr(tcx: TyCtxt<'_>, def_id: DefId) -> String {
-    let adt_def = tcx.adt_def(def_id);
-    let repr = adt_def.repr();
-    if let Some(align) = repr.align {
-        format!("#[align({})]\n", align.bytes())
-    } else {
-        String::new()
+fn collect_const(
+    tcx: TyCtxt<'_>,
+    renames: &Renames,
+    ident: &rustc_span::Ident,
+    ty: &hir::Ty,
+    value: Option<String>,
+    out: &mut Vec<CollectedItem>,
+) {
+    let Some(value) = value else {
+        eprintln!(
+            "Note: left out the constant {}, which has no translation",
+            ident
+        );
+        return;
+    };
+    out.push(CollectedItem {
+        name: ident.as_str().to_string(),
+        kind: ItemKind::Const,
+        text: format!(
+            "const {}: {} = {};",
+            ident,
+            format_ty(tcx, renames, ty),
+            value
+        ),
+    });
+}
+
+fn format_repr_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> String {
+    let repr = tcx.adt_def(def_id).repr();
+    let mut attrs = String::new();
+    if let Some(pack) = repr.pack {
+        attrs.push_str(&format!("#[packed({})]\n", pack.bytes()));
     }
+    if let Some(align) = repr.align {
+        attrs.push_str(&format!("#[align({})]\n", align.bytes()));
+    }
+    attrs
+}
+
+fn field_ty<'tcx>(tcx: TyCtxt<'tcx>, field: &hir::FieldDef<'_>) -> ty::Ty<'tcx> {
+    tcx.type_of(field.def_id).skip_binder()
 }
 
 fn format_struct_or_union(
@@ -914,19 +1103,18 @@ fn format_struct_or_union(
     name: &str,
     variant_data: &rustc_hir::VariantData,
 ) -> String {
-    let fields: Vec<_> = variant_data.fields().iter().collect();
+    let fields: Vec<_> = variant_data
+        .fields()
+        .iter()
+        .filter(|f| !is_marker(field_ty(tcx, f)))
+        .collect();
     if fields.is_empty() {
         return format!("{} {} {{}}", keyword, name);
     }
 
     let mut s = format!("{} {} {{\n", keyword, name);
     for field in &fields {
-        let field_name = field.ident.as_str();
-        let field_name = if all_type_names.contains(field_name) {
-            format!("{}_", field_name)
-        } else {
-            field_name.to_string()
-        };
+        let field_name = format_name(all_type_names, field.ident.as_str());
         let ty_str = format_ty(tcx, renames, field.ty);
         writeln!(s, "    {}: {},", field_name, ty_str).unwrap();
     }
@@ -942,30 +1130,21 @@ fn collect_foreign_item(
     out: &mut Vec<CollectedItem>,
 ) {
     match &item.kind {
-        rustc_hir::ForeignItemKind::Fn(sig, param_idents, _generics) => {
+        rustc_hir::ForeignItemKind::Fn(sig, params, _generics) => {
             let name = item.ident.as_str().to_string();
             let decl = sig.decl;
             let params: Vec<String> = decl
                 .inputs
                 .iter()
-                .zip(param_idents.iter())
-                .map(|(ty, ident)| {
+                .zip(params.iter())
+                .map(|(ty, param)| {
                     let ty_str = format_ty(tcx, renames, ty);
-                    if let Some(ident) = ident {
-                        let pname = ident.as_str();
-                        let param_name = if all_type_names.contains(pname) {
-                            format!("{}_", pname)
-                        } else {
-                            pname.to_string()
-                        };
-                        format!("{}: {}", param_name, ty_str)
-                    } else {
-                        format!("_: {}", ty_str)
-                    }
+                    let name = try_format_pat(param.pat).unwrap_or_else(|_| "_".to_string());
+                    format!("{}: {}", format_name(all_type_names, &name), ty_str)
                 })
                 .collect();
             let ret = format_fn_ret(tcx, renames, &decl.output);
-            let params_str = if decl.c_variadic {
+            let params_str = if decl.c_variadic() {
                 format!("{}, ...", params.join(", "))
             } else {
                 params.join(", ")
@@ -976,17 +1155,11 @@ fn collect_foreign_item(
                 text: format!("extern \"C\" fn {}({}){};", name, params_str, ret),
             });
         }
-        rustc_hir::ForeignItemKind::Static(ty, mutbl, _safety) => {
+        rustc_hir::ForeignItemKind::Static(ty, _mutbl, _safety) => {
             let name = item.ident.as_str().to_string();
             let ty_str = format_ty(tcx, renames, ty);
-            let text = match mutbl {
-                rustc_hir::Mutability::Mut => {
-                    format!("extern \"C\" static mut {}: {};", name, ty_str)
-                }
-                rustc_hir::Mutability::Not => {
-                    format!("extern \"C\" static {}: {};", name, ty_str)
-                }
-            };
+            // (All statics of Alumina can be changed.)
+            let text = format!("extern \"C\" static {}: {};", name, ty_str);
             out.push(CollectedItem {
                 name,
                 kind: ItemKind::ExternStatic,
@@ -1320,7 +1493,6 @@ struct Args {
     target: Vec<String>,
 }
 
-
 fn main() {
     let args = Args::parse();
 
@@ -1345,6 +1517,9 @@ fn main() {
             "--edition=2021".to_string(),
             "--target".to_string(),
             target.clone(),
+            // Nothing is compiled, and LLVM's options are for the whole process: those for
+            // WebAssembly contradict those for a target before it.
+            "-Zcodegen-backend=dummy".to_string(),
         ];
 
         let mut collector = ItemCollector {
@@ -1352,7 +1527,7 @@ fn main() {
             target_info: None,
         };
 
-        run_compiler(&compiler_args, &mut collector);
+        compiler_entrypoint(&compiler_args, &mut collector);
 
         all_targets.push(collector.target_info.expect("target info not set"));
         per_target_items.push(collector.items);

@@ -131,6 +131,10 @@ fn errno_location() -> &mut c_int {
 #[link_name("__xpg_strerror_r")]
 extern "C" fn strerror_r(errnum: c_int, buf: &mut c_char, buflen: size_t) -> c_int;
 
+/// (The handler is an address here on every platform, like `SIG_DFL` and `SIG_IGN`.)
+#[cfg(target_os = "macos")]
+extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
+
 // The macros of C that the bindings do not have (these are used instead of those in them).
 
 /// Makes a set of file descriptors, for `select`, empty.
@@ -340,6 +344,37 @@ mod tests {
         // (alumina-boot has no constants that are pointers to a fixed address.)
         #[cfg(not(boot))]
         assert!(libc::MAP_FAILED as usize == usize::max_value());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_epoll() {
+        // Several events, as `epoll_event` is packed on x86_64
+        let epoll = libc::epoll_create1(0);
+        defer libc::close(epoll);
+
+        let pipes: [[c_int; 2]; 3];
+        for i in 0usize..3 {
+            assert_eq!(libc::pipe(&pipes[i][0]), 0);
+            let event: epoll_event;
+            event.events = libc::EPOLLIN;
+            event.data.u64 = 0x100000001u64 * (i as u64 + 1);
+            assert_eq!(libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, pipes[i][0], &event), 0);
+            assert_eq!(libc::write(pipes[i][1], &i as &c_void, 1) as i32, 1);
+        }
+        defer for pipe in pipes {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        };
+
+        let events: [epoll_event; 3];
+        assert_eq!(libc::epoll_wait(epoll, &events[0], 3, 0), 3);
+        let sum = 0u64;
+        for event in events {
+            assert!(event.events == libc::EPOLLIN);
+            sum += event.data.u64;
+        }
+        assert_eq!(sum, 0x600000006u64);
     }
 
     #[test]

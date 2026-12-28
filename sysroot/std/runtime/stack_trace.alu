@@ -409,7 +409,11 @@ fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void
 fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, context: &void) -> fmt::Result {
     #[cfg(target_os = "macos")]
     let address = info.si_addr as usize;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_env = "musl")]
+    let address = info.__si_fields.__sigfault.si_addr as usize;
+    #[cfg(target_env = "gnu")]
+    let address = info._sifields._sigfault.si_addr as usize;
+    #[cfg(target_os = "android")]
     let address = (info as &libc::siginfo_sigfault).si_addr as usize;
 
     let (instruction, frame, stack_pointer) = registers(context);
@@ -474,6 +478,7 @@ fn handle_signals_on(stack: &mut void) -> bool {
 }
 
 #[inline(never)]
+#[allow(unnecessary_cast)]
 fn install_handler() {
     if !handle_signals_on(&SIGNAL_STACK as &mut void) {
         return;
@@ -483,11 +488,11 @@ fn install_handler() {
     for signal in signals {
         // (Something else may handle it already, e.g. a sanitizer.)
         let action: libc::sigaction_t;
-        if libc::sigaction(signal, null, &action) != 0 || action.sa_sigaction != libc::SIG_DFL {
+        if libc::sigaction(signal, null, &action) != 0 || action.sa_sigaction as usize != libc::SIG_DFL {
             continue;
         }
         let handler: fn(libc::c_int, &libc::siginfo_t, &void) = on_invalid_access;
-        action.sa_sigaction = handler as libc::sighandler_t;
+        action.sa_sigaction = util::transmute(handler);
         action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
         libc::sigemptyset(&action.sa_mask);
         libc::sigaction(signal, &action, null);
