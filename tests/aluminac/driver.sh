@@ -121,6 +121,15 @@ case "$(uname -m)" in
     *) other=x86_64-unknown-linux-gnu ;;
 esac
 check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
+# WebAssembly, where addresses have 32 bits
+cat > wasm.alu <<'ALU'
+struct Pair { pointer: &u8, length: usize, wide: u64 }
+#[export] fn second(pairs: &[Pair]) -> u64 { pairs[1].wide }
+ALU
+echo '#[export] fn large() -> usize { 0x100000000usize }' > wasm_large.alu
+check wasm_layout 0 "i64.load	24" "$ALUMINAC" wasm.alu --no-sysroot --target wasm32-wasip1 -O1 -S -o /dev/stdout
+check wasm_usize 1 "4294967296 does not fit into usize" "$ALUMINAC" wasm_large.alu --no-sysroot --target wasm32-wasip1 -c -o wasm.o
+check c_compiler 1 "linking failed (with the C compiler, \`false\`)" env CC=false "$ALUMINAC" hello.alu -o with_cc
 # (Paths are quoted for the shell, and the runtime support of coroutines is
 # linked.)
 cat > coroutine.alu <<'ALU'

@@ -65,7 +65,7 @@ struct CodegenCtx {
     f32_type: LLVMTypeRef,
     f64_type: LLVMTypeRef,
     ptr_type: LLVMTypeRef,  // i8*
-    isize_type: LLVMTypeRef,  // i64 on 64-bit
+    isize_type: LLVMTypeRef,  // (as wide as a pointer)
 
     // Pointer size in bytes
     pointer_size: u32,
@@ -160,7 +160,9 @@ impl CodegenCtx {
             cpu.ptr,
             features.ptr,
             codegen_opt,
-            LLVMRelocMode::PIC,
+            // (WebAssembly's position-independent code is for modules that are
+            // linked when they are loaded.)
+            if target.arch == Arch::Wasm32 { LLVMRelocMode::Static } else { LLVMRelocMode::PIC },
             LLVMCodeModel::Default,
         );
 
@@ -263,7 +265,7 @@ impl CodegenCtx {
             f32_type: f32_type,
             f64_type: f64_type,
             ptr_type: ptr_type,
-            isize_type: i64_type,  // TODO: use pointer size to pick correct width
+            isize_type: if pointer_size == 8 { i64_type } else { i32_type },
             pointer_size: pointer_size,
             target: *target,
             frame_pointers: Option::none(),
@@ -581,12 +583,8 @@ impl CodegenCtx {
             BuiltinType::F64 => self.f64_type,
             BuiltinType::U128 => self.i128_type,
             BuiltinType::I128 => self.i128_type,
-            BuiltinType::USize => {
-                if self.pointer_size == 8 { self.i64_type } else { self.i32_type }
-            },
-            BuiltinType::ISize => {
-                if self.pointer_size == 8 { self.i64_type } else { self.i32_type }
-            },
+            BuiltinType::USize => self.isize_type,
+            BuiltinType::ISize => self.isize_type,
             BuiltinType::Never => self.void_type,
             _ => self.void_type,
         }
@@ -697,7 +695,7 @@ impl CodegenCtx {
         if name == "realloc" {
             let param_types = self.arena.alloc_slice::<LLVMTypeRef>(2);
             param_types[0] = self.ptr_type;  // void*
-            param_types[1] = self.i64_type;  // size_t
+            param_types[1] = self.isize_type;  // size_t
             let fn_type = LLVMFunctionType(self.ptr_type, &param_types[0], 2u32, 0i32);
             let fn_val = LLVMAddFunction(self.module, &"realloc\0"[0] as &libc::c_char, fn_type);
             self.fn_decls.insert(name, fn_val);
@@ -715,8 +713,8 @@ impl CodegenCtx {
         // calloc(size_t, size_t) -> void*
         if name == "calloc" {
             let param_types = self.arena.alloc_slice::<LLVMTypeRef>(2);
-            param_types[0] = self.i64_type;
-            param_types[1] = self.i64_type;
+            param_types[0] = self.isize_type;
+            param_types[1] = self.isize_type;
             let fn_type = LLVMFunctionType(self.ptr_type, &param_types[0], 2u32, 0i32);
             let fn_val = LLVMAddFunction(self.module, &"calloc\0"[0] as &libc::c_char, fn_type);
             self.fn_decls.insert(name, fn_val);
@@ -1034,7 +1032,7 @@ impl CodegenCtx {
         let ty = self.llvm_type(expr.ty);
         if LLVMGetTypeKind(ty) == LLVMTypeKind::Pointer {
             // (A constant pointer that is not to anything, e.g. null.)
-            LLVMConstIntToPtr(LLVMConstInt(self.i64_type, expr.int_val(), 0i32), ty)
+            LLVMConstIntToPtr(LLVMConstInt(self.isize_type, expr.int_val(), 0i32), ty)
         } else if LLVMGetIntTypeWidth(ty) > 64u32 {
             // LLVMConstInt only takes 64 bits.
             let words: [u64; 2];
@@ -1078,7 +1076,7 @@ impl CodegenCtx {
             // StringLit type is a slice — build { ptr, len } fat pointer constant
             let fields = self.arena.alloc_slice::<LLVMValueRef>(2);
             fields[0] = ptr;
-            fields[1] = LLVMConstInt(self.i64_type, expr.str_val().len() as u64, 0i32);
+            fields[1] = LLVMConstInt(self.isize_type, expr.str_val().len() as u64, 0i32);
             LLVMConstStructInContext(self.context, &fields[0], 2u32, 0i32)
         }
         IrTag::Ref => {
@@ -1460,15 +1458,15 @@ impl CodegenCtx {
             // Inner element type is {i8*, i64}
             let inner_fields = self.arena.alloc_slice::<LLVMTypeRef>(2);
             inner_fields[0] = LLVMPointerType(i8_ty, 0u32);
-            inner_fields[1] = self.i64_type;
+            inner_fields[1] = self.isize_type;
             let inner_slice_ty = LLVMStructTypeInContext(
                 self.context, &inner_fields[0], 2u32, 0i32
             );
 
             // Allocate array of inner slices: alloca [{i8*, i64} x argc]
-            let argc_i64 = LLVMBuildZExt(self.builder, c_argc, self.i64_type,
-                &"argc64\0"[0] as &libc::c_char);
-            let inner_arr = LLVMBuildArrayAlloca(self.builder, inner_slice_ty, argc_i64,
+            let arg_count = LLVMBuildZExt(self.builder, c_argc, self.isize_type,
+                &"arg_count\0"[0] as &libc::c_char);
+            let inner_arr = LLVMBuildArrayAlloca(self.builder, inner_slice_ty, arg_count,
                 &"args_arr\0"[0] as &libc::c_char);
 
             // Loop: for i in 0..argc, compute strlen(argv[i]) and store {ptr, len}
@@ -1480,7 +1478,7 @@ impl CodegenCtx {
             // Declare strlen
             let strlen_param = self.arena.alloc_slice::<LLVMTypeRef>(1);
             strlen_param[0] = i8_ptr_ty;
-            let strlen_ty = LLVMFunctionType(self.i64_type, &strlen_param[0], 1u32, 0i32);
+            let strlen_ty = LLVMFunctionType(self.isize_type, &strlen_param[0], 1u32, 0i32);
             let strlen_fn_lookup = LLVMGetNamedFunction(self.module, &"strlen\0"[0] as &libc::c_char);
             let strlen_fn = if (strlen_fn_lookup as usize) == 0 {
                 LLVMAddFunction(self.module, &"strlen\0"[0] as &libc::c_char, strlen_ty)
@@ -1490,8 +1488,8 @@ impl CodegenCtx {
 
             LLVMBuildBr(self.builder, loop_bb);
             LLVMPositionBuilderAtEnd(self.builder, loop_bb);
-            let idx = LLVMBuildPhi(self.builder, self.i64_type, &"i\0"[0] as &libc::c_char);
-            let cmp = LLVMBuildICmp(self.builder, LLVMIntPredicate::ULT, idx, argc_i64,
+            let idx = LLVMBuildPhi(self.builder, self.isize_type, &"i\0"[0] as &libc::c_char);
+            let cmp = LLVMBuildICmp(self.builder, LLVMIntPredicate::ULT, idx, arg_count,
                 &"cmp\0"[0] as &libc::c_char);
 
             let body_bb = LLVMAppendBasicBlockInContext(self.context, main_fn,
@@ -1518,14 +1516,14 @@ impl CodegenCtx {
             LLVMBuildStore(self.builder, len, len_field);
 
             // idx++
-            let next_idx = LLVMBuildAdd(self.builder, idx, LLVMConstInt(self.i64_type, 1u64, 0i32),
+            let next_idx = LLVMBuildAdd(self.builder, idx, LLVMConstInt(self.isize_type, 1u64, 0i32),
                 &"next\0"[0] as &libc::c_char);
             LLVMBuildBr(self.builder, loop_bb);
 
             // Wire up phi
             let phi_vals = self.arena.alloc_slice::<LLVMValueRef>(2);
             let phi_bbs = self.arena.alloc_slice::<LLVMBasicBlockRef>(2);
-            phi_vals[0] = LLVMConstInt(self.i64_type, 0u64, 0i32);
+            phi_vals[0] = LLVMConstInt(self.isize_type, 0u64, 0i32);
             phi_bbs[0] = entry;
             phi_vals[1] = next_idx;
             phi_bbs[1] = body_bb;
@@ -1541,7 +1539,7 @@ impl CodegenCtx {
             LLVMBuildStore(self.builder, inner_arr, outer_ptr);
             let outer_len = LLVMBuildStructGEP2(self.builder, user_param_types[0], outer_alloca, 1u32,
                 &"ol\0"[0] as &libc::c_char);
-            LLVMBuildStore(self.builder, argc_i64, outer_len);
+            LLVMBuildStore(self.builder, arg_count, outer_len);
             call_args[0] = LLVMBuildLoad2(self.builder, user_param_types[0], outer_alloca,
                 &"args_val\0"[0] as &libc::c_char);
         } else {

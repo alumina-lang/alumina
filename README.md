@@ -260,6 +260,7 @@ Of a directory, all files are used, and are modules named after their path in it
 - `--run`: run the program too, without keeping it (`aluminac --run hello.alu -- argument`)
 - `-O1`…`-O3`, `-Os`: optimization (none by default)
 - `--target-cpu native`: code for this machine's processor (by default, it runs on any of the architecture)
+- `--target <triple>`: for another platform. Programs are linked with `cc`, or what the `CC` environment variable says, which has to be a Clang for that
 - `-g`: debug information (see [Debugging](#debugging))
 - `--debug`: debug mode (`#[cfg(debug)]`, e.g. bounds checks, and backtraces when the program fails)
 - `--check`: only look for errors, also in functions that the program does not use (`--diagnostics json` prints them for other programs, such as editors)

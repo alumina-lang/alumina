@@ -612,8 +612,9 @@ impl Compiler {
     fn link(self: &mut Compiler, obj_file: &[u8], output: &[u8]) -> bool {
         // Link through the system C compiler driver, via the shell so that
         // `cc` is found on PATH and `--link-args` may carry several
-        // space-separated arguments.
-        let cmd = std::fmt::format!("cc -o {} {} -lm", ShellWord { word: output }, ShellWord { word: obj_file }).unwrap();
+        // space-separated arguments. (So may `$CC`, as in make: another one is
+        // needed for most other targets.)
+        let cmd = std::fmt::format!("{} -o {} {} -lm", c_compiler(), ShellWord { word: output }, ShellWord { word: obj_file }).unwrap();
         defer cmd.free();
         if self.options.cfg.has("threading") {
             cmd.extend_from_slice(" -lpthread");
@@ -639,13 +640,18 @@ impl Compiler {
         if self.options.debug_info {
             cmd.extend_from_slice(" -g");
         }
+        if self.target.arch == aluminac::target::Arch::Wasm32 {
+            // (The default is 64 KiB, and it grows down into the static
+            // variables. If it is first, too much is an invalid access.)
+            cmd.extend_from_slice(" -Wl,-z,stack-size=1048576 -Wl,--stack-first");
+        }
         if !self.options.extra_link_args.is_empty() {
             std::fmt::write!(&cmd, " {}", self.options.extra_link_args).unwrap();
         }
 
         let link_ok = run_shell(cmd.as_slice());
         if !link_ok {
-            report_error!(self, "linking failed (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "linking failed (with the C compiler, `{}`): `{}`", c_compiler(), cmd);
         }
 
         // On macOS, debug information stays in the object files (the
@@ -667,15 +673,15 @@ impl Compiler {
     }
 
     fn compile_minicoro(self: &mut Compiler, output: &[u8]) -> bool {
-        let cmd = std::fmt::format!("cc -O2 -w -DMINICORO_IMPL -DNDEBUG -o {} -xc -c {}/std/runtime/minicoro.h",
-            ShellWord { word: output }, ShellWord { word: self.options.sysroot.unwrap() }).unwrap();
+        let cmd = std::fmt::format!("{} -O2 -w -DMINICORO_IMPL -DNDEBUG -o {} -xc -c {}/std/runtime/minicoro.h",
+            c_compiler(), ShellWord { word: output }, ShellWord { word: self.options.sysroot.unwrap() }).unwrap();
         defer cmd.free();
         if !self.target.is_host || self.target.os == aluminac::target::Os::MacOs {
             std::fmt::write!(&cmd, " --target={}", self.target).unwrap();
         }
         let ok = run_shell(cmd.as_slice());
         if !ok {
-            report_error!(self, "cannot compile the runtime support for coroutines (with the C compiler, `cc`): `{}`", cmd);
+            report_error!(self, "cannot compile the runtime support for coroutines (with the C compiler, `{}`): `{}`", c_compiler(), cmd);
         }
         ok
     }
@@ -1056,6 +1062,11 @@ fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// The command that links programs: `$CC`, or `cc`.
+fn c_compiler() -> &[u8] {
+    std::process::env().get("CC").filter(|cc: &[u8]| -> bool { !cc.is_empty() }).unwrap_or("cc")
+}
+
 /// Run a command through the shell; whether it succeeded.
 fn run_shell(cmd: &[u8]) -> bool {
     std::process::Command::new(Path::new("/bin/sh"))
@@ -1204,6 +1215,7 @@ fn run(args: &[&[u8]]) -> i32 {
         options.output_file = std::fmt::format!("./{}", options.output_file).unwrap().as_slice();
     }
 
+    aluminac::ast::set_pointer_width(target.pointer_width());
     let compiler = Compiler::new(options, target);
     defer compiler.free();
 
