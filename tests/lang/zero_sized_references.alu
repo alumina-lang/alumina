@@ -1,0 +1,40 @@
+//! Where references to zero-sized values point to.
+
+struct Empty {}
+
+impl Empty {
+    fn address(self: &Empty) -> usize { self as usize }
+}
+
+fn same<T>(p: &T) -> &T { &*p }
+
+#[test]
+fn dereferenced_pointer() {
+    let x = 5u64;
+    let unit = &x as &();
+    let array = &x as &[u32; 0];
+    let empty = &x as &Empty;
+
+    assert_eq!(&*unit, unit);
+    assert_eq!(&*array, array);
+    assert_eq!(same(unit), unit);
+    assert_eq!((*empty).address(), empty.address());
+}
+
+#[test]
+fn dereferenced_pointer_is_evaluated_once() {
+    let x = 5u64;
+    let p = &x as &();
+    let calls = 0;
+    let get = |&calls, p: &()| -> &() { calls += 1; p };
+
+    assert_eq!(&*get(p), p);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+#[allow(zst_pointer_offset)]
+fn elements_of_slices() {
+    let units = std::mem::slice::from_raw(64usize as &(), 4);
+    assert_eq!(&units[2] as usize, 64);
+}
