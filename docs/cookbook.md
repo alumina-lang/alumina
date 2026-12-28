@@ -775,6 +775,24 @@ for thread in threads.iter_mut() {
 println!("{} {}", done.load(Ordering::Relaxed), results.len()); // 4 4
 ```
 
+## Initialize something when it is first needed
+
+```rust
+use std::collections::HashMap;
+use std::sync::Lazy;
+
+static planets: Lazy<HashMap<&[u8], i32>> = Lazy::new(|| -> HashMap<&[u8], i32> {
+    let map: HashMap<&[u8], i32> = HashMap::new();
+    map.insert("Earth", 3);
+    map.insert("Mars", 4);
+    map
+});
+
+println!("{}", planets.get_ref().get(&"Mars").unwrap()); // 4
+```
+
+The first thread that needs it makes it, and others that come meanwhile wait. This works without `--cfg threading` too.
+
 ## Send values between threads
 
 ```rust
@@ -796,6 +814,28 @@ for value in channel {
     println!("{}", value); // 1
 }
 ```
+
+## Limit how many threads do something at a time
+
+```rust
+use std::sync::Semaphore;
+use std::thread::{JoinHandle, spawn};
+
+let downloads = Semaphore::new(2);
+let threads: [JoinHandle<()>; 5];
+for i in 0usize..5 {
+    threads[i] = spawn(|&downloads| {
+        downloads.acquire(); // Waits if two others are here
+        defer downloads.release();
+        // ...
+    });
+}
+for thread in threads {
+    thread.join();
+}
+```
+
+`Barrier` lets threads wait for each other, and `WaitGroup` waits until a number of tasks are done. They are in [`std::sync`](https://docs.alumina-lang.net/std/sync), as is `Mutex`.
 
 ## Spread many small tasks over a few threads
 

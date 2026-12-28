@@ -1,0 +1,492 @@
+//! Primitives that count: semaphores, wait groups and barriers
+//!
+//! What they count and whether they have to wake somebody is in one place in memory, changed in one step. So
+//! a thread that lets another one go does not access it afterwards, and that one can free it.
+
+use time::{Duration, Instant};
+
+/// Lets a limited number of threads do something at a time.
+///
+/// It has a number of permits, which threads take and give back. A thread that takes one when there is none
+/// left waits for it. Unlike with a [Mutex], any thread can give a permit back.
+///
+/// ## Example
+/// ```
+/// use std::sync::Semaphore;
+/// use std::thread::{JoinHandle, spawn};
+///
+/// // No more than two at a time
+/// let downloads = Semaphore::new(2);
+///
+/// let threads: [JoinHandle<()>; 5];
+/// for i in 0..5 {
+///     threads[i as usize] = spawn(|=i, &downloads| {
+///         downloads.acquire();
+///         defer downloads.release();
+///
+///         println!("downloading file {}", i);
+///     });
+/// }
+///
+/// for thread in threads {
+///     thread.join();
+/// }
+/// ```
+struct Semaphore {
+    // The number of permits, and in the upper half how many threads wait
+    _state: Atomic<u64>
+}
+
+impl Semaphore {
+    use internal::{HIGH_ONE, low_half, low_word};
+
+    /// Creates a semaphore with a number of permits, which can be 0.
+    #[track_caller]
+    fn new(permits: usize) -> Semaphore {
+        if permits > i32::max_value() as usize {
+            panic!("a semaphore cannot have {} permits", permits);
+        }
+        Semaphore {
+            _state: Atomic::new(permits as u64)
+        }
+    }
+
+    /// Takes a permit, and waits for it if there is none.
+    fn acquire(self: &mut Semaphore) {
+        if !self.try_acquire() {
+            self._wait(Option::none());
+        }
+    }
+
+    /// Takes a permit if there is one, without waiting.
+    ///
+    /// Returns `true` if it did, `false` otherwise.
+    fn try_acquire(self: &mut Semaphore) -> bool {
+        let state = self._state.load(Ordering::Relaxed);
+        while low_half(state) > 0 {
+            let ret = self._state.compare_exchange_weak(state, state - 1, Ordering::Acquire, Ordering::Relaxed);
+            if ret.is_ok() {
+                return true;
+            }
+            state = ret.unwrap_err();
+        }
+        false
+    }
+
+    /// Takes a permit, and waits for it for some time if there is none.
+    ///
+    /// Returns `true` if it got one, `false` otherwise.
+    fn acquire_timeout(self: &mut Semaphore, timeout: Duration) -> bool {
+        self.try_acquire() || self._wait(futex::deadline(timeout))
+    }
+
+    /// Gives back a permit, or adds one.
+    fn release(self: &mut Semaphore) {
+        let state = self._state.fetch_add(1, Ordering::Release);
+        if low_half(state) == i32::max_value() as u32 {
+            panic!("too many permits");
+        }
+        if state >= HIGH_ONE {
+            futex::wake_one(low_word(&self._state));
+        }
+    }
+
+    /// The number of permits that are left right now.
+    fn available(self: &Semaphore) -> usize {
+        low_half(self._state.load(Ordering::Relaxed)) as usize
+    }
+
+    #[inline(never)]
+    fn _wait(self: &mut Semaphore, deadline: Option<Instant>) -> bool {
+        thread::internal::ensure_threading!();
+
+        let state = self._state.fetch_add(HIGH_ONE, Ordering::Relaxed) + HIGH_ONE;
+        loop {
+            // (Whoever takes a permit does not wait anymore.)
+            while low_half(state) > 0 {
+                let ret = self._state.compare_exchange_weak(
+                    state,
+                    state - HIGH_ONE - 1,
+                    Ordering::Acquire,
+                    Ordering::Relaxed
+                );
+                if ret.is_ok() {
+                    return true;
+                }
+                state = ret.unwrap_err();
+            }
+
+            let is_over = !futex::wait(low_word(&self._state), 0, deadline);
+            state = self._state.load(Ordering::Relaxed);
+            // (There may be one now, which this thread was woken for.)
+            while is_over && low_half(state) == 0 {
+                let ret = self._state.compare_exchange_weak(
+                    state,
+                    state - HIGH_ONE,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed
+                );
+                if ret.is_ok() {
+                    return false;
+                }
+                state = ret.unwrap_err();
+            }
+        }
+    }
+}
+
+/// Waits until a number of things are done, whichever threads do them.
+///
+/// To wait for threads, [thread::JoinHandle::join] is enough. This is for tasks that are not threads of
+/// their own, or for detached threads.
+///
+/// ## Example
+/// ```
+/// use std::sync::WaitGroup;
+/// use std::thread::pool::ThreadPool;
+///
+/// let pool = ThreadPool::unbounded(4);
+/// let group = WaitGroup::new();
+/// let squares: [i32; 10];
+///
+/// for i in 0..10 {
+///     group.add(1);
+///     pool.spawn_detached(|=i, &group, &squares| {
+///         squares[i as usize] = i * i;
+///         group.done();
+///     }).unwrap();
+/// }
+///
+/// group.wait();
+/// assert_eq!(squares[9], 81);
+///
+/// pool.join();
+/// ```
+struct WaitGroup {
+    // How many things are not done yet, times two, plus one if there may be threads that wait
+    _state: Atomic<i32>
+}
+
+impl WaitGroup {
+    /// Creates a group with nothing to wait for.
+    fn new() -> WaitGroup {
+        WaitGroup {
+            _state: Atomic::new(0)
+        }
+    }
+
+    /// Adds `count` things to wait for.
+    ///
+    /// Call this before starting them, and not in them: [wait] may be there first. To use the group again,
+    /// call it after all threads have returned from [wait].
+    #[track_caller]
+    fn add(self: &mut WaitGroup, count: usize) {
+        let left = (self._state.load(Ordering::Relaxed) >> 1) as usize;
+        if count > (i32::max_value() >> 1) as usize - left {
+            panic!("too many things to wait for");
+        }
+        self._state.fetch_add(count as i32 << 1, Ordering::Relaxed);
+    }
+
+    /// One of the things is done.
+    ///
+    /// Panics if there are more of them than were added.
+    #[track_caller]
+    fn done(self: &mut WaitGroup) {
+        let state = self._state.fetch_sub(2, Ordering::Release);
+        if state < 2 {
+            panic!("more things are done than were added");
+        }
+
+        // (The last one, and someone waits)
+        if state == 2 + 1 {
+            futex::wake_all(&self._state);
+        }
+    }
+
+    /// Waits until everything that was added is done.
+    fn wait(self: &mut WaitGroup) {
+        thread::internal::ensure_threading!();
+
+        let state = self._state.load(Ordering::Acquire);
+        while state >> 1 != 0 {
+            if state & 1 == 0 {
+                let ret = self._state.compare_exchange_weak(state, state | 1, Ordering::Acquire, Ordering::Acquire);
+                if ret.is_err() {
+                    state = ret.unwrap_err();
+                    continue;
+                }
+            }
+            futex::wait(&self._state, state | 1, Option::none());
+            state = self._state.load(Ordering::Acquire);
+        }
+    }
+}
+
+/// A point that a number of threads have to reach before any of them goes on.
+///
+/// Afterwards, it can be used again, for the next time that they meet. It has to be there until all of
+/// them have returned from [wait].
+///
+/// ## Example
+/// ```
+/// use std::sync::{Atomic, Barrier, Ordering};
+/// use std::thread::{JoinHandle, spawn};
+///
+/// let barrier = Barrier::new(3);
+/// let ready: Atomic<i32> = Atomic::new(0);
+///
+/// let threads: [JoinHandle<()>; 3];
+/// for i in 0usize..3 {
+///     threads[i] = spawn(|&barrier, &ready| {
+///         ready.fetch_add(1, Ordering::Relaxed);
+///         barrier.wait();
+///         // All of them are
+///         assert_eq!(ready.load(Ordering::Relaxed), 3);
+///     });
+/// }
+///
+/// for thread in threads {
+///     thread.join();
+/// }
+/// ```
+struct Barrier {
+    _count: u32,
+    // How many threads are there, and in the upper half how many times they have met
+    _state: Atomic<u64>
+}
+
+impl Barrier {
+    use internal::{HIGH_ONE, low_half, high_word};
+
+    /// Creates a barrier for `count` threads, at least 1.
+    #[track_caller]
+    fn new(count: usize) -> Barrier {
+        if count == 0 || count > i32::max_value() as usize {
+            panic!("a barrier cannot be for {} threads", count);
+        }
+        Barrier {
+            _count: count as u32,
+            _state: Atomic::new(0u64)
+        }
+    }
+
+    /// Waits until as many threads as the barrier is for have called this.
+    ///
+    /// Returns `true` in one of them (the last one), and `false` in the others.
+    fn wait(self: &mut Barrier) -> bool {
+        thread::internal::ensure_threading!();
+
+        let count = self._count;
+        let state = self._state.load(Ordering::Relaxed);
+        loop {
+            let is_last = low_half(state) + 1 == count;
+            // (The next time they meet, there is nobody yet.)
+            let next = if is_last { state - low_half(state) as u64 + HIGH_ONE } else { state + 1 };
+            let ret = self._state.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Relaxed);
+            if ret.is_err() {
+                state = ret.unwrap_err();
+                continue;
+            }
+            if is_last {
+                futex::wake_all(high_word(&self._state));
+                return true;
+            }
+            break;
+        }
+
+        let times = state >> 32;
+        while self._state.load(Ordering::Acquire) >> 32 == times {
+            futex::wait(high_word(&self._state), times as i32, Option::none());
+        }
+        false
+    }
+}
+
+#[docs(no_index)]
+mod internal {
+    /// One in the upper half
+    const HIGH_ONE: u64 = 1u64 << 32;
+
+    #[inline]
+    fn low_half(state: u64) -> u32 {
+        state as u32
+    }
+
+    /// Where the lower half is, to wait for it. (All platforms are little-endian.)
+    #[inline]
+    fn low_word(state: &Atomic<u64>) -> &Atomic<i32> {
+        #[cfg(target_endian = "big")]
+        compile_fail!("big-endian platforms are not supported");
+        state as &Atomic<i32>
+    }
+
+    #[inline]
+    fn high_word(state: &Atomic<u64>) -> &Atomic<i32> {
+        low_word(state) + 1
+    }
+}
+
+#[cfg(all(threading, test, test_std, not(target_os = "wasi")))]
+#[docs(hide)]
+mod tests {
+    use test::assert_panics;
+    use thread::{JoinHandle, spawn, sleep, yield_thread};
+
+    #[test]
+    fn test_semaphore() {
+        static SEMAPHORE: Semaphore = Semaphore::new(1);
+
+        assert_eq!(SEMAPHORE.available(), 1);
+        SEMAPHORE.acquire();
+        assert!(!SEMAPHORE.try_acquire());
+        assert_eq!(SEMAPHORE.available(), 0);
+        SEMAPHORE.release();
+        SEMAPHORE.release();
+        assert!(SEMAPHORE.try_acquire());
+        assert!(SEMAPHORE.acquire_timeout(Duration::zero()));
+
+        let start = Instant::now();
+        assert!(!SEMAPHORE.acquire_timeout(Duration::from_millis(20)));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        assert!(!SEMAPHORE.acquire_timeout(Duration::from_secs(-1)));
+        // (Nobody waits anymore.)
+        assert_eq!(SEMAPHORE._state.load(Ordering::Relaxed), 0u64);
+    }
+
+    #[test]
+    fn test_semaphore_limit() {
+        let semaphore = Semaphore::new(3);
+        let now = Atomic::new(0);
+        let threads: [JoinHandle<()>; 8];
+        for i in 0usize..threads.len() {
+            threads[i] = spawn(|&semaphore, &now| {
+                for i in 0..3000 {
+                    // (Some give up now and then, which must not lose a permit.)
+                    if i % 3 == 0 {
+                        if !semaphore.acquire_timeout(Duration::from_micros(20)) {
+                            continue;
+                        }
+                    } else {
+                        semaphore.acquire();
+                    }
+                    assert!(now.fetch_add(1, Ordering::Relaxed) < 3);
+                    if i % 16 == 0 { yield_thread(); }
+                    now.fetch_sub(1, Ordering::Relaxed);
+                    semaphore.release();
+                }
+            });
+        }
+        for t in threads { t.join(); }
+        assert_eq!(semaphore._state.load(Ordering::Relaxed), 3u64);
+    }
+
+    #[test]
+    fn test_semaphore_gone_after_acquire() {
+        for i in 0..5000 {
+            let semaphore = mem::alloc::<Semaphore>();
+            *semaphore = Semaphore::new(0);
+            thread::Builder::new().spawn_detached(|=semaphore| { semaphore.release(); }).unwrap();
+            if i % 2 == 0 { yield_thread(); }
+            semaphore.acquire();
+            mem::slice::from_raw(semaphore as &mut u8, mem::size_of::<Semaphore>()).fill(0xff);
+            mem::free(semaphore);
+        }
+    }
+
+    #[test]
+    fn test_wait_group() {
+        let group = WaitGroup::new();
+        group.wait();
+
+        let sum = Atomic::new(0);
+        for round in 1..=300 {
+            for i in 0..4 {
+                group.add(1);
+                thread::Builder::new().spawn_detached(|=i, &group, &sum| {
+                    sum.fetch_add(i, Ordering::Relaxed);
+                    group.done();
+                }).unwrap();
+            }
+            if round % 2 == 0 { yield_thread(); }
+            group.wait();
+            assert_eq!(sum.load(Ordering::Relaxed), 6 * round);
+        }
+
+        assert_panics!(group.done());
+    }
+
+    #[test]
+    fn test_wait_group_many_wait() {
+        for i in 0..200 {
+            let group = WaitGroup::new();
+            group.add(2);
+            let threads: [JoinHandle<()>; 3];
+            for j in 0usize..threads.len() {
+                threads[j] = spawn(|&group| { group.wait(); });
+            }
+            if i % 20 == 0 { sleep(Duration::from_millis(1)); }
+            group.done();
+            group.done();
+            for t in threads { t.join(); }
+        }
+    }
+
+    #[test]
+    fn test_barrier() {
+        const THREADS: usize = 4;
+        const ROUNDS: i32 = 3000;
+
+        let barrier = Barrier::new(THREADS);
+        let counts: [i32; THREADS];
+        counts[..].fill(0);
+        let last = Atomic::new(0);
+
+        let threads: [JoinHandle<()>; THREADS];
+        for i in 0usize..THREADS {
+            threads[i] = spawn(|=i, &barrier, &counts, &last| {
+                for round in 0..ROUNDS {
+                    counts[i] += 1;
+                    if barrier.wait() {
+                        last.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // (Nobody changes them until the next time.)
+                    for count in counts { assert_eq!(count, round + 1); }
+                    barrier.wait();
+                }
+            });
+        }
+        for t in threads { t.join(); }
+        assert_eq!(last.load(Ordering::Relaxed), ROUNDS);
+    }
+
+    #[test]
+    fn test_barrier_more_threads() {
+        // More than meet at a time. They wait an even number of times in all, so that nobody is left alone.
+        const TIMES: i32 = 12000;
+
+        let barrier = Barrier::new(2);
+        let left = Atomic::new(TIMES);
+        let last = Atomic::new(0);
+        let threads: [JoinHandle<()>; 6];
+        for i in 0usize..threads.len() {
+            threads[i] = spawn(|&barrier, &left, &last| {
+                while left.fetch_sub(1, Ordering::Relaxed) > 0 {
+                    if barrier.wait() {
+                        last.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for t in threads { t.join(); }
+        assert_eq!(last.load(Ordering::Relaxed), TIMES / 2);
+    }
+
+    #[test]
+    fn test_barrier_alone() {
+        let barrier = Barrier::new(1);
+        assert!(barrier.wait());
+        assert!(barrier.wait());
+        assert_panics!(Barrier::new(0));
+    }
+}
