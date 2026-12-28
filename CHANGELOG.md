@@ -57,6 +57,7 @@ If you have used `alumina-boot`:
 - `Command` finds programs by their name in `PATH`.
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
 - `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major` and others in `libc` work; `BufferedReader::read_exact` compiles; `print!("{{}}")` without arguments prints `{}`; a panic in a coroutine that runs in a thread is that of the thread.
+- The `json` library accepts no missing or additional commas (`[1 2]`, `[,1]`), and arrays and objects nested up to 128 deep: more was a stack overflow. The last one of several members with the same name counts, and the others are freed.
 
 ### Tools
 

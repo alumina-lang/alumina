@@ -5,6 +5,12 @@ use std::io::BufferedReadable;
 use json::reader::{Token, TokenKind, JsonReader};
 use json::{Result, Error};
 
+/// How deeply arrays and objects can be nested.
+///
+/// A value is parsed (and freed, and compared, and printed) recursively, so without a limit, a
+/// document with nothing but `[` in it would overflow the stack.
+const MAX_DEPTH: usize = 128;
+
 /// JSON parser
 ///
 /// This parser takes an iterator of raw tokens from a lexer or another source and converts them
@@ -13,12 +19,13 @@ use json::{Result, Error};
 /// The parser does not consume the iterator, so it can be used to parse multiple JSON values from
 /// the same source (e.g. a stream of JSON values, such as JSON Lines)
 struct JsonParser<It: Iterator<It, Result<Token>>> {
-    iter: PeekableIterator<It, Result<Token>>
+    iter: PeekableIterator<It, Result<Token>>,
+    _depth: usize,
 }
 
 impl JsonParser<It: Iterator<It, Result<Token>>> {
     fn new(iter: &mut It) -> JsonParser<It> {
-        JsonParser { iter: iter.peekable() }
+        JsonParser { iter: iter.peekable(), _depth: 0 }
     }
 
     fn parse(self: &mut JsonParser<It>) -> Result<JsonValue> {
@@ -69,56 +76,52 @@ impl JsonParser<It: Iterator<It, Result<Token>>> {
 
     fn parse_array(self: &mut JsonParser<It>) -> Result<JsonValue> {
         self._expect_token!(TokenKind::ArrOpen);
+        self._enter()?;
+        defer self._leave();
 
         let values: Vector<JsonValue> = Vector::new();
         defer values.free_all();
 
+        if self._skip_if(TokenKind::ArrClose)? {
+            return Result::ok(JsonValue::array(values.move()));
+        }
         loop {
-            switch self._peek_kind!() {
-                Option::some(TokenKind::ArrClose) => {
-                    self.iter.next().transpose()?;
-                    break;
-                },
-                Option::some(TokenKind::Comma) => {
-                    self.iter.next().transpose()?;
-                    // Trailing comma not allowed
-                    let value = self.parse()?;
-                    values.push(value);
-                },
-                _ => {
-                    let value = self.parse()?;
-                    values.push(value);
-                }
+            values.push(self.parse()?);
+            // Trailing comma not allowed
+            if !self._skip_if(TokenKind::Comma)? {
+                break;
             }
         }
+        self._expect_token!(TokenKind::ArrClose);
 
         Result::ok(JsonValue::array(values.move()))
     }
 
     fn parse_object(self: &mut JsonParser<It>) -> Result<JsonValue> {
         self._expect_token!(TokenKind::ObjOpen);
+        self._enter()?;
+        defer self._leave();
 
         let properties: HashMap<StringBuf, JsonValue> = HashMap::new();
         defer properties.free_all();
 
+        if self._skip_if(TokenKind::ObjClose)? {
+            return Result::ok(JsonValue::object(properties.move()));
+        }
         loop {
-            switch self._peek_kind!() {
-                Option::some(TokenKind::ObjClose) => {
-                    self.iter.next().transpose()?;
-                    break;
-                },
-                Option::some(TokenKind::Comma) => {
-                    self.iter.next().transpose()?;
-                    // Trailing comma not allowed
-                    let (key, value) = self.parse_property()?;
-                    properties.insert(key, value);
-                },
-                _ => {
-                    let (key, value) = self.parse_property()?;
-                    properties.insert(key, value);
-                }
+            let (key, value) = self.parse_property()?;
+            // The last one of several with the same name counts.
+            let previous = properties.insert(key, value);
+            if previous.is_some() {
+                previous._inner.free();
+                key.free();
+            }
+            // Trailing comma not allowed
+            if !self._skip_if(TokenKind::Comma)? {
+                break;
             }
         }
+        self._expect_token!(TokenKind::ObjClose);
 
         Result::ok(JsonValue::object(properties.move()))
     }
@@ -130,6 +133,27 @@ impl JsonParser<It: Iterator<It, Result<Token>>> {
         let value = self.parse()?;
 
         Result::ok((key.as_string_mut().unwrap().move(), value))
+    }
+
+    fn _enter(self: &mut JsonParser<It>) -> Result<()> {
+        if self._depth == MAX_DEPTH {
+            return Result::err(Error::new(ErrorKind::TooDeep));
+        }
+        self._depth += 1;
+        Result::ok(())
+    }
+
+    fn _leave(self: &mut JsonParser<It>) {
+        self._depth -= 1;
+    }
+
+    /// Consume the next token if it is of this kind.
+    fn _skip_if(self: &mut JsonParser<It>, kind: TokenKind) -> Result<bool> {
+        if self._peek_kind!() != Option::some(kind) {
+            return Result::ok(false);
+        }
+        self.iter.next().transpose()?;
+        Result::ok(true)
     }
 }
 
@@ -266,5 +290,32 @@ mod tests {
         chk_err!("[42,]", ErrorKind::UnexpectedToken);
         chk_err!("{\"hello\" 42}", ErrorKind::UnexpectedToken);
         chk_err!("\"\\+\"", ErrorKind::Unexpected);
+        chk_err!("[42 43]", ErrorKind::UnexpectedToken);
+        chk_err!("[,42]", ErrorKind::UnexpectedToken);
+        chk_err!("{\"a\": 42 \"b\": 43}", ErrorKind::UnexpectedToken);
+        chk_err!("{,\"a\": 42}", ErrorKind::UnexpectedToken);
+        chk_err!("{\"a\": 42,}", ErrorKind::UnexpectedToken);
+    }
+
+    #[test]
+    fn test_duplicate_keys() {
+        chk!("{\"a\": [42], \"a\": \"b\"}", object!(("a", "b")));
+    }
+
+    #[test]
+    fn test_nesting() {
+        let text = StringBuf::new();
+        defer text.free();
+
+        for _ in 0usize..MAX_DEPTH { text.push('['); }
+        for _ in 0usize..MAX_DEPTH { text.push(']'); }
+        JsonValue::parse(text[..]).unwrap().free();
+
+        text.clear();
+        for _ in 0..100000 { text.push('['); }
+        chk_err!(text[..], ErrorKind::TooDeep);
+        text.clear();
+        for _ in 0..100000 { text.extend_from_slice("{\"a\":"); }
+        chk_err!(text[..], ErrorKind::TooDeep);
     }
 }
