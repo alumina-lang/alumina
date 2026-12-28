@@ -70,6 +70,7 @@ If you have used `alumina-boot`:
 - `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` only looks for errors, also in functions that are not used, and `--diagnostics json` prints them for other programs to read.
 - The extension for Visual Studio Code shows them in the editor.
+- `aluminac -S -masm=intel` writes assembly for x86 in Intel's syntax.
 - Releases are archives that can be unpacked anywhere. There are an install script (`install.sh`) and container images too.
 - `alumina-lldb` is lldb with formatters for the standard library's types.
 - A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).
