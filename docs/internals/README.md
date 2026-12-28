@@ -18,11 +18,13 @@ The build has three stages: `alumina-boot` compiles `aluminac` to stage 1 (throu
 
 All the files of a program are compiled at once, with those of the standard library. `Compiler::compile` in [`main.alu`](../../src/aluminac/main.alu) runs the steps:
 
-1. **Parsing** ([`parser/`](../../src/aluminac/parser)). Tree-sitter makes a syntax tree of each file. *Pass 1* walks it and registers all items in scopes ([`scope.alu`](../../src/aluminac/scope.alu)). *Pass 2* makes the AST ([`ast.alu`](../../src/aluminac/ast.alu)), with names resolved and macros expanded (`parser/expr.alu`). Code excluded by `#[cfg(...)]` ([`cfg.alu`](../../src/aluminac/cfg.alu)) is skipped.
+1. **Parsing** ([`frontend.alu`](../../src/aluminac/frontend.alu), [`parser/`](../../src/aluminac/parser)). Tree-sitter makes a syntax tree of each file. *Pass 1* walks it and registers all items in scopes ([`scope.alu`](../../src/aluminac/scope.alu)). *Pass 2* makes the AST ([`ast.alu`](../../src/aluminac/ast.alu)), with names resolved and macros expanded (`parser/expr.alu`). Code excluded by `#[cfg(...)]` ([`cfg.alu`](../../src/aluminac/cfg.alu)) is skipped.
 2. **Monomorphization** ([`mono/`](../../src/aluminac/mono)). Starting from `main` and the other roots, functions are lowered to IR ([`ir.alu`](../../src/aluminac/ir.alu)) for each set of type arguments they are used with. This is where types are checked and inferred, methods and protocols are resolved, `when` is decided and constants are evaluated. Only code that is used is checked, and generic code only in the instances that are used. `lower.alu` starts at functions and expressions, and the rest is in a file for each topic: `types.alu`, `operators.alu`, `control_flow.alu`, `calls.alu`, `coercions.alu`, `constants.alu`, `bounds.alu` (what protocols ask of types), and `infer.alu`, which infers type arguments. `hints.alu` has what to do about errors.
 3. **Constant evaluation** ([`const_eval.alu`](../../src/aluminac/const_eval.alu)) is an interpreter of the IR, which monomorphization calls.
 4. **Code generation** ([`codegen/`](../../src/aluminac/codegen)). The functions that are reachable (`reach.alu`) are translated to LLVM IR, using LLVM's C API ([`llvm.alu`](../../src/aluminac/llvm.alu)). `abi.alu` has the C calling conventions and `debuginfo.alu` the debug information. [`layout.alu`](../../src/aluminac/layout.alu) decides on the sizes of types, for the earlier steps too.
 5. **Linking**: LLVM writes an object file, and the C compiler links it.
+
+[`analysis.alu`](../../src/aluminac/analysis.alu) answers questions about a program, for editors: what a name stands for, what type something has, and what could be written somewhere. It runs the first two steps, with a [`Trace`](../../src/aluminac/trace.alu) in which they note what they find out. The compiler itself does not use it.
 
 What depends on the target is derived from [`target.alu`](../../src/aluminac/target.alu).
 

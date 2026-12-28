@@ -200,6 +200,7 @@ impl ExprParser {
         // Inner `let` declarations will be in the child scope and won't overwrite
         // outer variables in the parent scope.
         let block_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
+        self.ctx.scopes.trace_scope(block_scope, span);
         // The scopes of the block's segments (see below), by the offset of
         // the statement each starts at.
         let segment_scope = block_scope;
@@ -267,6 +268,7 @@ impl ExprParser {
                     NodeKind::MacroDefinition => {
                         segment_scope = self.ctx.scopes.continue_block(segment_scope);
                         segments.push((stmt.start_byte(), segment_scope));
+                        self.ctx.scopes.trace_scope(segment_scope, Span { file_id: span.file_id, start: stmt.start_byte() as u32, end: span.end, expansion: span.expansion });
                         let pass1 = Pass1::new(self.ctx, segment_scope);
                         pass1.run(inner);
                     },
@@ -1390,6 +1392,7 @@ impl ExprParser {
 
         // Create a child scope for the loop so the loop variable doesn't pollute the parent scope
         let loop_scope = self.ctx.scopes.create_scope(ScopeKind::Block, Option::some(self.scope_idx));
+        self.ctx.scopes.trace_scope(loop_scope, span);
         let loop_parser = ExprParser::new(self.ctx, loop_scope);
 
         let e = self.make_expr(tag, span);
@@ -1691,6 +1694,7 @@ impl ExprParser {
         // Create a child scope for the lambda (captures and params live here)
         let lambda_scope = self.ctx.scopes.create_scope(scope::ScopeKind::Block, Option::some(self.scope_idx));
         self.ctx.scopes.closure_scopes.insert(lambda_scope);
+        self.ctx.scopes.trace_scope(lambda_scope, span);
 
         let params: Vector<LambdaParam> = Vector::new();
         defer params.free();

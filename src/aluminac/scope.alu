@@ -4,6 +4,7 @@ use ast::{Id, Span, IdGen, Item, ItemRef, Ty, GenericParam, FnDef, StructDef, En
           ProtocolDef, TypeAlias, StaticDef,
           BuiltinType, BoundType};
 use aluminac_common::arena::Arena;
+use aluminac::trace::Trace;
 use std::collections::{HashMap, Vector};
 
 // What kind of thing a name refers to
@@ -206,6 +207,8 @@ struct ScopeArena {
     bodyless: std::collections::HashSet<usize>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
+    /// For tools that work with source code.
+    trace: Option<&mut Trace>,
 }
 
 impl ScopeArena {
@@ -225,6 +228,7 @@ impl ScopeArena {
             mixed_in: std::collections::Vector::new(),
             bodyless: std::collections::HashSet::new(),
             has_all_modules: false,
+            trace: Option::none(),
         }
     }
 
@@ -241,13 +245,14 @@ impl ScopeArena {
 
     /// The warnings for variables, parameters, closure bindings and
     /// imports of functions that are never used (as alumina-boot's
-    /// `check_unused_items`; names starting with `_` are exempt).
-    fn check_unused_items(self: &ScopeArena, diag: &mut diagnostics::DiagnosticContext) {
+    /// `check_unused_items`; names starting with `_` are exempt), in the
+    /// scopes from `first` on.
+    fn check_unused_items(self: &ScopeArena, first: usize, diag: &mut diagnostics::DiagnosticContext) {
         // (The same declaration can be in several scopes, e.g. the items
         // of a block, once for each linear segment.)
         let reported: std::collections::HashSet<u64> = std::collections::HashSet::new();
         defer reported.free();
-        for (idx, scope) in self.scopes.iter_ref().enumerate() {
+        for (idx, scope) in self.scopes.iter_ref().enumerate().skip(first) {
             if scope.kind != ScopeKind::Function && scope.kind != ScopeKind::Block
                 || self.unchecked_scopes.contains(&(idx as u32)) {
                 continue;
@@ -331,7 +336,17 @@ impl ScopeArena {
         &self.scopes[idx as usize]
     }
 
+    /// Note which code a scope is for (see `trace`).
+    fn trace_scope(self: &mut ScopeArena, scope_idx: u32, span: ast::Span) {
+        if self.trace.is_some() && self.trace.unwrap().covers(span) {
+            self.trace.unwrap().scopes.push((span, scope_idx));
+        }
+    }
+
     fn add_item(self: &mut ScopeArena, scope_idx: u32, item: NamedItem) {
+        if self.trace.is_some() && self.trace.unwrap().covers(item.span) {
+            self.trace.unwrap().declared.push((scope_idx, item));
+        }
         let scope = self.get_mut(scope_idx);
         scope.items.insert(item.name, item);
     }
@@ -390,6 +405,8 @@ impl ScopeArena {
                 self.report_unresolved_star_import(import, diag);
             }
         }
+        // (Files parsed later have their own.)
+        self.star_imports.clear();
     }
 
     fn resolve_star_import(self: &ScopeArena, import: &mut StarImport) {
@@ -799,11 +816,11 @@ impl ScopeArena {
 
     /// Every `use` outside functions must name an item (as in
     /// alumina-boot, which resolves them eagerly; aluminac otherwise
-    /// resolves them only when used).
-    fn check_use_aliases(self: &ScopeArena, diag: &mut diagnostics::DiagnosticContext) {
+    /// resolves them only when used), in the scopes from `first` on.
+    fn check_use_aliases(self: &ScopeArena, first: usize, diag: &mut diagnostics::DiagnosticContext) {
         // (A cycle is reported once, not for each of its aliases.)
         let cycle_reported = false;
-        for scope in self.scopes.iter_ref() {
+        for scope in self.scopes[first..].iter_ref() {
             // (Those in functions are resolved when used, as in alumina-boot.)
             if scope.kind == ScopeKind::Function || scope.kind == ScopeKind::Block {
                 continue;

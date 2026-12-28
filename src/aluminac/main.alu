@@ -1,20 +1,16 @@
 // Compiler pipeline for the self-hosted Alumina compiler
 //
 // Orchestrates the full compilation pipeline:
-// 1. Parse source files using tree-sitter
-// 2. Build scopes and resolve names
-// 3. Monomorphize generic code
-// 4. Generate LLVM IR and emit object/executable
+// 1. Parse source files and resolve names (see `frontend`)
+// 2. Monomorphize generic code
+// 3. Generate LLVM IR and emit object/executable
 
-use aluminac_common::arena::Arena;
 use aluminac::ast::*;
-use aluminac::scope::*;
-use aluminac::diagnostics::{DiagnosticContext, CodeDiagnostic, LintAction};
+use aluminac::frontend::Frontend;
+use aluminac::diagnostics::{CodeDiagnostic, LintAction};
 use aluminac::cfg::CfgSet;
 use aluminac::target::Target;
-use tree_sitter::Tree;
-use std::collections::{HashMap, Vector};
-use std::fmt::format;
+use std::collections::Vector;
 use std::option::Option;
 use std::string::{StringBuf, starts_with, ends_with, contains, find, split};
 use std::fs::{Path, PathBuf, FileType, read_directory};
@@ -110,14 +106,9 @@ impl CompilerOptions {
 }
 
 struct Compiler {
-    arena: Arena,
+    front: Frontend,
     target: Target,
-    id_gen: IdGen,
-    diag: DiagnosticContext,
-    scopes: ScopeArena,
     options: CompilerOptions,
-    source_files: Vector<SourceEntry>,
-    all_items: Vector<Item>,
     /// The first source file given (not the sysroot's), which names the
     /// module (and its debug information's compile unit).
     main_file: &[u8],
@@ -127,41 +118,19 @@ struct Compiler {
 macro report_error($compiler, $args...) {
     {
         let message = std::fmt::format!($args$...).unwrap();
-        $compiler.diag.emit_message(message.as_slice());
+        $compiler.front.diag.emit_message(message.as_slice());
         message.free();
     }
-}
-
-struct SourceEntry {
-    path: &[u8],
-    contents: &[u8],
-    module_path: &[u8], // e.g. "aluminac::ast" or "" for root
 }
 
 impl Compiler {
     fn new(options: CompilerOptions, target: Target) -> Compiler {
         Compiler {
-            arena: Arena::new(),
+            front: Frontend::new(options.cfg, options.warnings, options.json),
             target: target,
-            id_gen: IdGen::new(),
-            diag: DiagnosticContext::new(options.warnings, options.json),
-            scopes: ScopeArena::new(),
             options: options,
-            source_files: Vector::new(),
-            all_items: Vector::new(),
             main_file: "",
         }
-    }
-
-    fn add_source(self: &mut Compiler, path: &[u8], in_sysroot: bool, contents: &[u8], module_path: &[u8]) {
-        // Register with diagnostics
-        self.diag.add_file(path, in_sysroot, contents, &self.arena);
-
-        self.source_files.push(SourceEntry {
-            path: path,
-            contents: contents,
-            module_path: module_path,
-        });
     }
 
     fn add_file(self: &mut Compiler, path: &[u8], module_path: &[u8], in_sysroot: bool) -> bool {
@@ -185,8 +154,8 @@ impl Compiler {
         defer source.free();
 
         // Source text must outlive the StringBuf, so copy it into the arena.
-        let contents = self.arena.alloc_slice_copy::<u8>(source.as_slice());
-        self.add_source(path, in_sysroot, contents, module_path);
+        let contents = self.front.arena.alloc_slice_copy::<u8>(source.as_slice());
+        self.front.add_source(path, in_sysroot, contents, module_path);
         true
     }
 
@@ -226,7 +195,7 @@ impl Compiler {
                 report_error!(self, "cannot read `{}`: {}", directory, entry.unwrap_err());
                 return false;
             }
-            let name = self.arena.alloc_slice_copy::<u8>(entry.unwrap().name()) as &[u8];
+            let name = self.front.arena.alloc_slice_copy::<u8>(entry.unwrap().name()) as &[u8];
             if name.starts_with(".") {
                 continue;
             }
@@ -254,18 +223,18 @@ impl Compiler {
             if !is_directory && !is_source || in_sysroot && prefix.is_empty() && name == "test.alu" && !self.options.test_mode {
                 continue;
             }
-            let stem = self.module_name(if is_source { name[..name.len() - ".alu".len()] } else { name });
+            let stem = self.front.module_name(if is_source { name[..name.len() - ".alu".len()] } else { name });
             let module = if is_source && stem == "mod" {
                 prefix
             } else if prefix.is_empty() {
                 stem
             } else {
-                self.intern_formatted(std::fmt::format!("{}::{}", prefix, stem).unwrap())
+                self.front.intern_formatted(std::fmt::format!("{}::{}", prefix, stem).unwrap())
             };
 
             let path = PathBuf::from_str(directory);
             path.push(Path::new(name));
-            let path = self.intern_formatted(path.inner);
+            let path = self.front.intern_formatted(path.inner);
             let added = if is_directory { self.add_directory(path, module, in_sysroot) } else { self.add_file(path, module, in_sysroot) };
             if !added {
                 return false;
@@ -274,30 +243,20 @@ impl Compiler {
         true
     }
 
-    /// The module for a file or directory: a `-` cannot be in its name.
-    fn module_name(self: &mut Compiler, stem: &[u8]) -> &[u8] {
-        self.intern_formatted(std::string::replace(stem, "-", "_"))
-    }
-
-    fn intern_formatted(self: &mut Compiler, text: StringBuf) -> &[u8] {
-        defer text.free();
-        self.intern_name(text[..])
-    }
-
     /// Add what is given on the command line: a file, or a directory of them.
     fn add_argument(self: &mut Compiler, arg: SourceArg) -> bool {
         let attributes = std::fs::FileAttr::from_path(Path::new(arg.path));
         if attributes.is_err() || attributes.unwrap().file_type() != FileType::Directory {
             return self.add_file(arg.path, arg.module_path.unwrap_or_else(|=self, =arg| -> &[u8] {
                 // (As in alumina-boot, a module named after the file's stem.)
-                self.module_name(Path::new(arg.path).file_stem().unwrap_or(arg.path))
+                self.front.module_name(Path::new(arg.path).file_stem().unwrap_or(arg.path))
             }), false);
         }
-        let before = self.source_files.len();
+        let before = self.front.sources.len();
         if !self.add_directory(arg.path, arg.module_path.unwrap_or(""), false) {
             return false;
         }
-        if self.source_files.len() == before {
+        if self.front.sources.len() == before {
             report_error!(self, "there are no Alumina files (`.alu`) in `{}`", arg.path);
             return false;
         }
@@ -305,122 +264,16 @@ impl Compiler {
     }
 
     fn compile(self: &mut Compiler) -> bool {
-        // Create root scope
-        let root_scope = self.scopes.create_scope(ScopeKind::Root, Option::none());
-
-        // Register builtin types in root scope
-        self.register_builtins(root_scope);
-
-        // Parse all source files
-        let parser = aluminac_common::common::parser();
-
-        // Two-phase parsing: first register all names across all files (Pass 1),
-        // then parse all function bodies (Pass 2). This ensures cross-module
-        // references resolve correctly regardless of file processing order.
-        let trees: Vector<Tree> = Vector::new();
-        let contexts: Vector<aluminac::parser::ParseContext> = Vector::new();
-        defer trees.free();
-        defer contexts.free();
-
-        // Phase 0: Create all module scopes first so use imports can resolve across files
-        let file_scopes: Vector<u32> = Vector::new();
-        defer file_scopes.free();
-        for i in 0usize..self.source_files.len() {
-            let entry = &self.source_files[i];
-            let file_scope = if entry.module_path.is_empty() || entry.module_path == "::" {
-                root_scope
-            } else {
-                self.resolve_or_create_module_scope(root_scope, entry.module_path)
-            };
-            file_scopes.push(file_scope);
-        }
-
-        // Phase 1: Parse all files, run Pass 1 to register names in scopes
-        let syntax_errors = false;
-        for i in 0usize..self.source_files.len() {
-            let entry = &self.source_files[i];
-            let file_scope = file_scopes[i];
-
-            let tree = parser.parse_string(entry.contents);
-            let raw_node = tree_sitter::ts_tree_root_node(tree.inner);
-            let root = tree_sitter::Node { inner: raw_node };
-
-            // Check for syntax errors before proceeding
-            let reported = self.diag.errors.len();
-            aluminac::parser::check_syntax_errors(root, entry.contents, i as u32, &self.diag);
-            trees.push(tree);
-            if self.diag.errors.len() > reported {
-                // (Nothing is certain about the rest of such a tree.)
-                syntax_errors = true;
-                continue;
-            }
-
-            let ctx = aluminac::parser::parse_file_pass1(
-                root,
-                entry.contents,
-                i as u32,
-                &self.arena,
-                &self.scopes,
-                &self.id_gen,
-                &self.diag,
-                file_scope,
-                &self.options.cfg,
-            );
-
-            contexts.push(ctx);
-        }
-        // (What follows would report errors that are only consequences of
-        // the syntax errors, as in alumina-boot.)
-        if syntax_errors {
-            for tree in trees.iter_mut() { tree.free(); }
-            for ctx in contexts.iter_mut() { ctx.free(); }
-            parser.free();
-            self.diag.emit_all();
+        if !self.front.parse() {
+            self.front.diag.emit_all();
             return false;
         }
-
-        self.scopes.resolve_star_imports(&self.arena, &self.diag);
-
-        // Phase 1.5a: Link #[lang(builtin_X)] struct scopes to root BuiltinType entries
-        aluminac::parser::link_builtin_lang_items(contexts.as_slice(), &self.scopes, root_scope);
-
-        // Phase 1.5b: Collect macro definitions from all files
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            aluminac::parser::collect_macros(ctx);
-        }
-        // Share macros across all contexts
-        aluminac::parser::share_macros(contexts.as_slice_mut());
-
-        // Phase 1.5c: The methods impls mix in (paths in any file may name them)
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            aluminac::parser::register_mixins(ctx);
-        }
-
-        // Phase 2: Parse all function bodies (all names are now registered)
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            let items = aluminac::parser::parse_file_pass2(ctx);
-
-            for j in 0usize..items.len() {
-                self.all_items.push(items[j]);
-            }
-        }
-
-        self.scopes.check_use_aliases(&self.diag);
-        self.check_mixins();
-        self.scopes.check_unused_items(&self.diag);
         // (The tests of a program are run instead of its `main`.)
         let has_main = self.options.test_mode || self.check_main_function();
 
-        // Cleanup
-        for i in 0usize..trees.len() {
-            trees[i].free();
-            contexts.as_slice_mut()[i].free();
-        }
-        parser.free();
-
-        self.diag.apply_lint_overrides();
-        if self.diag.has_errors {
-            self.diag.emit_all();
+        self.front.diag.apply_lint_overrides();
+        if self.front.diag.has_errors {
+            self.front.diag.emit_all();
             return false;
         }
 
@@ -429,38 +282,36 @@ impl Compiler {
             && !has_main
             && self.options.extra_link_args.is_empty()
         {
-            self.diag.emit_all();
+            self.front.diag.emit_all();
             report_error!(self, "the program has no `main` function");
             return false;
         }
 
-        // Convert items to a slice for mono
-        let items_slice = self.arena.alloc_slice_copy::<Item>(self.all_items.as_slice());
         // Monomorphize
         let unit = aluminac::mono::monomorphize(
-            &self.arena,
-            &self.scopes,
-            &self.id_gen,
-            &self.diag,
-            items_slice,
+            &self.front.arena,
+            &self.front.scopes,
+            &self.front.id_gen,
+            &self.front.diag,
+            self.front.items.as_slice(),
             self.options.test_mode,
             self.options.output_format == OutputFormat::Check,
             self.options.const_eval_limits,
         );
 
-        self.diag.apply_lint_overrides();
+        self.front.diag.apply_lint_overrides();
         if self.options.verify_ir {
-            unit.check_evaluated_once(&self.diag);
+            unit.check_evaluated_once(&self.front.diag);
         }
-        if self.diag.has_errors {
-            self.diag.emit_all();
+        if self.front.diag.has_errors {
+            self.front.diag.emit_all();
             return false;
         }
 
         // Code generation
         let ctx = aluminac::codegen::generate(
-            &self.arena,
-            &self.diag,
+            &self.front.arena,
+            &self.front.diag,
             &unit,
             if self.main_file.is_empty() { "alumina_module" } else { self.main_file },
             &self.target,
@@ -471,17 +322,17 @@ impl Compiler {
             self.options.optimize,
             self.options.output_format == OutputFormat::Check,
         );
-        self.diag.apply_lint_overrides();
-        if self.diag.has_errors {
-            self.diag.emit_all();
+        self.front.diag.apply_lint_overrides();
+        if self.front.diag.has_errors {
+            self.front.diag.emit_all();
             ctx.free();
             return false;
         }
 
         // Flush warnings on success too — they don't fail compilation but
         // should still surface (notably #[must_use] dropped-result warnings).
-        if self.diag.has_warnings {
-            self.diag.emit_all();
+        if self.front.diag.has_warnings {
+            self.front.diag.emit_all();
         }
         if self.options.output_format == OutputFormat::Check {
             ctx.free();
@@ -549,39 +400,12 @@ impl Compiler {
         success
     }
 
-    /// The methods that a protocol only declares have to be in the types that mix it in.
-    fn check_mixins(self: &mut Compiler) {
-        let declared: HashMap<usize, &FnDef> = HashMap::new();
-        defer declared.free();
-        let names: HashMap<usize, &[u8]> = HashMap::new();
-        defer names.free();
-        for item in self.all_items.iter_ref() {
-            if item.tag == ItemTag::Protocol {
-                let protocol = item.protocol_def();
-                names.insert(protocol.id._value, protocol.name);
-                for method in protocol.methods.iter_ref() {
-                    if method.body.is_none() {
-                        declared.insert(method.id._value, method);
-                    }
-                }
-            }
-        }
-        for missing in self.scopes.mixed_in.iter() {
-            let method = declared.get(&missing.fn_id);
-            if method.is_some() {
-                self.diag.emit(CodeDiagnostic::generic_error(missing.span, format!("the method `{}` is missing, which `{}` requires",
-                    method.unwrap().name, names.get(&missing.protocol_id).unwrap_or("the protocol")).unwrap().as_slice()));
-                self.diag.hint(format!("declare it as the protocol does, but for this type: `{}`", self.diag.signature(method.unwrap().span)).unwrap().as_slice());
-            }
-        }
-    }
-
     /// Whether there is a `main` function; it is an error if there are several.
     fn check_main_function(self: &mut Compiler) -> bool {
         let link_name = if self.target.os.is_apple() { "_main" } else { "main" };
         let found = false;
         let found_exported = false;
-        for item in self.all_items.iter() {
+        for item in self.front.items.iter() {
             if item.tag != ItemTag::Function {
                 continue;
             }
@@ -595,7 +419,7 @@ impl Compiler {
                 switch attr.tag {
                     AttrTag::Main => {
                         if found {
-                            self.diag.emit(CodeDiagnostic::generic_error(fn_def.span, "multiple `main` functions found"));
+                            self.front.diag.emit(CodeDiagnostic::generic_error(fn_def.span, "multiple `main` functions found"));
                         }
                         found = true;
                     },
@@ -686,90 +510,10 @@ impl Compiler {
         ok
     }
 
-    /// Given a module path like "aluminac::ast", resolve or create
-    /// the nested module scope hierarchy, returning the innermost scope.
-    fn resolve_or_create_module_scope(self: &mut Compiler, root_scope: u32, module_path: &[u8]) -> u32 {
-        let current = root_scope;
-        let iter = std::string::split(module_path, "::");
-        loop {
-            let seg = iter.next();
-            if seg.is_none() { break; }
-            let s = seg.unwrap();
-            if !s.is_empty() {
-                current = self.ensure_module_scope(current, s);
-            }
-        }
-        current
-    }
-
-    /// Ensure a child module scope exists under parent, or create one.
-    fn ensure_module_scope(self: &mut Compiler, parent: u32, name: &[u8]) -> u32 {
-        // (Only in `parent` itself: a module of the same name further out is
-        // another one.)
-        let existing = self.scopes.get(parent).items.get(&name);
-        if existing.is_some() {
-            let item = existing.unwrap();
-            if item.kind.tag == NamedItemTag::Module {
-                return item.kind.scope_idx;
-            }
-        }
-
-        // Create new module scope
-        let child = self.scopes.create_scope(ScopeKind::Module, Option::some(parent));
-        self.scopes.add_item(parent, NamedItem {
-            name: self.intern_name(name),
-            kind: NamedItemKind::module(child),
-            span: Span::empty(),
-        });
-        child
-    }
-
-    fn intern_name(self: &mut Compiler, s: &[u8]) -> &[u8] {
-        let buf = self.arena.alloc_slice::<u8>(s.len());
-        s.copy_to_nonoverlapping(&buf[0]);
-        buf
-    }
-
-    fn register_builtins(self: &mut Compiler, scope_idx: u32) {
-        // Register builtin types
-        // `!` (never) has no name of its own; `std::builtins::never` is its
-        // lang struct, as in alumina-boot.
-        let builtins: [(&[u8], BuiltinType); 16] = [
-            ("void", BuiltinType::Void),
-            ("bool", BuiltinType::Bool),
-            ("u8", BuiltinType::U8),
-            ("u16", BuiltinType::U16),
-            ("u32", BuiltinType::U32),
-            ("u64", BuiltinType::U64),
-            ("u128", BuiltinType::U128),
-            ("usize", BuiltinType::USize),
-            ("i8", BuiltinType::I8),
-            ("i16", BuiltinType::I16),
-            ("i32", BuiltinType::I32),
-            ("i64", BuiltinType::I64),
-            ("i128", BuiltinType::I128),
-            ("isize", BuiltinType::ISize),
-            ("f32", BuiltinType::F32),
-            ("f64", BuiltinType::F64),
-        ];
-
-        for (name, bt) in builtins {
-            self.scopes.add_item(scope_idx, NamedItem {
-                name: name,
-                kind: NamedItemKind::builtin_type(bt),
-                span: Span::empty(),
-            });
-        }
-    }
-
     fn free(self: &mut Compiler) {
         self.options.cfg.free();
         self.target.free();
-        self.scopes.free();
-        self.diag.free();
-        self.source_files.free();
-        self.all_items.free();
-        self.arena.free();
+        self.front.free();
     }
 }
 
@@ -1225,12 +969,12 @@ fn run(args: &[&[u8]]) -> i32 {
     }
 
     for file in files {
-        let first = compiler.source_files.len();
+        let first = compiler.front.sources.len();
         if !compiler.add_argument(file) {
             return 1i32;
         }
-        if compiler.main_file.is_empty() && compiler.source_files.len() > first {
-            compiler.main_file = compiler.source_files[first].path;
+        if compiler.main_file.is_empty() && compiler.front.sources.len() > first {
+            compiler.main_file = compiler.front.sources[first].path;
         }
     }
 
