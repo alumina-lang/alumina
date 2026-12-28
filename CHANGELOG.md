@@ -62,6 +62,7 @@ If you have used `alumina-boot`:
 - `HashMap::entry`, `get_or_insert_with`, `drain` and `capacity`, and `HashSet::union`, `intersection`, `difference`, `drain` and `capacity`.
 - `collections::BTreeMap` and `BTreeSet` keep their elements in ascending order of the keys: iterators from both ends, the elements in a `range` of keys (`map.range("a".."m")`), and `first`, `last`, `pop_first` and `pop_last`.
 - Ranges can have bounds of any type, not only integers, though only those of integers can be iterated over. (`for` over a range of anything else with both bounds ended the compiler with an internal error.)
+- An untyped range has the type that a function with a `RangeOf<T>` parameter takes: `map.range(1..5)` for a map with `u64` keys, or `let x: u64 = rng.next(0..10)`.
 - `slice::free` does nothing for empty slices, and `slice::alloc(0)`, `alloc_zeroed(0)` and `realloc(0)` return `slice::empty()` instead of allocating. (Freeing an empty part of an allocated slice does not free anything, either.)
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
 - `Command` finds programs by their name in `PATH`.
