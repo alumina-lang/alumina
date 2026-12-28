@@ -394,14 +394,17 @@ fn main(args: &[&[u8]]) {
         "index" => inner::get(1u8, 7),
         "null" => value(null),
         "deep" => deep(0),
-        "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join().unwrap(),
+        "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join(),
         "thread_coroutine" => {
-            let result = std::thread::spawn(|| -> i32 { let c = panics(); let _ = c.next(); let _ = c.next(); 1 }).join();
+            use std::panicking::{PanicInfo, catch_panic};
+            let result = std::thread::spawn(|| -> Result<i32, PanicInfo> {
+                catch_panic(|| -> i32 { let c = panics(); let _ = c.next(); let _ = c.next(); 1 })
+            }).join();
             println!("panicked: {}", result.is_err());
             result.unwrap()
         }
-        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join().unwrap(),
-        "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
+        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join(),
+        "thread" => std::thread::spawn(|| -> i32 { value(null) }).join(),
         "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
     });
@@ -507,6 +510,17 @@ fn main() {}
 ALU
 "$ALUMINAC" --no-sysroot --emit-llvm addresses.alu -o addresses.ll
 check static_addresses 1 "" grep "global_ctors\|zeroinitializer" addresses.ll
+
+# A compiler fence is not an instruction.
+cat > fences.alu <<'ALU'
+use std::sync::{Ordering, compiler_fence, fence};
+#[export] fn for_compiler() { compiler_fence(Ordering::SeqCst); }
+#[export] fn for_all() { fence(Ordering::SeqCst); }
+fn main() {}
+ALU
+"$ALUMINAC" -O2 --emit-llvm fences.alu -o fences.ll
+check compiler_fence 0 '  fence syncscope("singlethread") seq_cst' grep "fence syncscope" fences.ll
+check fence 0 '  fence seq_cst' grep "fence seq_cst" fences.ll
 
 check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 
