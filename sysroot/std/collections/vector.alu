@@ -52,11 +52,7 @@ impl Vector<T> {
     /// Create a vector that can hold up to `capacity` elements without reallocating.
     fn with_capacity(capacity: usize) -> Vector<T> {
         Vector {
-            _data: if capacity == 0 {
-                slice::empty()
-            } else {
-                slice::alloc::<T>(capacity)
-            },
+            _data: slice::alloc::<T>(capacity),
             _length: 0,
         }
     }
@@ -102,11 +98,7 @@ impl Vector<T> {
     fn reserve(self: &mut Vector<T>, additional: usize) {
         if self._length + additional > self._data.len() {
             let new_size = cmp::max(self._length * 2, self._length + additional);
-            if self._data.is_empty() {
-                self._data = mem::slice::alloc(new_size);
-            } else {
-                self._data = self._data.realloc(new_size);
-            }
+            self._data = self._data.realloc(new_size);
         }
     }
 
@@ -336,19 +328,12 @@ impl Vector<T> {
 
     /// Shrink the underlying buffer to the length of the vector.
     fn shrink_to_fit(self: &mut Vector<T>) {
-        if self._length == 0 {
-            self._data.free();
-            self._data = slice::empty();
-        } else {
-            self._data = self._data.realloc(self._length);
-        }
+        self._data = self._data.realloc(self._length);
     }
 
     /// @ std::mem::Freeable::free
     fn free(self: &mut Vector<T>) {
-        if !self._data.is_empty() {
-            self._data.free();
-        }
+        self._data.free();
     }
 
     /// Helper for collections that own heap-allocated objects. This is used to
@@ -610,6 +595,30 @@ mod tests {
         vec.clear();
         assert_eq!(vec.len(), 0);
         assert_eq!(vec[..], &[]);
+    }
+
+    #[test]
+    fn test_vector_shrink_to_fit() {
+        let vec: Vector<i32> = Vector::new();
+        defer vec.free();
+
+        // Nothing was allocated, so there is nothing to free.
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 0);
+
+        vec.reserve(10);
+        vec.push(1);
+        vec.push(2);
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 2);
+        assert_eq!(vec[..], &[1, 2]);
+
+        vec.clear();
+        vec.shrink_to_fit();
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 0);
+        vec.push(3);
+        assert_eq!(vec[..], &[3]);
     }
 
     #[test]

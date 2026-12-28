@@ -174,7 +174,8 @@ impl slice {
 
     /// Allocates an array of specified size on the heap.
     ///
-    /// The values are not initialized.
+    /// The values are not initialized. Nothing is allocated for a length of 0, the result is
+    /// [empty] then (which [free] accepts).
     ///
     /// ## Example
     /// ```
@@ -190,6 +191,8 @@ impl slice {
     fn alloc<T>(len: usize) -> &mut [T] {
         let ptr = when typing::is_zero_sized::<T>() {
             dangling::<&mut T>()
+        } else if len == 0 {
+            dangling::<&mut T>()
         } else if runtime::in_const_context() {
             intrinsics::const_alloc::<T>(len)
         } else {
@@ -201,7 +204,7 @@ impl slice {
 
     /// Allocates an array of specified size on the heap.
     ///
-    /// The values are zero-initialized.
+    /// The values are zero-initialized. Nothing is allocated for a length of 0, as with [alloc].
     ///
     /// ## Example
     /// ```
@@ -214,6 +217,8 @@ impl slice {
     /// ```
     fn alloc_zeroed<T>(len: usize) -> &mut [T] {
         let ptr = when typing::matches::<T, builtins::ZeroSized>() {
+            dangling::<&mut T>()
+        } else if len == 0 {
             dangling::<&mut T>()
         } else if runtime::in_const_context() {
             let ptr = intrinsics::const_alloc::<T>(len);
@@ -234,6 +239,9 @@ impl slice {
     /// If the new size is larger than the old size, the new elements are
     /// uninitialized.
     ///
+    /// The original array can be [empty], which allocates a new one, and a new size of 0 frees the
+    /// original array and returns [empty].
+    ///
     /// ## Example
     /// ```
     /// use std::mem::slice;
@@ -250,11 +258,16 @@ impl slice {
     /// assert_eq!(v, &[1, 2, 3]);
     /// ```
     fn realloc<T>(slice: &mut [T], len: usize) -> &mut [T] {
-        let ptr = when slice[0] is builtins::ZeroSized {
+        let ptr = when *slice._ptr is builtins::ZeroSized {
+            dangling::<&mut T>()
+        } else if slice.len() == 0 {
+            return alloc::<T>(len);
+        } else if len == 0 {
+            slice.free();
             dangling::<&mut T>()
         } else if runtime::in_const_context() {
             let new = intrinsics::const_alloc::<T>(len);
-            slice.copy_to_nonoverlapping(new);
+            copy_nonoverlapping(slice._ptr, new, cmp::min(slice.len(), len));
             slice.free();
             new
         } else {
@@ -567,9 +580,24 @@ impl slice {
 
     /// Frees the slice.
     ///
-    /// This requires that the slice was allocated with `alloc` or `alloc_zeroed`.
+    /// This requires that the slice was allocated with [alloc], [alloc_zeroed] or [realloc], or that
+    /// it is empty: nothing is done then, since nothing was allocated.
+    ///
+    /// The slice has to be the one that was returned: if it is only a part of it, the behavior is
+    /// undefined, and if the part is empty, the memory is not freed.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::mem::slice;
+    ///
+    /// let nothing: &mut [i32] = slice::empty();
+    /// nothing.free();
+    /// ```
     fn free<T>(a: &mut [T]) {
         when !(*a._ptr is builtins::ZeroSized) {
+            if a.len() == 0 {
+                return;
+            }
             if runtime::in_const_context() {
                 intrinsics::const_free::<T>(a._ptr);
             } else {
@@ -1735,6 +1763,46 @@ mod tests {
             assert_eq!(a, &[0,0,0,0,0,0,0,0,0,0]);
             a.free();
         });
+    }
+
+    fn check_empty_slices() -> bool {
+        let nothing: &mut [i32] = slice::empty();
+        nothing.free();
+
+        let a = slice::alloc::<i32>(0);
+        assert!(a.is_empty());
+        a.free();
+        a = slice::alloc_zeroed(0);
+        assert!(a.is_empty());
+
+        // From nothing to something, larger, smaller and back.
+        a = a.realloc(0).realloc(2);
+        a[0] = 1;
+        a[1] = 2;
+        a = a.realloc(3);
+        a[2] = 3;
+        a = a.realloc(1);
+        assert!(a.len() == 1 && a[0] == 1);
+        a = a.realloc(0);
+        assert!(a.is_empty());
+        a.free();
+
+        let zst = slice::alloc::<()>(0).realloc(3);
+        assert_eq!(zst.len(), 3);
+        zst = zst.realloc(0);
+        assert_eq!(zst.len(), 0);
+        zst.free();
+        true
+    }
+
+    #[test]
+    fn test_empty_slices() {
+        assert!(check_empty_slices());
+        assert!(runtime::const_eval!(check_empty_slices()));
+        // Nothing was allocated.
+        assert_eq!(slice::alloc::<i32>(0).as_ptr(), dangling());
+        assert_eq!(slice::alloc_zeroed::<i32>(0).as_ptr(), dangling());
+        assert_eq!(slice::alloc::<i32>(1).realloc(0).as_ptr(), dangling());
     }
 
     #[test]
