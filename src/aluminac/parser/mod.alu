@@ -806,28 +806,41 @@ fn collect_macros(ctx: &mut ParseContext) {
     p2.process_macros();
 }
 
-/// Every file sees the macros of all files (by id, and by name as a
-/// fallback; the first file's wins for a name defined in several).
-fn share_macros(contexts: &mut [ParseContext]) {
-    let defs: HashMap<usize, MacroEntry> = HashMap::new();
-    defer defs.free();
-    let names: HashMap<&[u8], usize> = HashMap::new();
-    defer names.free();
-    for ctx in contexts.iter_ref() {
-        for pair in ctx.macro_defs {
-            if !defs.contains(&pair.0) { defs.insert(pair.0, pair.1); }
+/// The macros of all files.
+struct MacroTable {
+    defs: HashMap<usize, MacroEntry>,
+    names: HashMap<&[u8], usize>,
+}
+
+impl MacroTable {
+    fn new() -> MacroTable {
+        MacroTable { defs: HashMap::new(), names: HashMap::new() }
+    }
+
+    /// Every file sees the macros of all files, those parsed earlier too (by id, and by name as a
+    /// fallback; the first file's wins for a name defined in several).
+    fn share(self: &mut MacroTable, contexts: &mut [ParseContext]) {
+        for ctx in contexts.iter_ref() {
+            for pair in ctx.macro_defs {
+                if !self.defs.contains(&pair.0) { self.defs.insert(pair.0, pair.1); }
+            }
+            for pair in ctx.macro_name_to_id {
+                if !self.names.contains(&pair.0) { self.names.insert(pair.0, pair.1); }
+            }
         }
-        for pair in ctx.macro_name_to_id {
-            if !names.contains(&pair.0) { names.insert(pair.0, pair.1); }
+        for ctx in contexts.iter_mut() {
+            for pair in self.defs {
+                if !ctx.macro_defs.contains(&pair.0) { ctx.macro_defs.insert(pair.0, pair.1); }
+            }
+            for pair in self.names {
+                if !ctx.macro_name_to_id.contains(&pair.0) { ctx.macro_name_to_id.insert(pair.0, pair.1); }
+            }
         }
     }
-    for ctx in contexts.iter_mut() {
-        for pair in defs {
-            if !ctx.macro_defs.contains(&pair.0) { ctx.macro_defs.insert(pair.0, pair.1); }
-        }
-        for pair in names {
-            if !ctx.macro_name_to_id.contains(&pair.0) { ctx.macro_name_to_id.insert(pair.0, pair.1); }
-        }
+
+    fn free(self: &mut MacroTable) {
+        self.defs.free();
+        self.names.free();
     }
 }
 

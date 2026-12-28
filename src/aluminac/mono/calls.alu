@@ -531,6 +531,7 @@ fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
         return Option::none();
     }
     let proto_method = proto_method_def.unwrap();
+    self.trace_method(expr, proto_method);
     // (Its first parameter is the receiver.)
     let params = proto_method.params.len() - 1;
     if expr.args().len() != params {
@@ -865,6 +866,7 @@ fn infer_type_args(self: &mut Mono, def: &FnDef, args: &[&Expr]) -> &[&IrTy] {
 fn try_ufcs_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr, fn_id: Id) -> Option<&IrExpr> {
     let fn_def = self.ctx.fn_defs.get(&fn_id._value);
     let def = fn_def?;
+    self.trace_method(expr, def);
 
     let total_args = 1usize + expr.args().len();
     // (What is missing may be what the type arguments follow from.)
@@ -928,6 +930,13 @@ fn try_ufcs_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr, fn_id: Id) -> Op
 }
 
 // Try to resolve a method call: obj.method(args) -> Type::method(&obj, args)
+/// Note which function a call `receiver.method(...)` leads to.
+fn trace_method(self: &mut Mono, call: &Expr, method: &FnDef) {
+    if self.ctx.scopes.trace.is_some() {
+        self.ctx.scopes.trace.unwrap().add_method(call.lhs().span, method);
+    }
+}
+
 fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
     // expr is ExprTag::Call, expr.lhs is ExprTag::FieldAccess
     let field_expr = expr.lhs();
@@ -989,6 +998,7 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
     // Look up the FnDef
     let fn_def = self.ctx.fn_defs.get(&fn_id._value);
     let def = fn_def?;
+    self.trace_method(expr, def);
 
     let caller_types = self.enter_type(resolved_ty);
 

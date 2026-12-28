@@ -1,0 +1,71 @@
+// What becomes of a program's source code as it is compiled
+//
+// Tools that work with source code (see `analysis`) have questions that the compiler has the answers
+// to, but does not keep: which names there are at some place, what type an expression has, or which
+// method is called. If a `ScopeArena` has a `Trace`, they are kept there.
+
+use aluminac::ast::{Span, FnDef};
+use aluminac::ir::IrTy;
+use aluminac::scope::NamedItem;
+use std::collections::{HashMap, Vector};
+
+struct Trace {
+    /// Only for this file and those after it, i.e. not for the standard library.
+    first_file: u32,
+    /// The code that each scope is the innermost one for, apart from the scopes in it.
+    scopes: Vector<(Span, u32)>,
+    /// All that was declared, and in which scope. (The scope itself has only the last of several
+    /// variables that have the same name.)
+    declared: Vector<(u32, NamedItem)>,
+    /// The types of expressions, by where they start and end. In something generic, this is
+    /// what they are in the first instance of it.
+    types: HashMap<(u32, u32), &IrTy>,
+    /// The types of variables and parameters, by ID.
+    variables: HashMap<usize, &IrTy>,
+    /// The methods that are called in `x.method(...)`, by where the name ends.
+    methods: HashMap<u32, &FnDef>,
+}
+
+impl Trace {
+    fn new(first_file: u32) -> Trace {
+        Trace {
+            first_file: first_file,
+            scopes: Vector::new(),
+            declared: Vector::new(),
+            types: HashMap::new(),
+            variables: HashMap::new(),
+            methods: HashMap::new(),
+        }
+    }
+
+    /// Whether code is as it was written in one of the files (and not from a macro).
+    fn covers(self: &Trace, span: Span) -> bool {
+        span.file_id >= self.first_file && span.expansion == 0 && !span.is_empty()
+    }
+
+    fn add_type(self: &mut Trace, span: Span, ty: &IrTy) {
+        if self.covers(span) && !self.types.contains(&(span.start, span.end)) {
+            self.types.insert((span.start, span.end), ty);
+        }
+    }
+
+    fn add_variable(self: &mut Trace, id: usize, ty: &IrTy) {
+        if !self.variables.contains(&id) {
+            self.variables.insert(id, ty);
+        }
+    }
+
+    fn add_method(self: &mut Trace, name: Span, method: &FnDef) {
+        if self.covers(name) && !self.methods.contains(&name.end) {
+            self.methods.insert(name.end, method);
+        }
+    }
+
+    fn free(self: &mut Trace) {
+        self.scopes.free();
+        self.declared.free();
+        self.types.free();
+        self.variables.free();
+        self.methods.free();
+    }
+}

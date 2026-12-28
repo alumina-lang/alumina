@@ -898,6 +898,72 @@ impl MonoCtx {
             }
         }
     }
+
+    /// Lower all that the program consists of: what is reachable from `main` (or the tests), and
+    /// with `check_all` also what the program does not use, to find the errors in it.
+    fn lower_program(self: &mut MonoCtx, test_mode: bool, check_all: bool) {
+        self.check_self_confusion();
+        if check_all {
+            self.find_method_parents();
+        }
+
+        // Find all root items (exported functions, main, statics)
+        // In test mode, also include #[test] functions
+        for item in self.items.iter_ref() {
+            let is_root = item.attributes().iter().any(|=test_mode, a: Attribute| -> bool {
+                switch a.tag {
+                    AttrTag::Export => true,
+                    AttrTag::Main => !test_mode,
+                    AttrTag::Test, AttrTag::TestMain => test_mode,
+                    _ => false,
+                }
+            });
+            // (`const _` is there to be evaluated.)
+            if is_root || item.tag == ItemTag::Static && item.static_def().is_const && item.static_def().name == "_" {
+                self.lower_item(item);
+            }
+        }
+
+        // The program's entry point, as in alumina-boot: the sysroot's
+        // `#[lang(entrypoint_glue)]` function instantiated for the user's `main`
+        // (the test runner's `#[test_main]` in test mode). It is `#[export]`ed
+        // as the C `main`, converts argv, initializes threading, etc. Without a
+        // sysroot, codegen falls back to a minimal C `main` wrapper.
+        let entry_attr = if test_mode { AttrTag::TestMain } else { AttrTag::Main };
+        let glue_def = self.get_lang_item("entrypoint_glue")
+            .and_then(|=self, id: usize| -> Option<&FnDef> { self.fn_defs.get(&id) });
+        if glue_def.is_some() {
+            for item in self.items {
+                if item.tag != ItemTag::Function {
+                    continue;
+                }
+                let fn_def = item.fn_def();
+                if fn_def.body.is_none() || !fn_def.attributes.iter().any(|&entry_attr, a: Attribute| -> bool { a.tag == entry_attr }) {
+                    continue;
+                }
+                let mono = Mono::new(self);
+                let main_idx = mono.mono_function(fn_def, &[]);
+                let main_ref = IrFnRef { id: self.ir_functions[main_idx].id, mangled_name: self.ir_functions[main_idx].mangled_name };
+                let main_ty = self.make_fn_ty(main_ref);
+                // (What is wrong with `main` is reported there.)
+                mono.type_span = fn_def.span;
+                mono.mono_function(glue_def.unwrap(), &[main_ty]);
+                mono.free();
+                break;
+            }
+        }
+
+        // (After what the program uses, so that this is the same as without.)
+        if check_all {
+            for item in self.items.iter_ref() {
+                if self.is_checked_alone(item) {
+                    self.lower_item(item);
+                }
+            }
+        }
+
+        self.emit_static_initializer();
+    }
 }
 
 // ============================================================
@@ -916,67 +982,7 @@ fn monomorphize(
     const_eval_limits: const_eval::Limits,
 ) -> CompilationUnit {
     let ctx = MonoCtx::new(arena, scopes, id_gen, diag, items, const_eval_limits);
-    ctx.check_self_confusion();
-    if check_all {
-        ctx.find_method_parents();
-    }
-
-    // Find all root items (exported functions, main, statics)
-    // In test mode, also include #[test] functions
-    for item in items.iter_ref() {
-        let is_root = item.attributes().iter().any(|=test_mode, a: Attribute| -> bool {
-            switch a.tag {
-                AttrTag::Export => true,
-                AttrTag::Main => !test_mode,
-                AttrTag::Test, AttrTag::TestMain => test_mode,
-                _ => false,
-            }
-        });
-        // (`const _` is there to be evaluated.)
-        if is_root || item.tag == ItemTag::Static && item.static_def().is_const && item.static_def().name == "_" {
-            ctx.lower_item(item);
-        }
-    }
-
-    // The program's entry point, as in alumina-boot: the sysroot's
-    // `#[lang(entrypoint_glue)]` function instantiated for the user's `main`
-    // (the test runner's `#[test_main]` in test mode). It is `#[export]`ed
-    // as the C `main`, converts argv, initializes threading, etc. Without a
-    // sysroot, codegen falls back to a minimal C `main` wrapper.
-    let entry_attr = if test_mode { AttrTag::TestMain } else { AttrTag::Main };
-    let glue_def = ctx.get_lang_item("entrypoint_glue")
-        .and_then(|&ctx, id: usize| -> Option<&FnDef> { ctx.fn_defs.get(&id) });
-    if glue_def.is_some() {
-        for item in items {
-            if item.tag != ItemTag::Function {
-                continue;
-            }
-            let fn_def = item.fn_def();
-            if fn_def.body.is_none() || !fn_def.attributes.iter().any(|&entry_attr, a: Attribute| -> bool { a.tag == entry_attr }) {
-                continue;
-            }
-            let mono = Mono::new(&ctx);
-            let main_idx = mono.mono_function(fn_def, &[]);
-            let main_ref = IrFnRef { id: ctx.ir_functions[main_idx].id, mangled_name: ctx.ir_functions[main_idx].mangled_name };
-            let main_ty = ctx.make_fn_ty(main_ref);
-            // (What is wrong with `main` is reported there.)
-            mono.type_span = fn_def.span;
-            mono.mono_function(glue_def.unwrap(), &[main_ty]);
-            mono.free();
-            break;
-        }
-    }
-
-    // (After what the program uses, so that this is the same as without.)
-    if check_all {
-        for item in items.iter_ref() {
-            if ctx.is_checked_alone(item) {
-                ctx.lower_item(item);
-            }
-        }
-    }
-
-    ctx.emit_static_initializer();
+    ctx.lower_program(test_mode, check_all);
 
     // Build compilation unit
     let cu = CompilationUnit {
