@@ -59,6 +59,12 @@ type Ioctl = c_int;
 #[cfg(target_os = "android")]
 type __CPU_BITTYPE = c_ulong;
 #[cfg(target_env = "gnu")]
+type __SI_BAND_TYPE = c_long;
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+type __be16 = __u16;
+#[cfg(target_os = "macos")]
+type __darwin_pthread_t = &mut _opaque_pthread_t;
+#[cfg(target_env = "gnu")]
 type __fsword_t = i64;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl")))]
 type __int128 = i128;
@@ -140,7 +146,10 @@ type c_ushort = u16;
 #[cfg(target_os = "linux")]
 {
     type can_err_mask_t = u32;
+    type can_state = c_uint;
     type canid_t = u32;
+    type cap_user_data_t = &mut __user_cap_data_struct;
+    type cap_user_header_t = &mut __user_cap_header_struct;
 }
 type cc_t = c_uchar;
 #[cfg(target_os = "macos")]
@@ -179,10 +188,11 @@ type fsblkcnt_t = c_ulong;
 #[cfg(target_env = "gnu")]
 type fsblkcnt_t = u64;
 #[cfg(target_env = "musl")]
-{
-    type fsblkcnt_t = c_ulonglong;
-    type fsfilcnt64_t = c_ulonglong;
-}
+type fsblkcnt_t = c_ulonglong;
+#[cfg(target_os = "linux")]
+type fsconfig_command = CEnumRepr;
+#[cfg(target_env = "musl")]
+type fsfilcnt64_t = c_ulonglong;
 #[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 type fsfilcnt64_t = c_ulong;
 #[cfg(target_os = "macos")]
@@ -364,7 +374,7 @@ type pthread_rwlockattr_t = c_long;
 #[cfg(target_os = "linux")]
 type pthread_spinlock_t = c_int;
 #[cfg(target_os = "macos")]
-type pthread_t = uintptr_t;
+type pthread_t = __darwin_pthread_t;
 #[cfg(target_os = "android")]
 type pthread_t = c_long;
 #[cfg(target_env = "gnu")]
@@ -413,6 +423,8 @@ type sctp_assoc_t = __s32;
 type shmatt_t = u64;
 #[cfg(target_env = "musl")]
 type shmatt_t = c_ulong;
+#[cfg(target_os = "macos")]
+type sig_t = fn(c_int);
 type sighandler_t = size_t;
 #[cfg(target_os = "macos")]
 type sigset_t = u32;
@@ -526,10 +538,14 @@ type wchar_t = c_int;
 
 enum DIR {}
 enum FILE {}
+#[cfg(target_os = "macos")]
+enum _opaque_pthread_t {}
 #[cfg(target_env = "musl")]
 enum fpos64_t {}
 #[cfg(not(target_env = "gnu"))]
 enum fpos_t {}
+#[cfg(target_os = "android")]
+enum prop_info {}
 enum timezone {}
 
 struct Dl_info {
@@ -651,9 +667,98 @@ struct Elf64_Phdr {
         st_value: Elf64_Addr,
         st_size: Elf64_Xword,
     }
-    struct __c_anonymous__kernel_fsid_t {
-        val: [c_int; 2],
+}
+#[cfg(target_env = "gnu")]
+struct __SI_CLOCK_T {
+    _0: clock_t,
+}
+#[cfg(target_env = "musl")]
+{
+    struct __c_anonymous___first___addr_band {
+        si_lower: &mut c_void,
+        si_upper: &mut c_void,
     }
+    struct __c_anonymous___first___piduid {
+        si_pid: pid_t,
+        si_uid: uid_t,
+    }
+    struct __c_anonymous___first___timer {
+        si_timerid: c_int,
+        si_overrun: c_int,
+    }
+    struct __c_anonymous___second___sigchld {
+        si_status: c_int,
+        si_utime: clock_t,
+        si_stime: clock_t,
+    }
+    struct __c_anonymous___si_fields___si_common {
+        __first: __c_anonymous___si_common___first,
+        __second: __c_anonymous___si_common___second,
+    }
+    struct __c_anonymous___si_fields___sigfault {
+        si_addr: &mut c_void,
+        si_addr_lsb: c_short,
+        __first: __c_anonymous___sigfault___first,
+    }
+    struct __c_anonymous___si_fields___sigpoll {
+        si_band: c_long,
+        si_fd: c_int,
+    }
+    struct __c_anonymous___si_fields___sigsys {
+        si_call_addr: &mut c_void,
+        si_syscall: c_int,
+        si_arch: c_uint,
+    }
+}
+#[cfg(target_env = "gnu")]
+struct __c_anonymous__bounds__addr_bnd {
+    _lower: &mut c_void,
+    _upper: &mut c_void,
+}
+#[cfg(target_os = "linux")]
+struct __c_anonymous__kernel_fsid_t {
+    val: [c_int; 2],
+}
+#[cfg(target_env = "gnu")]
+{
+    struct __c_anonymous__si_fields__kill {
+        si_pid: pid_t,
+        si_uid: uid_t,
+    }
+    struct __c_anonymous__si_fields__rt {
+        si_pid: pid_t,
+        si_uid: uid_t,
+        si_sigval: sigval,
+    }
+    struct __c_anonymous__si_fields__sigchld {
+        si_pid: pid_t,
+        si_uid: uid_t,
+        si_status: c_int,
+        si_utime: __SI_CLOCK_T,
+        si_stime: __SI_CLOCK_T,
+    }
+    struct __c_anonymous__si_fields__sigfault {
+        si_addr: &mut c_void,
+        si_addr_lsb: c_short,
+        _bounds: __c_anonymous__sigfault__bounds,
+    }
+    struct __c_anonymous__si_fields__sigpoll {
+        si_band: __SI_BAND_TYPE,
+        si_fd: c_int,
+    }
+    struct __c_anonymous__si_fields__sigsys {
+        _call_addr: &mut c_void,
+        _syscall: c_int,
+        _arch: c_uint,
+    }
+    struct __c_anonymous__si_fields__timer {
+        si_tid: c_int,
+        si_overrun: c_int,
+        si_sigval: sigval,
+    }
+}
+#[cfg(target_os = "linux")]
+{
     struct __c_anonymous_elf32_rel {
         r_offset: Elf32_Addr,
         r_info: Elf32_Word,
@@ -689,13 +794,14 @@ struct __c_anonymous_ifru_map {
         args: [__u64; 6],
     }
     struct __c_anonymous_ptrace_syscall_info_exit {
-        sval: __s64,
+        rval: __s64,
         is_error: __u8,
     }
     struct __c_anonymous_ptrace_syscall_info_seccomp {
         nr: __u64,
         args: [__u64; 6],
         ret_data: __u32,
+        reserved2: __u32,
     }
 }
 #[cfg(not(target_os = "macos"))]
@@ -723,7 +829,7 @@ struct __c_anonymous_sigev_thread {
         __exception: u32,
     }
     struct __darwin_arm_neon_state64 {
-        __v: [__uint128_t; 32],
+        __v: [u128; 32],
         __fpsr: u32,
         __fpcr: u32,
     }
@@ -859,17 +965,37 @@ struct __fsid_t {
         __f: [c_uint; 32],
         __fcsr: c_uint,
     }
-    #[align(16)]
-    struct __riscv_mc_q_ext_state {
-        __f: [c_ulonglong; 64],
-        __fcsr: c_uint,
-        __glibc_reserved: [c_uint; 3],
-    }
+}
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
+#[align(16)]
+struct __riscv_mc_q_ext_state {
+    __f: [c_ulonglong; 64],
+    __fcsr: c_uint,
+    __glibc_reserved: [c_uint; 3],
+}
+#[cfg(all(target_arch = "riscv64", target_env = "musl"))]
+#[align(16)]
+struct __riscv_mc_q_ext_state {
+    __f: [c_ulonglong; 64],
+    __fcsr: c_uint,
+    __reserved: [c_uint; 3],
 }
 #[cfg(target_env = "gnu")]
 struct __timeval {
     tv_sec: i32,
     tv_usec: i32,
+}
+#[cfg(target_os = "linux")]
+{
+    struct __user_cap_data_struct {
+        effective: __u32,
+        permitted: __u32,
+        inheritable: __u32,
+    }
+    struct __user_cap_header_struct {
+        version: __u32,
+        pid: c_int,
+    }
 }
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 {
@@ -1038,14 +1164,71 @@ struct arphdr {
     }
 }
 #[cfg(target_os = "macos")]
-struct bpf_hdr {
-    bh_tstamp: timeval32,
-    bh_caplen: u32,
-    bh_datalen: u32,
-    bh_hdrlen: c_ushort,
+{
+    #[packed(4)]
+    struct bpf_dltlist {
+        bfl_len: u32,
+        bfl_u: __c_anonymous_bfl_u,
+    }
+    struct bpf_hdr {
+        bh_tstamp: timeval32,
+        bh_caplen: u32,
+        bh_datalen: u32,
+        bh_hdrlen: c_ushort,
+    }
+    struct bpf_insn {
+        code: c_ushort,
+        jt: c_uchar,
+        jf: c_uchar,
+        k: u32,
+    }
+    struct bpf_program {
+        bf_len: c_uint,
+        bf_insns: &mut bpf_insn,
+    }
 }
 #[cfg(target_os = "linux")]
 {
+    struct can_berr_counter {
+        txerr: u16,
+        rxerr: u16,
+    }
+    struct can_bittiming {
+        bitrate: u32,
+        sample_point: u32,
+        tq: u32,
+        prop_seg: u32,
+        phase_seg1: u32,
+        phase_seg2: u32,
+        sjw: u32,
+        brp: u32,
+    }
+    struct can_bittiming_const {
+        name: [c_char; 16],
+        tseg1_min: u32,
+        tseg1_max: u32,
+        tseg2_min: u32,
+        tseg2_max: u32,
+        sjw_max: u32,
+        brp_min: u32,
+        brp_max: u32,
+        brp_inc: u32,
+    }
+    struct can_clock {
+        freq: u32,
+    }
+    struct can_ctrlmode {
+        mask: u32,
+        flags: u32,
+    }
+    struct can_device_stats {
+        bus_error: u32,
+        error_warning: u32,
+        error_passive: u32,
+        bus_off: u32,
+        arbitration_lost: u32,
+        restarts: u32,
+    }
     struct can_filter {
         can_id: canid_t,
         can_mask: canid_t,
@@ -1215,7 +1398,13 @@ struct dqblk {
     dqb_itime: u64,
     dqb_valid: u32,
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+struct epoll_event {
+    events: u32,
+    data: epoll_data,
+}
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[packed(1)]
 struct epoll_event {
     events: u32,
     data: epoll_data,
@@ -1226,6 +1415,13 @@ struct epoll_params {
     busy_poll_budget: u16,
     prefer_busy_poll: u8,
     __pad: u8,
+}
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[packed(1)]
+struct ethhdr {
+    h_dest: [c_uchar; 6],
+    h_source: [c_uchar; 6],
+    h_proto: __be16,
 }
 #[cfg(target_os = "android")]
 struct exit_status {
@@ -1286,9 +1482,9 @@ struct fanotify_event_metadata {
         response: __u32,
     }
     struct fanout_args {
-        id: __u16,
-        type_flags: __u16,
-        max_num_members: __u32,
+        id: u16,
+        type_flags: u16,
+        max_num_members: u32,
     }
 }
 #[cfg(target_os = "macos")]
@@ -1359,6 +1555,12 @@ struct fd_set {
         src_length: __u64,
         dest_offset: __u64,
     }
+}
+#[cfg(target_os = "linux")]
+struct file_handle {
+    handle_bytes: c_uint,
+    handle_type: c_int,
+    f_handle: [c_uchar; 0],
 }
 #[cfg(target_os = "android")]
 struct flock64 {
@@ -1434,16 +1636,68 @@ struct fsid_t {
         fst_length: off_t,
         fst_bytesalloc: off_t,
     }
-    struct ftrimactivefile_t {
-        fta_offset: off_t,
-        fta_length: off_t,
+}
+#[cfg(target_os = "linux")]
+{
+    struct fsverity_descriptor {
+        version: __u8,
+        hash_algorithm: __u8,
+        log_blocksize: __u8,
+        salt_size: __u8,
+        __reserved_0x04: __u32,
+        data_size: __u64,
+        root_hash: [__u8; 64],
+        salt: [__u8; 32],
+        __reserved: [__u8; 144],
+    }
+    struct fsverity_digest {
+        digest_algorithm: __u16,
+        digest_size: __u16,
+        digest: [__u8; 0],
+    }
+    struct fsverity_enable_arg {
+        version: __u32,
+        hash_algorithm: __u32,
+        block_size: __u32,
+        salt_size: __u32,
+        salt_ptr: __u64,
+        sig_size: __u32,
+        __reserved1: __u32,
+        sig_ptr: __u64,
+        __reserved2: [__u64; 11],
+    }
+    struct fsverity_formatted_digest {
+        magic: [c_char; 8],
+        digest_algorithm: __u16,
+        digest_size: __u16,
+        digest: [__u8; 0],
+    }
+    struct fsverity_read_metadata_arg {
+        metadata_type: __u64,
+        offset: __u64,
+        length: __u64,
+        buf_ptr: __u64,
+        __reserved: __u64,
     }
 }
+#[cfg(target_os = "macos")]
+struct ftrimactivefile_t {
+    fta_offset: off_t,
+    fta_length: off_t,
+}
 #[cfg(not(target_os = "macos"))]
-struct genlmsghdr {
-    cmd: u8,
-    version: u8,
-    reserved: u16,
+{
+    struct futex_waitv {
+        val: __u64,
+        uaddr: __u64,
+        flags: __u32,
+        __reserved: __u32,
+    }
+    struct genlmsghdr {
+        cmd: u8,
+        version: u8,
+        reserved: u16,
+    }
 }
 #[cfg(target_env = "gnu")]
 struct glob64_t {
@@ -1490,6 +1744,30 @@ struct group {
     gr_mem: &mut &mut c_char,
 }
 #[cfg(target_os = "macos")]
+#[packed(4)]
+struct group_req {
+    gr_interface: u32,
+    gr_group: sockaddr_storage,
+}
+#[cfg(not(target_os = "macos"))]
+struct group_req {
+    gr_interface: u32,
+    gr_group: sockaddr_storage,
+}
+#[cfg(target_os = "macos")]
+#[packed(4)]
+struct group_source_req {
+    gsr_interface: u32,
+    gsr_group: sockaddr_storage,
+    gsr_source: sockaddr_storage,
+}
+#[cfg(not(target_os = "macos"))]
+struct group_source_req {
+    gsr_interface: u32,
+    gsr_group: sockaddr_storage,
+    gsr_source: sockaddr_storage,
+}
+#[cfg(target_os = "macos")]
 struct host_cpu_load_info {
     cpu_ticks: [natural_t; 4],
 }
@@ -1505,6 +1783,9 @@ struct hwtstamp_config {
     flags: c_int,
     tx_type: c_int,
     rx_filter: c_int,
+}
+struct icmp6_filter {
+    icmp6_filt: [u32; 8],
 }
 #[cfg(target_os = "macos")]
 {
@@ -1575,6 +1856,7 @@ struct hwtstamp_config {
         ifi_reserved1: u32,
         ifi_reserved2: u32,
     }
+    #[packed(4)]
     struct if_data64 {
         ifi_type: c_uchar,
         ifi_typelen: c_uchar,
@@ -1611,6 +1893,7 @@ struct hwtstamp_config {
         ifm_index: c_ushort,
         ifm_data: if_data,
     }
+    #[packed(4)]
     struct if_msghdr2 {
         ifm_msglen: c_ushort,
         ifm_version: c_uchar,
@@ -1630,25 +1913,32 @@ struct if_nameindex_t {
     if_name: &mut c_char,
 }
 #[cfg(target_os = "macos")]
-{
-    struct ifa_msghdr {
-        ifam_msglen: c_ushort,
-        ifam_version: c_uchar,
-        ifam_type: c_uchar,
-        ifam_addrs: c_int,
-        ifam_flags: c_int,
-        ifam_index: c_ushort,
-        ifam_metric: c_int,
-    }
-    struct ifaddrs {
-        ifa_next: &mut ifaddrs,
-        ifa_name: &mut c_char,
-        ifa_flags: c_uint,
-        ifa_addr: &mut sockaddr,
-        ifa_netmask: &mut sockaddr,
-        ifa_dstaddr: &mut sockaddr,
-        ifa_data: &mut c_void,
-    }
+struct ifa_msghdr {
+    ifam_msglen: c_ushort,
+    ifam_version: c_uchar,
+    ifam_type: c_uchar,
+    ifam_addrs: c_int,
+    ifam_flags: c_int,
+    ifam_index: c_ushort,
+    ifam_metric: c_int,
+}
+#[cfg(target_os = "linux")]
+struct ifaddrmsg {
+    ifa_family: u8,
+    ifa_prefixlen: u8,
+    ifa_flags: u8,
+    ifa_scope: u8,
+    ifa_index: u32,
+}
+#[cfg(target_os = "macos")]
+struct ifaddrs {
+    ifa_next: &mut ifaddrs,
+    ifa_name: &mut c_char,
+    ifa_flags: c_uint,
+    ifa_addr: &mut sockaddr,
+    ifa_netmask: &mut sockaddr,
+    ifa_dstaddr: &mut sockaddr,
+    ifa_data: &mut c_void,
 }
 #[cfg(not(target_os = "macos"))]
 struct ifaddrs {
@@ -1660,17 +1950,43 @@ struct ifaddrs {
     ifa_ifu: __c_anonymous_ifaddrs_ifa_ifu,
     ifa_data: &mut c_void,
 }
+#[cfg(target_os = "macos")]
+{
+    struct ifaliasreq {
+        ifra_name: [c_char; 16],
+        ifra_addr: sockaddr,
+        ifra_broadaddr: sockaddr,
+        ifra_mask: sockaddr,
+    }
+    #[packed(4)]
+    struct ifconf {
+        ifc_len: c_int,
+        ifc_ifcu: __c_anonymous_ifc_ifcu,
+    }
+}
+#[cfg(not(target_os = "macos"))]
 struct ifconf {
     ifc_len: c_int,
     ifc_ifcu: __c_anonymous_ifc_ifcu,
 }
 #[cfg(target_os = "macos")]
+struct ifdevmtu {
+    ifdm_current: c_int,
+    ifdm_min: c_int,
+    ifdm_max: c_int,
+}
+#[cfg(target_os = "linux")]
+struct ifinfomsg {
+    ifi_family: c_uchar,
+    __ifi_pad: c_uchar,
+    ifi_type: c_ushort,
+    ifi_index: c_int,
+    ifi_flags: c_uint,
+    ifi_change: c_uint,
+}
+#[cfg(target_os = "macos")]
 {
-    struct ifdevmtu {
-        ifdm_current: c_int,
-        ifdm_min: c_int,
-        ifdm_max: c_int,
-    }
+    #[packed(4)]
     struct ifkpi {
         ifk_module_id: c_uint,
         ifk_type: c_uint,
@@ -1744,6 +2060,14 @@ struct in6_addr {
         ia6t_preferred: time_t,
         ia6t_vltime: u32,
         ia6t_pltime: u32,
+    }
+    struct in6_aliasreq {
+        ifra_name: [c_char; 16],
+        ifra_addr: sockaddr_in6,
+        ifra_dstaddr: sockaddr_in6,
+        ifra_prefixmask: sockaddr_in6,
+        ifra_flags: c_int,
+        ifra_lifetime: in6_addrlifetime,
     }
     struct in6_ifreq {
         ifr_name: [c_char; 16],
@@ -1949,7 +2273,7 @@ struct ipc_perm {
     __unused1: c_long,
     __unused2: c_long,
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 struct ipc_perm {
     __key: key_t,
     uid: uid_t,
@@ -1962,6 +2286,18 @@ struct ipc_perm {
     __pad2: c_ushort,
     __unused1: c_ulong,
     __unused2: c_ulong,
+}
+#[cfg(all(target_arch = "riscv64", target_env = "musl"))]
+struct ipc_perm {
+    __key: key_t,
+    uid: uid_t,
+    gid: gid_t,
+    cuid: uid_t,
+    cgid: gid_t,
+    mode: mode_t,
+    __ipc_perm_seq: c_int,
+    __pad1: c_long,
+    __pad2: c_long,
 }
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 struct ipc_perm {
@@ -2175,6 +2511,7 @@ struct itimerval {
         udata: u64,
         ext: [u64; 2],
     }
+    #[packed(4)]
     struct kevent_t {
         ident: uintptr_t,
         filter: i16,
@@ -2254,11 +2591,13 @@ struct linger {
         cmd: u32,
         cmdsize: u32,
     }
+    #[packed(4)]
     struct log2phys {
         l2p_flags: c_uint,
         l2p_contigbytes: off_t,
         l2p_devoffset: off_t,
     }
+    #[packed(4)]
     struct mach_task_basic_info {
         virtual_size: mach_vm_size_t,
         resident_size: mach_vm_size_t,
@@ -2348,7 +2687,7 @@ struct malloc_zone_t {
 struct max_align_t {
     priv_: f64,
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu")))]
 #[align(16)]
 struct max_align_t {
     priv_: [f32; 8],
@@ -2404,6 +2743,29 @@ struct mcontext_t {
 struct mcontext_t {
     gregs: [greg_t; 23],
     __private: [u64; 9],
+}
+#[cfg(target_os = "linux")]
+{
+    struct mmc_ioc_cmd {
+        write_flag: c_int,
+        is_acmd: c_int,
+        opcode: __u32,
+        arg: __u32,
+        response: [__u32; 4],
+        flags: c_uint,
+        blksz: c_uint,
+        blocks: c_uint,
+        postsleep_min_us: c_uint,
+        postsleep_max_us: c_uint,
+        data_timeout_ns: c_uint,
+        cmd_timeout_ms: c_uint,
+        __pad: __u32,
+        data_ptr: __u64,
+    }
+    struct mmc_ioc_multi_cmd {
+        num_of_cmds: __u64,
+        cmds: [mmc_ioc_cmd; 0],
+    }
 }
 #[cfg(not(target_os = "macos"))]
 struct mmsghdr {
@@ -2518,6 +2880,13 @@ struct mstats_t {
     chunks_free: size_t,
     bytes_free: size_t,
 }
+#[cfg(target_os = "linux")]
+struct netent {
+    n_name: &mut c_char,
+    n_aliases: &mut &mut c_char,
+    n_addrtype: c_int,
+    n_net: u32,
+}
 #[cfg(not(target_os = "macos"))]
 {
     struct nl_mmap_hdr {
@@ -2601,6 +2970,12 @@ struct packet_mreq {
     mr_alen: c_ushort,
     mr_address: [c_uchar; 8],
 }
+#[cfg(not(target_os = "macos"))]
+struct page_region {
+    start: __u64,
+    end: __u64,
+    categories: __u64,
+}
 #[cfg(target_os = "macos")]
 struct passwd {
     pw_name: &mut c_char,
@@ -2640,6 +3015,21 @@ struct pidfd_info {
     fsuid: __u32,
     fsgid: __u32,
     exit_code: __s32,
+}
+#[cfg(not(target_os = "macos"))]
+struct pm_scan_arg {
+    size: __u64,
+    flags: __u64,
+    start: __u64,
+    end: __u64,
+    walk_end: __u64,
+    vec: __u64,
+    vec_len: __u64,
+    max_pages: __u64,
+    category_inverted: __u64,
+    category_mask: __u64,
+    category_anyof_mask: __u64,
+    return_mask: __u64,
 }
 struct pollfd {
     fd: c_int,
@@ -2699,9 +3089,51 @@ struct posix_spawnattr_t {
         pbi_start_tvsec: u64,
         pbi_start_tvusec: u64,
     }
+    struct proc_bsdshortinfo {
+        pbsi_pid: u32,
+        pbsi_ppid: u32,
+        pbsi_pgid: u32,
+        pbsi_status: u32,
+        pbsi_comm: [c_char; 16],
+        pbsi_flags: u32,
+        pbsi_uid: uid_t,
+        pbsi_gid: gid_t,
+        pbsi_ruid: uid_t,
+        pbsi_rgid: gid_t,
+        pbsi_svuid: uid_t,
+        pbsi_svgid: gid_t,
+        pbsi_rfu: u32,
+    }
     struct proc_fdinfo {
         proc_fd: i32,
         proc_fdtype: u32,
+    }
+    struct proc_regioninfo {
+        pri_protection: u32,
+        pri_max_protection: u32,
+        pri_inheritance: u32,
+        pri_flags: u32,
+        pri_offset: u64,
+        pri_behavior: u32,
+        pri_user_wired_count: u32,
+        pri_user_tag: u32,
+        pri_pages_resident: u32,
+        pri_pages_shared_now_private: u32,
+        pri_pages_swapped_out: u32,
+        pri_pages_dirtied: u32,
+        pri_ref_count: u32,
+        pri_shadow_depth: u32,
+        pri_share_mode: u32,
+        pri_private_pages_resident: u32,
+        pri_shared_pages_resident: u32,
+        pri_obj_id: u32,
+        pri_depth: u32,
+        pri_address: u64,
+        pri_size: u64,
+    }
+    struct proc_regionwithpathinfo {
+        prp_prinfo: proc_regioninfo,
+        prp_vip: vnode_info_path,
     }
     struct proc_taskallinfo {
         pbsd: proc_bsdinfo,
@@ -2765,11 +3197,23 @@ struct posix_spawnattr_t {
         mach_factor: integer_t,
     }
 }
-#[cfg(target_os = "android")]
-struct prop_info {
-    __name: [c_char; 32],
-    __serial: c_uint,
-    __value: [c_char; 92],
+#[cfg(not(target_os = "macos"))]
+struct procmap_query {
+    size: __u64,
+    query_flags: __u64,
+    query_addr: __u64,
+    vma_start: __u64,
+    vma_end: __u64,
+    vma_flags: __u64,
+    vma_page_size: __u64,
+    vma_offset: __u64,
+    inode: __u64,
+    dev_major: __u32,
+    dev_minor: __u32,
+    vma_name_size: __u32,
+    build_id_size: __u32,
+    vma_name_addr: __u64,
+    build_id_addr: __u64,
 }
 struct protoent {
     p_name: &mut c_char,
@@ -3017,7 +3461,8 @@ struct ptrace_rseq_configuration {
     }
     struct ptrace_syscall_info {
         op: __u8,
-        pad: [__u8; 3],
+        reserved: __u8,
+        flags: __u16,
         arch: __u32,
         instruction_pointer: __u64,
         stack_pointer: __u64,
@@ -3132,22 +3577,28 @@ struct rlimit64 {
     }
 }
 #[cfg(target_os = "linux")]
-struct rtentry {
-    rt_pad1: c_ulong,
-    rt_dst: sockaddr,
-    rt_gateway: sockaddr,
-    rt_genmask: sockaddr,
-    rt_flags: c_ushort,
-    rt_pad2: c_short,
-    rt_pad3: c_ulong,
-    rt_tos: c_uchar,
-    rt_class: c_uchar,
-    rt_pad4: [c_short; 3],
-    rt_metric: c_short,
-    rt_dev: &mut c_char,
-    rt_mtu: c_ulong,
-    rt_window: c_ulong,
-    rt_irtt: c_ushort,
+{
+    struct rtattr {
+        rta_len: c_ushort,
+        rta_type: c_ushort,
+    }
+    struct rtentry {
+        rt_pad1: c_ulong,
+        rt_dst: sockaddr,
+        rt_gateway: sockaddr,
+        rt_genmask: sockaddr,
+        rt_flags: c_ushort,
+        rt_pad2: c_short,
+        rt_pad3: c_ulong,
+        rt_tos: c_uchar,
+        rt_class: c_uchar,
+        rt_pad4: [c_short; 3],
+        rt_metric: c_short,
+        rt_dev: &mut c_char,
+        rt_mtu: c_ulong,
+        rt_window: c_ulong,
+        rt_irtt: c_ushort,
+    }
 }
 #[cfg(not(target_env = "musl"))]
 struct rusage {
@@ -3410,7 +3861,7 @@ struct seccomp_metadata {
     filter_off: __u64,
     flags: __u64,
 }
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 {
     struct seccomp_notif {
         id: __u64,
@@ -3487,6 +3938,7 @@ struct sembuf {
     sem_flg: c_short,
 }
 #[cfg(target_os = "macos")]
+#[packed(4)]
 struct semid_ds {
     sem_perm: ipc_perm,
     sem_base: i32,
@@ -3544,6 +3996,7 @@ struct servent {
         trailers: &mut iovec,
         trl_cnt: c_int,
     }
+    #[packed(4)]
     struct shmid_ds {
         shm_perm: ipc_perm,
         shm_segsz: size_t,
@@ -3608,7 +4061,7 @@ struct shmid_ds {
     __unused4: u64,
     __unused5: u64,
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
 struct sifields_sigchld {
     si_pid: pid_t,
     si_uid: uid_t,
@@ -3618,7 +4071,7 @@ struct sifields_sigchld {
 }
 #[cfg(target_os = "macos")]
 struct sigaction_t {
-    sa_sigaction: sighandler_t,
+    sa_sigaction: sig_t,
     sa_mask: sigset_t,
     sa_flags: c_int,
 }
@@ -3645,33 +4098,24 @@ struct sigevent {
     sigev_notify_attributes: &mut pthread_attr_t,
 }
 #[cfg(not(target_os = "macos"))]
+struct sigevent {
+    sigev_value: sigval,
+    sigev_signo: c_int,
+    sigev_notify: c_int,
+    _sigev_un: __c_anonymous_sigev_un,
+}
+#[cfg(target_os = "android")]
 {
-    struct sigevent {
-        sigev_value: sigval,
-        sigev_signo: c_int,
-        sigev_notify: c_int,
-        _sigev_un: __c_anonymous_sigev_un,
-    }
     struct siginfo_f {
         _siginfo_base: [c_int; 3],
         sifields_: sifields,
     }
-}
-#[cfg(target_env = "musl")]
-struct siginfo_si_value {
-    _si_signo: c_int,
-    _si_errno: c_int,
-    _si_code: c_int,
-    _si_timerid: c_int,
-    _si_overrun: c_int,
-    si_value: sigval,
-}
-#[cfg(not(target_os = "macos"))]
-struct siginfo_sigfault {
-    _si_signo: c_int,
-    _si_errno: c_int,
-    _si_code: c_int,
-    si_addr: &mut c_void,
+    struct siginfo_sigfault {
+        _si_signo: c_int,
+        _si_errno: c_int,
+        _si_code: c_int,
+        si_addr: &mut c_void,
+    }
 }
 #[cfg(target_os = "macos")]
 struct siginfo_t {
@@ -3684,7 +4128,7 @@ struct siginfo_t {
     si_addr: &mut c_void,
     _pad: [usize; 9],
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "android")]
 struct siginfo_t {
     si_signo: c_int,
     si_errno: c_int,
@@ -3692,13 +4136,20 @@ struct siginfo_t {
     _pad: [c_int; 29],
     _align: [usize; 0],
 }
-#[cfg(any(all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(target_env = "gnu")]
 struct siginfo_t {
     si_signo: c_int,
     si_errno: c_int,
     si_code: c_int,
-    _pad: [c_int; 29],
-    _align: [u64; 0],
+    __pad0: c_int,
+    _sifields: __c_anonymous_siginfo_t__si_fields,
+}
+#[cfg(target_env = "musl")]
+struct siginfo_t {
+    si_signo: c_int,
+    si_errno: c_int,
+    si_code: c_int,
+    __si_fields: __c_anonymous_siginfo_t___si_fields,
 }
 #[cfg(target_os = "macos")]
 struct siginfo_timer {
@@ -3711,39 +4162,40 @@ struct siginfo_timer {
     _si_addr: &mut c_void,
     si_value: sigval,
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-struct siginfo_timer {
-    _si_signo: c_int,
-    _si_errno: c_int,
-    _si_code: c_int,
-    _si_tid: c_int,
-    _si_overrun: c_int,
-    si_sigval: sigval,
-}
 #[cfg(target_os = "android")]
-struct signalfd_siginfo {
-    ssi_signo: u32,
-    ssi_errno: i32,
-    ssi_code: i32,
-    ssi_pid: u32,
-    ssi_uid: u32,
-    ssi_fd: i32,
-    ssi_tid: u32,
-    ssi_band: u32,
-    ssi_overrun: u32,
-    ssi_trapno: u32,
-    ssi_status: i32,
-    ssi_int: i32,
-    ssi_ptr: c_ulonglong,
-    ssi_utime: c_ulonglong,
-    ssi_stime: c_ulonglong,
-    ssi_addr: c_ulonglong,
-    ssi_addr_lsb: u16,
-    _pad2: u16,
-    ssi_syscall: i32,
-    ssi_call_addr: u64,
-    ssi_arch: u32,
-    _pad: [u8; 28],
+{
+    struct siginfo_timer {
+        _si_signo: c_int,
+        _si_errno: c_int,
+        _si_code: c_int,
+        _si_tid: c_int,
+        _si_overrun: c_int,
+        si_sigval: sigval,
+    }
+    struct signalfd_siginfo {
+        ssi_signo: u32,
+        ssi_errno: i32,
+        ssi_code: i32,
+        ssi_pid: u32,
+        ssi_uid: u32,
+        ssi_fd: i32,
+        ssi_tid: u32,
+        ssi_band: u32,
+        ssi_overrun: u32,
+        ssi_trapno: u32,
+        ssi_status: i32,
+        ssi_int: i32,
+        ssi_ptr: c_ulonglong,
+        ssi_utime: c_ulonglong,
+        ssi_stime: c_ulonglong,
+        ssi_addr: c_ulonglong,
+        ssi_addr_lsb: u16,
+        _pad2: u16,
+        ssi_syscall: i32,
+        ssi_call_addr: u64,
+        ssi_arch: u32,
+        _pad: [u8; 28],
+    }
 }
 #[cfg(target_os = "linux")]
 struct signalfd_siginfo {
@@ -3902,6 +4354,15 @@ struct sockaddr_inarp {
     sin_tos: c_ushort,
     sin_other: c_ushort,
 }
+#[cfg(target_env = "gnu")]
+struct sockaddr_iucv {
+    siucv_family: sa_family_t,
+    __siucv_port: u16,
+    __siucv_addr: u32,
+    siucv_nodeid: [c_char; 8],
+    siucv_user_id: [c_char; 8],
+    siucv_name: [c_char; 8],
+}
 #[cfg(not(target_os = "macos"))]
 struct sockaddr_ll {
     sll_family: c_ushort,
@@ -3957,6 +4418,7 @@ struct sockaddr_un {
     sun_path: [c_char; 108],
 }
 #[cfg(target_os = "macos")]
+#[packed(1)]
 struct sockaddr_vm {
     svm_len: c_uchar,
     svm_family: sa_family_t,
@@ -4374,7 +4836,7 @@ struct statfs_t {
     f_flags: c_long,
     f_spare: [c_long; 4],
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(target_os = "android")]
 struct statvfs64_t {
     f_bsize: c_ulong,
     f_frsize: c_ulong,
@@ -4388,6 +4850,22 @@ struct statvfs64_t {
     f_flag: c_ulong,
     f_namemax: c_ulong,
     __f_spare: [c_int; 6],
+}
+#[cfg(target_env = "gnu")]
+struct statvfs64_t {
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: c_ulong,
+    f_flag: c_ulong,
+    f_namemax: c_ulong,
+    f_type: c_uint,
+    __f_spare: [c_int; 5],
 }
 #[cfg(target_env = "musl")]
 struct statvfs64_t {
@@ -4403,21 +4881,6 @@ struct statvfs64_t {
     f_flag: c_ulong,
     f_namemax: c_ulong,
     __f_reserved: [c_int; 6],
-}
-#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
-struct statvfs64_t {
-    f_bsize: c_ulong,
-    f_frsize: c_ulong,
-    f_blocks: fsblkcnt64_t,
-    f_bfree: fsblkcnt64_t,
-    f_bavail: fsblkcnt64_t,
-    f_files: fsfilcnt64_t,
-    f_ffree: fsfilcnt64_t,
-    f_favail: fsfilcnt64_t,
-    f_fsid: c_ulong,
-    f_flag: c_ulong,
-    f_namemax: c_ulong,
-    __f_spare: [c_int; 6],
 }
 #[cfg(target_os = "macos")]
 struct statvfs_t {
@@ -4461,7 +4924,8 @@ struct statvfs_t {
     f_fsid: c_ulong,
     f_flag: c_ulong,
     f_namemax: c_ulong,
-    __f_spare: [c_int; 6],
+    f_type: c_uint,
+    __f_spare: [c_int; 5],
 }
 #[cfg(target_env = "musl")]
 struct statvfs_t {
@@ -4478,39 +4942,110 @@ struct statvfs_t {
     f_namemax: c_ulong,
     __f_reserved: [c_int; 6],
 }
+#[cfg(target_os = "android")]
+struct statx_t {
+    stx_mask: __u32,
+    stx_blksize: __u32,
+    stx_attributes: __u64,
+    stx_nlink: __u32,
+    stx_uid: __u32,
+    stx_gid: __u32,
+    stx_mode: __u16,
+    __statx_pad1: [__u16; 1],
+    stx_ino: __u64,
+    stx_size: __u64,
+    stx_blocks: __u64,
+    stx_attributes_mask: __u64,
+    stx_atime: statx_timestamp,
+    stx_btime: statx_timestamp,
+    stx_ctime: statx_timestamp,
+    stx_mtime: statx_timestamp,
+    stx_rdev_major: __u32,
+    stx_rdev_minor: __u32,
+    stx_dev_major: __u32,
+    stx_dev_minor: __u32,
+    stx_mnt_id: __u64,
+    stx_dio_mem_align: __u32,
+    stx_dio_offset_align: __u32,
+    __statx_pad3: [__u64; 12],
+}
+#[cfg(target_env = "gnu")]
+struct statx_t {
+    stx_mask: __u32,
+    stx_blksize: __u32,
+    stx_attributes: __u64,
+    stx_nlink: __u32,
+    stx_uid: __u32,
+    stx_gid: __u32,
+    stx_mode: __u16,
+    __statx_pad1: [__u16; 1],
+    stx_ino: __u64,
+    stx_size: __u64,
+    stx_blocks: __u64,
+    stx_attributes_mask: __u64,
+    stx_atime: statx_timestamp,
+    stx_btime: statx_timestamp,
+    stx_ctime: statx_timestamp,
+    stx_mtime: statx_timestamp,
+    stx_rdev_major: __u32,
+    stx_rdev_minor: __u32,
+    stx_dev_major: __u32,
+    stx_dev_minor: __u32,
+    stx_mnt_id: __u64,
+    stx_dio_mem_align: __u32,
+    stx_dio_offset_align: __u32,
+    stx_subvol: __u64,
+    stx_atomic_write_unit_min: __u32,
+    stx_atomic_write_unit_max: __u32,
+    stx_atomic_write_segments_max: __u32,
+    stx_dio_read_offset_align: __u32,
+    stx_atomic_write_unit_max_opt: __u32,
+    __statx_pad2: [__u32; 1],
+    __statx_pad3: [__u64; 8],
+}
+#[cfg(target_env = "musl")]
+struct statx_t {
+    stx_mask: u32,
+    stx_blksize: u32,
+    stx_attributes: u64,
+    stx_nlink: u32,
+    stx_uid: u32,
+    stx_gid: u32,
+    stx_mode: u16,
+    __statx_pad1: [u16; 1],
+    stx_ino: u64,
+    stx_size: u64,
+    stx_blocks: u64,
+    stx_attributes_mask: u64,
+    stx_atime: statx_timestamp,
+    stx_btime: statx_timestamp,
+    stx_ctime: statx_timestamp,
+    stx_mtime: statx_timestamp,
+    stx_rdev_major: u32,
+    stx_rdev_minor: u32,
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    stx_dio_mem_align: u32,
+    stx_dio_offset_align: u32,
+    stx_subvol: u64,
+    stx_atomic_write_unit_min: u32,
+    stx_atomic_write_unit_max: u32,
+    stx_atomic_write_segments_max: u32,
+    __statx_pad2: [u32; 1],
+    __statx_pad3: [u64; 9],
+}
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-{
-    struct statx_t {
-        stx_mask: __u32,
-        stx_blksize: __u32,
-        stx_attributes: __u64,
-        stx_nlink: __u32,
-        stx_uid: __u32,
-        stx_gid: __u32,
-        stx_mode: __u16,
-        __statx_pad1: [__u16; 1],
-        stx_ino: __u64,
-        stx_size: __u64,
-        stx_blocks: __u64,
-        stx_attributes_mask: __u64,
-        stx_atime: statx_timestamp,
-        stx_btime: statx_timestamp,
-        stx_ctime: statx_timestamp,
-        stx_mtime: statx_timestamp,
-        stx_rdev_major: __u32,
-        stx_rdev_minor: __u32,
-        stx_dev_major: __u32,
-        stx_dev_minor: __u32,
-        stx_mnt_id: __u64,
-        stx_dio_mem_align: __u32,
-        stx_dio_offset_align: __u32,
-        __statx_pad3: [__u64; 12],
-    }
-    struct statx_timestamp {
-        tv_sec: __s64,
-        tv_nsec: __u32,
-        __statx_timestamp_pad1: [__s32; 1],
-    }
+struct statx_timestamp {
+    tv_sec: __s64,
+    tv_nsec: __u32,
+    __statx_timestamp_pad1: [__s32; 1],
+}
+#[cfg(target_env = "musl")]
+struct statx_timestamp {
+    tv_sec: i64,
+    tv_nsec: u32,
+    __statx_timestamp_pad1: [i32; 1],
 }
 #[cfg(target_os = "android")]
 struct sysinfo_t {
@@ -4645,6 +5180,42 @@ struct tcp_info {
     tcpi_rcv_rtt: u32,
     tcpi_rcv_space: u32,
     tcpi_total_retrans: u32,
+    tcpi_pacing_rate: u64,
+    tcpi_max_pacing_rate: u64,
+    tcpi_bytes_acked: u64,
+    tcpi_bytes_received: u64,
+    tcpi_segs_out: u32,
+    tcpi_segs_in: u32,
+    tcpi_notsent_bytes: u32,
+    tcpi_min_rtt: u32,
+    tcpi_data_segs_in: u32,
+    tcpi_data_segs_out: u32,
+    tcpi_delivery_rate: u64,
+    tcpi_busy_time: u64,
+    tcpi_rwnd_limited: u64,
+    tcpi_sndbuf_limited: u64,
+    tcpi_delivered: u32,
+    tcpi_delivered_ce: u32,
+    tcpi_bytes_sent: u64,
+    tcpi_bytes_retrans: u64,
+    tcpi_dsack_dups: u32,
+    tcpi_reord_seen: u32,
+    tcpi_rcv_ooopack: u32,
+    tcpi_snd_wnd: u32,
+    tcpi_rcv_wnd: u32,
+    tcpi_rehash: u32,
+    tcpi_total_rto: u16,
+    tcpi_total_rto_recoveries: u16,
+    tcpi_total_rto_time: u32,
+    tcpi_received_ce: u32,
+    tcpi_delivered_e1_bytes: u32,
+    tcpi_delivered_e0_bytes: u32,
+    tcpi_delivered_ce_bytes: u32,
+    tcpi_received_e1_bytes: u32,
+    tcpi_received_e0_bytes: u32,
+    tcpi_received_ce_bytes: u32,
+    tcpi_accecn_fail_mode: u16,
+    tcpi_accecn_opt_seen: u16,
 }
 #[cfg(target_env = "musl")]
 struct tcp_info {
@@ -5009,45 +5580,45 @@ struct tms {
 #[cfg(target_os = "linux")]
 {
     struct tpacket2_hdr {
-        tp_status: __u32,
-        tp_len: __u32,
-        tp_snaplen: __u32,
-        tp_mac: __u16,
-        tp_net: __u16,
-        tp_sec: __u32,
-        tp_nsec: __u32,
-        tp_vlan_tci: __u16,
-        tp_vlan_tpid: __u16,
-        tp_padding: [__u8; 4],
+        tp_status: u32,
+        tp_len: u32,
+        tp_snaplen: u32,
+        tp_mac: u16,
+        tp_net: u16,
+        tp_sec: u32,
+        tp_nsec: u32,
+        tp_vlan_tci: u16,
+        tp_vlan_tpid: u16,
+        tp_padding: [u8; 4],
     }
     struct tpacket3_hdr {
-        tp_next_offset: __u32,
-        tp_sec: __u32,
-        tp_nsec: __u32,
-        tp_snaplen: __u32,
-        tp_len: __u32,
-        tp_status: __u32,
-        tp_mac: __u16,
-        tp_net: __u16,
+        tp_next_offset: u32,
+        tp_sec: u32,
+        tp_nsec: u32,
+        tp_snaplen: u32,
+        tp_len: u32,
+        tp_status: u32,
+        tp_mac: u16,
+        tp_net: u16,
         hv1: tpacket_hdr_variant1,
-        tp_padding: [__u8; 8],
+        tp_padding: [u8; 8],
     }
     struct tpacket_auxdata {
-        tp_status: __u32,
-        tp_len: __u32,
-        tp_snaplen: __u32,
-        tp_mac: __u16,
-        tp_net: __u16,
-        tp_vlan_tci: __u16,
-        tp_vlan_tpid: __u16,
+        tp_status: u32,
+        tp_len: u32,
+        tp_snaplen: u32,
+        tp_mac: u16,
+        tp_net: u16,
+        tp_vlan_tci: u16,
+        tp_vlan_tpid: u16,
     }
     struct tpacket_bd_ts {
         ts_sec: c_uint,
         ts_usec: c_uint,
     }
     struct tpacket_block_desc {
-        version: __u32,
-        offset_to_priv: __u32,
+        version: u32,
+        offset_to_priv: u32,
         hdr: tpacket_bd_header_u,
     }
     struct tpacket_hdr {
@@ -5061,19 +5632,19 @@ struct tms {
     }
     #[align(8)]
     struct tpacket_hdr_v1 {
-        block_status: __u32,
-        num_pkts: __u32,
-        offset_to_first_pkt: __u32,
-        blk_len: __u32,
+        block_status: u32,
+        num_pkts: u32,
+        offset_to_first_pkt: u32,
+        blk_len: u32,
         seq_num: __u64,
         ts_first_pkt: tpacket_bd_ts,
         ts_last_pkt: tpacket_bd_ts,
     }
     struct tpacket_hdr_variant1 {
-        tp_rxhash: __u32,
-        tp_vlan_tci: __u32,
-        tp_vlan_tpid: __u16,
-        tp_padding: __u16,
+        tp_rxhash: u32,
+        tp_vlan_tci: u32,
+        tp_vlan_tpid: u16,
+        tp_padding: u16,
     }
     struct tpacket_req {
         tp_block_size: c_uint,
@@ -5106,7 +5677,16 @@ struct tms {
         tp_freeze_q_cnt: c_uint,
     }
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl")))]
+#[cfg(target_os = "android")]
+struct ucontext_t {
+    uc_flags: c_ulong,
+    uc_link: &mut ucontext_t,
+    uc_stack: stack_t,
+    uc_sigmask: sigset_t,
+    __padding: [c_char; 120],
+    uc_mcontext: mcontext_t,
+}
+#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 struct ucontext_t {
     uc_flags: c_ulong,
     uc_link: &mut ucontext_t,
@@ -5114,7 +5694,7 @@ struct ucontext_t {
     uc_sigmask: sigset_t,
     uc_mcontext: mcontext_t,
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 struct ucontext_t {
     __uc_flags: c_ulong,
     uc_link: &mut ucontext_t,
@@ -5244,13 +5824,13 @@ struct user_fpregs_struct {
 }
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl")))]
 struct user_fpsimd_struct {
-    vregs: [__uint128_t; 32],
+    vregs: [u128; 32],
     fpsr: u32,
     fpcr: u32,
 }
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
 struct user_fpsimd_struct {
-    vregs: [__uint128_t; 32],
+    vregs: [u128; 32],
     fpsr: c_uint,
     fpcr: c_uint,
 }
@@ -5498,6 +6078,7 @@ struct utsname {
         purges: natural_t,
         speculative_count: natural_t,
     }
+    #[packed(8)]
     struct vm_statistics64 {
         free_count: natural_t,
         active_count: natural_t,
@@ -5523,6 +6104,39 @@ struct utsname {
         external_page_count: natural_t,
         internal_page_count: natural_t,
         total_uncompressed_pages_in_compressor: u64,
+        swapped_count: u64,
+        total_tag_storage_pages: u64,
+        nontag_pageable_tag_storage_pages: u64,
+        nontag_wired_tag_storage_pages: u64,
+        free_tag_storage_pages: u64,
+        tag_storing_tag_storage_pages: u64,
+        total_tagged_pages: u64,
+        resident_tagged_pages: u64,
+        compressed_tagged_pages: u64,
+        tagged_compressions: u64,
+        tagged_decompressions: u64,
+        compressed_tag_storage_bytes: u64,
+        speculative_pages_created: u64,
+        speculative_pages_activated: u64,
+        swap_count: u64,
+        empty_tag_storing_tag_storage_pages: u64,
+        executable_count: u64,
+        shared_region_count: u64,
+        boot_stolen_count: u64,
+        secluded_count: u64,
+        active_internal_count: u64,
+        inactive_internal_count: u64,
+        active_external_count: u64,
+        inactive_external_count: u64,
+        purgeable_pageable_count: u64,
+        purgeable_wired_count: u64,
+        background_internal_count: u64,
+        background_external_count: u64,
+        donated_count: u64,
+        realtime_count: u64,
+        max_mem_count: u64,
+        phantom_ghosts_found: u64,
+        phantom_ghosts_added: u64,
     }
     struct vnode_info {
         vi_stat: vinfo_stat,
@@ -5638,6 +6252,31 @@ struct winsize {
     }
 }
 
+#[cfg(target_env = "musl")]
+{
+    union __c_anonymous___si_common___first {
+        __piduid: __c_anonymous___first___piduid,
+        __timer: __c_anonymous___first___timer,
+    }
+    union __c_anonymous___si_common___second {
+        si_value: sigval,
+        __sigchld: __c_anonymous___second___sigchld,
+    }
+    union __c_anonymous___sigfault___first {
+        __addr_band: __c_anonymous___first___addr_band,
+        si_pkey: c_uint,
+    }
+}
+#[cfg(target_env = "gnu")]
+union __c_anonymous__sigfault__bounds {
+    _addr_bnd: __c_anonymous__bounds__addr_bnd,
+    _pkey: u32,
+}
+#[cfg(target_os = "macos")]
+union __c_anonymous_bfl_u {
+    bflu_list: &mut u32,
+    bflu_pad: u64,
+}
 #[cfg(not(target_os = "macos"))]
 union __c_anonymous_ifaddrs_ifa_ifu {
     ifu_broadaddr: &mut sockaddr,
@@ -5728,6 +6367,25 @@ union __c_anonymous_sigev_un {
     _tid: c_int,
     _sigev_thread: __c_anonymous_sigev_thread,
 }
+#[cfg(target_env = "musl")]
+union __c_anonymous_siginfo_t___si_fields {
+    __pad: [c_char; 112],
+    __si_common: __c_anonymous___si_fields___si_common,
+    __sigfault: __c_anonymous___si_fields___sigfault,
+    __sigpoll: __c_anonymous___si_fields___sigpoll,
+    __sigsys: __c_anonymous___si_fields___sigsys,
+}
+#[cfg(target_env = "gnu")]
+union __c_anonymous_siginfo_t__si_fields {
+    _pad: [c_int; 28],
+    _kill: __c_anonymous__si_fields__kill,
+    _timer: __c_anonymous__si_fields__timer,
+    _rt: __c_anonymous__si_fields__rt,
+    _sigchld: __c_anonymous__si_fields__sigchld,
+    _sigfault: __c_anonymous__si_fields__sigfault,
+    _sigpoll: __c_anonymous__si_fields__sigpoll,
+    _sigsys: __c_anonymous__si_fields__sigsys,
+}
 #[cfg(target_os = "linux")]
 {
     union __c_anonymous_sockaddr_can_can_addr {
@@ -5779,7 +6437,7 @@ union semun {
     buf: &mut semid_ds,
     array: &mut c_ushort,
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
 union sifields {
     _align_pointer: &mut c_void,
     sigchld: sifields_sigchld,
@@ -6066,7 +6724,7 @@ const AIO_CANCELED: c_int = 2;
 const AIO_CANCELED: c_int = 0;
 #[cfg(target_os = "macos")]
 {
-    const AIO_LISTIO_MAX: c_int = 16;
+    const AIO_LISTIO_MAX: c_int = 32;
     const AIO_NOTCANCELED: c_int = 4;
 }
 #[cfg(target_os = "linux")]
@@ -6326,6 +6984,15 @@ const AT_FDCWD: c_int = -2;
     const AT_FDCWD: c_int = -100;
     const AT_FLAGS: c_ulong = 8;
     const AT_GID: c_ulong = 13;
+}
+#[cfg(target_os = "linux")]
+{
+    const AT_HANDLE_CONNECTABLE: c_int = 2;
+    const AT_HANDLE_FID: c_int = 512;
+    const AT_HANDLE_MNT_ID_UNIQUE: c_int = 1;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const AT_HWCAP: c_ulong = 16;
     const AT_HWCAP2: c_ulong = 26;
     const AT_HWCAP3: c_ulong = 29;
@@ -6353,9 +7020,8 @@ const AT_REMOVEDIR: c_int = 512;
     const AT_RSEQ_FEATURE_SIZE: c_ulong = 27;
 }
 #[cfg(not(target_os = "macos"))]
-const AT_SECURE: c_ulong = 23;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 {
+    const AT_SECURE: c_ulong = 23;
     const AT_STATX_DONT_SYNC: c_int = 16384;
     const AT_STATX_FORCE_SYNC: c_int = 8192;
     const AT_STATX_SYNC_AS_STAT: c_int = 0;
@@ -6490,8 +7156,11 @@ const B921600: speed_t = 4103;
 #[cfg(target_os = "macos")]
 const B9600: speed_t = 9600;
 #[cfg(not(target_os = "macos"))]
-const B9600: speed_t = 13;
-#[cfg(target_env = "gnu")]
+{
+    const B9600: speed_t = 13;
+    const BCACHEFS_SUPER_MAGIC: c_long = 3393526350;
+}
+#[cfg(target_os = "linux")]
 const BINDERFS_SUPER_MAGIC: c_long = 1819242352;
 #[cfg(target_os = "macos")]
 {
@@ -6545,7 +7214,7 @@ const BOTHER: speed_t = 4096;
     const BPF_ADD: __u32 = 0;
 }
 #[cfg(target_os = "macos")]
-const BPF_ALIGNMENT: c_int = 4;
+const BPF_ALIGNMENT: size_t = 4;
 #[cfg(target_os = "linux")]
 {
     const BPF_ALU: __u32 = 4;
@@ -6597,10 +7266,8 @@ const BRKINT: tcflag_t = 2;
 const BS0: tcflag_t = 0;
 #[cfg(target_os = "macos")]
 const BS1: tcflag_t = 32768;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const BS1: tcflag_t = 8192;
-#[cfg(target_env = "musl")]
-const BS1: c_int = 8192;
 #[cfg(target_os = "macos")]
 const BSDLY: tcflag_t = 32768;
 #[cfg(not(target_os = "macos"))]
@@ -6643,6 +7310,17 @@ const BUS_OBJERR: c_int = 3;
     const CANXL_XLF: c_int = 128;
     const CAN_BCM: c_int = 2;
     const CAN_BUS_OFF_THRESHOLD: c_int = 256;
+    const CAN_CTRLMODE_3_SAMPLES: u32 = 4;
+    const CAN_CTRLMODE_BERR_REPORTING: u32 = 16;
+    const CAN_CTRLMODE_CC_LEN8_DLC: u32 = 256;
+    const CAN_CTRLMODE_FD: u32 = 32;
+    const CAN_CTRLMODE_FD_NON_ISO: u32 = 128;
+    const CAN_CTRLMODE_LISTENONLY: u32 = 2;
+    const CAN_CTRLMODE_LOOPBACK: u32 = 1;
+    const CAN_CTRLMODE_ONE_SHOT: u32 = 8;
+    const CAN_CTRLMODE_PRESUME_ACK: u32 = 64;
+    const CAN_CTRLMODE_TDC_AUTO: u32 = 512;
+    const CAN_CTRLMODE_TDC_MANUAL: u32 = 1024;
     const CAN_EFF_FLAG: canid_t = 2147483648;
     const CAN_EFF_ID_BITS: c_int = 29;
     const CAN_EFF_MASK: canid_t = 536870911;
@@ -6730,8 +7408,56 @@ const BUS_OBJERR: c_int = 3;
     const CAN_RTR_FLAG: canid_t = 1073741824;
     const CAN_SFF_ID_BITS: c_int = 11;
     const CAN_SFF_MASK: canid_t = 2047;
+    const CAN_STATE_BUS_OFF: can_state = 3;
+    const CAN_STATE_ERROR_ACTIVE: can_state = 0;
+    const CAN_STATE_ERROR_PASSIVE: can_state = 2;
+    const CAN_STATE_ERROR_WARNING: can_state = 1;
+    const CAN_STATE_SLEEPING: can_state = 5;
+    const CAN_STATE_STOPPED: can_state = 4;
+    const CAN_TERMINATION_DISABLED: u16 = 0;
     const CAN_TP16: c_int = 3;
     const CAN_TP20: c_int = 4;
+    const CAP_AUDIT_CONTROL: c_int = 30;
+    const CAP_AUDIT_READ: c_int = 37;
+    const CAP_AUDIT_WRITE: c_int = 29;
+    const CAP_BLOCK_SUSPEND: c_int = 36;
+    const CAP_BPF: c_int = 39;
+    const CAP_CHECKPOINT_RESTORE: c_int = 40;
+    const CAP_CHOWN: c_int = 0;
+    const CAP_DAC_OVERRIDE: c_int = 1;
+    const CAP_DAC_READ_SEARCH: c_int = 2;
+    const CAP_FOWNER: c_int = 3;
+    const CAP_FSETID: c_int = 4;
+    const CAP_IPC_LOCK: c_int = 14;
+    const CAP_IPC_OWNER: c_int = 15;
+    const CAP_KILL: c_int = 5;
+    const CAP_LEASE: c_int = 28;
+    const CAP_LINUX_IMMUTABLE: c_int = 9;
+    const CAP_MAC_ADMIN: c_int = 33;
+    const CAP_MAC_OVERRIDE: c_int = 32;
+    const CAP_MKNOD: c_int = 27;
+    const CAP_NET_ADMIN: c_int = 12;
+    const CAP_NET_BIND_SERVICE: c_int = 10;
+    const CAP_NET_BROADCAST: c_int = 11;
+    const CAP_NET_RAW: c_int = 13;
+    const CAP_PERFMON: c_int = 38;
+    const CAP_SETFCAP: c_int = 31;
+    const CAP_SETGID: c_int = 6;
+    const CAP_SETPCAP: c_int = 8;
+    const CAP_SETUID: c_int = 7;
+    const CAP_SYSLOG: c_int = 34;
+    const CAP_SYS_ADMIN: c_int = 21;
+    const CAP_SYS_BOOT: c_int = 22;
+    const CAP_SYS_CHROOT: c_int = 18;
+    const CAP_SYS_MODULE: c_int = 16;
+    const CAP_SYS_NICE: c_int = 23;
+    const CAP_SYS_PACCT: c_int = 20;
+    const CAP_SYS_PTRACE: c_int = 19;
+    const CAP_SYS_RAWIO: c_int = 17;
+    const CAP_SYS_RESOURCE: c_int = 24;
+    const CAP_SYS_TIME: c_int = 25;
+    const CAP_SYS_TTY_CONFIG: c_int = 26;
+    const CAP_WAKE_ALARM: c_int = 35;
 }
 #[cfg(not(target_os = "macos"))]
 {
@@ -6937,24 +7663,19 @@ const CPU_SETSIZE: c_int = 128;
 const CR0: tcflag_t = 0;
 #[cfg(target_os = "macos")]
 const CR1: tcflag_t = 4096;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const CR1: tcflag_t = 512;
-#[cfg(target_env = "musl")]
-const CR1: c_int = 512;
 #[cfg(target_os = "macos")]
 const CR2: tcflag_t = 8192;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const CR2: tcflag_t = 1024;
-#[cfg(target_env = "musl")]
-const CR2: c_int = 1024;
 #[cfg(target_os = "macos")]
 const CR3: tcflag_t = 12288;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-const CR3: tcflag_t = 1536;
-#[cfg(target_env = "musl")]
-const CR3: c_int = 1536;
 #[cfg(not(target_os = "macos"))]
-const CRAMFS_MAGIC: c_long = 684539205;
+{
+    const CR3: tcflag_t = 1536;
+    const CRAMFS_MAGIC: c_long = 684539205;
+}
 #[cfg(target_os = "macos")]
 const CRDLY: tcflag_t = 12288;
 #[cfg(not(target_os = "macos"))]
@@ -7424,7 +8145,7 @@ const EISNAM: c_int = 120;
     const EL3RST: c_int = 47;
 }
 #[cfg(target_os = "macos")]
-const ELAST: c_int = 106;
+const ELAST: c_int = 107;
 #[cfg(target_os = "linux")]
 {
     const ELFCLASS32: u8 = 1;
@@ -7596,11 +8317,10 @@ const ENFILE: c_int = 23;
 #[cfg(not(target_os = "macos"))]
 const ENOANO: c_int = 55;
 #[cfg(target_os = "macos")]
-const ENOATTR: c_int = 93;
-#[cfg(not(target_os = "macos"))]
-const ENOATTR: c_int = 61;
-#[cfg(target_os = "macos")]
-const ENOBUFS: c_int = 55;
+{
+    const ENOATTR: c_int = 93;
+    const ENOBUFS: c_int = 55;
+}
 #[cfg(not(target_os = "macos"))]
 {
     const ENOBUFS: c_int = 105;
@@ -7657,7 +8377,10 @@ const ENOSYS: c_int = 78;
 const ENOSYS: c_int = 38;
 const ENOTBLK: c_int = 15;
 #[cfg(target_os = "macos")]
-const ENOTCONN: c_int = 57;
+{
+    const ENOTCAPABLE: c_int = 107;
+    const ENOTCONN: c_int = 57;
+}
 #[cfg(not(target_os = "macos"))]
 const ENOTCONN: c_int = 107;
 const ENOTDIR: c_int = 20;
@@ -7731,6 +8454,8 @@ const EPIPE: c_int = 32;
     const EPOLL_CTL_DEL: c_int = 2;
     const EPOLL_CTL_MOD: c_int = 3;
 }
+#[cfg(target_os = "linux")]
+const EPOLL_IOC_TYPE: u32 = 138;
 #[cfg(target_os = "macos")]
 {
     const EPROCLIM: c_int = 67;
@@ -7877,6 +8602,11 @@ const ETH_P_HSR: c_int = 35119;
     const ETH_P_IRDA: c_int = 23;
     const ETH_P_LAT: c_int = 24580;
     const ETH_P_LINK_CTL: c_int = 34924;
+}
+#[cfg(target_os = "linux")]
+const ETH_P_LLDP: c_int = 35020;
+#[cfg(not(target_os = "macos"))]
+{
     const ETH_P_LOCALTALK: c_int = 9;
     const ETH_P_LOOP: c_int = 96;
     const ETH_P_LOOPBACK: c_int = 36864;
@@ -7963,6 +8693,7 @@ const EUSERS: c_int = 87;
 #[cfg(target_os = "macos")]
 {
     const EVFILT_AIO: i16 = -3;
+    const EVFILT_EXCEPT: i16 = -15;
     const EVFILT_FS: i16 = -9;
     const EVFILT_MACHPORT: i16 = -8;
     const EVFILT_PROC: i16 = -5;
@@ -7985,6 +8716,7 @@ const EV_CURRENT: u32 = 1;
     const EV_DELETE: u16 = 2;
     const EV_DISABLE: u16 = 8;
     const EV_DISPATCH: u16 = 128;
+    const EV_DISPATCH2: u16 = 384;
     const EV_ENABLE: u16 = 4;
     const EV_EOF: u16 = 32768;
     const EV_ERROR: u16 = 16384;
@@ -8005,6 +8737,8 @@ const EV_MAX: __u16 = 31;
     const EV_POLL: u16 = 4096;
     const EV_RECEIPT: u16 = 64;
     const EV_SYSFLAGS: u16 = 61440;
+    const EV_UDATA_SPECIFIC: u16 = 256;
+    const EV_VANISHED: u16 = 512;
     const EWOULDBLOCK: c_int = 35;
 }
 #[cfg(not(target_os = "macos"))]
@@ -8130,10 +8864,8 @@ const FD_SETSIZE: c_int = 1024;
 const FF0: tcflag_t = 0;
 #[cfg(target_os = "macos")]
 const FF1: tcflag_t = 16384;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const FF1: tcflag_t = 32768;
-#[cfg(target_env = "musl")]
-const FF1: c_int = 32768;
 #[cfg(target_os = "macos")]
 const FFDLY: tcflag_t = 16384;
 #[cfg(not(target_os = "macos"))]
@@ -8209,6 +8941,20 @@ const FOPEN_MAX: c_uint = 16;
 const FOPEN_MAX: c_uint = 1000;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const FS: c_int = 25;
+#[cfg(target_os = "linux")]
+{
+    const FSCONFIG_CMD_CREATE: fsconfig_command = 6;
+    const FSCONFIG_CMD_CREATE_EXCL: fsconfig_command = 8;
+    const FSCONFIG_CMD_RECONFIGURE: fsconfig_command = 7;
+    const FSCONFIG_SET_BINARY: fsconfig_command = 2;
+    const FSCONFIG_SET_FD: fsconfig_command = 5;
+    const FSCONFIG_SET_FLAG: fsconfig_command = 0;
+    const FSCONFIG_SET_PATH: fsconfig_command = 3;
+    const FSCONFIG_SET_PATH_EMPTY: fsconfig_command = 4;
+    const FSCONFIG_SET_STRING: fsconfig_command = 1;
+    const FSMOUNT_CLOEXEC: c_uint = 1;
+    const FSOPEN_CLOEXEC: c_uint = 1;
+}
 #[cfg(target_os = "macos")]
 {
     const FSOPT_ATTR_CMN_EXTENDED: u32 = 32;
@@ -8217,6 +8963,13 @@ const FS: c_int = 25;
     const FSOPT_PACK_INVAL_ATTRS: u32 = 8;
     const FSOPT_REPORT_FULLSIZE: u32 = 4;
     const FSOPT_RETURN_REALDEV: u32 = 512;
+}
+#[cfg(target_os = "linux")]
+{
+    const FSPICK_CLOEXEC: c_uint = 1;
+    const FSPICK_EMPTY_PATH: c_uint = 8;
+    const FSPICK_NO_AUTOMOUNT: c_uint = 4;
+    const FSPICK_SYMLINK_NOFOLLOW: c_uint = 2;
 }
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const FS_BASE: c_int = 21;
@@ -8233,6 +8986,8 @@ const FS_IOC32_GETVERSION: Ioctl = 2147776001;
     const FS_IOC32_SETFLAGS: Ioctl = 1074030082;
     const FS_IOC32_SETVERSION: Ioctl = 1074034178;
 }
+#[cfg(target_os = "linux")]
+const FS_IOC_ENABLE_VERITY: Ioctl = 1082156677;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
 const FS_IOC_GETFLAGS: Ioctl = -2146933247;
 #[cfg(target_env = "gnu")]
@@ -8240,20 +8995,52 @@ const FS_IOC_GETFLAGS: Ioctl = 2148034049;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
 const FS_IOC_GETVERSION: Ioctl = -2146929151;
 #[cfg(target_env = "gnu")]
-const FS_IOC_GETVERSION: Ioctl = 2148038145;
+{
+    const FS_IOC_GETVERSION: Ioctl = 2148038145;
+    const FS_IOC_MEASURE_VERITY: Ioctl = 3221513862;
+}
+#[cfg(target_env = "musl")]
+const FS_IOC_MEASURE_VERITY: Ioctl = -1073453434;
+#[cfg(target_env = "gnu")]
+const FS_IOC_READ_VERITY_METADATA: Ioctl = 3223873159;
+#[cfg(target_env = "musl")]
+const FS_IOC_READ_VERITY_METADATA: Ioctl = -1071094137;
 #[cfg(not(target_os = "macos"))]
 {
     const FS_IOC_SETFLAGS: Ioctl = 1074292226;
     const FS_IOC_SETVERSION: Ioctl = 1074296322;
+}
+#[cfg(target_os = "linux")]
+{
+    const FS_VERITY_HASH_ALG_SHA256: __u8 = 1;
+    const FS_VERITY_HASH_ALG_SHA512: __u8 = 2;
+    const FS_VERITY_METADATA_TYPE_DESCRIPTOR: __u64 = 2;
+    const FS_VERITY_METADATA_TYPE_MERKLE_TREE: __u64 = 1;
+    const FS_VERITY_METADATA_TYPE_SIGNATURE: __u64 = 3;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const FUSE_SUPER_MAGIC: c_long = 1702057286;
+    const FUTEX2_NUMA: c_int = 4;
+    const FUTEX2_PRIVATE: c_int = 128;
+    const FUTEX2_SIZE_MASK: c_int = 3;
+    const FUTEX2_SIZE_U16: c_int = 1;
+    const FUTEX2_SIZE_U32: c_int = 2;
+    const FUTEX2_SIZE_U64: c_int = 3;
+    const FUTEX2_SIZE_U8: c_int = 0;
     const FUTEXFS_SUPER_MAGIC: c_long = 195894762;
+    const FUTEX_32: c_int = 2;
 }
 #[cfg(target_os = "linux")]
 const FUTEX_BITSET_MATCH_ANY: c_int = -1;
 #[cfg(not(target_os = "macos"))]
+const FUTEX_CLOCK_REALTIME: c_int = 256;
+#[cfg(target_os = "android")]
+const FUTEX_CMD_MASK: c_int = -385;
+#[cfg(target_os = "linux")]
+const FUTEX_CMD_MASK: c_int = -1921;
+#[cfg(not(target_os = "macos"))]
 {
-    const FUTEX_CLOCK_REALTIME: c_int = 256;
-    const FUTEX_CMD_MASK: c_int = -385;
     const FUTEX_CMP_REQUEUE: c_int = 4;
     const FUTEX_CMP_REQUEUE_PI: c_int = 12;
     const FUTEX_FD: c_int = 2;
@@ -8282,7 +9069,11 @@ const FUTEX_BITSET_MATCH_ANY: c_int = -1;
     const FUTEX_REQUEUE: c_int = 3;
 }
 #[cfg(target_os = "linux")]
-const FUTEX_TID_MASK: u32 = 1073741823;
+{
+    const FUTEX_ROBUST_LIST32: c_int = 1024;
+    const FUTEX_ROBUST_UNLOCK: c_int = 512;
+    const FUTEX_TID_MASK: u32 = 1073741823;
+}
 #[cfg(not(target_os = "macos"))]
 {
     const FUTEX_TRYLOCK_PI: c_int = 8;
@@ -8293,6 +9084,7 @@ const FUTEX_TID_MASK: u32 = 1073741823;
 const FUTEX_WAITERS: u32 = 2147483648;
 #[cfg(not(target_os = "macos"))]
 {
+    const FUTEX_WAITV_MAX: c_int = 128;
     const FUTEX_WAIT_BITSET: c_int = 9;
     const FUTEX_WAIT_REQUEUE_PI: c_int = 11;
     const FUTEX_WAKE: c_int = 1;
@@ -8328,7 +9120,10 @@ const F_GETLK: c_int = 7;
 #[cfg(not(target_os = "macos"))]
 const F_GETLK: c_int = 5;
 #[cfg(target_os = "macos")]
-const F_GETOWN: c_int = 5;
+{
+    const F_GETNOSIGPIPE: c_int = 74;
+    const F_GETOWN: c_int = 5;
+}
 #[cfg(not(target_os = "macos"))]
 const F_GETOWN: c_int = 9;
 #[cfg(target_os = "macos")]
@@ -8398,7 +9193,10 @@ const F_SETLKW: c_int = 9;
 #[cfg(not(target_os = "macos"))]
 const F_SETLKW: c_int = 7;
 #[cfg(target_os = "macos")]
-const F_SETOWN: c_int = 6;
+{
+    const F_SETNOSIGPIPE: c_int = 73;
+    const F_SETOWN: c_int = 6;
+}
 #[cfg(not(target_os = "macos"))]
 {
     const F_SETOWN: c_int = 8;
@@ -8539,9 +9337,16 @@ const HOSTFS_SUPER_MAGIC: c_long = 12648430;
     const HOST_EXPIRED_TASK_INFO: i32 = 6;
     const HOST_EXTMOD_INFO64: i32 = 5;
     const HOST_LOAD_INFO: i32 = 1;
+}
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const HOST_NAME_MAX: c_int = 255;
+#[cfg(target_env = "gnu")]
+const HOST_NAME_MAX: c_int = 64;
+#[cfg(target_os = "macos")]
+{
     const HOST_VM_INFO: i32 = 2;
     const HOST_VM_INFO64: i32 = 4;
-    const HOST_VM_INFO64_COUNT: mach_msg_type_number_t = 38;
+    const HOST_VM_INFO64_COUNT: mach_msg_type_number_t = 104;
 }
 #[cfg(not(target_os = "macos"))]
 {
@@ -8702,6 +9507,10 @@ const IBSHIFT: tcflag_t = 16;
 const ICANON: tcflag_t = 256;
 #[cfg(not(target_os = "macos"))]
 const ICANON: tcflag_t = 2;
+#[cfg(target_os = "macos")]
+const ICMP6_FILTER: c_int = 18;
+#[cfg(not(target_os = "macos"))]
+const ICMP6_FILTER: c_int = 1;
 const ICRNL: tcflag_t = 256;
 #[cfg(target_os = "macos")]
 const IEXTEN: tcflag_t = 1024;
@@ -8831,6 +9640,42 @@ const IFF_UP: c_int = 1;
     const IFLA_ALLMULTI: c_ushort = 61;
     const IFLA_ALT_IFNAME: c_ushort = 53;
     const IFLA_BROADCAST: c_ushort = 2;
+}
+#[cfg(target_os = "linux")]
+{
+    const IFLA_CAN_BERR_COUNTER: c_int = 8;
+    const IFLA_CAN_BITRATE_CONST: c_int = 13;
+    const IFLA_CAN_BITRATE_MAX: c_int = 15;
+    const IFLA_CAN_BITTIMING: c_int = 1;
+    const IFLA_CAN_BITTIMING_CONST: c_int = 2;
+    const IFLA_CAN_CLOCK: c_int = 3;
+    const IFLA_CAN_CTRLMODE: c_int = 5;
+    const IFLA_CAN_CTRLMODE_EXT: c_int = 17;
+    const IFLA_CAN_CTRLMODE_SUPPORTED: c_int = 1;
+    const IFLA_CAN_CTRLMODE_UNSPEC: c_int = 0;
+    const IFLA_CAN_DATA_BITRATE_CONST: c_int = 14;
+    const IFLA_CAN_DATA_BITTIMING: c_int = 9;
+    const IFLA_CAN_DATA_BITTIMING_CONST: c_int = 10;
+    const IFLA_CAN_RESTART: c_int = 7;
+    const IFLA_CAN_RESTART_MS: c_int = 6;
+    const IFLA_CAN_STATE: c_int = 4;
+    const IFLA_CAN_TDC: c_int = 16;
+    const IFLA_CAN_TDC_TDCF: c_int = 9;
+    const IFLA_CAN_TDC_TDCF_MAX: c_int = 6;
+    const IFLA_CAN_TDC_TDCF_MIN: c_int = 5;
+    const IFLA_CAN_TDC_TDCO: c_int = 8;
+    const IFLA_CAN_TDC_TDCO_MAX: c_int = 4;
+    const IFLA_CAN_TDC_TDCO_MIN: c_int = 3;
+    const IFLA_CAN_TDC_TDCV: c_int = 7;
+    const IFLA_CAN_TDC_TDCV_MAX: c_int = 2;
+    const IFLA_CAN_TDC_TDCV_MIN: c_int = 1;
+    const IFLA_CAN_TDC_UNSPEC: c_int = 0;
+    const IFLA_CAN_TERMINATION: c_int = 11;
+    const IFLA_CAN_TERMINATION_CONST: c_int = 12;
+    const IFLA_CAN_UNSPEC: c_int = 0;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const IFLA_CARRIER: c_ushort = 33;
     const IFLA_CARRIER_CHANGES: c_ushort = 35;
     const IFLA_CARRIER_DOWN_COUNT: c_ushort = 48;
@@ -8940,6 +9785,22 @@ const IGNPAR: tcflag_t = 4;
 const IMAXBEL: tcflag_t = 8192;
 const IN6ADDR_ANY_INIT: in6_addr = in6_addr { s6_addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 const IN6ADDR_LOOPBACK_INIT: in6_addr = in6_addr { s6_addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] };
+#[cfg(target_os = "macos")]
+{
+    const IN6_IFF_ANYCAST: c_int = 1;
+    const IN6_IFF_AUTOCONF: c_int = 64;
+    const IN6_IFF_CLAT46: c_int = 4096;
+    const IN6_IFF_DEPRECATED: c_int = 16;
+    const IN6_IFF_DETACHED: c_int = 8;
+    const IN6_IFF_DUPLICATED: c_int = 4;
+    const IN6_IFF_DYNAMIC: c_int = 256;
+    const IN6_IFF_NODAD: c_int = 32;
+    const IN6_IFF_NOPFX: c_int = 32768;
+    const IN6_IFF_OPTIMISTIC: c_int = 512;
+    const IN6_IFF_SECURED: c_int = 1024;
+    const IN6_IFF_TEMPORARY: c_int = 128;
+    const IN6_IFF_TENTATIVE: c_int = 2;
+}
 const INADDR_ANY: in_addr_t = 0;
 const INADDR_BROADCAST: in_addr_t = 4294967295;
 const INADDR_LOOPBACK: in_addr_t = 2130706433;
@@ -9005,7 +9866,16 @@ const INT_MIN: c_int = -2147483648;
     const IN_UNMOUNT: u32 = 8192;
 }
 #[cfg(target_os = "macos")]
-const IOV_MAX: c_int = 1024;
+{
+    const IOCPARM_MASK: c_ulong = 8191;
+    const IOCPARM_MAX: c_ulong = 8192;
+    const IOC_DIRMASK: u32 = 3758096384;
+    const IOC_IN: u32 = 2147483648;
+    const IOC_INOUT: u32 = 3221225472;
+    const IOC_OUT: u32 = 1073741824;
+    const IOC_VOID: u32 = 536870912;
+    const IOV_MAX: c_int = 1024;
+}
 #[cfg(not(target_os = "macos"))]
 const IP6T_SO_ORIGINAL_DST: c_int = 80;
 #[cfg(not(target_os = "android"))]
@@ -9162,8 +10032,10 @@ const IPPROTO_IPV6: c_int = 41;
     const IPPROTO_LARP: c_int = 91;
     const IPPROTO_LEAF1: c_int = 25;
     const IPPROTO_LEAF2: c_int = 26;
+    const IPPROTO_MAX: c_int = 256;
 }
-const IPPROTO_MAX: c_int = 256;
+#[cfg(not(target_os = "macos"))]
+const IPPROTO_MAX: c_int = 263;
 #[cfg(target_os = "macos")]
 const IPPROTO_MEAS: c_int = 19;
 #[cfg(not(target_os = "macos"))]
@@ -9508,7 +10380,13 @@ const IP_PKTINFO: c_int = 26;
     const IP_PMTUDISC_WANT: c_int = 1;
 }
 #[cfg(target_os = "macos")]
-const IP_RECVDSTADDR: c_int = 7;
+{
+    const IP_PORTRANGE: c_int = 19;
+    const IP_PORTRANGE_DEFAULT: c_int = 0;
+    const IP_PORTRANGE_HIGH: c_int = 1;
+    const IP_PORTRANGE_LOW: c_int = 2;
+    const IP_RECVDSTADDR: c_int = 7;
+}
 #[cfg(not(target_os = "macos"))]
 {
     const IP_RECVERR: c_int = 11;
@@ -9886,11 +10764,9 @@ const KERN_DOMAINNAME: c_int = 8;
     const KERN_KDBUFWAIT: c_int = 23;
     const KERN_KDCPUMAP: c_int = 24;
     const KERN_KDDFLAGS: c_int = 2;
-    const KERN_KDDISABLE_BG_TRACE: c_int = 20;
     const KERN_KDEBUG: c_int = 24;
     const KERN_KDEFLAGS: c_int = 1;
     const KERN_KDENABLE: c_int = 3;
-    const KERN_KDENABLE_BG_TRACE: c_int = 19;
     const KERN_KDGETBUF: c_int = 5;
     const KERN_KDGETENTROPY: c_int = 16;
     const KERN_KDGETREG: c_int = 9;
@@ -10045,7 +10921,6 @@ const KERN_PTY: c_int = 62;
 {
     const KERN_RANDOM: c_int = 40;
     const KERN_RANDOMIZE: c_int = 68;
-    const KERN_REALROOTDEV: c_int = 16;
 }
 #[cfg(target_os = "macos")]
 {
@@ -10133,7 +11008,12 @@ const KERN_UNKNOWN_NMI_PANIC: c_int = 66;
 }
 const KERN_VERSION: c_int = 4;
 #[cfg(target_os = "macos")]
-const KERN_VNODE: c_int = 13;
+{
+    const KERN_VNODE: c_int = 13;
+    const KEVENT_FLAG_ERROR_EVENTS: c_uint = 2;
+    const KEVENT_FLAG_IMMEDIATE: c_uint = 1;
+    const KEVENT_FLAG_NONE: c_uint = 0;
+}
 #[cfg(not(target_os = "macos"))]
 {
     const KEXEC_ARCH_MASK: c_int = -65536;
@@ -10599,24 +11479,51 @@ const MAXTHREADNAMESIZE: usize = 64;
 #[cfg(not(target_os = "macos"))]
 const MAXTTL: u8 = 255;
 #[cfg(target_os = "linux")]
-const MAX_ADDR_LEN: usize = 7;
+{
+    const MAX_ADDR_LEN: usize = 7;
+    const MAX_HANDLE_SZ: c_int = 128;
+}
 #[cfg(not(target_os = "macos"))]
 const MAX_IPOPTLEN: u8 = 40;
 #[cfg(target_os = "macos")]
 const MAX_KCTL_NAME: usize = 96;
 #[cfg(not(target_os = "macos"))]
+const MAX_LINKS: c_int = 32;
+#[cfg(target_os = "macos")]
 {
-    const MAX_LINKS: c_int = 32;
+    const MAX_SACK_BLKS: c_int = 6;
+    const MAX_TCPOPTLEN: c_int = 40;
+    const MCAST_BLOCK_SOURCE: c_int = 84;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const MCAST_BLOCK_SOURCE: c_int = 43;
     const MCAST_EXCLUDE: c_int = 0;
     const MCAST_INCLUDE: c_int = 1;
-    const MCAST_JOIN_GROUP: c_int = 42;
-    const MCAST_JOIN_SOURCE_GROUP: c_int = 46;
-    const MCAST_LEAVE_GROUP: c_int = 45;
+}
+#[cfg(target_os = "macos")]
+const MCAST_JOIN_GROUP: c_int = 80;
+#[cfg(not(target_os = "macos"))]
+const MCAST_JOIN_GROUP: c_int = 42;
+#[cfg(target_os = "macos")]
+const MCAST_JOIN_SOURCE_GROUP: c_int = 82;
+#[cfg(not(target_os = "macos"))]
+const MCAST_JOIN_SOURCE_GROUP: c_int = 46;
+#[cfg(target_os = "macos")]
+const MCAST_LEAVE_GROUP: c_int = 81;
+#[cfg(not(target_os = "macos"))]
+const MCAST_LEAVE_GROUP: c_int = 45;
+#[cfg(target_os = "macos")]
+const MCAST_LEAVE_SOURCE_GROUP: c_int = 83;
+#[cfg(not(target_os = "macos"))]
+{
     const MCAST_LEAVE_SOURCE_GROUP: c_int = 47;
     const MCAST_MSFILTER: c_int = 48;
-    const MCAST_UNBLOCK_SOURCE: c_int = 44;
 }
+#[cfg(target_os = "macos")]
+const MCAST_UNBLOCK_SOURCE: c_int = 85;
+#[cfg(not(target_os = "macos"))]
+const MCAST_UNBLOCK_SOURCE: c_int = 44;
 const MCL_CURRENT: c_int = 1;
 const MCL_FUTURE: c_int = 2;
 #[cfg(not(target_os = "macos"))]
@@ -10722,6 +11629,21 @@ const MLOCK_ONFAULT: c_int = 1;
 const MLOCK_ONFAULT: c_uint = 1;
 #[cfg(not(target_os = "macos"))]
 const MMAP_PAGE_ZERO: c_int = 1048576;
+#[cfg(target_os = "linux")]
+const MMC_BLOCK_MAJOR: u32 = 179;
+#[cfg(target_env = "gnu")]
+const MMC_IOC_CMD: Ioctl = 3225989888;
+#[cfg(target_env = "musl")]
+const MMC_IOC_CMD: Ioctl = -1068977408;
+#[cfg(target_os = "linux")]
+{
+    const MMC_IOC_MAX_BYTES: c_long = 524288;
+    const MMC_IOC_MAX_CMDS: c_int = 255;
+}
+#[cfg(target_env = "gnu")]
+const MMC_IOC_MULTI_CMD: Ioctl = 3221795585;
+#[cfg(target_env = "musl")]
+const MMC_IOC_MULTI_CMD: Ioctl = -1073171711;
 #[cfg(target_os = "macos")]
 {
     const MNT_ASYNC: c_int = 64;
@@ -10850,21 +11772,18 @@ const MON_9: nl_item = 29;
 #[cfg(target_os = "linux")]
 {
     const MON_9: nl_item = 131106;
-    const MOUNT_ATTR_IDMAP: __u64 = 1048576;
-    const MOUNT_ATTR_NOATIME: __u64 = 16;
-    const MOUNT_ATTR_NODEV: __u64 = 4;
-    const MOUNT_ATTR_NODIRATIME: __u64 = 128;
-    const MOUNT_ATTR_NOEXEC: __u64 = 8;
-    const MOUNT_ATTR_NOSUID: __u64 = 2;
-    const MOUNT_ATTR_NOSYMFOLLOW: __u64 = 2097152;
-    const MOUNT_ATTR_RDONLY: __u64 = 1;
-    const MOUNT_ATTR_RELATIME: __u64 = 0;
+    const MOUNT_ATTR_IDMAP: u64 = 1048576;
+    const MOUNT_ATTR_NOATIME: u64 = 16;
+    const MOUNT_ATTR_NODEV: u64 = 4;
+    const MOUNT_ATTR_NODIRATIME: u64 = 128;
+    const MOUNT_ATTR_NOEXEC: u64 = 8;
+    const MOUNT_ATTR_NOSUID: u64 = 2;
+    const MOUNT_ATTR_NOSYMFOLLOW: u64 = 2097152;
+    const MOUNT_ATTR_RDONLY: u64 = 1;
+    const MOUNT_ATTR_RELATIME: u64 = 0;
     const MOUNT_ATTR_SIZE_VER0: c_int = 32;
-    const MOUNT_ATTR_STRICTATIME: __u64 = 32;
-    const MOUNT_ATTR__ATIME: __u64 = 112;
-}
-#[cfg(target_env = "gnu")]
-{
+    const MOUNT_ATTR_STRICTATIME: u64 = 32;
+    const MOUNT_ATTR__ATIME: u64 = 112;
     const MOVE_MOUNT_BENEATH: c_uint = 512;
     const MOVE_MOUNT_F_AUTOMOUNTS: c_uint = 2;
     const MOVE_MOUNT_F_EMPTY_PATH: c_uint = 4;
@@ -10886,13 +11805,11 @@ const MON_9: nl_item = 29;
     const MPOL_PREFERRED: c_int = 1;
 }
 #[cfg(target_os = "linux")]
-{
-    const MREMAP_DONTUNMAP: c_int = 4;
-    const MREMAP_FIXED: c_int = 2;
-    const MREMAP_MAYMOVE: c_int = 1;
-}
+const MREMAP_DONTUNMAP: c_int = 4;
 #[cfg(not(target_os = "macos"))]
 {
+    const MREMAP_FIXED: c_int = 2;
+    const MREMAP_MAYMOVE: c_int = 1;
     const MSC_CNT: usize = 8;
     const MSC_MAX: __u16 = 7;
     const MSDOS_SUPER_MAGIC: c_long = 19780;
@@ -11004,7 +11921,13 @@ const MS_KILLPAGES: c_int = 4;
     const MS_NOEXEC: c_ulong = 8;
     const MS_NOSUID: c_ulong = 2;
     const MS_NOSYMFOLLOW: c_ulong = 256;
-    const MS_NOUSER: c_ulong = 18446744071562067968;
+}
+#[cfg(target_os = "android")]
+const MS_NOUSER: c_ulong = 18446744071562067968;
+#[cfg(target_os = "linux")]
+const MS_NOUSER: c_ulong = 2147483648;
+#[cfg(not(target_os = "macos"))]
+{
     const MS_POSIXACL: c_ulong = 65536;
     const MS_PRIVATE: c_ulong = 262144;
     const MS_RDONLY: c_ulong = 1;
@@ -11029,17 +11952,56 @@ const MS_SYNC: c_int = 16;
 {
     const M_ARENA_MAX: c_int = -8;
     const M_ARENA_TEST: c_int = -7;
-    const M_CHECK_ACTION: c_int = -5;
-    const M_GRAIN: c_int = 3;
-    const M_KEEP: c_int = 4;
+}
+#[cfg(target_os = "android")]
+{
+    const M_BIONIC_SET_HEAP_TAGGING_LEVEL: c_int = -204;
+    const M_BIONIC_ZERO_INIT: c_int = -203;
+    const M_CACHE_COUNT_MAX: c_int = -200;
+    const M_CACHE_SIZE_MAX: c_int = -201;
+}
+#[cfg(target_env = "gnu")]
+const M_CHECK_ACTION: c_int = -5;
+#[cfg(target_os = "android")]
+const M_DECAY_TIME: c_int = -100;
+#[cfg(target_env = "gnu")]
+const M_GRAIN: c_int = 3;
+#[cfg(target_os = "android")]
+{
+    const M_HEAP_TAGGING_LEVEL_ASYNC: c_int = 2;
+    const M_HEAP_TAGGING_LEVEL_NONE: c_int = 0;
+    const M_HEAP_TAGGING_LEVEL_SYNC: c_int = 3;
+    const M_HEAP_TAGGING_LEVEL_TBI: c_int = 1;
+}
+#[cfg(target_env = "gnu")]
+const M_KEEP: c_int = 4;
+#[cfg(target_os = "android")]
+{
+    const M_MEMTAG_TUNING: c_int = -102;
+    const M_MEMTAG_TUNING_BUFFER_OVERFLOW: c_int = 0;
+    const M_MEMTAG_TUNING_UAF: c_int = 1;
+}
+#[cfg(target_env = "gnu")]
+{
     const M_MMAP_MAX: c_int = -4;
     const M_MMAP_THRESHOLD: c_int = -3;
     const M_MXFAST: c_int = 1;
     const M_NLBLKS: c_int = 2;
     const M_PERTURB: c_int = -6;
+}
+#[cfg(target_os = "android")]
+{
+    const M_PURGE: c_int = -101;
+    const M_PURGE_ALL: c_int = -104;
+    const M_THREAD_DISABLE_MEM_INIT: c_int = -103;
+}
+#[cfg(target_env = "gnu")]
+{
     const M_TOP_PAD: c_int = -2;
     const M_TRIM_THRESHOLD: c_int = -1;
 }
+#[cfg(target_os = "android")]
+const M_TSDS_COUNT_MAX: c_int = -202;
 #[cfg(not(target_os = "macos"))]
 const NAME_MAX: c_int = 255;
 #[cfg(target_os = "macos")]
@@ -11190,10 +12152,10 @@ const NET_IRDA: c_int = 412;
 #[cfg(target_os = "macos")]
 {
     const NET_RT_DUMP: c_int = 1;
+    const NET_RT_DUMP2: c_int = 7;
     const NET_RT_FLAGS: c_int = 2;
     const NET_RT_IFLIST: c_int = 3;
     const NET_RT_IFLIST2: c_int = 6;
-    const NET_RT_MAXID: c_int = 11;
 }
 #[cfg(not(target_os = "macos"))]
 {
@@ -11692,10 +12654,18 @@ const NL1: tcflag_t = 256;
 #[cfg(target_os = "macos")]
 const NLDLY: tcflag_t = 768;
 #[cfg(not(target_os = "macos"))]
+const NLDLY: tcflag_t = 256;
+#[cfg(target_os = "linux")]
+const NLMSG_ALIGNTO: c_uint = 4;
+#[cfg(not(target_os = "macos"))]
 {
-    const NLDLY: tcflag_t = 256;
     const NLMSG_DONE: c_int = 3;
     const NLMSG_ERROR: c_int = 2;
+}
+#[cfg(target_os = "linux")]
+const NLMSG_HDRLEN: c_int = 16;
+#[cfg(not(target_os = "macos"))]
+{
     const NLMSG_MIN_TYPE: c_int = 16;
     const NLMSG_NOOP: c_int = 1;
     const NLMSG_OVERRUN: c_int = 4;
@@ -11749,7 +12719,6 @@ const NOSTR: nl_item = 327683;
     const NOTE_EXIT_DETAIL: u32 = 33554432;
     const NOTE_EXIT_DETAIL_MASK: u32 = 458752;
     const NOTE_EXIT_MEMORY: u32 = 131072;
-    const NOTE_EXIT_REPARENTED: u32 = 524288;
     const NOTE_EXTEND: u32 = 4;
     const NOTE_FFAND: u32 = 1073741824;
     const NOTE_FFCOPY: u32 = 3221225472;
@@ -11758,6 +12727,9 @@ const NOSTR: nl_item = 327683;
     const NOTE_FFNOP: u32 = 0;
     const NOTE_FFOR: u32 = 2147483648;
     const NOTE_FORK: u32 = 1073741824;
+    const NOTE_FUNLOCK: u32 = 256;
+    const NOTE_LEASE_DOWNGRADE: u32 = 512;
+    const NOTE_LEASE_RELEASE: u32 = 1024;
     const NOTE_LEEWAY: u32 = 16;
     const NOTE_LINK: u32 = 16;
     const NOTE_LOWAT: u32 = 1;
@@ -11765,9 +12737,9 @@ const NOSTR: nl_item = 327683;
     const NOTE_MACH_CONTINUOUS_TIME: u32 = 128;
     const NOTE_NONE: u32 = 128;
     const NOTE_NSECONDS: u32 = 4;
+    const NOTE_OOB: u32 = 2;
     const NOTE_PCTRLMASK: u32 = 4293918720;
     const NOTE_PDATAMASK: u32 = 1048575;
-    const NOTE_REAP: u32 = 268435456;
     const NOTE_RENAME: u32 = 32;
     const NOTE_REVOKE: u32 = 64;
     const NOTE_SECONDS: u32 = 1;
@@ -11921,6 +12893,8 @@ const ONOEOT: tcflag_t = 8;
     const OPEN_TREE_CLOEXEC: c_uint = 524288;
     const OPEN_TREE_CLONE: c_uint = 1;
 }
+#[cfg(target_os = "linux")]
+const OPEN_TREE_NAMESPACE: c_uint = 2;
 const OPOST: tcflag_t = 1;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const ORIG_RAX: c_int = 15;
@@ -11939,7 +12913,7 @@ const ORIG_RAX: c_int = 15;
     const OS_SYNC_WAIT_ON_ADDRESS_SHARED: os_sync_wait_on_address_flags_t = 1;
     const OS_SYNC_WAKE_BY_ADDRESS_NONE: os_sync_wake_by_address_flags_t = 0;
     const OS_SYNC_WAKE_BY_ADDRESS_SHARED: os_sync_wake_by_address_flags_t = 1;
-    const OS_UNFAIR_LOCK_INIT: os_unfair_lock = os_unfair_lock { _os_unfair_lock_opaque: 0 };
+    const OS_UNFAIR_LOCK_INIT: os_unfair_lock = os_unfair_lock_s { _os_unfair_lock_opaque: 0 };
 }
 #[cfg(not(target_os = "macos"))]
 const OVERLAYFS_SUPER_MAGIC: c_long = 2035054128;
@@ -12104,6 +13078,26 @@ const O_WRONLY: c_int = 1;
     const PACKET_VERSION: c_int = 10;
     const PACKET_VNET_HDR: c_int = 15;
     const PACKET_VNET_HDR_SZ: c_int = 24;
+}
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const PAGEMAP_SCAN: Ioctl = -1067424240;
+#[cfg(target_env = "gnu")]
+const PAGEMAP_SCAN: Ioctl = 3227543056;
+#[cfg(target_os = "linux")]
+const PAGE_IS_ACCESSED: c_uint = 512;
+#[cfg(not(target_os = "macos"))]
+const PAGE_IS_FILE: c_uint = 4;
+#[cfg(target_os = "linux")]
+const PAGE_IS_GUARD: c_uint = 256;
+#[cfg(not(target_os = "macos"))]
+{
+    const PAGE_IS_HUGE: c_uint = 64;
+    const PAGE_IS_PFNZERO: c_uint = 32;
+    const PAGE_IS_PRESENT: c_uint = 8;
+    const PAGE_IS_SOFT_DIRTY: c_uint = 128;
+    const PAGE_IS_SWAPPED: c_uint = 16;
+    const PAGE_IS_WPALLOWED: c_uint = 1;
+    const PAGE_IS_WRITTEN: c_uint = 2;
 }
 #[cfg(target_os = "macos")]
 const PARENB: tcflag_t = 4096;
@@ -12369,7 +13363,11 @@ const PIDFD_GET_INFO: Ioctl = -1069482229;
 #[cfg(target_os = "macos")]
 const PIPE_BUF: usize = 512;
 #[cfg(not(target_os = "macos"))]
-const PIPE_BUF: usize = 4096;
+{
+    const PIPE_BUF: usize = 4096;
+    const PM_SCAN_CHECK_WPASYNC: c_uint = 2;
+    const PM_SCAN_WP_MATCHING: c_uint = 1;
+}
 #[cfg(target_os = "macos")]
 const PM_STR: nl_item = 6;
 #[cfg(target_os = "linux")]
@@ -12410,26 +13408,23 @@ const POLLWRNORM: c_short = 4;
 }
 #[cfg(target_os = "macos")]
 const POSIX_SPAWN_CLOEXEC_DEFAULT: c_short = 16384;
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "android")]
+const POSIX_SPAWN_CLOEXEC_DEFAULT: c_short = 256;
 const POSIX_SPAWN_RESETIDS: c_short = 1;
 #[cfg(target_os = "macos")]
 const POSIX_SPAWN_SETEXEC: c_short = 64;
-#[cfg(not(target_os = "android"))]
 const POSIX_SPAWN_SETPGROUP: c_short = 2;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 {
     const POSIX_SPAWN_SETSCHEDPARAM: c_short = 16;
     const POSIX_SPAWN_SETSCHEDULER: c_short = 32;
     const POSIX_SPAWN_SETSID: c_short = 128;
 }
-#[cfg(not(target_os = "android"))]
-{
-    const POSIX_SPAWN_SETSIGDEF: c_short = 4;
-    const POSIX_SPAWN_SETSIGMASK: c_short = 8;
-}
+const POSIX_SPAWN_SETSIGDEF: c_short = 4;
+const POSIX_SPAWN_SETSIGMASK: c_short = 8;
 #[cfg(target_os = "macos")]
 const POSIX_SPAWN_START_SUSPENDED: c_short = 128;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 const POSIX_SPAWN_USEVFORK: c_short = 64;
 #[cfg(target_os = "macos")]
 {
@@ -12461,6 +13456,21 @@ const PRIO_USER: __priority_which_t = 2;
     const PROCESSOR_SET_LOAD_INFO: c_int = 4;
     const PROCESSOR_TEMPERATURE: c_int = 268435458;
 }
+#[cfg(not(target_os = "macos"))]
+const PROCFS_IOCTL_MAGIC: c_uint = 102;
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const PROCMAP_QUERY: Ioctl = -1066899951;
+#[cfg(target_env = "gnu")]
+const PROCMAP_QUERY: Ioctl = 3228067345;
+#[cfg(not(target_os = "macos"))]
+{
+    const PROCMAP_QUERY_COVERING_OR_NEXT_VMA: c_uint = 16;
+    const PROCMAP_QUERY_FILE_BACKED_VMA: c_uint = 32;
+    const PROCMAP_QUERY_VMA_EXECUTABLE: c_uint = 4;
+    const PROCMAP_QUERY_VMA_READABLE: c_uint = 1;
+    const PROCMAP_QUERY_VMA_SHARED: c_uint = 8;
+    const PROCMAP_QUERY_VMA_WRITABLE: c_uint = 2;
+}
 #[cfg(target_os = "linux")]
 {
     const PROC_CN_MCAST_IGNORE: proc_cn_mcast_op = 2;
@@ -12491,10 +13501,12 @@ const PRIO_USER: __priority_which_t = 2;
     const PROC_PIDLISTFDS: c_int = 1;
     const PROC_PIDLISTFD_SIZE: c_int = 8;
     const PROC_PIDPATHINFO_MAXSIZE: c_int = 4096;
+    const PROC_PIDREGIONPATHINFO: c_int = 8;
     const PROC_PIDTASKALLINFO: c_int = 2;
     const PROC_PIDTASKINFO: c_int = 4;
     const PROC_PIDTBSDINFO: c_int = 3;
     const PROC_PIDTHREADINFO: c_int = 5;
+    const PROC_PIDT_SHORTBSDINFO: c_int = 13;
     const PROC_PIDVNODEPATHINFO: c_int = 9;
 }
 #[cfg(not(target_os = "macos"))]
@@ -12575,11 +13587,7 @@ const PR_GET_IO_FLUSHER: c_int = 58;
 {
     const PR_GET_KEEPCAPS: c_int = 7;
     const PR_GET_MDWE: c_int = 66;
-}
-#[cfg(target_os = "android")]
-const PR_GET_MEMORY_MERGE: c_int = 68;
-#[cfg(not(target_os = "macos"))]
-{
+    const PR_GET_MEMORY_MERGE: c_int = 68;
     const PR_GET_NAME: c_int = 16;
     const PR_GET_NO_NEW_PRIVS: c_int = 39;
     const PR_GET_PDEATHSIG: c_int = 2;
@@ -12676,11 +13684,7 @@ const PR_SET_IO_FLUSHER: c_int = 57;
 {
     const PR_SET_KEEPCAPS: c_int = 8;
     const PR_SET_MDWE: c_int = 65;
-}
-#[cfg(target_os = "android")]
-const PR_SET_MEMORY_MERGE: c_int = 67;
-#[cfg(not(target_os = "macos"))]
-{
+    const PR_SET_MEMORY_MERGE: c_int = 67;
     const PR_SET_MM: c_int = 35;
     const PR_SET_MM_ARG_END: c_int = 9;
     const PR_SET_MM_ARG_START: c_int = 8;
@@ -12795,7 +13799,7 @@ const PR_TAGGED_ADDR_ENABLE: c_ulong = 1;
 }
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
 const PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
-#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(any(all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 const PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(not(target_os = "macos"))]
 const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
@@ -12806,10 +13810,10 @@ const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
     const PTHREAD_CANCEL_DEFERRED: c_int = 2;
     const PTHREAD_CANCEL_DISABLE: c_int = 0;
     const PTHREAD_CANCEL_ENABLE: c_int = 1;
-    const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { __sig: _PTHREAD_COND_SIG_init, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { __sig: 1018212795, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 }
 #[cfg(target_os = "android")]
-const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { value: 0, __reserved: uninitialized() };
+const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { value: 0, __reserved: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "linux")]
 const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "macos")]
@@ -12822,7 +13826,7 @@ const PTHREAD_CREATE_JOINABLE: c_int = 1;
 const PTHREAD_CREATE_JOINABLE: c_int = 0;
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
 const PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
-#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(any(all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 const PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "macos")]
 const PTHREAD_EXPLICIT_SCHED: c_int = 2;
@@ -12848,10 +13852,12 @@ const PTHREAD_MUTEX_DEFAULT: c_int = 0;
 const PTHREAD_MUTEX_ERRORCHECK: c_int = 1;
 #[cfg(not(target_os = "macos"))]
 const PTHREAD_MUTEX_ERRORCHECK: c_int = 2;
+#[cfg(target_env = "gnu")]
+const PTHREAD_MUTEX_ERRORCHECK_NP: c_int = 2;
 #[cfg(target_os = "macos")]
-const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { __sig: _PTHREAD_MUTEX_SIG_init, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { __sig: 850045863, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "android")]
-const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { value: 0, __reserved: uninitialized() };
+const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { value: 0, __reserved: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
 const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
@@ -12861,13 +13867,17 @@ const PTHREAD_MUTEX_NORMAL: c_int = 0;
 const PTHREAD_MUTEX_RECURSIVE: c_int = 2;
 #[cfg(not(target_os = "macos"))]
 const PTHREAD_MUTEX_RECURSIVE: c_int = 1;
+#[cfg(target_env = "gnu")]
+const PTHREAD_MUTEX_RECURSIVE_NP: c_int = 1;
 #[cfg(target_os = "linux")]
 {
     const PTHREAD_MUTEX_ROBUST: c_int = 1;
     const PTHREAD_MUTEX_STALLED: c_int = 0;
 }
+#[cfg(target_env = "gnu")]
+const PTHREAD_MUTEX_TIMED_NP: c_int = 0;
 #[cfg(target_os = "macos")]
-const PTHREAD_ONCE_INIT: pthread_once_t = pthread_once_t { __sig: _PTHREAD_ONCE_SIG_INIT, __opaque: [0, 0, 0, 0, 0, 0, 0, 0] };
+const PTHREAD_ONCE_INIT: pthread_once_t = pthread_once_t { __sig: 816954554, __opaque: [0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "linux")]
 const PTHREAD_ONCE_INIT: pthread_once_t = 0;
 #[cfg(not(target_os = "android"))]
@@ -12884,12 +13894,12 @@ const PTHREAD_PROCESS_PRIVATE: c_int = 0;
 const PTHREAD_PROCESS_SHARED: c_int = 1;
 #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
 const PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
-#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[cfg(any(all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 const PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP: pthread_mutex_t = pthread_mutex_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "macos")]
-const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { __sig: _PTHREAD_RWLOCK_SIG_init, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { __sig: 766030772, __opaque: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "android")]
-const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { numLocks: 0, writerThreadId: 0, pendingReaders: 0, pendingWriters: 0, attr: 0, __reserved: uninitialized() };
+const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { numLocks: 0, writerThreadId: 0, pendingReaders: 0, pendingWriters: 0, attr: 0, __reserved: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "linux")]
 const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { size: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
 #[cfg(target_os = "macos")]
@@ -13318,7 +14328,7 @@ const RDTGROUP_SUPER_MAGIC: c_long = 124082209;
 const RDX: c_int = 12;
 #[cfg(not(target_os = "macos"))]
 const READ_IMPLIES_EXEC: c_int = 4194304;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 const REG_A0: usize = 10;
 #[cfg(not(target_os = "linux"))]
 {
@@ -13369,7 +14379,7 @@ const REG_ICASE: c_int = 2;
     const REG_ITOA: c_int = 256;
     const REG_LARGE: c_int = 512;
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 const REG_NARGS: usize = 8;
 #[cfg(not(target_os = "linux"))]
 const REG_NEWLINE: c_int = 8;
@@ -13389,7 +14399,7 @@ const REG_NOTEOL: c_int = 2;
 const REG_OK: c_int = 0;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const REG_OLDMASK: c_int = 21;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 const REG_PC: usize = 0;
 #[cfg(not(target_os = "linux"))]
 const REG_PEND: c_int = 32;
@@ -13404,7 +14414,7 @@ const REG_PEND: c_int = 32;
     const REG_R8: c_int = 0;
     const REG_R9: c_int = 1;
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 const REG_RA: usize = 1;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 {
@@ -13418,7 +14428,7 @@ const REG_RA: usize = 1;
     const REG_RSI: c_int = 9;
     const REG_RSP: c_int = 15;
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 {
     const REG_S0: usize = 8;
     const REG_S1: usize = 9;
@@ -13427,7 +14437,7 @@ const REG_RA: usize = 1;
 }
 #[cfg(not(target_env = "musl"))]
 const REG_STARTEND: c_int = 4;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_env = "gnu"))]
 const REG_TP: usize = 4;
 #[cfg(not(target_os = "linux"))]
 const REG_TRACE: c_int = 256;
@@ -13822,7 +14832,6 @@ const RTLD_LOCAL: c_int = 4;
 const RTLD_LOCAL: c_int = 0;
 #[cfg(target_os = "macos")]
 const RTLD_MAIN_ONLY: &mut c_void = (-(5isize) as usize as &mut c_void);
-#[cfg(not(target_os = "android"))]
 const RTLD_NEXT: &mut c_void = (-(1isize) as usize as &mut c_void);
 #[cfg(target_os = "macos")]
 const RTLD_NODELETE: c_int = 128;
@@ -14116,8 +15125,9 @@ const RUSAGE_CHILDREN: c_int = -1;
 }
 const RUSAGE_SELF: c_int = 0;
 #[cfg(target_os = "linux")]
+const RUSAGE_THREAD: c_int = 1;
+#[cfg(not(target_os = "macos"))]
 {
-    const RUSAGE_THREAD: c_int = 1;
     const RWF_APPEND: c_int = 16;
     const RWF_ATOMIC: c_int = 64;
     const RWF_DONTCACHE: c_int = 128;
@@ -14126,6 +15136,9 @@ const RUSAGE_SELF: c_int = 0;
     const RWF_NOAPPEND: c_int = 32;
     const RWF_NOWAIT: c_int = 8;
     const RWF_SYNC: c_int = 4;
+}
+#[cfg(target_os = "linux")]
+{
     const RX_ANNOUNCE_RESUME: u32 = 256;
     const RX_CHANGED: u32 = 12;
     const RX_CHECK_DLC: u32 = 64;
@@ -14339,6 +15352,21 @@ const SCOPE6_ID_MAX: size_t = 16;
     const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: c_ulong = 32;
     const SECCOMP_GET_ACTION_AVAIL: c_uint = 2;
     const SECCOMP_GET_NOTIF_SIZES: c_uint = 3;
+    const SECCOMP_IOCTL_NOTIF_ADDFD: Ioctl = 1075323139;
+    const SECCOMP_IOCTL_NOTIF_ID_VALID: Ioctl = 1074274562;
+}
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const SECCOMP_IOCTL_NOTIF_RECV: Ioctl = -1068490496;
+#[cfg(target_env = "gnu")]
+const SECCOMP_IOCTL_NOTIF_RECV: Ioctl = 3226476800;
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const SECCOMP_IOCTL_NOTIF_SEND: Ioctl = -1072160511;
+#[cfg(target_env = "gnu")]
+const SECCOMP_IOCTL_NOTIF_SEND: Ioctl = 3222806785;
+#[cfg(not(target_os = "macos"))]
+{
+    const SECCOMP_IOCTL_NOTIF_SET_FLAGS: Ioctl = 1074274564;
+    const SECCOMP_IOC_MAGIC: u32 = 33;
     const SECCOMP_MODE_DISABLED: c_uint = 0;
     const SECCOMP_MODE_FILTER: c_uint = 2;
     const SECCOMP_MODE_STRICT: c_uint = 1;
@@ -14494,9 +15522,10 @@ const SIGEV_SIGNAL: c_int = 0;
 #[cfg(target_os = "macos")]
 const SIGEV_THREAD: c_int = 3;
 #[cfg(not(target_os = "macos"))]
-const SIGEV_THREAD: c_int = 2;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-const SIGEV_THREAD_ID: c_int = 4;
+{
+    const SIGEV_THREAD: c_int = 2;
+    const SIGEV_THREAD_ID: c_int = 4;
+}
 const SIGFPE: c_int = 8;
 const SIGHUP: c_int = 1;
 const SIGILL: c_int = 4;
@@ -14545,8 +15574,6 @@ const SIGTSTP: c_int = 18;
 const SIGTSTP: c_int = 20;
 const SIGTTIN: c_int = 21;
 const SIGTTOU: c_int = 22;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
-const SIGUNUSED: c_int = 31;
 #[cfg(target_os = "macos")]
 const SIGURG: c_int = 16;
 #[cfg(not(target_os = "macos"))]
@@ -14580,10 +15607,21 @@ const SIG_UNBLOCK: c_int = 2;
 const SIG_UNBLOCK: c_int = 1;
 #[cfg(target_os = "android")]
 const SIOCADDDLCI: c_ulong = 35200;
+#[cfg(target_os = "macos")]
+const SIOCADDMULTI: c_ulong = 2149607729;
 #[cfg(not(target_os = "macos"))]
 {
     const SIOCADDMULTI: c_ulong = 35121;
     const SIOCADDRT: c_ulong = 35083;
+}
+#[cfg(target_os = "macos")]
+{
+    const SIOCAIFADDR: c_ulong = 2151704858;
+    const SIOCAIFADDR_IN6: c_ulong = 2155899162;
+    const SIOCARPIPLL: c_ulong = 3223349544;
+    const SIOCATMARK: c_ulong = 1074033415;
+    const SIOCAUTOADDR: c_ulong = 3223349542;
+    const SIOCAUTONETMASK: c_ulong = 2149607719;
 }
 #[cfg(target_os = "android")]
 {
@@ -14602,6 +15640,8 @@ const SIOCADDDLCI: c_ulong = 35200;
 const SIOCDARP: c_ulong = 35155;
 #[cfg(target_os = "android")]
 const SIOCDELDLCI: c_ulong = 35201;
+#[cfg(target_os = "macos")]
+const SIOCDELMULTI: c_ulong = 2149607730;
 #[cfg(not(target_os = "macos"))]
 {
     const SIOCDELMULTI: c_ulong = 35122;
@@ -14609,40 +15649,134 @@ const SIOCDELDLCI: c_ulong = 35201;
 }
 #[cfg(target_os = "android")]
 const SIOCDEVPRIVATE: c_ulong = 35312;
+#[cfg(target_os = "macos")]
+const SIOCDIFADDR: c_ulong = 2149607705;
+#[cfg(not(target_os = "macos"))]
+const SIOCDIFADDR: c_ulong = 35126;
+#[cfg(target_os = "macos")]
+{
+    const SIOCDIFADDR_IN6: c_ulong = 2166384921;
+    const SIOCDIFPHYADDR: c_ulong = 2149607745;
+}
 #[cfg(not(target_os = "macos"))]
 {
-    const SIOCDIFADDR: c_ulong = 35126;
     const SIOCDRARP: c_ulong = 35168;
     const SIOCETHTOOL: c_ulong = 35142;
     const SIOCGARP: c_ulong = 35156;
-    const SIOCGHWTSTAMP: c_ulong = 35249;
 }
 #[cfg(target_os = "macos")]
-const SIOCGIFADDR: c_ulong = 3223349537;
+{
+    const SIOCGDRVSPEC: c_ulong = 3223873915;
+    const SIOCGETVLAN: c_ulong = 3223349631;
+    const SIOCGHIWAT: c_ulong = 1074033409;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCGHWTSTAMP: c_ulong = 35249;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIF6LOWPAN: c_ulong = 3223349701;
+    const SIOCGIFADDR: c_ulong = 3223349537;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFADDR: c_ulong = 35093;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFAFLAG_IN6: c_ulong = 3240126793;
+    const SIOCGIFALTMTU: c_ulong = 3223349576;
+    const SIOCGIFASYNCMAP: c_ulong = 3223349628;
+    const SIOCGIFBOND: c_ulong = 3223349575;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFBR: c_ulong = 35136;
+#[cfg(target_os = "macos")]
+const SIOCGIFBRDADDR: c_ulong = 3223349539;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFBRDADDR: c_ulong = 35097;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFCAP: c_ulong = 3223349595;
+    const SIOCGIFCONF: c_ulong = 3222038820;
+}
 #[cfg(not(target_os = "macos"))]
 {
-    const SIOCGIFADDR: c_ulong = 35093;
-    const SIOCGIFBR: c_ulong = 35136;
-    const SIOCGIFBRDADDR: c_ulong = 35097;
     const SIOCGIFCONF: c_ulong = 35090;
     const SIOCGIFCOUNT: c_ulong = 35128;
+}
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFDEVMTU: c_ulong = 3223349572;
+    const SIOCGIFDIRECTLINK: c_ulong = 3223349726;
+    const SIOCGIFDSTADDR: c_ulong = 3223349538;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCGIFDSTADDR: c_ulong = 35095;
     const SIOCGIFENCAP: c_ulong = 35109;
-    const SIOCGIFFLAGS: c_ulong = 35091;
+}
+#[cfg(target_os = "macos")]
+const SIOCGIFFLAGS: c_ulong = 3223349521;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFFLAGS: c_ulong = 35091;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFFUNCTIONALTYPE: c_ulong = 3223349677;
+    const SIOCGIFGENERIC: c_ulong = 3223349562;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCGIFHWADDR: c_ulong = 35111;
     const SIOCGIFINDEX: c_ulong = 35123;
-    const SIOCGIFMAP: c_ulong = 35184;
-    const SIOCGIFMEM: c_ulong = 35103;
-    const SIOCGIFMETRIC: c_ulong = 35101;
+}
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFKPI: c_ulong = 3223349639;
+    const SIOCGIFMAC: c_ulong = 3223349634;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFMAP: c_ulong = 35184;
+#[cfg(target_os = "macos")]
+const SIOCGIFMEDIA: c_ulong = 3224135992;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFMEM: c_ulong = 35103;
+#[cfg(target_os = "macos")]
+const SIOCGIFMETRIC: c_ulong = 3223349527;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFMETRIC: c_ulong = 35101;
+#[cfg(target_os = "macos")]
+const SIOCGIFMTU: c_ulong = 3223349555;
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCGIFMTU: c_ulong = 35105;
     const SIOCGIFNAME: c_ulong = 35088;
-    const SIOCGIFNETMASK: c_ulong = 35099;
-    const SIOCGIFPFLAGS: c_ulong = 35125;
-    const SIOCGIFSLAVE: c_ulong = 35113;
-    const SIOCGIFTXQLEN: c_ulong = 35138;
 }
+#[cfg(target_os = "macos")]
+const SIOCGIFNETMASK: c_ulong = 3223349541;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFNETMASK: c_ulong = 35099;
+#[cfg(target_os = "macos")]
+const SIOCGIFPDSTADDR: c_ulong = 3223349568;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFPFLAGS: c_ulong = 35125;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFPHYS: c_ulong = 3223349557;
+    const SIOCGIFPSRCADDR: c_ulong = 3223349567;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFSLAVE: c_ulong = 35113;
+#[cfg(target_os = "macos")]
+const SIOCGIFSTATUS: c_ulong = 3274795325;
+#[cfg(not(target_os = "macos"))]
+const SIOCGIFTXQLEN: c_ulong = 35138;
+#[cfg(target_os = "macos")]
+const SIOCGIFVLAN: c_ulong = 3223349631;
 #[cfg(target_os = "android")]
 const SIOCGIFVLAN: c_ulong = 35202;
+#[cfg(target_os = "macos")]
+{
+    const SIOCGIFWAKEFLAGS: c_ulong = 3223349640;
+    const SIOCGIFXMEDIA: c_ulong = 3224136008;
+}
 #[cfg(target_os = "linux")]
 {
     const SIOCGIWAP: c_ulong = 35605;
@@ -14671,12 +15805,26 @@ const SIOCGIFVLAN: c_ulong = 35202;
     const SIOCGIWTHRSPY: c_ulong = 35603;
     const SIOCGIWTXPOW: c_ulong = 35623;
 }
+#[cfg(target_os = "macos")]
+const SIOCGLOWAT: c_ulong = 1074033411;
 #[cfg(not(target_os = "macos"))]
 {
     const SIOCGMIIPHY: c_ulong = 35143;
     const SIOCGMIIREG: c_ulong = 35144;
+}
+#[cfg(target_os = "macos")]
+const SIOCGPGRP: c_ulong = 1074033417;
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCGRARP: c_ulong = 35169;
     const SIOCGSKNS: c_ulong = 35148;
+}
+#[cfg(target_os = "macos")]
+{
+    const SIOCIFCREATE: c_ulong = 3223349624;
+    const SIOCIFCREATE2: c_ulong = 3223349626;
+    const SIOCIFDESTROY: c_ulong = 2149607801;
+    const SIOCIFGCLONERS: c_ulong = 3222301057;
 }
 #[cfg(target_os = "linux")]
 {
@@ -14688,33 +15836,108 @@ const SIOCGIFVLAN: c_ulong = 35202;
 #[cfg(not(target_os = "macos"))]
 const SIOCOUTQNSD: c_ulong = 35147;
 #[cfg(target_os = "android")]
+const SIOCPROTOPRIVATE: c_ulong = 35296;
+#[cfg(target_os = "macos")]
+const SIOCRSLVMULTI: c_ulong = 3222300987;
+#[cfg(target_os = "android")]
+const SIOCRTMSG: c_ulong = 35085;
+#[cfg(not(target_os = "macos"))]
+const SIOCSARP: c_ulong = 35157;
+#[cfg(target_os = "macos")]
 {
-    const SIOCPROTOPRIVATE: c_ulong = 35296;
-    const SIOCRTMSG: c_ulong = 35085;
+    const SIOCSDRVSPEC: c_ulong = 2150132091;
+    const SIOCSETVLAN: c_ulong = 2149607806;
+    const SIOCSHIWAT: c_ulong = 2147775232;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCSHWTSTAMP: c_ulong = 35248;
+#[cfg(target_os = "macos")]
+{
+    const SIOCSIF6LOWPAN: c_ulong = 2149607876;
+    const SIOCSIFADDR: c_ulong = 2149607692;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFADDR: c_ulong = 35094;
+#[cfg(target_os = "macos")]
+{
+    const SIOCSIFALTMTU: c_ulong = 2149607749;
+    const SIOCSIFASYNCMAP: c_ulong = 2149607805;
+    const SIOCSIFBOND: c_ulong = 2149607750;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFBR: c_ulong = 35137;
+#[cfg(target_os = "macos")]
+const SIOCSIFBRDADDR: c_ulong = 2149607699;
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFBRDADDR: c_ulong = 35098;
+#[cfg(target_os = "macos")]
+{
+    const SIOCSIFCAP: c_ulong = 2149607770;
+    const SIOCSIFDSTADDR: c_ulong = 2149607694;
 }
 #[cfg(not(target_os = "macos"))]
 {
-    const SIOCSARP: c_ulong = 35157;
-    const SIOCSHWTSTAMP: c_ulong = 35248;
-    const SIOCSIFADDR: c_ulong = 35094;
-    const SIOCSIFBR: c_ulong = 35137;
-    const SIOCSIFBRDADDR: c_ulong = 35098;
     const SIOCSIFDSTADDR: c_ulong = 35096;
     const SIOCSIFENCAP: c_ulong = 35110;
-    const SIOCSIFFLAGS: c_ulong = 35092;
+}
+#[cfg(target_os = "macos")]
+const SIOCSIFFLAGS: c_ulong = 2149607696;
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFFLAGS: c_ulong = 35092;
+#[cfg(target_os = "macos")]
+const SIOCSIFGENERIC: c_ulong = 2149607737;
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCSIFHWADDR: c_ulong = 35108;
     const SIOCSIFHWBROADCAST: c_ulong = 35127;
-    const SIOCSIFLINK: c_ulong = 35089;
-    const SIOCSIFMAP: c_ulong = 35185;
-    const SIOCSIFMEM: c_ulong = 35104;
-    const SIOCSIFMETRIC: c_ulong = 35102;
+}
+#[cfg(target_os = "macos")]
+const SIOCSIFKPI: c_ulong = 2149607814;
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFLINK: c_ulong = 35089;
+#[cfg(target_os = "macos")]
+{
+    const SIOCSIFLLADDR: c_ulong = 2149607740;
+    const SIOCSIFMAC: c_ulong = 2149607811;
+    const SIOCSIFMANAGEMENT: c_ulong = 3223349596;
+}
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFMAP: c_ulong = 35185;
+#[cfg(target_os = "macos")]
+const SIOCSIFMEDIA: c_ulong = 3223349559;
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFMEM: c_ulong = 35104;
+#[cfg(target_os = "macos")]
+const SIOCSIFMETRIC: c_ulong = 2149607704;
+#[cfg(not(target_os = "macos"))]
+const SIOCSIFMETRIC: c_ulong = 35102;
+#[cfg(target_os = "macos")]
+const SIOCSIFMTU: c_ulong = 2149607732;
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCSIFMTU: c_ulong = 35106;
     const SIOCSIFNAME: c_ulong = 35107;
+}
+#[cfg(target_os = "macos")]
+const SIOCSIFNETMASK: c_ulong = 2149607702;
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCSIFNETMASK: c_ulong = 35100;
     const SIOCSIFPFLAGS: c_ulong = 35124;
+}
+#[cfg(target_os = "macos")]
+{
+    const SIOCSIFPHYADDR: c_ulong = 2151704894;
+    const SIOCSIFPHYADDR_IN6: c_ulong = 2155899198;
+    const SIOCSIFPHYS: c_ulong = 2149607734;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const SIOCSIFSLAVE: c_ulong = 35120;
     const SIOCSIFTXQLEN: c_ulong = 35139;
 }
+#[cfg(target_os = "macos")]
+const SIOCSIFVLAN: c_ulong = 2149607806;
 #[cfg(target_os = "android")]
 const SIOCSIFVLAN: c_ulong = 35203;
 #[cfg(target_os = "linux")]
@@ -14746,9 +15969,14 @@ const SIOCSIFVLAN: c_ulong = 35203;
     const SIOCSIWTHRSPY: c_ulong = 35602;
     const SIOCSIWTXPOW: c_ulong = 35622;
 }
+#[cfg(target_os = "macos")]
+const SIOCSLOWAT: c_ulong = 2147775234;
+#[cfg(not(target_os = "macos"))]
+const SIOCSMIIREG: c_ulong = 35145;
+#[cfg(target_os = "macos")]
+const SIOCSPGRP: c_ulong = 2147775240;
 #[cfg(not(target_os = "macos"))]
 {
-    const SIOCSMIIREG: c_ulong = 35145;
     const SIOCSRARP: c_ulong = 35170;
     const SIOCWANDEV: c_ulong = 35146;
     const SIOGIFINDEX: c_ulong = 35123;
@@ -14936,14 +16164,10 @@ const SO_ACCEPTCONN: c_int = 30;
 #[cfg(target_os = "linux")]
 const SO_ATTACH_BPF: c_int = 50;
 #[cfg(not(target_os = "macos"))]
-const SO_ATTACH_FILTER: c_int = 26;
-#[cfg(target_os = "linux")]
 {
+    const SO_ATTACH_FILTER: c_int = 26;
     const SO_ATTACH_REUSEPORT_CBPF: c_int = 51;
     const SO_ATTACH_REUSEPORT_EBPF: c_int = 52;
-}
-#[cfg(not(target_os = "macos"))]
-{
     const SO_BINDTODEVICE: c_int = 25;
     const SO_BINDTOIFINDEX: c_int = 62;
 }
@@ -14970,9 +16194,10 @@ const SO_DEBUG: c_int = 1;
 #[cfg(target_os = "linux")]
 const SO_DETACH_BPF: c_int = 27;
 #[cfg(not(target_os = "macos"))]
-const SO_DETACH_FILTER: c_int = 27;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-const SO_DETACH_REUSEPORT_BPF: c_int = 68;
+{
+    const SO_DETACH_FILTER: c_int = 27;
+    const SO_DETACH_REUSEPORT_BPF: c_int = 68;
+}
 #[cfg(target_os = "linux")]
 {
     const SO_DEVMEM_DMABUF: c_int = 79;
@@ -15217,7 +16442,7 @@ const SS_DISABLE: c_int = 2;
 const SS_ONSTACK: c_int = 1;
 #[cfg(target_os = "linux")]
 const STARTTIMER: u32 = 2;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 {
     const STATX_ALL: c_uint = 4095;
     const STATX_ATIME: c_uint = 32;
@@ -15230,20 +16455,29 @@ const STARTTIMER: u32 = 2;
     const STATX_ATTR_MOUNT_ROOT: c_int = 8192;
     const STATX_ATTR_NODUMP: c_int = 64;
     const STATX_ATTR_VERITY: c_int = 1048576;
+    const STATX_ATTR_WRITE_ATOMIC: c_int = 4194304;
     const STATX_BASIC_STATS: c_uint = 2047;
     const STATX_BLOCKS: c_uint = 1024;
     const STATX_BTIME: c_uint = 2048;
     const STATX_CTIME: c_uint = 128;
     const STATX_DIOALIGN: c_uint = 8192;
+}
+#[cfg(target_os = "linux")]
+const STATX_DIO_READ_ALIGN: c_uint = 131072;
+#[cfg(not(target_os = "macos"))]
+{
     const STATX_GID: c_uint = 16;
     const STATX_INO: c_uint = 256;
     const STATX_MNT_ID: c_uint = 4096;
+    const STATX_MNT_ID_UNIQUE: c_uint = 16384;
     const STATX_MODE: c_uint = 2;
     const STATX_MTIME: c_uint = 64;
     const STATX_NLINK: c_uint = 4;
     const STATX_SIZE: c_uint = 512;
+    const STATX_SUBVOL: c_uint = 32768;
     const STATX_TYPE: c_uint = 1;
     const STATX_UID: c_uint = 8;
+    const STATX_WRITE_ATOMIC: c_uint = 65536;
     const STATX__RESERVED: c_int = -2147483648;
 }
 #[cfg(not(target_os = "android"))]
@@ -15295,12 +16529,12 @@ const ST_WRITE: c_ulong = 128;
 #[cfg(target_os = "android")]
 const SW_CNT: usize = 16;
 #[cfg(target_os = "linux")]
-const SW_CNT: usize = 17;
+const SW_CNT: usize = 18;
 #[cfg(target_os = "android")]
 const SW_MAX: __u16 = 15;
 #[cfg(target_os = "linux")]
 {
-    const SW_MAX: __u16 = 16;
+    const SW_MAX: __u16 = 17;
     const SYNC_FILE_RANGE_WAIT_AFTER: c_uint = 4;
     const SYNC_FILE_RANGE_WAIT_BEFORE: c_uint = 1;
     const SYNC_FILE_RANGE_WRITE: c_uint = 2;
@@ -15398,6 +16632,8 @@ const SYS_bpf: c_long = 321;
 const SYS_brk: c_long = 214;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_brk: c_long = 12;
+#[cfg(target_os = "android")]
+const SYS_cachestat: c_long = 451;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_capget: c_long = 90;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -15460,7 +16696,6 @@ const SYS_copy_file_range: c_long = 285;
 {
     const SYS_copy_file_range: c_long = 326;
     const SYS_creat: c_long = 85;
-    const SYS_create_module: c_long = 174;
 }
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_delete_module: c_long = 106;
@@ -15529,7 +16764,7 @@ const SYS_faccessat: c_long = 48;
 const SYS_faccessat: c_long = 269;
 #[cfg(not(target_os = "macos"))]
 const SYS_faccessat2: c_long = 439;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_fadvise64: c_long = 223;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_fadvise64: c_long = 221;
@@ -15556,10 +16791,9 @@ const SYS_fchmod: c_long = 91;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_fchmodat: c_long = 53;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-{
-    const SYS_fchmodat: c_long = 268;
-    const SYS_fchmodat2: c_long = 452;
-}
+const SYS_fchmodat: c_long = 268;
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
+const SYS_fchmodat2: c_long = 452;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_fchown: c_long = 55;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -15611,11 +16845,11 @@ const SYS_fsetxattr: c_long = 190;
     const SYS_fsopen: c_long = 430;
     const SYS_fspick: c_long = 433;
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_fstat: c_long = 80;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_fstat: c_long = 5;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_fstatfs: c_long = 44;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_fstatfs: c_long = 138;
@@ -15623,7 +16857,7 @@ const SYS_fstatfs: c_long = 138;
 const SYS_fsync: c_long = 82;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_fsync: c_long = 74;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_ftruncate: c_long = 46;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_ftruncate: c_long = 77;
@@ -15631,13 +16865,17 @@ const SYS_ftruncate: c_long = 77;
 const SYS_futex: c_long = 98;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_futex: c_long = 202;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "musl")))]
-const SYS_futex_waitv: c_long = 449;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(target_os = "android")]
 {
-    const SYS_futimesat: c_long = 261;
-    const SYS_get_kernel_syms: c_long = 177;
+    const SYS_futex_requeue: c_long = 456;
+    const SYS_futex_wait: c_long = 455;
 }
+#[cfg(not(target_os = "macos"))]
+const SYS_futex_waitv: c_long = 449;
+#[cfg(target_os = "android")]
+const SYS_futex_wake: c_long = 454;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const SYS_futimesat: c_long = 261;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_get_mempolicy: c_long = 236;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -15789,7 +17027,7 @@ const SYS_io_destroy: c_long = 207;
 const SYS_io_getevents: c_long = 4;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_io_getevents: c_long = 208;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_io_pgetevents: c_long = 292;
 #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
 const SYS_io_pgetevents: c_long = 333;
@@ -15827,7 +17065,7 @@ const SYS_ioprio_set: c_long = 251;
 const SYS_kcmp: c_long = 272;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_kcmp: c_long = 312;
-#[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu")))]
 const SYS_kexec_file_load: c_long = 294;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_kexec_file_load: c_long = 320;
@@ -15866,6 +17104,8 @@ const SYS_linkat: c_long = 265;
 const SYS_listen: c_long = 201;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_listen: c_long = 50;
+#[cfg(target_os = "android")]
+const SYS_listmount: c_long = 458;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_listxattr: c_long = 11;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -15889,14 +17129,21 @@ const SYS_lseek: c_long = 8;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_lsetxattr: c_long = 6;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const SYS_lsetxattr: c_long = 189;
+#[cfg(target_os = "android")]
 {
-    const SYS_lsetxattr: c_long = 189;
-    const SYS_lstat: c_long = 6;
+    const SYS_lsm_get_self_attr: c_long = 459;
+    const SYS_lsm_list_modules: c_long = 461;
+    const SYS_lsm_set_self_attr: c_long = 460;
 }
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const SYS_lstat: c_long = 6;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_madvise: c_long = 233;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_madvise: c_long = 28;
+#[cfg(target_os = "android")]
+const SYS_map_shadow_stack: c_long = 453;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_mbind: c_long = 235;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -16039,7 +17286,7 @@ const SYS_name_to_handle_at: c_long = 303;
 const SYS_nanosleep: c_long = 101;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_nanosleep: c_long = 35;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_newfstatat: c_long = 79;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_newfstatat: c_long = 262;
@@ -16161,10 +17408,7 @@ const SYS_pwritev: c_long = 296;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_pwritev2: c_long = 287;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-{
-    const SYS_pwritev2: c_long = 328;
-    const SYS_query_module: c_long = 178;
-}
+const SYS_pwritev2: c_long = 328;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_quotactl: c_long = 60;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -16236,7 +17480,7 @@ const SYS_restart_syscall: c_long = 128;
     const SYS_restart_syscall: c_long = 219;
     const SYS_rmdir: c_long = 84;
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_rseq: c_long = 293;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_rseq: c_long = 334;
@@ -16344,7 +17588,7 @@ const SYS_semop: c_long = 65;
 const SYS_semtimedop: c_long = 192;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_semtimedop: c_long = 220;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_sendfile: c_long = 71;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_sendfile: c_long = 40;
@@ -16503,10 +17747,12 @@ const SYS_splice: c_long = 76;
     const SYS_splice: c_long = 275;
     const SYS_stat: c_long = 4;
 }
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_statfs: c_long = 43;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_statfs: c_long = 137;
+#[cfg(target_os = "android")]
+const SYS_statmount: c_long = 457;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_statx: c_long = 291;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -16539,7 +17785,7 @@ const SYS_syncfs: c_long = 267;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_syncfs: c_long = 306;
 #[cfg(target_os = "android")]
-const SYS_syscalls: c_long = 451;
+const SYS_syscalls: c_long = 462;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_sysfs: c_long = 139;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
@@ -16601,7 +17847,7 @@ const SYS_times: c_long = 100;
 const SYS_tkill: c_long = 130;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SYS_tkill: c_long = 200;
-#[cfg(any(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "aarch64", target_os = "linux", target_env = "musl"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "musl")))]
 const SYS_truncate: c_long = 45;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 {
@@ -16711,22 +17957,16 @@ const S_IXUSR: mode_t = 64;
 const TAB0: tcflag_t = 0;
 #[cfg(target_os = "macos")]
 const TAB1: tcflag_t = 1024;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const TAB1: tcflag_t = 2048;
-#[cfg(target_env = "musl")]
-const TAB1: c_int = 2048;
 #[cfg(target_os = "macos")]
 const TAB2: tcflag_t = 2048;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const TAB2: tcflag_t = 4096;
-#[cfg(target_env = "musl")]
-const TAB2: c_int = 4096;
 #[cfg(target_os = "macos")]
 const TAB3: tcflag_t = 4;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const TAB3: tcflag_t = 6144;
-#[cfg(target_env = "musl")]
-const TAB3: c_int = 6144;
 #[cfg(target_os = "macos")]
 const TABDLY: tcflag_t = 3076;
 #[cfg(not(target_os = "macos"))]
@@ -16808,8 +18048,44 @@ const TCOOFF: c_int = 0;
 #[cfg(target_os = "macos")]
 const TCOON: c_int = 2;
 #[cfg(not(target_os = "macos"))]
+const TCOON: c_int = 1;
+#[cfg(target_os = "macos")]
 {
-    const TCOON: c_int = 1;
+    const TCPOLEN_ACCECN_COUNTER: c_int = 3;
+    const TCPOLEN_ACCECN_EMPTY: c_int = 2;
+    const TCPOLEN_CC: c_int = 6;
+    const TCPOLEN_CC_APPA: c_int = 8;
+    const TCPOLEN_EOL: c_int = 1;
+    const TCPOLEN_FASTOPEN_REQ: c_int = 2;
+    const TCPOLEN_MAXSEG: c_int = 4;
+    const TCPOLEN_NOP: c_int = 1;
+    const TCPOLEN_SACK: c_int = 8;
+    const TCPOLEN_SACKHDR: c_int = 2;
+    const TCPOLEN_SACK_PERMITTED: c_int = 2;
+    const TCPOLEN_SIGNATURE: c_int = 18;
+    const TCPOLEN_TIMESTAMP: c_int = 10;
+    const TCPOLEN_TSTAMP_APPA: c_int = 12;
+    const TCPOLEN_WINDOW: c_int = 3;
+    const TCPOPT_ACCECN0: c_int = 172;
+    const TCPOPT_ACCECN1: c_int = 174;
+    const TCPOPT_CC: c_int = 11;
+    const TCPOPT_CCECHO: c_int = 13;
+    const TCPOPT_CCNEW: c_int = 12;
+    const TCPOPT_EOL: c_int = 0;
+    const TCPOPT_FASTOPEN: c_int = 34;
+    const TCPOPT_MAXSEG: c_int = 2;
+    const TCPOPT_NOP: c_int = 1;
+    const TCPOPT_SACK: c_int = 5;
+    const TCPOPT_SACK_HDR: c_int = 16844032;
+    const TCPOPT_SACK_PERMITTED: c_int = 4;
+    const TCPOPT_SACK_PERMIT_HDR: c_int = 16843778;
+    const TCPOPT_SIGNATURE: c_int = 19;
+    const TCPOPT_TIMESTAMP: c_int = 8;
+    const TCPOPT_TSTAMP_HDR: c_int = 16844810;
+    const TCPOPT_WINDOW: c_int = 3;
+}
+#[cfg(not(target_os = "macos"))]
+{
     const TCP_CC_INFO: c_int = 26;
     const TCP_CM_INQ: c_int = 36;
     const TCP_CONGESTION: c_int = 13;
@@ -16852,6 +18128,8 @@ const TCP_KEEPINTVL: c_int = 257;
     const TCP_LINGER2: c_int = 8;
 }
 const TCP_MAXSEG: c_int = 2;
+#[cfg(target_os = "macos")]
+const TCP_MAX_SACK: c_int = 4;
 #[cfg(not(target_os = "macos"))]
 {
     const TCP_MD5SIG: c_int = 14;
@@ -16977,14 +18255,27 @@ const THOUSEP: nl_item = 65537;
     const THREAD_THROUGHPUT_QOS_POLICY_COUNT: mach_msg_type_number_t = 1;
     const THREAD_TIME_CONSTRAINT_POLICY: c_int = 2;
     const THREAD_TIME_CONSTRAINT_POLICY_COUNT: mach_msg_type_number_t = 4;
+    const TH_ACCEPT: c_int = 23;
+    const TH_ACE: c_int = 448;
+    const TH_ACK: c_int = 16;
+    const TH_AE: c_int = 256;
+    const TH_CWR: c_int = 128;
+    const TH_ECE: c_int = 64;
+    const TH_FIN: c_int = 1;
+    const TH_FLAGS: c_int = 247;
+    const TH_FLAGS_ALL: c_int = 255;
     const TH_FLAGS_GLOBAL_FORCED_IDLE: c_int = 4;
     const TH_FLAGS_IDLE: c_int = 2;
     const TH_FLAGS_SWAPPED: c_int = 1;
+    const TH_PUSH: c_int = 8;
+    const TH_RST: c_int = 4;
     const TH_STATE_HALTED: c_int = 5;
     const TH_STATE_RUNNING: c_int = 1;
     const TH_STATE_STOPPED: c_int = 2;
     const TH_STATE_UNINTERRUPTIBLE: c_int = 4;
     const TH_STATE_WAITING: c_int = 3;
+    const TH_SYN: c_int = 2;
+    const TH_URG: c_int = 32;
 }
 #[cfg(not(target_os = "macos"))]
 const TIMER_ABSTIME: c_int = 1;
@@ -17000,14 +18291,14 @@ const TIME_BAD: c_int = 5;
     const TIME_WAIT: c_int = 4;
 }
 #[cfg(target_os = "macos")]
-const TIOCCBRK: c_uint = 536900730;
+const TIOCCBRK: c_int = 536900730;
 #[cfg(target_os = "android")]
 const TIOCCBRK: c_int = 21544;
 #[cfg(target_os = "linux")]
 const TIOCCBRK: Ioctl = 21544;
 #[cfg(target_os = "macos")]
 {
-    const TIOCCDTR: c_uint = 536900728;
+    const TIOCCDTR: c_int = 536900728;
     const TIOCCONS: c_ulong = 2147775586;
 }
 #[cfg(target_os = "android")]
@@ -17097,8 +18388,8 @@ const TIOCINQ: c_int = 21531;
 const TIOCINQ: Ioctl = 21531;
 #[cfg(target_os = "macos")]
 {
-    const TIOCIXOFF: c_uint = 536900736;
-    const TIOCIXON: c_uint = 536900737;
+    const TIOCIXOFF: c_int = 536900736;
+    const TIOCIXON: c_int = 536900737;
 }
 #[cfg(target_os = "android")]
 const TIOCLINUX: c_int = 21532;
@@ -17151,7 +18442,7 @@ const TIOCM_RTS: c_int = 4;
 const TIOCM_SR: c_int = 16;
 const TIOCM_ST: c_int = 8;
 #[cfg(target_os = "macos")]
-const TIOCNOTTY: c_uint = 536900721;
+const TIOCNOTTY: c_ulong = 536900721;
 #[cfg(target_os = "linux")]
 const TIOCNOTTY: Ioctl = 21538;
 #[cfg(target_os = "macos")]
@@ -17184,7 +18475,7 @@ const TIOCPKT: Ioctl = 21536;
     const TIOCPTYGRANT: c_uint = 536900692;
     const TIOCPTYUNLK: c_uint = 536900690;
     const TIOCREMOTE: c_ulong = 2147775593;
-    const TIOCSBRK: c_uint = 536900731;
+    const TIOCSBRK: c_int = 536900731;
 }
 #[cfg(target_os = "android")]
 const TIOCSBRK: c_int = 21543;
@@ -17202,7 +18493,7 @@ const TIOCSCTTY: Ioctl = 21518;
 #[cfg(target_os = "macos")]
 {
     const TIOCSDRAINWAIT: c_ulong = 2147775575;
-    const TIOCSDTR: c_uint = 536900729;
+    const TIOCSDTR: c_int = 536900729;
 }
 #[cfg(target_os = "linux")]
 {
@@ -17332,9 +18623,11 @@ const TIOCSWINSZ: Ioctl = 21524;
     const TLS_CONF_SW: c_int = 2;
     const TLS_GET_RECORD_TYPE: c_int = 2;
     const TLS_INFO_CIPHER: c_int = 2;
+    const TLS_INFO_MAX: c_int = 7;
     const TLS_INFO_RXCONF: c_int = 4;
     const TLS_INFO_RX_NO_PAD: c_int = 6;
     const TLS_INFO_TXCONF: c_int = 3;
+    const TLS_INFO_TX_MAX_PAYLOAD_LEN: c_int = 7;
     const TLS_INFO_UNSPEC: c_int = 0;
     const TLS_INFO_VERSION: c_int = 1;
     const TLS_INFO_ZC_RO_TX: c_int = 5;
@@ -17365,23 +18658,23 @@ const TOSTOP: tcflag_t = 256;
     const TPACKET_V1: tpacket_versions = 0;
     const TPACKET_V2: tpacket_versions = 1;
     const TPACKET_V3: tpacket_versions = 2;
-    const TP_FT_REQ_FILL_RXHASH: __u32 = 1;
-    const TP_STATUS_AVAILABLE: __u32 = 0;
-    const TP_STATUS_BLK_TMO: __u32 = 32;
-    const TP_STATUS_COPY: __u32 = 2;
-    const TP_STATUS_CSUMNOTREADY: __u32 = 8;
-    const TP_STATUS_CSUM_VALID: __u32 = 128;
-    const TP_STATUS_KERNEL: __u32 = 0;
-    const TP_STATUS_LOSING: __u32 = 4;
-    const TP_STATUS_SENDING: __u32 = 2;
-    const TP_STATUS_SEND_REQUEST: __u32 = 1;
-    const TP_STATUS_TS_RAW_HARDWARE: __u32 = 2147483648;
-    const TP_STATUS_TS_SOFTWARE: __u32 = 536870912;
-    const TP_STATUS_TS_SYS_HARDWARE: __u32 = 1073741824;
-    const TP_STATUS_USER: __u32 = 1;
-    const TP_STATUS_VLAN_TPID_VALID: __u32 = 64;
-    const TP_STATUS_VLAN_VALID: __u32 = 16;
-    const TP_STATUS_WRONG_FORMAT: __u32 = 4;
+    const TP_FT_REQ_FILL_RXHASH: u32 = 1;
+    const TP_STATUS_AVAILABLE: u32 = 0;
+    const TP_STATUS_BLK_TMO: u32 = 32;
+    const TP_STATUS_COPY: u32 = 2;
+    const TP_STATUS_CSUMNOTREADY: u32 = 8;
+    const TP_STATUS_CSUM_VALID: u32 = 128;
+    const TP_STATUS_KERNEL: u32 = 0;
+    const TP_STATUS_LOSING: u32 = 4;
+    const TP_STATUS_SENDING: u32 = 2;
+    const TP_STATUS_SEND_REQUEST: u32 = 1;
+    const TP_STATUS_TS_RAW_HARDWARE: u32 = 2147483648;
+    const TP_STATUS_TS_SOFTWARE: u32 = 536870912;
+    const TP_STATUS_TS_SYS_HARDWARE: u32 = 1073741824;
+    const TP_STATUS_USER: u32 = 1;
+    const TP_STATUS_VLAN_TPID_VALID: u32 = 64;
+    const TP_STATUS_VLAN_VALID: u32 = 16;
+    const TP_STATUS_WRONG_FORMAT: u32 = 4;
 }
 #[cfg(not(target_os = "macos"))]
 {
@@ -17614,7 +18907,7 @@ const VMADDR_CID_HOST: c_uint = 2;
 const VMADDR_CID_HYPERVISOR: c_uint = 0;
 #[cfg(not(target_os = "macos"))]
 const VMADDR_CID_LOCAL: c_uint = 1;
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "macos")]
 const VMADDR_CID_RESERVED: c_uint = 1;
 const VMADDR_PORT_ANY: c_uint = 4294967295;
 #[cfg(target_os = "macos")]
@@ -17630,9 +18923,16 @@ const VMIN: usize = 16;
     const VM_DROP_PAGECACHE: c_int = 29;
     const VM_HUGETLB_GROUP: c_int = 25;
     const VM_HUGETLB_PAGES: c_int = 18;
-    const VM_LAPTOP_MODE: c_int = 23;
-    const VM_LEGACY_VA_LAYOUT: c_int = 27;
 }
+#[cfg(target_os = "macos")]
+{
+    const VM_INHERIT_COPY: c_int = 1;
+    const VM_INHERIT_DONATE_COPY: c_int = 3;
+    const VM_INHERIT_NONE: c_int = 2;
+    const VM_INHERIT_SHARE: c_int = 0;
+}
+#[cfg(not(target_os = "macos"))]
+const VM_LEGACY_VA_LAYOUT: c_int = 27;
 #[cfg(target_os = "macos")]
 const VM_LOADAVG: c_int = 2;
 #[cfg(not(target_os = "macos"))]
@@ -17771,10 +19071,8 @@ const VSWTC: usize = 7;
 const VT0: tcflag_t = 0;
 #[cfg(target_os = "macos")]
 const VT1: tcflag_t = 65536;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 const VT1: tcflag_t = 16384;
-#[cfg(target_env = "musl")]
-const VT1: c_int = 16384;
 #[cfg(target_os = "macos")]
 const VTDLY: tcflag_t = 65536;
 #[cfg(not(target_os = "macos"))]
@@ -17854,9 +19152,10 @@ const XCASE: tcflag_t = 4;
     const XDP_ZEROCOPY: __u16 = 4;
 }
 #[cfg(not(target_os = "macos"))]
-const XENFS_SUPER_MAGIC: c_long = 2881100148;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-const XFS_SUPER_MAGIC: c_long = 1481003842;
+{
+    const XENFS_SUPER_MAGIC: c_long = 2881100148;
+    const XFS_SUPER_MAGIC: c_long = 1481003842;
+}
 #[cfg(target_os = "linux")]
 {
     const XSK_UNALIGNED_BUF_ADDR_MASK: c_ulonglong = 281474976710655;
@@ -17950,6 +19249,15 @@ const _CS_PATH: c_int = 1;
 const _IOFBF: c_int = 0;
 const _IOLBF: c_int = 1;
 const _IONBF: c_int = 2;
+#[cfg(target_os = "linux")]
+{
+    const _LINUX_CAPABILITY_U32S_1: usize = 1;
+    const _LINUX_CAPABILITY_U32S_2: usize = 2;
+    const _LINUX_CAPABILITY_U32S_3: usize = 2;
+    const _LINUX_CAPABILITY_VERSION_1: __u32 = 429392688;
+    const _LINUX_CAPABILITY_VERSION_2: __u32 = 537333798;
+    const _LINUX_CAPABILITY_VERSION_3: __u32 = 537396514;
+}
 #[cfg(target_os = "macos")]
 const _PC_2_SYMLINKS: c_int = 15;
 #[cfg(target_os = "android")]
@@ -18478,7 +19786,10 @@ const _SC_MESSAGE_PASSING: c_int = 33;
 #[cfg(target_os = "android")]
 const _SC_MESSAGE_PASSING: c_int = 63;
 #[cfg(target_os = "linux")]
-const _SC_MESSAGE_PASSING: c_int = 20;
+{
+    const _SC_MESSAGE_PASSING: c_int = 20;
+    const _SC_MINSIGSTKSZ: c_int = 249;
+}
 #[cfg(target_os = "macos")]
 const _SC_MONOTONIC_CLOCK: c_int = 74;
 #[cfg(target_os = "android")]
@@ -19114,6 +20425,13 @@ const __SIZEOF_PTHREAD_MUTEX_T: usize = 40;
 }
 #[cfg(target_env = "gnu")]
 {
+    const __SI_MAX_SIZE: usize = 128;
+    const __SI_PAD_SIZE: usize = 28;
+}
+#[cfg(target_os = "linux")]
+const __TLS_INFO_MAX: c_int = 8;
+#[cfg(target_env = "gnu")]
+{
     const __UT_HOSTSIZE: usize = 256;
     const __UT_LINESIZE: usize = 32;
     const __UT_NAMESIZE: usize = 32;
@@ -19254,6 +20572,11 @@ extern "C" fn brk(addr: &c_void) -> &mut c_void;
 extern "C" fn brk(addr: &mut c_void) -> c_int;
 extern "C" fn bsearch(key: &c_void, base: &c_void, num: size_t, size: size_t, compar: fn(&c_void, &c_void) -> c_int) -> &mut c_void;
 extern "C" fn calloc(nobj: size_t, size: size_t) -> &mut c_void;
+#[cfg(target_os = "linux")]
+{
+    extern "C" fn capget(hdrp: cap_user_header_t, datap: cap_user_data_t) -> c_int;
+    extern "C" fn capset(hdrp: cap_user_header_t, datap: cap_user_data_t) -> c_int;
+}
 extern "C" fn cfgetispeed(termios_: &termios) -> speed_t;
 extern "C" fn cfgetospeed(termios_: &termios) -> speed_t;
 extern "C" fn cfmakeraw(termios_: &mut termios);
@@ -19299,8 +20622,10 @@ extern "C" fn confstr(name: c_int, buf: &mut c_char, len: size_t) -> size_t;
 extern "C" fn connect(socket: c_int, address: &sockaddr, len: socklen_t) -> c_int;
 #[cfg(target_os = "macos")]
 extern "C" fn connectx(socket: c_int, endpoints: &sa_endpoints_t, associd: sae_associd_t, flags: c_uint, iov: &iovec, iovcnt: c_uint, len: &mut size_t, connid: &mut sae_connid_t) -> c_int;
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "gnu")]
 extern "C" fn copy_file_range(fd_in: c_int, off_in: &mut off64_t, fd_out: c_int, off_out: &mut off64_t, len: size_t, flags: c_uint) -> ssize_t;
+#[cfg(target_env = "musl")]
+extern "C" fn copy_file_range(fd_in: c_int, off_in: &mut off_t, fd_out: c_int, off_out: &mut off_t, len: size_t, flags: c_uint) -> ssize_t;
 #[cfg(target_os = "macos")]
 {
     extern "C" fn copyfile(from: &c_char, to: &c_char, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int;
@@ -19321,6 +20646,7 @@ extern "C" fn ctermid(s: &mut c_char) -> &mut c_char;
 }
 #[cfg(target_env = "gnu")]
 extern "C" fn ctime_r(timep: &time_t, buf: &mut c_char) -> &mut c_char;
+#[cfg(not(target_os = "macos"))]
 extern "C" fn daemon(nochdir: c_int, noclose: c_int) -> c_int;
 #[cfg(target_os = "macos")]
 extern "C" fn devname(dev: dev_t, mode_t_: mode_t) -> &mut c_char;
@@ -19361,8 +20687,10 @@ extern "C" fn duplocale(base: locale_t) -> locale_t;
 extern "C" fn eaccess(pathname: &c_char, mode: c_int) -> c_int;
 extern "C" fn endgrent();
 #[cfg(target_os = "linux")]
-extern "C" fn endmntent(streamp: &mut FILE) -> c_int;
-#[cfg(not(target_os = "android"))]
+{
+    extern "C" fn endmntent(streamp: &mut FILE) -> c_int;
+    extern "C" fn endnetent();
+}
 extern "C" fn endpwent();
 extern "C" fn endservent();
 #[cfg(target_os = "linux")]
@@ -19505,6 +20833,8 @@ extern "C" fn freopen(filename: &c_char, mode: &c_char, file: &mut FILE) -> &mut
 #[cfg(target_env = "gnu")]
 extern "C" fn freopen64(filename: &c_char, mode: &c_char, file: &mut FILE) -> &mut FILE;
 extern "C" fn fscanf(stream: &mut FILE, format: &c_char, ...) -> c_int;
+#[cfg(target_env = "gnu")]
+extern "C" fn fsconfig(fd: c_int, cmd: c_uint, key: &c_char, value: &c_void, aux: c_int) -> c_int;
 extern "C" fn fseek(stream: &mut FILE, offset: c_long, whence: c_int) -> c_int;
 extern "C" fn fseeko(stream: &mut FILE, offset: off_t, whence: c_int) -> c_int;
 #[cfg(target_env = "gnu")]
@@ -19518,6 +20848,12 @@ extern "C" fn fsetpos64(stream: &mut FILE, ptr: &fpos64_t) -> c_int;
 extern "C" fn fsetxattr(filedes: c_int, name: &c_char, value: &c_void, size: size_t, position: u32, flags: c_int) -> c_int;
 #[cfg(not(target_os = "macos"))]
 extern "C" fn fsetxattr(filedes: c_int, name: &c_char, value: &c_void, size: size_t, flags: c_int) -> c_int;
+#[cfg(target_env = "gnu")]
+{
+    extern "C" fn fsmount(fd: c_int, flags: c_uint, ms_flags: c_uint) -> c_int;
+    extern "C" fn fsopen(fs_name: &c_char, flags: c_uint) -> c_int;
+    extern "C" fn fspick(dfd: c_int, path: &c_char, flags: c_uint) -> c_int;
+}
 extern "C" fn fstat(fildes: c_int, buf: &mut stat_t) -> c_int;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 extern "C" fn fstat64(fildes: c_int, buf: &mut stat64_t) -> c_int;
@@ -19613,6 +20949,18 @@ extern "C" fn getmntinfo(mntbufp: &mut &mut statfs_t, flags: c_int) -> c_int;
 extern "C" fn getnameinfo(sa: &sockaddr, salen: socklen_t, host: &mut c_char, hostlen: socklen_t, serv: &mut c_char, servlen: socklen_t, flags: c_int) -> c_int;
 #[cfg(target_os = "android")]
 extern "C" fn getnameinfo(sa: &sockaddr, salen: socklen_t, host: &mut c_char, hostlen: size_t, serv: &mut c_char, servlen: size_t, flags: c_int) -> c_int;
+#[cfg(target_os = "linux")]
+extern "C" fn getnetbyaddr(net: u32, type_: c_int) -> &mut netent;
+#[cfg(target_env = "gnu")]
+extern "C" fn getnetbyaddr_r(net: u32, type_: c_int, result_buf: &mut netent, buf: &mut c_char, buflen: size_t, result: &mut &mut netent, h_errnop: &mut c_int) -> c_int;
+#[cfg(target_os = "linux")]
+extern "C" fn getnetbyname(name: &c_char) -> &mut netent;
+#[cfg(target_env = "gnu")]
+extern "C" fn getnetbyname_r(name: &c_char, result_buf: &mut netent, buf: &mut c_char, buflen: size_t, result: &mut &mut netent, h_errnop: &mut c_int) -> c_int;
+#[cfg(target_os = "linux")]
+extern "C" fn getnetent() -> &mut netent;
+#[cfg(target_env = "gnu")]
+extern "C" fn getnetent_r(result_buf: &mut netent, buf: &mut c_char, buflen: size_t, result: &mut &mut netent, h_errnop: &mut c_int) -> c_int;
 extern "C" fn getopt(argc: c_int, argv: &&mut c_char, optstr: &c_char) -> c_int;
 extern "C" fn getopt_long(argc: c_int, argv: &&mut c_char, optstring: &c_char, longopts: &option, longindex: &mut c_int) -> c_int;
 #[cfg(target_os = "macos")]
@@ -19632,7 +20980,6 @@ extern "C" fn getprotobyname(name: &c_char) -> &mut protoent;
 extern "C" fn getprotobynumber(proto: c_int) -> &mut protoent;
 #[cfg(target_env = "gnu")]
 extern "C" fn getpt() -> c_int;
-#[cfg(not(target_os = "android"))]
 extern "C" fn getpwent() -> &mut passwd;
 #[cfg(target_env = "gnu")]
 extern "C" fn getpwent_r(pwd: &mut passwd, buf: &mut c_char, buflen: size_t, result: &mut &mut passwd) -> c_int;
@@ -19780,6 +21127,11 @@ extern "C" fn klogctl(syslog_type: c_int, bufp: &mut c_char, len: c_int) -> c_in
 extern "C" fn kqueue() -> c_int;
 #[cfg(not(target_os = "android"))]
 extern "C" fn labs(i: c_long) -> c_long;
+#[cfg(target_os = "macos")]
+{
+    extern "C" fn lchflags(path: &c_char, flags: c_uint) -> c_int;
+    extern "C" fn lchmod(path: &c_char, mode: mode_t) -> c_int;
+}
 extern "C" fn lchown(path: &c_char, uid: uid_t, gid: gid_t) -> c_int;
 #[cfg(not(target_os = "android"))]
 extern "C" fn lcong48(p: &mut c_ushort);
@@ -19863,7 +21215,7 @@ extern "C" fn malloc_usable_size(ptr: &mut c_void) -> size_t;
     extern "C" fn malloc_zone_statistics(zone: &mut malloc_zone_t, stats: &mut malloc_statistics_t);
     extern "C" fn malloc_zone_valloc(zone: &mut malloc_zone_t, size: size_t) -> &mut c_void;
 }
-#[cfg(target_env = "gnu")]
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 extern "C" fn mallopt(param: c_int, value: c_int) -> c_int;
 #[cfg(not(target_os = "macos"))]
 extern "C" fn memalign(align: size_t, size: size_t) -> &mut c_void;
@@ -19890,6 +21242,8 @@ extern "C" fn memset(dest: &mut c_void, c: c_int, n: size_t) -> &mut c_void;
 }
 #[cfg(not(target_os = "macos"))]
 extern "C" fn mincore(addr: &mut c_void, len: size_t, vec: &mut c_uchar) -> c_int;
+#[cfg(target_os = "macos")]
+extern "C" fn minherit(addr: &mut c_void, len: size_t, inherit: c_int) -> c_int;
 extern "C" fn mkdir(path: &c_char, mode: mode_t) -> c_int;
 extern "C" fn mkdirat(dirfd: c_int, pathname: &c_char, mode: mode_t) -> c_int;
 extern "C" fn mkdtemp(template: &mut c_char) -> &mut c_char;
@@ -19920,6 +21274,11 @@ extern "C" fn mmap64(addr: &mut c_void, len: size_t, prot: c_int, flags: c_int, 
 extern "C" fn mount(src: &c_char, target: &c_char, flags: c_int, data: &mut c_void) -> c_int;
 #[cfg(not(target_os = "macos"))]
 extern "C" fn mount(src: &c_char, target: &c_char, fstype: &c_char, flags: c_ulong, data: &c_void) -> c_int;
+#[cfg(target_env = "gnu")]
+{
+    extern "C" fn mount_setattr(dfd: c_int, path: &c_char, flags: c_uint, uattr: &mut mount_attr, size: size_t) -> c_int;
+    extern "C" fn move_mount(from_dfd: c_int, from_pathname: &c_char, to_dfd: c_int, to_pathname: &c_char, flags: c_uint) -> c_int;
+}
 extern "C" fn mprotect(addr: &mut c_void, len: size_t, prot: c_int) -> c_int;
 #[cfg(target_os = "linux")]
 {
@@ -19940,9 +21299,10 @@ extern "C" fn mq_notify(mqdes: mqd_t, sevp: &sigevent) -> c_int;
 }
 #[cfg(not(target_os = "android"))]
 extern "C" fn mrand48() -> c_long;
+#[cfg(not(target_os = "macos"))]
+extern "C" fn mremap(addr: &mut c_void, len: size_t, new_len: size_t, flags: c_int, ...) -> &mut c_void;
 #[cfg(target_os = "linux")]
 {
-    extern "C" fn mremap(addr: &mut c_void, len: size_t, new_len: size_t, flags: c_int, ...) -> &mut c_void;
     extern "C" fn msgctl(msqid: c_int, cmd: c_int, buf: &mut msqid_ds) -> c_int;
     extern "C" fn msgget(key: key_t, msgflg: c_int) -> c_int;
     extern "C" fn msgrcv(msqid: c_int, msgp: &mut c_void, msgsz: size_t, msgtyp: c_long, msgflg: c_int) -> ssize_t;
@@ -19954,6 +21314,8 @@ extern "C" fn msync(addr: &mut c_void, len: size_t, flags: c_int) -> c_int;
 extern "C" fn munlock(addr: &c_void, len: size_t) -> c_int;
 extern "C" fn munlockall() -> c_int;
 extern "C" fn munmap(addr: &mut c_void, len: size_t) -> c_int;
+#[cfg(target_os = "linux")]
+extern "C" fn name_to_handle_at(dirfd: c_int, path: &c_char, handle: &mut file_handle, mount_id: &mut c_int, flags: c_int) -> c_int;
 extern "C" fn nanosleep(rqtp: &timespec, rmtp: &mut timespec) -> c_int;
 extern "C" fn newlocale(mask: c_int, locale: &c_char, base: locale_t) -> locale_t;
 extern "C" fn nice(incr: c_int) -> c_int;
@@ -19971,7 +21333,11 @@ extern "C" fn nrand48(xseed: &mut c_ushort) -> c_long;
 extern "C" fn open(path: &c_char, oflag: c_int, ...) -> c_int;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 extern "C" fn open64(path: &c_char, oflag: c_int, ...) -> c_int;
+#[cfg(target_os = "linux")]
+extern "C" fn open_by_handle_at(mount_fd: c_int, handle: &mut file_handle, flags: c_int) -> c_int;
 extern "C" fn open_memstream(ptr: &mut &mut c_char, sizeloc: &mut size_t) -> &mut FILE;
+#[cfg(target_env = "gnu")]
+extern "C" fn open_tree(dfd: c_int, filename: &c_char, flags: c_uint) -> c_int;
 extern "C" fn open_wmemstream(ptr: &mut &mut wchar_t, sizeloc: &mut size_t) -> &mut FILE;
 extern "C" fn openat(dirfd: c_int, pathname: &c_char, flags: c_int, ...) -> c_int;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
@@ -20029,18 +21395,24 @@ extern "C" fn posix_memalign(memptr: &mut &mut c_void, align: size_t, size: size
 extern "C" fn posix_openpt(flags: c_int) -> c_int;
 #[cfg(not(target_os = "android"))]
 extern "C" fn posix_spawn(pid: &mut pid_t, path: &c_char, file_actions: &posix_spawn_file_actions_t, attrp: &posix_spawnattr_t, argv: &&mut c_char, envp: &&mut c_char) -> c_int;
-#[cfg(target_os = "linux")]
-extern "C" fn posix_spawn_file_actions_addchdir_np(actions: &mut posix_spawn_file_actions_t, path: &c_char) -> c_int;
+#[cfg(target_os = "macos")]
+extern "C" fn posix_spawn_file_actions_addchdir(actions: &mut posix_spawn_file_actions_t, path: &c_char) -> c_int;
 #[cfg(not(target_os = "android"))]
-extern "C" fn posix_spawn_file_actions_addclose(actions: &mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
+{
+    extern "C" fn posix_spawn_file_actions_addchdir_np(actions: &mut posix_spawn_file_actions_t, path: &c_char) -> c_int;
+    extern "C" fn posix_spawn_file_actions_addclose(actions: &mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
+}
 #[cfg(target_env = "gnu")]
 extern "C" fn posix_spawn_file_actions_addclosefrom_np(actions: &mut posix_spawn_file_actions_t, from: c_int) -> c_int;
 #[cfg(not(target_os = "android"))]
 extern "C" fn posix_spawn_file_actions_adddup2(actions: &mut posix_spawn_file_actions_t, fd: c_int, newfd: c_int) -> c_int;
-#[cfg(target_os = "linux")]
-extern "C" fn posix_spawn_file_actions_addfchdir_np(actions: &mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
+#[cfg(target_os = "macos")]
+extern "C" fn posix_spawn_file_actions_addfchdir(actions: &mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
 #[cfg(not(target_os = "android"))]
-extern "C" fn posix_spawn_file_actions_addopen(actions: &mut posix_spawn_file_actions_t, fd: c_int, path: &c_char, oflag: c_int, mode: mode_t) -> c_int;
+{
+    extern "C" fn posix_spawn_file_actions_addfchdir_np(actions: &mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
+    extern "C" fn posix_spawn_file_actions_addopen(actions: &mut posix_spawn_file_actions_t, fd: c_int, path: &c_char, oflag: c_int, mode: mode_t) -> c_int;
+}
 #[cfg(target_env = "gnu")]
 extern "C" fn posix_spawn_file_actions_addtcsetpgrp_np(actions: &mut posix_spawn_file_actions_t, tcfd: c_int) -> c_int;
 #[cfg(not(target_os = "android"))]
@@ -20105,7 +21477,7 @@ extern "C" fn pread64(fd: c_int, buf: &mut c_void, count: size_t, offset: off64_
 extern "C" fn preadv(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off_t) -> ssize_t;
 #[cfg(target_os = "android")]
 extern "C" fn preadv(fd: c_int, iov: &iovec, count: c_int, offset: off_t) -> ssize_t;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 extern "C" fn preadv2(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off_t, flags: c_int) -> ssize_t;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 extern "C" fn preadv64(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off64_t) -> ssize_t;
@@ -20247,6 +21619,8 @@ extern "C" fn pthread_getaffinity_np(thread: pthread_t, cpusetsize: size_t, cpus
 extern "C" fn pthread_getname_np(thread: pthread_t, name: &mut c_char, len: size_t) -> c_int;
 extern "C" fn pthread_getschedparam(native: pthread_t, policy: &mut c_int, param: &mut sched_param) -> c_int;
 extern "C" fn pthread_getspecific(key: pthread_key_t) -> &mut c_void;
+#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+extern "C" fn pthread_gettid_np(thread: pthread_t) -> pid_t;
 #[cfg(target_os = "macos")]
 {
     extern "C" fn pthread_introspection_getspecific_np(thread: pthread_t, key: pthread_key_t) -> &mut c_void;
@@ -20368,7 +21742,7 @@ extern "C" fn pwrite64(fd: c_int, buf: &c_void, count: size_t, offset: off64_t) 
 extern "C" fn pwritev(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off_t) -> ssize_t;
 #[cfg(target_os = "android")]
 extern "C" fn pwritev(fd: c_int, iov: &iovec, count: c_int, offset: off_t) -> ssize_t;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 extern "C" fn pwritev2(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off_t, flags: c_int) -> ssize_t;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 extern "C" fn pwritev64(fd: c_int, iov: &iovec, iovcnt: c_int, offset: off64_t) -> ssize_t;
@@ -20390,8 +21764,10 @@ extern "C" fn raise(signum: c_int) -> c_int;
 #[cfg(not(target_os = "android"))]
 extern "C" fn rand() -> c_int;
 extern "C" fn read(fd: c_int, buf: &mut c_void, count: size_t) -> ssize_t;
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "gnu")]
 extern "C" fn readahead(fd: c_int, offset: off64_t, count: size_t) -> ssize_t;
+#[cfg(target_env = "musl")]
+extern "C" fn readahead(fd: c_int, offset: off_t, count: size_t) -> ssize_t;
 extern "C" fn readdir(dirp: &mut DIR) -> &mut dirent;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
 {
@@ -20430,7 +21806,7 @@ extern "C" fn removexattr(path: &c_char, name: &c_char, flags: c_int) -> c_int;
 extern "C" fn removexattr(path: &c_char, name: &c_char) -> c_int;
 extern "C" fn rename(oldname: &c_char, newname: &c_char) -> c_int;
 extern "C" fn renameat(olddirfd: c_int, oldpath: &c_char, newdirfd: c_int, newpath: &c_char) -> c_int;
-#[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "macos"))]
 extern "C" fn renameat2(olddirfd: c_int, oldpath: &c_char, newdirfd: c_int, newpath: &c_char, flags: c_uint) -> c_int;
 #[cfg(target_os = "macos")]
 {
@@ -20465,10 +21841,12 @@ extern "C" fn seed48(xseed: &mut c_ushort) -> &mut c_ushort;
 extern "C" fn seekdir(dirp: &mut DIR, loc: c_long);
 extern "C" fn select(nfds: c_int, readfds: &mut fd_set, writefds: &mut fd_set, errorfds: &mut fd_set, timeout: &mut timeval) -> c_int;
 extern "C" fn sem_close(sem: &mut sem_t) -> c_int;
-extern "C" fn sem_destroy(sem: &mut sem_t) -> c_int;
 #[cfg(not(target_os = "macos"))]
-extern "C" fn sem_getvalue(sem: &mut sem_t, sval: &mut c_int) -> c_int;
-extern "C" fn sem_init(sem: &mut sem_t, pshared: c_int, value: c_uint) -> c_int;
+{
+    extern "C" fn sem_destroy(sem: &mut sem_t) -> c_int;
+    extern "C" fn sem_getvalue(sem: &mut sem_t, sval: &mut c_int) -> c_int;
+    extern "C" fn sem_init(sem: &mut sem_t, pshared: c_int, value: c_uint) -> c_int;
+}
 extern "C" fn sem_open(name: &c_char, oflag: c_int, ...) -> &mut sem_t;
 extern "C" fn sem_post(sem: &mut sem_t) -> c_int;
 #[cfg(not(target_os = "macos"))]
@@ -20539,7 +21917,10 @@ extern "C" fn setlocale(category: c_int, locale: &c_char) -> &mut c_char;
 extern "C" fn setlogin(name: &c_char) -> c_int;
 extern "C" fn setlogmask(maskpri: c_int) -> c_int;
 #[cfg(target_os = "linux")]
-extern "C" fn setmntent(filename: &c_char, ty: &c_char) -> &mut FILE;
+{
+    extern "C" fn setmntent(filename: &c_char, ty: &c_char) -> &mut FILE;
+    extern "C" fn setnetent(stayopen: c_int);
+}
 #[cfg(not(target_os = "macos"))]
 extern "C" fn setns(fd: c_int, nstype: c_int) -> c_int;
 extern "C" fn setpgid(pid: pid_t, pgid: pid_t) -> c_int;
@@ -20549,7 +21930,6 @@ extern "C" fn setpriority(which: c_int, who: id_t, prio: c_int) -> c_int;
 extern "C" fn setpriority(which: __priority_which_t, who: id_t, prio: c_int) -> c_int;
 #[cfg(target_os = "macos")]
 extern "C" fn setprogname(name: &c_char);
-#[cfg(not(target_os = "android"))]
 extern "C" fn setpwent();
 extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int;
 #[cfg(not(target_os = "macos"))]
@@ -20604,9 +21984,13 @@ extern "C" fn sigdelset(set: &mut sigset_t, signum: c_int) -> c_int;
 extern "C" fn sigemptyset(set: &mut sigset_t) -> c_int;
 extern "C" fn sigfillset(set: &mut sigset_t) -> c_int;
 extern "C" fn sigismember(set: &sigset_t, signum: c_int) -> c_int;
-extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
+#[cfg(target_os = "macos")]
+extern "C" fn signal(signum: c_int, handler: sig_t) -> sig_t;
 #[cfg(not(target_os = "macos"))]
-extern "C" fn signalfd(fd: c_int, mask: &sigset_t, flags: c_int) -> c_int;
+{
+    extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
+    extern "C" fn signalfd(fd: c_int, mask: &sigset_t, flags: c_int) -> c_int;
+}
 extern "C" fn sigpending(set: &mut sigset_t) -> c_int;
 extern "C" fn sigprocmask(how: c_int, set: &sigset_t, oldset: &mut sigset_t) -> c_int;
 #[cfg(not(target_os = "macos"))]
@@ -20638,10 +22022,9 @@ extern "C" fn statfs(path: &c_char, buf: &mut statfs_t) -> c_int;
 extern "C" fn statfs64(path: &c_char, buf: &mut statfs64_t) -> c_int;
 extern "C" fn statvfs(path: &c_char, buf: &mut statvfs_t) -> c_int;
 #[cfg(any(all(target_arch = "aarch64", target_os = "android"), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "riscv64", target_os = "linux", target_env = "gnu"), all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
-{
-    extern "C" fn statvfs64(path: &c_char, buf: &mut statvfs64_t) -> c_int;
-    extern "C" fn statx(dirfd: c_int, pathname: &c_char, flags: c_int, mask: c_uint, statxbuf: &mut statx_t) -> c_int;
-}
+extern "C" fn statvfs64(path: &c_char, buf: &mut statvfs64_t) -> c_int;
+#[cfg(not(target_os = "macos"))]
+extern "C" fn statx(dirfd: c_int, pathname: &c_char, flags: c_int, mask: c_uint, statxbuf: &mut statx_t) -> c_int;
 extern "C" fn stpcpy(dst: &mut c_char, src: &c_char) -> &mut c_char;
 #[cfg(not(target_os = "android"))]
 extern "C" fn stpncpy(dst: &mut c_char, src: &c_char, n: size_t) -> &mut c_char;
@@ -20704,8 +22087,10 @@ extern "C" fn swapon(path: &c_char, swapflags: c_int) -> c_int;
 extern "C" fn symlink(path1: &c_char, path2: &c_char) -> c_int;
 extern "C" fn symlinkat(target: &c_char, newdirfd: c_int, linkpath: &c_char) -> c_int;
 extern "C" fn sync();
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "gnu")]
 extern "C" fn sync_file_range(fd: c_int, offset: off64_t, nbytes: off64_t, flags: c_uint) -> c_int;
+#[cfg(target_env = "musl")]
+extern "C" fn sync_file_range(fd: c_int, offset: off_t, nbytes: off_t, flags: c_uint) -> c_int;
 #[cfg(not(target_os = "macos"))]
 extern "C" fn syncfs(fd: c_int) -> c_int;
 #[cfg(target_os = "macos")]
@@ -20759,7 +22144,7 @@ extern "C" fn tgkill(tgid: pid_t, tid: pid_t, sig: c_int) -> c_int;
 }
 extern "C" fn time(time: &mut time_t) -> time_t;
 extern "C" fn timegm(tm_: &mut tm) -> time_t;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 {
     extern "C" fn timer_create(clockid: clockid_t, sevp: &mut sigevent, timerid: &mut timer_t) -> c_int;
     extern "C" fn timer_delete(timerid: timer_t) -> c_int;
@@ -20789,6 +22174,7 @@ extern "C" fn truncate(path: &c_char, length: off_t) -> c_int;
 extern "C" fn truncate64(path: &c_char, length: off64_t) -> c_int;
 extern "C" fn ttyname(fd: c_int) -> &mut c_char;
 extern "C" fn ttyname_r(fd: c_int, buf: &mut c_char, buflen: size_t) -> c_int;
+extern "C" fn tzset();
 extern "C" fn umask(mask: mode_t) -> mode_t;
 #[cfg(not(target_os = "macos"))]
 {
@@ -20835,6 +22221,8 @@ extern "C" fn wmemchr(cx: &wchar_t, c: wchar_t, n: size_t) -> &mut wchar_t;
 extern "C" fn write(fd: c_int, buf: &c_void, count: size_t) -> ssize_t;
 extern "C" fn writev(fd: c_int, iov: &iovec, iovcnt: c_int) -> ssize_t;
 
+#[cfg(target_env = "gnu")]
+extern "C" static environ: &mut &mut c_char;
 extern "C" static in6addr_any: in6_addr;
 extern "C" static in6addr_loopback: in6_addr;
 #[cfg(target_os = "macos")]
@@ -20879,18 +22267,29 @@ extern "C" static vm_page_size: vm_size_t;
         sock_filter { code: code, jt: 0, jf: 0, k: k }
     }
 }
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn BPF_WORDALIGN(x: usize) -> usize {
+    ((x + ((BPF_ALIGNMENT as usize) - 1)) & ~(((BPF_ALIGNMENT as usize) - 1)))
+}
 #[cfg(not(target_os = "macos"))]
 #[inline(always)]
 fn CMSG_ALIGN(len: usize) -> usize {
     (((len + size_of::<usize>()) - 1) & ~((size_of::<usize>() - 1)))
 }
+#[cfg(target_os = "macos")]
 #[inline(always)]
 fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
-    compile_fail!("unsupported")
+    ((cmsg as &mut c_uchar) + __DARWIN_ALIGN32(size_of::<cmsghdr>()))
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
+    ((cmsg + 1) as &mut c_uchar)
 }
 #[inline(always)]
 fn CMSG_FIRSTHDR(mhdr: &msghdr) -> &mut cmsghdr {
-    compile_fail!("unsupported")
+    if (((*mhdr).msg_controllen as usize) >= size_of::<cmsghdr>()) { std::util::cast((*mhdr).msg_control) } else { null_mut() }
 }
 #[cfg(target_os = "macos")]
 #[inline(always)]
@@ -20902,6 +22301,23 @@ fn CMSG_LEN(length: c_uint) -> c_uint {
 fn CMSG_LEN(length: c_uint) -> c_uint {
     ((CMSG_ALIGN(size_of::<cmsghdr>()) as c_uint) + length)
 }
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
+    if (cmsg == null) { { return CMSG_FIRSTHDR(mhdr); } }
+    let cmsg_len = ((*cmsg).cmsg_len as usize);
+    let next = ((cmsg as usize) + __DARWIN_ALIGN32(cmsg_len));
+    let max = (((*mhdr).msg_control as usize) + ((*mhdr).msg_controllen as usize));
+    if ((next + __DARWIN_ALIGN32(size_of::<cmsghdr>())) > max) { null_mut() } else { (next as &mut cmsghdr) }
+}
+#[cfg(target_os = "android")]
+#[inline(always)]
+fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
+    let next = (((cmsg as usize) + CMSG_ALIGN(((*cmsg).cmsg_len as usize))) as &mut cmsghdr);
+    let max = (((*mhdr).msg_control as usize) + ((*mhdr).msg_controllen as usize));
+    if (((next + 1) as usize) > max) { null_mut() } else { std::util::cast(next) }
+}
+#[cfg(target_os = "linux")]
 #[inline(always)]
 fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
     compile_fail!("unsupported")
@@ -20974,7 +22390,7 @@ fn CPU_EQUAL(set1: &cpu_set_t, set2: &cpu_set_t) -> bool {
 {
     #[inline(always)]
     fn ELF32_R_INFO(sym: Elf32_Word, t: Elf32_Word) -> Elf32_Word {
-        ((sym << (8 + t)) & 255)
+        ((sym << 8) + (t & 255))
     }
     #[inline(always)]
     fn ELF32_R_SYM(val: Elf32_Word) -> Elf32_Word {
@@ -20986,7 +22402,7 @@ fn CPU_EQUAL(set1: &cpu_set_t, set2: &cpu_set_t) -> bool {
     }
     #[inline(always)]
     fn ELF64_R_INFO(sym: Elf64_Xword, t: Elf64_Xword) -> Elf64_Xword {
-        (sym << (32 + t))
+        compile_fail!("unsupported")
     }
     #[inline(always)]
     fn ELF64_R_SYM(val: Elf64_Xword) -> Elf64_Xword {
@@ -20997,51 +22413,17 @@ fn CPU_EQUAL(set1: &cpu_set_t, set2: &cpu_set_t) -> bool {
         (val & 4294967295)
     }
 }
-#[cfg(target_os = "macos")]
 #[inline(always)]
 fn FD_CLR(fd: c_int, set: &mut fd_set) -> () {
-    let bits = (size_of_val(&*(set).fds_bits[0]) * 8);
-    let fd = (fd as usize);
-    *(set).fds_bits[(fd / bits)] &= ~((1 << (fd % bits)));
-    return;
+    compile_fail!("unsupported")
 }
-#[cfg(not(target_os = "macos"))]
-#[inline(always)]
-fn FD_CLR(fd: c_int, set: &mut fd_set) -> () {
-    let fd = (fd as usize);
-    let size = (size_of_val(&*(set).fds_bits[0]) * 8);
-    *(set).fds_bits[(fd / size)] &= ~((1 << (fd % size)));
-    return;
-}
-#[cfg(target_os = "macos")]
 #[inline(always)]
 fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
-    let bits = (size_of_val(&*(set).fds_bits[0]) * 8);
-    let fd = (fd as usize);
-    return ((*(set).fds_bits[(fd / bits)] & (1 << (fd % bits))) != 0);
+    compile_fail!("unsupported")
 }
-#[cfg(not(target_os = "macos"))]
-#[inline(always)]
-fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
-    let fd = (fd as usize);
-    let size = (size_of_val(&*(set).fds_bits[0]) * 8);
-    return ((*(set).fds_bits[(fd / size)] & (1 << (fd % size))) != 0);
-}
-#[cfg(target_os = "macos")]
 #[inline(always)]
 fn FD_SET(fd: c_int, set: &mut fd_set) -> () {
-    let bits = (size_of_val(&*(set).fds_bits[0]) * 8);
-    let fd = (fd as usize);
-    *(set).fds_bits[(fd / bits)] |= (1 << (fd % bits));
-    return;
-}
-#[cfg(not(target_os = "macos"))]
-#[inline(always)]
-fn FD_SET(fd: c_int, set: &mut fd_set) -> () {
-    let fd = (fd as usize);
-    let size = (size_of_val(&*(set).fds_bits[0]) * 8);
-    *(set).fds_bits[(fd / size)] |= (1 << (fd % size));
-    return;
+    compile_fail!("unsupported")
 }
 #[inline(always)]
 fn FD_ZERO(set: &mut fd_set) -> () {
@@ -21052,8 +22434,55 @@ fn FD_ZERO(set: &mut fd_set) -> () {
 fn FUTEX_OP(op: c_int, oparg: c_int, cmp: c_int, cmparg: c_int) -> c_int {
     (((((op & 15) << 28) | ((cmp & 15) << 24)) | ((oparg & 4095) << 12)) | (cmparg & 4095))
 }
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn ICMP6_FILTER_SETBLOCK(typ: u8, filt: &mut icmp6_filter) -> () {
+    filt.icmp6_filt[((typ >> 5) as usize)] &= ~((1 << (typ & 31)));
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn ICMP6_FILTER_SETBLOCK(typ: u8, filt: &mut icmp6_filter) -> () {
+    filt.icmp6_filt[((typ >> 5) as usize)] |= (1 << (typ & 31));
+}
+#[inline(always)]
+fn ICMP6_FILTER_SETBLOCKALL(filt: &mut icmp6_filter) -> () {
+    compile_fail!("unsupported")
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn ICMP6_FILTER_SETPASS(typ: u8, filt: &mut icmp6_filter) -> () {
+    filt.icmp6_filt[((typ >> 5) as usize)] |= (1 << (typ & 31));
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn ICMP6_FILTER_SETPASS(typ: u8, filt: &mut icmp6_filter) -> () {
+    filt.icmp6_filt[((typ >> 5) as usize)] &= ~((1 << (typ & 31)));
+}
+#[inline(always)]
+fn ICMP6_FILTER_SETPASSALL(filt: &mut icmp6_filter) -> () {
+    compile_fail!("unsupported")
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn ICMP6_FILTER_WILLBLOCK(typ: u8, filt: &icmp6_filter) -> bool {
+    ((filt.icmp6_filt[((typ >> 5) as usize)] & (1 << (typ & 31))) == 0)
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn ICMP6_FILTER_WILLBLOCK(typ: u8, filt: &icmp6_filter) -> bool {
+    ((filt.icmp6_filt[((typ >> 5) as usize)] & (1 << (typ & 31))) != 0)
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn ICMP6_FILTER_WILLPASS(typ: u8, filt: &icmp6_filter) -> bool {
+    ((filt.icmp6_filt[((typ >> 5) as usize)] & (1 << (typ & 31))) != 0)
+}
 #[cfg(not(target_os = "macos"))]
 {
+    #[inline(always)]
+    fn ICMP6_FILTER_WILLPASS(typ: u8, filt: &icmp6_filter) -> bool {
+        ((filt.icmp6_filt[((typ >> 5) as usize)] & (1 << (typ & 31))) == 0)
+    }
     #[inline(always)]
     fn IPOPT_CLASS(o: u8) -> u8 {
         (o & IPOPT_CLASS_MASK)
@@ -21093,6 +22522,37 @@ fn FUTEX_OP(op: c_int, oparg: c_int, cmp: c_int, cmparg: c_int) -> c_int {
         return (((len + NLA_ALIGNTO) - 1) & ~((NLA_ALIGNTO - 1)));
     }
 }
+#[cfg(target_os = "linux")]
+{
+    #[inline(always)]
+    fn NLMSG_ALIGN(size: size_t) -> c_int {
+        ((((size + (NLMSG_ALIGNTO as size_t)) - 1) & ~(((NLMSG_ALIGNTO as size_t) - 1))) as c_int)
+    }
+    #[inline(always)]
+    fn NLMSG_DATA(nlh: &mut nlmsghdr) -> &mut c_void {
+        compile_fail!("unsupported")
+    }
+    #[inline(always)]
+    fn NLMSG_LENGTH(size: size_t) -> c_int {
+        ((size as c_int) + NLMSG_HDRLEN)
+    }
+    #[inline(always)]
+    fn NLMSG_NEXT(nlh: &mut nlmsghdr, size: &mut c_int) -> &mut nlmsghdr {
+        compile_fail!("unsupported")
+    }
+    #[inline(always)]
+    fn NLMSG_OK(nlh: &nlmsghdr, size: c_int) -> bool {
+        (((size >= (size_of::<nlmsghdr>() as c_int)) && ((*nlh).nlmsg_len >= (size_of::<nlmsghdr>() as c_uint))) && ((*nlh).nlmsg_len <= (size as c_uint)))
+    }
+    #[inline(always)]
+    fn NLMSG_PAYLOAD(nlh: &nlmsghdr, size: c_int) -> c_int {
+        (((*nlh).nlmsg_len as c_int) - NLMSG_SPACE((size as size_t)))
+    }
+    #[inline(always)]
+    fn NLMSG_SPACE(size: size_t) -> c_int {
+        NLMSG_ALIGN((NLMSG_LENGTH(size) as size_t))
+    }
+}
 #[inline(always)]
 fn QCMD(cmd: c_int, type_: c_int) -> c_int {
     ((cmd << 8) | (type_ & 255))
@@ -21129,8 +22589,8 @@ fn QCMD(cmd: c_int, type_: c_int) -> c_int {
     }
     #[inline(always)]
     fn SCTP_PR_SET_POLICY(flags: &mut c_int, policy: c_int) -> () {
-        *(flags) &= ~(SCTP_PR_SCTP_MASK);
-        *(flags) |= policy;
+        (*flags) &= ~(SCTP_PR_SCTP_MASK);
+        (*flags) |= policy;
     }
     #[inline(always)]
     fn SCTP_PR_TTL_ENABLED(policy: c_int) -> bool {
@@ -21149,19 +22609,23 @@ fn QCMD(cmd: c_int, type_: c_int) -> c_int {
     }
     #[inline(always)]
     fn SO_EE_OFFENDER(ee: &sock_extended_err) -> &mut sockaddr {
-        compile_fail!("unsupported")
+        ((ee + 1) as &mut sockaddr)
     }
 }
+#[cfg(target_env = "gnu")]
+#[inline(always)]
+fn SUN_LEN(s: sockaddr_un) -> usize {
+    compile_fail!("unsupported")
+}
+#[cfg(target_env = "musl")]
+#[inline(always)]
+fn SUN_LEN(s: sockaddr_un) -> usize {
+    (2 + strlen(&s.sun_path[0]))
+}
 #[cfg(target_os = "linux")]
-{
-    #[inline(always)]
-    fn SUN_LEN(s: sockaddr_un) -> usize {
-        compile_fail!("unsupported")
-    }
-    #[inline(always)]
-    fn TPACKET_ALIGN(x: usize) -> usize {
-        (((x + TPACKET_ALIGNMENT) - 1) & ~((TPACKET_ALIGNMENT - 1)))
-    }
+#[inline(always)]
+fn TPACKET_ALIGN(x: usize) -> usize {
+    (((x + TPACKET_ALIGNMENT) - 1) & ~((TPACKET_ALIGNMENT - 1)))
 }
 #[cfg(target_os = "macos")]
 #[inline(always)]
@@ -21234,26 +22698,56 @@ fn WTERMSIG(status: c_int) -> c_int {
     fn W_STOPCODE(sig: c_int) -> c_int {
         ((sig << 8) | 127)
     }
-    #[inline(always)]
-    fn _IO(ty: u32, nr: u32) -> Ioctl {
-        _IOC(_IOC_NONE, ty, nr, 0)
-    }
-    #[inline(always)]
-    fn _IOC(dir: u32, ty: u32, nr: u32, size: usize) -> Ioctl {
-        compile_fail!("unsupported")
-    }
-    #[inline(always)]
-    fn _IOR<T>(ty: u32, nr: u32) -> Ioctl {
-        _IOC(_IOC_READ, ty, nr, size_of::<T>())
-    }
-    #[inline(always)]
-    fn _IOW<T>(ty: u32, nr: u32) -> Ioctl {
-        _IOC(_IOC_WRITE, ty, nr, size_of::<T>())
-    }
-    #[inline(always)]
-    fn _IOWR<T>(ty: u32, nr: u32) -> Ioctl {
-        _IOC((_IOC_READ | _IOC_WRITE), ty, nr, size_of::<T>())
-    }
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn _IO(g: c_ulong, n: c_ulong) -> c_ulong {
+    _IOC(IOC_VOID, g, n, 0)
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn _IO(ty: u32, nr: u32) -> Ioctl {
+    _IOC(_IOC_NONE, ty, nr, 0)
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn _IOC(inout: u32, group_: c_ulong, num: c_ulong, len: c_ulong) -> c_ulong {
+    ((((inout as c_ulong) | ((len & IOCPARM_MASK) << 16)) | (group_ << 8)) | num)
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn _IOC(dir: u32, ty: u32, nr: u32, size: usize) -> Ioctl {
+    compile_fail!("unsupported")
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn _IOR<T>(g: c_ulong, n: c_ulong) -> c_ulong {
+    _IOC(IOC_OUT, g, n, (size_of::<T>() as c_ulong))
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn _IOR<T>(ty: u32, nr: u32) -> Ioctl {
+    _IOC(_IOC_READ, ty, nr, size_of::<T>())
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn _IOW<T>(g: c_ulong, n: c_ulong) -> c_ulong {
+    _IOC(IOC_IN, g, n, (size_of::<T>() as c_ulong))
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn _IOW<T>(ty: u32, nr: u32) -> Ioctl {
+    _IOC(_IOC_WRITE, ty, nr, size_of::<T>())
+}
+#[cfg(target_os = "macos")]
+#[inline(always)]
+fn _IOWR<T>(g: c_ulong, n: c_ulong) -> c_ulong {
+    _IOC(IOC_INOUT, g, n, (size_of::<T>() as c_ulong))
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn _IOWR<T>(ty: u32, nr: u32) -> Ioctl {
+    _IOC((_IOC_READ | _IOC_WRITE), ty, nr, size_of::<T>())
 }
 #[cfg(target_os = "macos")]
 {
@@ -21265,6 +22759,11 @@ fn WTERMSIG(status: c_int) -> c_int {
     fn __DARWIN_ALIGN32(p: usize) -> usize {
         compile_fail!("unsupported")
     }
+}
+#[cfg(target_env = "gnu")]
+#[inline(always)]
+fn __PTHREAD_MUTEX_INITIALIZER(__kind: c_int) -> pthread_mutex_t {
+    compile_fail!("unsupported")
 }
 #[cfg(target_os = "android")]
 #[inline(always)]
@@ -21367,7 +22866,7 @@ fn major(dev: dev_t) -> c_int {
 #[cfg(target_os = "linux")]
 #[inline(always)]
 fn major(dev: dev_t) -> c_uint {
-    let major = 0;
+    let major: u64 = 0;
     major |= ((dev & 1048320) >> 8);
     major |= ((dev & 18446726481523507200) >> 32);
     (major as c_uint)
@@ -21389,7 +22888,7 @@ fn makedev(ma: c_uint, mi: c_uint) -> dev_t {
 fn makedev(major: c_uint, minor: c_uint) -> dev_t {
     let major = (major as dev_t);
     let minor = (minor as dev_t);
-    let dev = 0;
+    let dev: u64 = 0;
     dev |= ((major & 4095) << 8);
     dev |= ((major & 4294963200) << 32);
     dev |= ((minor & 255) << 0);
@@ -21409,7 +22908,7 @@ fn minor(dev: dev_t) -> c_int {
 #[cfg(target_os = "linux")]
 #[inline(always)]
 fn minor(dev: dev_t) -> c_uint {
-    let minor = 0;
+    let minor: u64 = 0;
     minor |= ((dev & 255) >> 0);
     minor |= ((dev & 17592184995840) >> 12);
     (minor as c_uint)
@@ -21493,4 +22992,33 @@ fn ntohs(netshort: u16) -> u16 {
     fn truncate64(path: &c_char, length: off64_t) -> c_int {
         truncate(path, length)
     }
+}
+#[inline(always)]
+fn u16_cast_short(x: u16) -> c_short {
+    (x as i16)
+}
+#[inline(always)]
+fn u32_cast_int(x: u32) -> c_int {
+    (x as i32)
+}
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn u32_cast_ioctl(x: u32) -> Ioctl {
+    (x as Ioctl)
+}
+#[inline(always)]
+fn u32_cast_long(x: u32) -> c_long {
+    (x as c_long)
+}
+#[inline(always)]
+fn u8_slice_cast_char_slice(x: &[u8]) -> &[c_char] {
+    compile_fail!("unsupported")
+}
+#[inline(always)]
+fn ulong_cast_int(x: c_ulong) -> c_int {
+    (x as c_int)
+}
+#[inline(always)]
+fn ulong_cast_uint(x: c_ulong) -> c_uint {
+    (x as c_uint)
 }
