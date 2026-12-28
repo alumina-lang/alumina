@@ -885,6 +885,33 @@ fn test_const_zst() {
 }
 
 #[test]
+#[allow(zst_pointer_offset)]
+fn test_const_zst_pointer_offset() {
+    const UNITS: [(); 3] = [(), (), ()];
+    const PAIR = (1u32, ());
+
+    #[allow(zst_pointer_offset)]
+    fn moved<T>(p: &T, n: usize) -> &T {
+        p += n;
+        p
+    }
+
+    #[allow(zst_pointer_offset)] const ADDED = (&UNITS[0] + 1) == &UNITS[0];
+    #[allow(zst_pointer_offset)] const SUBTRACTED = (&UNITS[1] - 1) == &UNITS[1];
+    #[allow(zst_pointer_offset)] const PAST_FIELD = (&PAIR.1 + 5) == &PAIR.1;
+    #[allow(zst_pointer_offset)] const NULL: &() = null + 1;
+    const ASSIGNED = moved(&UNITS[0], 2) == &UNITS[0];
+    const SIZED = { let a = [1u8, 2, 3]; *moved(&a[0], 2) };
+
+    assert!(ADDED);
+    assert!(SUBTRACTED);
+    assert!(PAST_FIELD);
+    assert_eq!(NULL, null);
+    assert!(ASSIGNED);
+    assert_eq!(SIZED, 3);
+}
+
+#[test]
 fn test_const_eval_intrinsics() {
     std::compile_note!("this is a warning"[3..7]);
 }
