@@ -73,4 +73,4 @@ If you have used `alumina-boot`:
 - Releases are archives that can be unpacked anywhere. There are an install script (`install.sh`) and container images too.
 - `alumina-lldb` is lldb with formatters for the standard library's types.
 - A [getting started guide](./docs/getting_started.md) and a [cookbook](./docs/cookbook.md).
-- The compiler can make WebAssembly (`--target wasm32-wasip1`), and links with the C compiler that `CC` says.
+- Programs can be compiled [to WebAssembly](./README.md#webassembly), with WASI (`--target wasm32-wasip1`). `CC` says which C compiler links programs.

@@ -51,6 +51,7 @@ An error can be followed by a hint. For unresolved names and syntax errors they 
 | `make test-std`, `make test-libraries` | the standard library and `libraries` | in the source |
 | `make test-unit` | functions of the compiler | in the source |
 | `make test-docs`, `make test-guide` | the examples in the library's documentation and in `docs` | |
+| `make test-wasi` | the standard library and the language in WebAssembly (with Node.js and [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) in `WASI_SDK`) | in the source, `tests/lang` |
 | `make test-debuginfo` | programs in lldb | `tests/debuginfo` |
 | `make bootstrap` | the compiler compiles itself to the same code | |
 | `make cross-check` | the feature tests with `alumina-boot` | |

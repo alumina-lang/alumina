@@ -8,6 +8,9 @@
 //!
 //! Each test case is executed in a subprocess.
 //!
+//! WebAssembly has none, so there a test program runs a single test, `--exact <NAME>`, and `--list` prints the
+//! names of all. `tests/wasi.mjs` in Alumina's repository runs each of them in an instance of its own.
+//!
 //! ## Example
 //! ```bare
 //! fn add(x: i32, y: i32) -> i32 {
@@ -84,6 +87,7 @@ impl TestCase {
     }
 
     /// Runs the test case in a forked process
+    #[cfg(not(target_os = "wasi"))]
     fn run(test: &TestCase) -> TestResult {
         let start_time = Instant::now();
         let child = Forked::new()
@@ -131,6 +135,7 @@ const TEST_CASES = {
     ret
 };
 
+#[cfg(not(target_os = "wasi"))]
 use std::process::{Stdio, Forked, ExitStatus};
 use std::collections::Vector;
 use std::cmp::sort_by_key;
@@ -138,6 +143,7 @@ use std::string::{split, StringBuf};
 use std::time::{Instant, Duration};
 
 /// Holder for the results of a test case.
+#[cfg(not(target_os = "wasi"))]
 struct TestResult {
     /// The test case metadata
     test: TestCase,
@@ -153,6 +159,7 @@ struct TestResult {
     status: ExitStatus
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl TestResult {
     /// @ std::mem::Movable::move
     fn move(self: TestResult) -> TestResult {
@@ -176,7 +183,7 @@ impl TestResult {
 /// Test runner entrypoint.
 ///
 /// (Not `main`: a program can have a module `test` with a `main` of its own.)
-#[cfg(all(test, not(custom_test_framework)))]
+#[cfg(all(test, not(custom_test_framework), not(target_os = "wasi")))]
 #[test_main]
 fn _run_tests(args: &[&[u8]]) -> i32 {
     /// Command line arguments for the test runner.
@@ -412,6 +419,37 @@ fn _run_tests(args: &[&[u8]]) -> i32 {
     }
 }
 
+#[cfg(all(test, not(custom_test_framework), target_os = "wasi"))]
+#[test_main]
+fn _run_tests(args: &[&[u8]]) -> i32 {
+    let is_list = args.len() == 2 && args[1] == "--list";
+    if !is_list && !(args.len() == 3 && args[1] == "--exact") {
+        eprintln!("usage: {} --list | --exact <NAME>", args.get(0).unwrap_or("tests"));
+        eprintln!("(WebAssembly has no processes that tests could run in: see `tests/wasi.mjs` in Alumina's repository.)");
+        return 2;
+    }
+
+    for test in TEST_CASES {
+        if is_list {
+            println!("{}::{}{}", test.path[2..], test.name, if test.ignore { " (ignored)" } else { "" });
+            continue;
+        }
+
+        let name = std::fmt::format!("{}::{}", test.path[2..], test.name).unwrap();
+        let is_same = name[..] == args[2];
+        name.free();
+        if is_same {
+            test.test();
+            return 0;
+        }
+    }
+
+    if !is_list {
+        eprintln!("there is no test `{}`", args[2]);
+        return 2;
+    }
+    0
+}
 
 /// Assert that the inner block abnormally terminates the process.
 ///
@@ -428,6 +466,7 @@ fn _run_tests(args: &[&[u8]]) -> i32 {
 ///     });
 /// }
 /// ```
+#[cfg(not(target_os = "wasi"))]
 macro assert_terminates($inner) {
     use std::process::Forked;
     let child = Forked::new()
@@ -448,6 +487,9 @@ macro assert_terminates($inner) {
 ///
 /// If the block does not panic, the macro will.
 ///
+/// In WebAssembly, where panics cannot be caught, the test ends when the block does panic: nothing after it is
+/// executed.
+///
 /// ## Example
 /// ```bare
 /// use test::assert_panics;
@@ -459,6 +501,7 @@ macro assert_terminates($inner) {
 ///     });
 /// }
 /// ```
+#[cfg(not(target_os = "wasi"))]
 macro assert_panics($inner) {
     use std::panicking::internal::{
         jmp_buf, setjmp, set_panic_hook, PANIC_HOOK, PANICKING
@@ -483,9 +526,30 @@ macro assert_panics($inner) {
     }
 }
 
+#[cfg(target_os = "wasi")]
+macro assert_panics($inner) {
+    use std::panicking::internal::{set_panic_hook, PANIC_HOOK};
+
+    let prev_panic_hook = PANIC_HOOK;
+    set_panic_hook(null, internal::end_test_hook);
+    $inner;
+
+    #[allow(dead_code)]
+    {
+        PANIC_HOOK = prev_panic_hook;
+        panic!("assertion failed: block did not panic");
+    }
+}
+
 #[docs(no_index)]
 mod internal {
+    #[cfg(target_os = "wasi")]
+    fn end_test_hook(_state: &mut void, _info: &std::panicking::PanicInfo) {
+        std::process::exit(0);
+    }
+
     #[inline(never)]
+    #[cfg(not(target_os = "wasi"))]
     fn assert_panic_hook(ptr: &mut void, _: &std::panicking::PanicInfo) {
         use std::panicking::internal::{jmp_buf, longjmp};
         longjmp(ptr as &mut jmp_buf, 1);

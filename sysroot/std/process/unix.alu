@@ -1,126 +1,7 @@
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 use io::{Error, Result, Pipe};
+use environ::{env, current_dir};
 use io::unix::errno_try;
-
-/// Iterator over the environment variables.
-///
-/// See [std::process::env] for usage.
-struct EnvVars {
-    ptr: &&libc::c_char
-}
-
-impl EnvVars {
-    use ffi::CString;
-    use string::find_char;
-
-    /// Gets the value of the environment variable with the given name.
-    ///
-    /// Returns `Option::none()` if the environment variable is not present.
-    ///
-    /// The iterator is consumed.
-    fn get(self: &mut EnvVars, name: &[u8]) -> Option<&[u8]> {
-        self
-            .filter(|=name, v: (&[u8], &[u8])| -> bool { v.0 == name })
-            .next()
-            .map(|v: (&[u8], &[u8])| -> &[u8] { v.1 })
-    }
-
-    /// @ std::iter::Iterator::next
-    fn next(self: &mut EnvVars) -> Option<(&[u8], &[u8])> {
-        loop {
-            if *self.ptr == null {
-                break Option::none();
-            }
-
-            let env_str = CString::from_raw(*self.ptr)[..];
-            self.ptr += 1;
-
-            if env_str.len() == 0 {
-                continue;
-            }
-
-            // Empty environment variable name is consider not valid, so allow
-            // it to start with '='
-            let sep = env_str[1..].find_char('=');
-            if sep.is_none() {
-                continue;
-            }
-
-            break Option::some((env_str[0..sep.unwrap() + 1], env_str[sep.unwrap() + 2..]));
-        }
-    }
-
-    mixin iter::Iterator<EnvVars, (&[u8], &[u8])>;
-    mixin iter::IteratorExt<EnvVars, (&[u8], &[u8])>;
-}
-
-/// Return environment variables of the current process.
-///
-/// ## Example
-/// ```
-/// use std::process::env;
-/// use std::string::split;
-///
-/// let path_dirs = env()
-///     .get("PATH")
-///     .unwrap()
-///     .split(":");
-///
-/// for dir in path_dirs {
-///     println!("{}", dir);
-/// }
-/// ```
-fn env() -> EnvVars {
-    EnvVars {
-        ptr: unix::internal::environ
-    }
-}
-
-/// Returns the current working directory as a `PathBuf`.
-fn current_dir() -> Result<fs::PathBuf> {
-    use string::StringBuf;
-    use ffi::CString;
-
-    let buf = StringBuf::with_capacity(512);
-    defer buf.free();
-
-    loop {
-        let spare_capacity = buf.spare_capacity();
-        let ret = libc::getcwd(
-            &spare_capacity[0] as &mut libc::c_char,
-            spare_capacity.len()
-        );
-
-        if ret == null {
-            let error = Error::from_errno();
-            let as_errno = error.as_errno();
-
-            if as_errno == Option::some(libc::ERANGE) {
-                // Double the allocation and try again
-                buf.reserve(buf.capacity() + 1);
-                continue;
-            }
-
-            return Result::err(error);
-        }
-
-        assert_eq!(ret, &spare_capacity[0] as &mut libc::c_char);
-
-        buf.truncate(CString::from_raw(ret).len());
-        return Result::ok(fs::PathBuf { inner: buf.move() });
-    }
-}
-
-/// Change the current working directory to the specified path.
-fn set_current_dir(path: fs::Path) -> Result<()> {
-    use ffi::CString;
-
-    let path = CString::from_slice(path[..]);
-    defer path.free();
-
-    errno_try!(libc::chdir(path.ptr as &libc::c_char));
-
-    Result::ok(())
-}
 
 /// Returns the path of the running program's executable.
 ///
@@ -599,7 +480,7 @@ impl Command {
             stderr.install(libc::STDERR_FILENO).unwrap();
 
             if self._environ.is_some() {
-                internal::environ = exec_params.envp() as &&libc::c_char;
+                environ::environ = exec_params.envp() as &&libc::c_char;
             }
             if self._directory.is_none() || libc::chdir(directory.ptr) == 0 {
                 libc::execvp(exec_params.name(), exec_params.argv());
@@ -679,8 +560,6 @@ mod internal {
     use io::unix::{ErrorKind, errno_try};
     use fs::Path;
     use string::StringBuf;
-
-    extern "C" static environ: &&libc::c_char;
 
     #[cfg(target_os = "macos")]
     extern "C" fn _NSGetExecutablePath(buf: &mut libc::c_char, size: &mut u32) -> libc::c_int;

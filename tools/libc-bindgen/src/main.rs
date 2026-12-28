@@ -313,6 +313,16 @@ fn format_qpath(
             if (ty_str == "Padding" || ty_str == "MaybeUninit") && seg.ident.as_str() == "uninit" {
                 return "uninitialized".to_string();
             }
+            // `usize::MAX`
+            let is_primitive = matches!(
+                ty.kind,
+                hir::TyKind::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, hir::def::Res::PrimTy(_))
+            );
+            match seg.ident.as_str() {
+                "MAX" if is_primitive => return format!("{}::max_value()", ty_str),
+                "MIN" if is_primitive => return format!("{}::min_value()", ty_str),
+                _ => {}
+            }
             let generic_str = format_segment_generic_args(tcx, renames, seg, turbofish);
             format!("{}::{}{}", ty_str, seg.ident, generic_str)
         }

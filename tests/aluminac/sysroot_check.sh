@@ -10,7 +10,7 @@ set -u
 ALUMINAC=$1
 
 check() {
-    "$ALUMINAC" --target "$@" --cfg threading --cfg coroutines --no-sysroot --check --diagnostics json sysroot 2>&1 | python3 -c '
+    "$ALUMINAC" --target "$@" --no-sysroot --check --diagnostics json sysroot 2>&1 | python3 -c '
 import json, sys
 ok = True
 for line in sys.stdin:
@@ -23,9 +23,13 @@ sys.exit(not ok)' "$*"
 
 PIDS=()
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
-    check $target & PIDS+=($!)
-    check $target --debug --test --cfg test_std & PIDS+=($!)
+    check $target --cfg threading --cfg coroutines & PIDS+=($!)
+    check $target --cfg threading --cfg coroutines --debug --test --cfg test_std & PIDS+=($!)
 done
+# (It has no coroutines, and no threads either, but without `threading`, what
+# starts one is an error on purpose.)
+check wasm32-wasip1 --cfg threading & PIDS+=($!)
+check wasm32-wasip1 --cfg threading --debug --test --cfg test_std & PIDS+=($!)
 FAIL=0
 for pid in "${PIDS[@]}"; do
     wait "$pid" || FAIL=1
