@@ -57,6 +57,7 @@ If you have used `alumina-boot`:
 - `TcpListener::bind` can use an address again right after a program that did has ended; `File::set_len`, `Socket::bind` and `Socket::listen`; integers are parsed with a `+` too, and a sign alone is an error; characters of several bytes are right when a string is read from its end.
 - Inserting past the end of a `Vector` panics in debug mode.
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- Panics with an empty string in their message print all of it: `panic!("[{}]", "")` panicked again after the `[`.
 - `Command` finds programs by their name in `PATH`.
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
 - The bindings in `libc` are those of the newest version of Rust's `libc` crate, and structs that are packed in C are packed: `epoll_event` on x86_64, and `kevent_t` and others on macOS, had the wrong size.

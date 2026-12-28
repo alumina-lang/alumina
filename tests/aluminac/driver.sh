@@ -218,6 +218,7 @@ fn main(args: &[&[u8]]) {
         "divide" => println!("{}", 10 / (n - 7)),
         "remainder" => { let x = 10u8; x %= (n - 7) as u8; }
         "function" => println!("{}", Option::none::<i32>().map(|x: i32| -> i32 { x }).unwrap()),
+        "empty" => panic!("[{}]", args[2]),
         _ => { }
     }
 }
@@ -241,6 +242,7 @@ check panic_divide 134 "panics.alu:20:36: division by zero" ./panics divide
 check panic_remainder 134 "panics.alu:21:40: division by zero" ./panics remainder
 check panic_divide_literal 134 "division by zero" ./divides
 check panic_function 134 "panics.alu:22:38: called" ./panics function
+check panic_empty_string 134 "panics.alu:23:20: []" ./panics empty ""
 
 # Directories: the files in them are modules named after their path.
 mkdir -p tree/net/tls tree/.hidden tree/none empty
