@@ -522,6 +522,13 @@ ALU
 check compiler_fence 0 '  fence syncscope("singlethread") seq_cst' grep "fence syncscope" fences.ll
 check fence 0 '  fence seq_cst' grep "fence seq_cst" fences.ll
 
+# On macOS, programs are for 14.4 or newer.
+if [ "$(uname)" = Darwin ]; then
+    deployment_target() { MACOSX_DEPLOYMENT_TARGET=$1 "$ALUMINAC" hello.alu -o for_version && vtool -show-build for_version; }
+    check deployment_target_older 0 "minos 14.4" deployment_target 13.0
+    check deployment_target_newer 0 "minos 15.0" deployment_target 15.0
+fi
+
 check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 
 if [ "$FAIL" -ne 0 ]; then

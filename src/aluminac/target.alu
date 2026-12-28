@@ -160,6 +160,30 @@ impl TargetError {
     }
 }
 
+/// The oldest macOS that programs run on: the standard library uses functions
+/// that older ones do not have (see std::sync::futex). Programs have it as their
+/// deployment target if another one is not given or older, so that an older
+/// system says that they are for a newer one.
+const OLDEST_MACOS: &[u8] = "14.4";
+
+/// A component of a triple with the version of macOS or its kernel, or none, if
+/// that is older than [OLDEST_MACOS].
+fn is_older_macos(component: &[u8]) -> bool {
+    use std::string::is_digit;
+
+    // (14.4 has the kernel 23.4.)
+    let oldest = if component.starts_with("darwin") { (23, 4) } else { (14, 4) };
+
+    let start = 0usize;
+    while start < component.len() && !component[start].is_digit() {
+        start += 1;
+    }
+    let parts = component[start..].split(".");
+    let major = i32::parse(parts.next().unwrap_or("")).unwrap_or(0);
+    let minor = i32::parse(parts.next().unwrap_or("")).unwrap_or(0);
+    major < oldest.0 || (major == oldest.0 && minor < oldest.1)
+}
+
 /// The triple of the host: LLVM's default one, except on macOS.
 ///
 /// There LLVM's names the kernel (`arm64-apple-darwin27.3.0`), whose version
@@ -240,9 +264,14 @@ impl Target {
         // `arch-os-env` spellings.
         let os: Option<Os> = Option::none();
         let env = Env::None;
+        // (What to replace in the triple.)
+        let older_macos: Option<&[u8]> = Option::none();
         for component in components {
             if os.is_none() {
                 os = Os::parse(component);
+                if os.is_some() && os.unwrap() == Os::MacOs && is_older_macos(component) {
+                    older_macos = Option::some(component);
+                }
                 if os.is_some() && os.unwrap() == Os::Wasi {
                     // (Part of the same component; `wasm32-wasi` is the older name.)
                     env = Env::P1;
@@ -257,8 +286,17 @@ impl Target {
         }
 
         let os = os.ok_or(TargetError::UnsupportedOs)?;
+        let triple = if older_macos.is_some() {
+            let start = std::string::find(triple, older_macos.unwrap()).unwrap();
+            let raised = std::fmt::format!("{}macosx{}{}",
+                triple[..start], OLDEST_MACOS, triple[start + older_macos.unwrap().len()..]).unwrap();
+            defer raised.free();
+            CString::from_slice(raised.as_slice())
+        } else {
+            CString::from_slice(triple)
+        };
         Result::ok(Target {
-            triple: CString::from_slice(triple),
+            triple: triple,
             arch: arch,
             os: os,
             env: env,
@@ -357,6 +395,26 @@ mod tests {
         assert!(t.arch == Arch::AArch64);
         assert!(t.os == Os::MacOs);
         assert!(t.env == Env::None);
+    }
+
+    #[test]
+    fn test_oldest_macos() {
+        let cases = [
+            ("arm64-apple-darwin24.1.0", "arm64-apple-darwin24.1.0"),
+            ("arm64-apple-darwin23.4", "arm64-apple-darwin23.4"),
+            ("arm64-apple-darwin23.3.0", "arm64-apple-macosx14.4"),
+            ("aarch64-apple-darwin", "aarch64-apple-macosx14.4"),
+            ("arm64-apple-macosx27.3", "arm64-apple-macosx27.3"),
+            ("arm64-apple-macosx15", "arm64-apple-macosx15"),
+            ("arm64-apple-macosx14.4.1", "arm64-apple-macosx14.4.1"),
+            ("arm64-apple-macosx14", "arm64-apple-macosx14.4"),
+            ("arm64-apple-macos11.0", "arm64-apple-macosx14.4"),
+        ];
+        for (triple, expected) in cases {
+            let t = Target::parse(triple).unwrap();
+            defer t.free();
+            assert_eq!(t.triple.as_slice(), expected);
+        }
     }
 
     #[test]

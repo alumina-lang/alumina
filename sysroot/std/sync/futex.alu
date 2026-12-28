@@ -1,0 +1,278 @@
+#![docs(no_index)]
+
+//! Sleeping until something in memory changes, which the other primitives are made of.
+//!
+//! A thread that waits for a word gives the value that it has seen, and only sleeps if that is still
+//! there: whoever changes the word and wakes the others afterwards cannot be missed.
+//!
+//! The memory is not accessed when others are woken, so it may be gone by then (e.g. if one of them has
+//! noticed the change without sleeping). If something else is in its place, that is woken for no reason,
+//! so whoever waits has to look at the word again.
+//!
+//! This is `futex` on Linux, and `os_sync_wait_on_address` on macOS, which has it since version 14.4.
+
+use time::{Duration, Instant};
+
+/// When a timeout that starts now is over, for [wait].
+fn deadline(timeout: Duration) -> Option<Instant> {
+    if timeout.is_negative() {
+        timeout = Duration::zero();
+    }
+    // (68 years, so that nothing overflows.)
+    timeout.secs = cmp::min(timeout.secs, i32::max_value() as i64);
+    Option::some(Instant::now().add(&timeout))
+}
+
+/// Sleeps if `word` is `expected`, until another thread calls [wake_one] or [wake_all].
+///
+/// It can also return for no reason. Returns `false` if it is because of the deadline.
+fn wait(word: &Atomic<i32>, expected: i32, deadline: Option<Instant>) -> bool {
+    let timeout: Option<Duration> = Option::none();
+    if deadline.is_some() {
+        let left = deadline.unwrap().duration_since(&Instant::now());
+        if left <= Duration::zero() {
+            return false;
+        }
+        timeout = Option::some(left);
+    }
+    system::wait(word, expected, timeout)
+}
+
+/// Wakes one of the threads that [wait] for `word`, if there are any.
+fn wake_one(word: &Atomic<i32>) {
+    system::wake(word, false);
+}
+
+/// Wakes all threads that [wait] for `word`.
+fn wake_all(word: &Atomic<i32>) {
+    system::wake(word, true);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod system {
+    fn wait(word: &Atomic<i32>, expected: i32, timeout: Option<Duration>) -> bool {
+        let timespec = timeout.map(|d: Duration| -> libc::timespec {
+            libc::timespec {
+                tv_sec: util::cast(d.secs),
+                tv_nsec: util::cast(d.nanos)
+            }
+        });
+
+        // (The timeout is measured with the monotonic clock.)
+        let ret = libc::syscall(
+            libc::SYS_futex,
+            &word._inner,
+            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+            expected,
+            timespec.as_nullable_ptr()
+        );
+        if ret == 0 {
+            return true;
+        }
+        switch *libc::errno_location() {
+            // The word is not `expected`; a signal
+            libc::EAGAIN, libc::EINTR => true,
+            libc::ETIMEDOUT => false,
+            _ => panic!("futex failed: {}", io::Error::from_errno())
+        }
+    }
+
+    fn wake(word: &Atomic<i32>, all: bool) {
+        libc::syscall(
+            libc::SYS_futex,
+            &word._inner,
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            if all { i32::max_value() } else { 1 }
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    const SIZE: libc::size_t = 4;
+
+    fn wait(word: &Atomic<i32>, expected: i32, timeout: Option<Duration>) -> bool {
+        let address = &word._inner as &mut libc::c_void;
+        let value = expected as u32 as u64;
+
+        let ret = if timeout.is_some() {
+            let nanos = timeout.unwrap().secs as u64 * time::NANOS_PER_SEC as u64 + timeout.unwrap().nanos as u64;
+            libc::os_sync_wait_on_address_with_timeout(
+                address, value, SIZE,
+                libc::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                libc::OS_CLOCK_MACH_ABSOLUTE_TIME,
+                nanos
+            )
+        } else {
+            libc::os_sync_wait_on_address(address, value, SIZE, libc::OS_SYNC_WAIT_ON_ADDRESS_NONE)
+        };
+        if ret >= 0 {
+            return true;
+        }
+        switch *libc::errno_location() {
+            // A signal; the system is short of memory
+            libc::EINTR, libc::EFAULT, libc::ENOMEM => true,
+            libc::ETIMEDOUT => false,
+            _ => panic!("os_sync_wait_on_address failed: {}", io::Error::from_errno())
+        }
+    }
+
+    fn wake(word: &Atomic<i32>, all: bool) {
+        // (It is an error if nobody waits.)
+        let address = &word._inner as &mut libc::c_void;
+        if all {
+            libc::os_sync_wake_by_address_all(address, SIZE, libc::OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        } else {
+            libc::os_sync_wake_by_address_any(address, SIZE, libc::OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        }
+    }
+}
+
+/// Elsewhere (WebAssembly, which has no threads), whoever waits looks at the word every millisecond.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+mod system {
+    fn wait(word: &Atomic<i32>, expected: i32, timeout: Option<Duration>) -> bool {
+        if word.load(Ordering::Relaxed) == expected {
+            let pause = Duration::from_millis(1);
+            thread::sleep(cmp::min(pause, timeout.unwrap_or(pause)));
+        }
+        true
+    }
+
+    fn wake(_word: &Atomic<i32>, _all: bool) {}
+}
+
+#[cfg(all(threading, test, test_std, not(target_os = "wasi")))]
+#[docs(hide)]
+mod tests {
+    use thread::{JoinHandle, spawn, yield_thread};
+
+    #[test]
+    fn test_wait_other_value() {
+        let word = Atomic::new(-1);
+        assert!(wait(&word, 0, Option::none()));
+        assert!(wait(&word, 0, deadline(Duration::from_secs(100))));
+    }
+
+    #[test]
+    fn test_wake_nobody() {
+        let word = Atomic::new(0);
+        wake_one(&word);
+        wake_all(&word);
+    }
+
+    #[test]
+    fn test_timeout() {
+        let word = Atomic::new(-1);
+        let start = Instant::now();
+        let end = deadline(Duration::from_millis(30));
+        while wait(&word, -1, end) {}
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        // Over before it starts
+        assert!(!wait(&word, -1, end));
+        assert!(!wait(&word, -1, deadline(Duration::zero())));
+        assert!(!wait(&word, -1, deadline(Duration::from_secs(i64::min_value()))));
+    }
+
+    #[test]
+    fn test_longest_timeout() {
+        let word = Atomic::new(0);
+        let t = spawn(|&word| {
+            let end = deadline(Duration::from_secs(i64::max_value()));
+            while word.load(Ordering::Acquire) == 0 {
+                assert!(wait(&word, 0, end));
+            }
+        });
+        thread::sleep(Duration::from_millis(10));
+        word.store(1, Ordering::Release);
+        wake_all(&word);
+        t.join();
+    }
+
+    #[test]
+    fn test_signals() {
+        // They interrupt it, but do not make it give up or take longer.
+        let handler: fn(libc::c_int) = |_signal: libc::c_int| {};
+        libc::signal(libc::SIGUSR1, util::transmute(handler));
+
+        let word = Atomic::new(0);
+        let t = spawn(|&word| -> Duration {
+            let start = Instant::now();
+            let end = deadline(Duration::from_millis(100));
+            while wait(&word, 0, end) {}
+            let elapsed = start.elapsed();
+            word.store(1, Ordering::Release);
+            elapsed
+        });
+        while word.load(Ordering::Acquire) == 0 {
+            libc::pthread_kill(t.thread().id(), libc::SIGUSR1);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t.join() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn test_turns() {
+        // Each thread waits for its turn and wakes all others: a wake that is lost is a deadlock.
+        const THREADS: i32 = 4;
+        const ROUNDS: i32 = 5000;
+
+        let turn = Atomic::new(0);
+        let threads: [JoinHandle<()>; THREADS as usize];
+        for i in 0..THREADS {
+            threads[i as usize] = spawn(|=i, &turn| {
+                for round in 0..ROUNDS {
+                    let mine = round * THREADS + i;
+                    loop {
+                        let current = turn.load(Ordering::Acquire);
+                        if current == mine {
+                            break;
+                        }
+                        wait(&turn, current, Option::none());
+                    }
+                    turn.store(mine + 1, Ordering::Release);
+                    wake_all(&turn);
+                }
+            });
+        }
+        for t in threads {
+            t.join();
+        }
+        assert_eq!(turn.load(Ordering::Relaxed), THREADS * ROUNDS);
+    }
+
+    #[test]
+    fn test_wake_one() {
+        // As many are woken as it is called: a semaphore.
+        const ROUNDS: usize = 5000;
+
+        let permits = Atomic::new(0);
+        let threads: [JoinHandle<()>; 4];
+        for i in 0usize..threads.len() {
+            threads[i] = spawn(|&permits| {
+                for _ in 0usize..ROUNDS {
+                    loop {
+                        let current = permits.load(Ordering::Relaxed);
+                        if current == 0 {
+                            wait(&permits, 0, Option::none());
+                        } else if permits.compare_exchange(current, current - 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        for i in 0usize..threads.len() * ROUNDS {
+            permits.fetch_add(1, Ordering::Release);
+            wake_one(&permits);
+            if i % 64 == 0 {
+                yield_thread();
+            }
+        }
+        for t in threads {
+            t.join();
+        }
+        assert_eq!(permits.load(Ordering::Relaxed), 0);
+    }
+}

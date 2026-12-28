@@ -1,0 +1,122 @@
+#![docs(no_index)]
+
+//! Thread "parking". Adapted from Rust's `Parker` implementation.
+//!
+//! See [Futex implementation](https://github.com/rust-lang/rust/blob/master/library/std/src/sys_common/thread_parker/futex.rs).
+
+use sync::{Atomic, Ordering, futex};
+use time::{Duration, Instant};
+
+const PARKED: i32 = -1;
+const EMPTY: i32 = 0;
+const NOTIFIED: i32 = 1;
+
+struct Parker {
+    state: Atomic<i32>,
+}
+
+impl Parker {
+    fn new() -> Parker {
+        Parker { state: Atomic::new(EMPTY) }
+    }
+
+    // Assumes this is only called by the thread that owns the Parker,
+    // which means that `self.state != PARKED`.
+    fn park(self: &mut Parker) {
+        self._park(Option::none());
+    }
+
+    // Like `park`.
+    fn park_timeout(self: &mut Parker, timeout: Duration) {
+        self._park(futex::deadline(timeout));
+    }
+
+    fn _park(self: &mut Parker, deadline: Option<Instant>) {
+        // Change NOTIFIED=>EMPTY or EMPTY=>PARKED, and directly return in the
+        // first case.
+        if self.state.fetch_sub(1, Ordering::Acquire) == NOTIFIED {
+            return;
+        }
+        loop {
+            // Wait for something to happen, assuming it's still set to PARKED.
+            let is_over = !futex::wait(&self.state, PARKED, deadline);
+            // Change NOTIFIED=>EMPTY and return in that case.
+            if self.state.compare_exchange(NOTIFIED, EMPTY, Ordering::Acquire, Ordering::Acquire).is_ok() {
+                return;
+            }
+            if is_over {
+                // This is not just a store, because we need to establish a
+                // release-acquire ordering with unpark(), which may be called right now.
+                self.state.exchange(EMPTY, Ordering::Acquire);
+                return;
+            }
+            // Spurious wake up. We loop to try again.
+        }
+    }
+
+    #[inline]
+    fn unpark(self: &mut Parker) {
+        // Change PARKED=>NOTIFIED, EMPTY=>NOTIFIED, or NOTIFIED=>NOTIFIED, and
+        // wake the thread in the first case.
+        //
+        // Note that even NOTIFIED=>NOTIFIED results in a write. This is on
+        // purpose, to make sure every unpark() has a release-acquire ordering
+        // with park().
+        if self.state.exchange(NOTIFIED, Ordering::Release) == PARKED {
+            futex::wake_one(&self.state);
+        }
+    }
+}
+
+#[cfg(all(threading, test, test_std))]
+#[docs(hide)]
+mod tests {
+    #[test]
+    fn test_park() {
+        let parker = Parker::new();
+        parker.unpark();
+        parker.park();
+    }
+
+    #[test]
+    fn test_park_timeout() {
+        let parker = Parker::new();
+        parker.unpark();
+        parker.park_timeout(Duration::from_secs(5));
+
+        // (The notification is used up.)
+        let start = Instant::now();
+        parker.park_timeout(Duration::from_millis(20));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+
+        // Another one is not lost afterwards.
+        parker.unpark();
+        parker.park();
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn test_ping_pong() {
+        const ROUNDS: i32 = 20000;
+
+        let ping = Parker::new();
+        let pong = Parker::new();
+        let count = 0;
+        let t = thread::spawn(|&ping, &pong, &count| {
+            for i in 0..ROUNDS {
+                // (With a timeout every other time)
+                if i % 2 == 0 { ping.park(); } else { ping.park_timeout(Duration::from_secs(100)); }
+                assert_eq!(count, 2 * i + 1);
+                count += 1;
+                pong.unpark();
+            }
+        });
+        for i in 0..ROUNDS {
+            assert_eq!(count, 2 * i);
+            count += 1;
+            ping.unpark();
+            pong.park();
+        }
+        t.join();
+    }
+}
