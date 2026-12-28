@@ -1,0 +1,220 @@
+//! A fast hash for tables, made of multiplications to 128 bits
+//!
+//! It is in the style of wyhash: what is hashed goes into a 64-bit state by "folded"
+//! multiplications, which combine the high and the low half of the 128-bit product. An integer
+//! costs a single one, and so does a string of up to 16 bytes.
+
+// (Digits of pi.)
+const SEED: u64 = 0x243f6a8885a308d3;
+const MULTIPLIER: u64 = 0x9e3779b97f4a7c15;
+const SECRET: u64 = 0xa4093822299f31d1;
+
+#[inline]
+fn fold(a: u64, b: u64) -> u64 {
+    let product = (a as u128) * (b as u128);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+/// The integer made of the 8 bytes at `offset`, the first of which is the lowest one.
+#[inline]
+fn read_u64(input: &[u8], offset: usize) -> u64 {
+    let at = input.as_ptr() + offset;
+    if runtime::in_const_context() {
+        // (Without a loop, as the number of steps is limited.)
+        let bytes = [*at, *(at + 1), *(at + 2), *(at + 3), *(at + 4), *(at + 5), *(at + 6), *(at + 7)];
+        intrinsics::transmute::<[u8; 8], u64>(bytes).to_le()
+    } else {
+        mem::read_unaligned(at as &u64).to_le()
+    }
+}
+
+/// The integer made of the 4 bytes at `offset`.
+#[inline]
+fn read_u32(input: &[u8], offset: usize) -> u64 {
+    let at = input.as_ptr() + offset;
+    if runtime::in_const_context() {
+        let bytes = [*at, *(at + 1), *(at + 2), *(at + 3)];
+        intrinsics::transmute::<[u8; 4], u32>(bytes).to_le() as u64
+    } else {
+        mem::read_unaligned(at as &u32).to_le() as u64
+    }
+}
+
+/// The state after more than 16 bytes.
+#[inline(never)]
+fn write_long(state: u64, input: &[u8]) -> u64 {
+    let last = input.len() - 16;
+    let offset = 0usize;
+    while offset < last {
+        state = fold(read_u64(input, offset) ^ SECRET, read_u64(input, offset + 8) ^ state);
+        offset += 16;
+    }
+    // The last 16 bytes, some of which can have been there already.
+    state = fold(read_u64(input, last) ^ SECRET, read_u64(input, last + 8) ^ state);
+    // (Multiplied once more, as the last bytes could only change a few bits.)
+    fold(state, MULTIPLIER)
+}
+
+/// The hash that collections use if none is specified ([DefaultHash]).
+///
+/// It is not cryptographic, and always gives the same result for the same input: who can choose
+/// the keys of a [collections::HashMap] can choose many with the same hash. The results can be
+/// different in other versions of the standard library, so they should not be stored; see
+/// [xxhash::Xxh64] for a hash that stays the same.
+///
+/// The result depends on how the input is divided into calls of [write](FoldHash::write).
+///
+/// ## Example
+/// ```
+/// use std::hash::hash_of;
+/// use std::hash::fold::FoldHash;
+///
+/// assert_eq!(hash_of::<&[u8], FoldHash>(&"abc"), hash_of::<&[u8], FoldHash>(&"abc"));
+/// assert_ne!(hash_of::<&[u8], FoldHash>(&"abc"), hash_of::<&[u8], FoldHash>(&"abd"));
+/// ```
+struct FoldHash {
+    _state: u64
+}
+
+impl FoldHash {
+    /// @ Hasher::new
+    #[inline]
+    fn new() -> FoldHash {
+        FoldHash { _state: SEED }
+    }
+
+    /// @ Hasher::write
+    #[inline]
+    fn write(self: &mut FoldHash, input: &[u8]) {
+        // The length counts too, so that "a" and "a\0" are different. For integers it is known at
+        // compile time, and all that is left of this is one of the branches.
+        let len = input.len();
+        let state = self._state + len as u64 * SECRET;
+
+        self._state = if len == 8 {
+            fold(read_u64(input, 0) ^ state, MULTIPLIER)
+        } else if len > 8 {
+            if len > 16 {
+                self._state = write_long(state, input);
+                return;
+            }
+            fold(read_u64(input, 0) ^ state, read_u64(input, len - 8) ^ MULTIPLIER)
+        } else if len >= 4 {
+            let value = read_u32(input, 0) | (read_u32(input, len - 4) << 32);
+            fold(value ^ state, MULTIPLIER)
+        } else if len > 0 {
+            // (The first, the middle and the last one: all of up to three.)
+            let value = input[0] as u64 | ((input[len / 2] as u64) << 8) | ((input[len - 1] as u64) << 16);
+            fold(value ^ state, MULTIPLIER)
+        } else {
+            fold(state, MULTIPLIER)
+        };
+    }
+
+    /// @ Hasher::finish
+    #[inline]
+    fn finish(self: &mut FoldHash) -> u64 {
+        // The low bits of a product only depend on the low bits of its factors.
+        self._state ^ (self._state >> 32)
+    }
+}
+
+#[cfg(all(test, test_std))]
+#[docs(hide)]
+mod tests {
+    use collections::HashSet;
+
+    fn hash_bytes(input: &[u8]) -> u64 {
+        let hasher = FoldHash::new();
+        hasher.write(input);
+        hasher.finish()
+    }
+
+    #[test]
+    fn test_lengths_and_positions() {
+        // Every byte counts, and so does the length.
+        let input: [u8; 100];
+        input[..].fill(0);
+        let seen: HashSet<u64> = HashSet::new();
+        defer seen.free();
+        let count = 0usize;
+        for len in 0usize..=100 {
+            assert!(seen.insert(hash_bytes(input[..len])));
+            count += 1;
+            for i in 0usize..len {
+                input[i] = 1;
+                assert!(seen.insert(hash_bytes(input[..len])));
+                input[i] = 0;
+                count += 1;
+            }
+        }
+        assert_eq!(seen.len(), count);
+    }
+
+    #[test]
+    fn test_unaligned() {
+        let input: [u8; 48];
+        for shift in 0usize..8 {
+            "0123456789abcdefghijklmnopqrstuvwxyz".copy_to_nonoverlapping(&input[shift]);
+            for len in 0usize..=36 {
+                assert_eq!(
+                    hash_bytes(input[shift..shift + len]),
+                    hash_bytes("0123456789abcdefghijklmnopqrstuvwxyz"[..len])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_constant_evaluation() {
+        macro check($value) {
+            assert_eq!(runtime::const_eval!(hash_of(&$value)), hash_of(&$value));
+        }
+        check!(1u8);
+        check!(1u16);
+        check!(-1i32);
+        check!(123456789012345u64);
+        check!(1u128);
+        check!((1, 'a', true));
+        check!("");
+        check!("abc");
+        check!("abcdefg");
+        check!("abcdefgh");
+        check!("abcdefghi");
+        check!("abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+
+    // The table uses the low bits to choose the slot and the high ones to compare: both have to be
+    // spread also if the keys only differ in a few bits.
+    fn check_spread<F: Fn(u64) -> u64>(key: F) {
+        const KEYS: usize = 4096;
+        let low: [bool; KEYS];
+        let high: [usize; 128];
+        low[..].fill(false);
+        high[..].fill(0);
+        for i in 0usize..KEYS {
+            let hash = hash_of(&key(i as u64));
+            low[hash as usize % KEYS] = true;
+            high[(hash >> 57) as usize] += 1;
+        }
+        // (With random numbers, 63% of the places have something.)
+        let used = 0usize;
+        for value in low {
+            used += value as usize;
+        }
+        assert!(used > KEYS / 2);
+        // (32 on average.)
+        for count in high {
+            assert!(count > 4 && count < 100);
+        }
+    }
+
+    #[test]
+    fn test_spread() {
+        for shift in 0u32..=52 {
+            check_spread(|=shift, i: u64| -> u64 { i << shift });
+        }
+        check_spread(|i: u64| -> u64 { i * 0x100000001 });
+        check_spread(|i: u64| -> u64 { ~i });
+    }
+}

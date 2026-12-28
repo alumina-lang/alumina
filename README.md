@@ -294,7 +294,7 @@ Compile with `-g` for debug information (DWARF; on macOS `aluminac` also runs `d
 (&[u8]) name = "hello"
 (std::collections::vector::Vector<i32>) v = len=2 { [0] = 10, [1] = 20 }
 (std::option::Option<i32>) some = some(7)
-(std::collections::hashmap::HashMap<i32, &[u8], std::hash::xxhash::Xxh64>) m = len=1 { [0] = (1, "one") }
+(std::collections::hashmap::HashMap<i32, &[u8], std::hash::fold::FoldHash>) m = len=1 { [0] = (1, "one") }
 ```
 
 The formatters can also be loaded in any lldb with `command script import tools/lldb/alumina_lldb.py` (that also lets `step` enter the standard library, which lldb skips by default because C++'s is also `std::`).
@@ -326,7 +326,7 @@ runs the tests of the compiler, the standard library, the language, the librarie
 
 Standard library contributions are especially welcome! Ideas for contribution:
 
-- Better / more performant algorithms and collections (sorting, HashMap, ...)
+- Better / more performant algorithms and collections (sorting, ...)
 - Port the standard library to other platforms (e.g. Windows) or libc implementations
 - More test cases and documentation / example code for existing functionality
 

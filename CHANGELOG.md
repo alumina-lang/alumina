@@ -57,6 +57,9 @@ If you have used `alumina-boot`:
 - `TcpListener::bind` can use an address again right after a program that did has ended; `File::set_len`, `Socket::bind` and `Socket::listen`; integers are parsed with a `+` too, and a sign alone is an error; characters of several bytes are right when a string is read from its end.
 - Inserting past the end of a `Vector` panics in debug mode.
 - `shrink_to_fit` works for collections that are empty: `Vector` could end the program, `HashMap` leaked its memory, and `Deque` panicked in debug mode, as did making one from an iterator without any elements. It also shrinks a `HashMap` with only a few elements.
+- `HashMap` and `HashSet` are Swiss tables: they are faster, above all when a key is not found and with many elements, use at most 7/8 of the buckets instead of 3/4, and do not get slower when elements are removed and inserted over and over. The number of buckets is a power of two. The order of the elements is a different one, `reserve` returns nothing, and `rehash` takes the number of elements to have space for.
+- `DefaultHash` is a new hash, `std::hash::fold::FoldHash`, which is a lot faster for integers and short strings. The previous one is still there: `HashMap<K, V, std::hash::xxhash::Xxh64>`.
+- `HashMap::entry`, `get_or_insert_with`, `drain` and `capacity`, and `HashSet::union`, `intersection`, `difference`, `drain` and `capacity`.
 - `slice::free` does nothing for empty slices, and `slice::alloc(0)`, `alloc_zeroed(0)` and `realloc(0)` return `slice::empty()` instead of allocating. (Freeing an empty part of an allocated slice does not free anything, either.)
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
 - `Command` finds programs by their name in `PATH`.

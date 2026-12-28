@@ -913,23 +913,20 @@ fn lower_attributed(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExp
     let elem_tys: Vector<&IrTy> = Vector::new();
     defer elem_tys.free();
 
-    let it = m.ctx.fn_defs.iter();
-    loop {
-        let pair_opt = it.next();
-        if pair_opt.is_none() { break; }
-        let pair = pair_opt.unwrap();
-        let def = pair.1;
-        // Match by Attribute::Custom(name).
-        let matched = false;
-        for ai in 0usize..def.attributes.len() {
-            let a = def.attributes[ai];
-            if a.tag == AttrTag::Custom && a.str_val() == attr_name {
-                matched = true;
+    // In the order of their ids, not in that of the map.
+    let matching: Vector<&FnDef> = Vector::new();
+    defer matching.free();
+    for def in m.ctx.fn_defs.values() {
+        for attribute in def.attributes {
+            if attribute.tag == AttrTag::Custom && attribute.str_val() == attr_name {
+                matching.push(def);
                 break;
             }
         }
-        if !matched { continue; }
+    }
+    std::cmp::sort_by_key(matching[..], |def: &&FnDef| -> usize { (*def).id._value });
 
+    for def in matching {
         // Mono the matched function with the Args type-args. The Fn ZST
         // is the item type for the descriptor.
         let fn_idx = m.mono_function(def, args_ty);

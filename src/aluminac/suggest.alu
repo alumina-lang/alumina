@@ -78,8 +78,11 @@ fn edit_distance(a: &[u8], b: &[u8]) -> usize {
 
 /// For `Heap::new`: a type there with a longer name, `BinaryHeap`, that has the rest of the path.
 fn longer_name_hint(scopes: &ScopeArena, module: u32, segments: &[&[u8]], failing: usize) -> Option<&[u8]> {
+    // (Of several, the first one in the alphabet.)
+    let found: Option<&[u8]> = Option::none();
     for (name, item) in scopes.get(module).items {
-        if !(name.ends_with(segments[failing]) || name.starts_with(segments[failing])) || !ScopeArena::is_scope_bearing(item) {
+        if !(name.ends_with(segments[failing]) || name.starts_with(segments[failing])) || !ScopeArena::is_scope_bearing(item)
+            || found.is_some() && found.unwrap() < name {
             continue;
         }
         let path: Vector<&[u8]> = Vector::from_slice(segments[failing..]);
@@ -87,10 +90,10 @@ fn longer_name_hint(scopes: &ScopeArena, module: u32, segments: &[&[u8]], failin
         let is_there = scopes.resolve_in_module(module, path[..]).is_some();
         path.free();
         if is_there {
-            return Option::some(format!("it is `{}`", name).unwrap().as_slice());
+            found = Option::some(name);
         }
     }
-    Option::none()
+    found.map(|name: &[u8]| -> &[u8] { format!("it is `{}`", name).unwrap().as_slice() })
 }
 
 /// A hint for a path that does not resolve in a scope.

@@ -180,18 +180,25 @@ def deque_summary(valobj, _dict):
 
 
 def _hashmap_items(raw):
-    """The occupied buckets' items ((key, value) tuples) of a HashMap."""
-    ptr, capacity = _slice_parts(raw.GetChildMemberWithName("_buckets"))
-    bucket_type = ptr.GetType().GetPointeeType()
-    size = bucket_type.GetByteSize()
-    base = ptr.GetValueAsUnsigned(0)
+    """The items ((key, value) tuples) of a HashMap."""
+    table = raw.GetChildMemberWithName("_table")
+    mask = _unsigned(table, "_mask")
+    if mask == 0:
+        return
+    items = table.GetChildMemberWithName("_items")
+    item_type = items.GetType().GetPointeeType()
+    size = item_type.GetByteSize()
+    base = items.GetValueAsUnsigned(0)
+    # A byte for each bucket: the highest bit is set if there is no item in it.
+    ctrl = table.GetChildMemberWithName("_ctrl").GetValueAsUnsigned(0)
+    error = lldb.SBError()
+    ctrl = raw.GetProcess().ReadMemory(ctrl, min(mask + 1, 1 << 20), error)
+    if not error.Success():
+        return
     found = 0
-    for i in range(capacity):
-        bucket = ptr.CreateValueFromAddress("bucket", base + i * size, bucket_type)
-        # (State::Occupied is 1.)
-        if bucket.GetChildMemberWithName("state").GetValueAsUnsigned(0) == 1:
-            item = bucket.GetChildMemberWithName("item")
-            yield item
+    for i, byte in enumerate(ctrl):
+        if byte & 0x80 == 0:
+            yield items.CreateValueFromAddress("item", base + i * size, item_type)
             found += 1
             if found >= MAX_CHILDREN:
                 return
@@ -205,7 +212,8 @@ class HashMapProvider(_ListProvider):
 
 
 def hashmap_summary(valobj, _dict):
-    return "len=%d" % _unsigned(valobj.GetNonSyntheticValue(), "_length")
+    table = valobj.GetNonSyntheticValue().GetChildMemberWithName("_table")
+    return "len=%d" % _unsigned(table, "_length")
 
 
 class HashSetProvider(_ListProvider):
@@ -219,7 +227,7 @@ class HashSetProvider(_ListProvider):
 
 def hashset_summary(valobj, _dict):
     inner = valobj.GetNonSyntheticValue().GetChildMemberWithName("_inner")
-    return "len=%d" % _unsigned(inner.GetNonSyntheticValue(), "_length")
+    return hashmap_summary(inner, _dict)
 
 
 # ------------------------------------------------------- Option and Result
