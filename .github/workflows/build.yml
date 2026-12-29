@@ -92,6 +92,32 @@ jobs:
         timeout-minutes: 10
         run: make test-boot
 
+  # aluminac can be built with its latest release instead of alumina-boot, i.e.
+  # without Rust, and compiles for another platform.
+  stage0:
+    name: Bootstrap from a release, and cross-compile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 22 and a cross-compiler
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev musl-tools
+      - uses: ./.github/actions/tree-sitter
+
+      - name: Bootstrap
+        timeout-minutes: 15
+        run: |
+          make stage0
+          make -j4 STAGE0=build/stage0/bin/aluminac bootstrap
+
+      - name: Test programs for musl
+        timeout-minutes: 15
+        run: make STAGE0=build/stage0/bin/aluminac test-cross TARGET=x86_64-unknown-linux-musl
+
   # musl instead of glibc.
   alpine:
     name: Check (Alpine)

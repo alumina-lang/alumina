@@ -42,7 +42,7 @@ Every change should include a test that fails without it:
 
 ## Conventions
 
-- **Bootstrapping:** the source code of `aluminac`, and the parts of the standard library that it uses, must compile with both compilers. `make` and `make test-boot-std` verify this.
+- **Bootstrapping:** the source code of `aluminac`, and the parts of the standard library that it uses, must compile with both compilers, and with the release of `aluminac` specified by `STAGE0_VERSION` in the [Makefile](./Makefile). `make`, `make test-boot-std`, and CI verify this.
 - **Compiler-specific code:** use `#[cfg(boot)]` or `#[cfg(not(boot))]`, and only where it is unavoidable.
 - **Platforms:** `aluminac` supports Linux (x86_64 and aarch64) and macOS (arm64). C types and constants differ between platforms. Use the definitions in [`sysroot/libc`](./sysroot/libc).
 - **Naming:** as in Rust, use `PascalCase` for types, `snake_case` for functions and variables, and `UPPER_CASE` for constants.
