@@ -1,6 +1,92 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0
+
+### Migrating from 0.1.0
+
+- **Panics in threads:** a panic in any thread terminates the program, and `JoinHandle::join` returns the return value of the thread. Replace `t.join().unwrap()` with `t.join()`. `JoinError` and `thread::Builder::catch_panic` are removed. To handle a panic when joining the thread, catch it in the thread: `spawn(|| -> Result<i32, PanicInfo> { catch_panic(work) })`.
+- **`Vector::truncate`** can only shorten the vector, which is checked in debug mode. After writing to `spare_capacity()`, use `set_len`. `StringBuf::truncate` is unchanged.
+- **`HashMap` and `HashSet`:** the iteration order is different. `reserve` has no return value, and `rehash` takes the number of elements to reserve space for.
+- **`DefaultHash`** produces different hashes. To use the previous hash function, specify `HashMap<K, V, std::hash::xxhash::Xxh64>`.
+- **`zero_pad(n)`** includes the sign in the width: `(-5).zero_pad(4)` is `-005`. Previously, it was `-0005`.
+- **Ranges:** only integer ranges can be iterated over. Iterating over `bool` and enum ranges is no longer supported.
+- **macOS:** programs require macOS 14.4 or newer. An older `MACOSX_DEPLOYMENT_TARGET` is raised to 14.4.
+- **`json` library:** missing and extra commas are rejected, e.g. `[1 2]` and `[,1]`, and the maximum nesting depth is 128.
+
+### Compiler
+
+- Programs can be compiled [to WebAssembly](./README.md#webassembly) with WASI (`--target wasm32-wasip1`). The `CC` environment variable selects the C compiler that is used for linking.
+- `aluminac -S -masm=intel` emits x86 assembly in Intel syntax.
+- Errors, warnings, hints, and `aluminac --help` have been reworded.
+- References to zero-sized fields, elements, and `extern` statics have the actual address of the place, and `&*p` is equal to `p` for pointers to zero-sized types. Previously, the result was `std::mem::dangling`.
+- Pointer arithmetic on zero-sized types is a no-op in constant evaluation, as at run time.
+- Floating point literals with many digits have the correct value.
+
+### Standard library
+
+#### Threads and synchronization
+
+- Added `sync::Lazy`, `OnceCell`, `Semaphore`, `WaitGroup`, `Barrier`, and `Mutex::lock_timeout`.
+- Added `thread::Builder::name`, `Thread::name`, and `thread::available_parallelism`.
+- `Event`, `Oneshot`, and `Once` are based on futexes and take up a single word. They also support threads that were not created by Alumina. `Once` is available in programs without threads.
+- Changes to the system clock do not affect the timeouts of `CondVar::wait_timeout` and of the `send_timeout` and `recv_timeout` methods of channels.
+- `sync::compiler_fence` no longer emits a machine instruction.
+- Fixed a memory leak when detaching a thread that has already exited, and a use after free in `spawn_detached` and `Event::set`.
+
+#### Panics
+
+- Added `std::panicking::set_hook`, which registers a function that is called before a panic terminates the program, e.g. to write a crash log.
+- If multiple threads panic, only the first one prints its message.
+- The `PanicInfo` returned by `catch_panic` contains the formatted `message`. Previously, it pointed to arguments that were no longer valid.
+- Panic messages with empty string arguments are printed in full.
+
+#### Collections
+
+- Added `collections::BTreeMap` and `BTreeSet`, which are sorted by key and support double-ended iteration, range queries (`map.range("a".."m")`), and `first`, `last`, `pop_first`, and `pop_last`.
+- `HashMap` and `HashSet` are Swiss tables. Lookups are faster, especially for missing keys and in large tables, and repeated insertion and removal no longer degrades performance. The maximum load factor is 7/8 instead of 3/4, and the number of buckets is a power of two.
+- `DefaultHash` is `std::hash::fold::FoldHash`, which is much faster for integers and short strings.
+- `HashMap`: added `entry`, `get_or_insert_with`, `drain`, and `capacity`.
+- `HashSet`: added `union`, `intersection`, `difference`, `drain`, and `capacity`.
+- `Vector`: added `swap_remove`, `drain`, `dedup`, `resize`, and `set_len`. The minimum capacity of a non-empty vector is larger, which avoids reallocations for small vectors.
+- `Deque`: added `insert`, `remove`, `truncate`, and `get_ref`, `front_ref`, `back_ref` with their `_mut` variants.
+- `shrink_to_fit` supports empty collections. Previously, it could crash for `Vector`, leak memory for `HashMap`, and panic in debug mode for `Deque`. It also shrinks a `HashMap` with only a few elements.
+
+#### Formatting and parsing
+
+- Added formatting functions:
+  - `scientific()` uses scientific notation, e.g. `1.5e3`.
+  - `center` pads a value on both sides.
+  - `.hex().uppercase()` and `.hex().with_prefix()` output `FF` and `0xff`.
+  - `.debug().pretty()` outputs each field and element on its own line.
+- `debug()` does not escape valid UTF-8 text.
+- Added `parse_prefix` for numbers, which parses a number at the start of a string and returns the remainder: `f64::parse_prefix("1.5em")`.
+- `f64::parse` accepts `infinity` and `+inf`, and is case-insensitive.
+- Floating point numbers with many digits are parsed correctly. Parsing is about 10 times faster for typical numbers, and at least 100 times faster for numbers with many digits and a large exponent.
+- Fixed a debug mode panic when formatting an empty string into a full buffer.
+
+#### Memory and ranges
+
+- Ranges support bounds of any type.
+- Untyped ranges are inferred from `RangeOf<T>` parameters: `map.range(1..5)` for a map with `u64` keys, or `let x: u64 = rng.next(0..10)`.
+- `slice::alloc(0)`, `alloc_zeroed(0)`, and `realloc(0)` return `slice::empty()` without allocating, and `slice::free` is a no-op for empty slices, including empty subslices of an allocated slice.
+
+#### `libc` and `json`
+
+- The `libc` bindings match the latest version of Rust's `libc` crate. The layout of packed structs is correct, which includes `epoll_event` on x86_64 and `kevent_t` on macOS.
+- `json`: deeply nested input is an error. Previously, it caused a stack overflow. If an object contains duplicate keys, the last value is used, and the others are freed.
+
+### Documentation
+
+- `alumina-doc` has been rewritten on top of the compiler's frontend:
+  - Links in doc comments are resolved with the compiler's name resolution. Unresolved links, unknown code block types, and unterminated code blocks are errors with a source location and, where possible, a hint.
+  - Doc comments support tables, nested lists, block quotes, and links with inline code.
+  - Platform-specific items show their `#[cfg(...)]` conditions. Declarations show the values of enum variants and short constants.
+  - Items that are re-exported with a star import can be found under their shorter path, e.g. `libc::memcpy`.
+  - Syntax highlighting no longer requires JavaScript, and the generated HTML is well-formed.
+  - Command line options replace the environment variables; see `alumina-doc --help`.
+- The documentation of the standard library, the guides, and the README have been revised.
+
+## 0.1.0
 
 The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` generates native code with LLVM 22 and supports Linux (x86_64 and aarch64, glibc and musl) and macOS (arm64). It replaces `alumina-boot`, which compiles to C, as the default compiler. `alumina-boot` is still used to bootstrap `aluminac` and to target other platforms.
 
@@ -44,8 +130,6 @@ The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` ge
 - A type whose definition depends on its own size, and a constant that contains the address of a `#[thread_local]` static, are reported as errors. Previously, the compiler crashed or generated an invalid program.
 - `extern "C"` calls follow the C calling convention for structs that do not fit in the remaining registers, structs passed to variadic functions, and integers smaller than 32 bits.
 - `std::mem::zeroed` clears all bytes of a union.
-- References to zero-sized fields, elements, and `extern` statics have the actual address of the place, and `&*p` is equal to `p` for pointers to zero-sized types. Previously, the result was `std::mem::dangling`.
-- Pointer arithmetic on zero-sized types is a no-op in constant evaluation, as at run time.
 - Negative enum values keep their sign in casts.
 - Dividing the smallest value of a signed integer type by -1 wraps, also in optimized programs.
 - `alumina-boot` no longer hangs on star imports between modules that import each other.
@@ -54,55 +138,28 @@ The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` ge
 
 #### Threads and synchronization
 
-- **Breaking:** a panic in any thread terminates the program, and `JoinHandle::join` returns the return value of the thread. Replace `t.join().unwrap()` with `t.join()`. `JoinError` and `thread::Builder::catch_panic` are removed. To handle a panic when joining the thread, catch it in the thread: `spawn(|| -> Result<i32, PanicInfo> { catch_panic(work) })`.
-- Added `sync::Lazy`, `OnceCell`, `Semaphore`, `WaitGroup`, `Barrier`, and `Mutex::lock_timeout`.
-- Added `thread::Builder::name`, `Thread::name`, and `thread::available_parallelism`.
-- `Event`, `Oneshot`, and `Once` are based on futexes and take up a single word. They also support threads that were not created by Alumina. `Once` is available in programs without threads.
-- Changes to the system clock do not affect the timeouts of `CondVar::wait_timeout` and of the `send_timeout` and `recv_timeout` methods of channels.
-- `sync::compiler_fence` no longer emits a machine instruction.
 - Fixed deadlocks in `Channel` and `ThreadPool::bounded` with multiple waiting threads.
-- Fixed a memory leak when detaching a thread that has already exited, and a use after free in `spawn_detached` and `Event::set`.
 
 #### Panics
 
 - In debug mode, panics print a backtrace. Invalid memory accesses and stack overflows are reported with a backtrace too, in all threads. Use `--cfg no_backtrace` to disable backtraces.
-- Added `std::panicking::set_hook`, which registers a function that is called before a panic terminates the program, e.g. to write a crash log.
-- If multiple threads panic, only the first one prints its message.
-- The `PanicInfo` returned by `catch_panic` contains the formatted `message`. Previously, it pointed to arguments that were no longer valid.
-- Panic messages with empty string arguments are printed in full.
 
 #### Collections
 
-- Added `collections::BTreeMap` and `BTreeSet`, which are sorted by key and support double-ended iteration, range queries (`map.range("a".."m")`), and `first`, `last`, `pop_first`, and `pop_last`.
-- `HashMap` and `HashSet` are Swiss tables:
-  - Lookups are faster, especially for missing keys and in large tables. Repeated insertion and removal no longer degrades performance.
-  - The maximum load factor is 7/8 instead of 3/4, and the number of buckets is a power of two.
-  - The iteration order is different.
-  - **Breaking:** `reserve` has no return value, and `rehash` takes the number of elements to reserve space for.
-- `DefaultHash` is `std::hash::fold::FoldHash`, which is much faster for integers and short strings. To use the previous hash function, specify `HashMap<K, V, std::hash::xxhash::Xxh64>`.
-- `HashMap`: added `entry`, `get_or_insert`, `get_or_insert_with`, `contains_borrowed`, `keys`, `values`, `drain`, `capacity`, and `==`. Enum keys with `DefaultEquatable` are compared by value; previously, they were compared by address.
-- `HashSet`: added `union`, `intersection`, `difference`, `is_subset`, `is_disjoint`, `drain`, `capacity`, and `==`.
-- `Vector`: added `swap_remove`, `drain`, `dedup`, `resize`, and `set_len`. The minimum capacity of a non-empty vector is larger, which avoids reallocations for small vectors. In debug mode, inserting past the end panics.
-- **Breaking:** `Vector::truncate` can only shorten the vector, which is checked in debug mode. After writing to `spare_capacity()`, use `set_len`. `StringBuf::truncate` is unchanged.
-- `Deque`: added `insert`, `remove`, `truncate`, `get`, `front`, `back`, and `get_ref`, `front_ref`, `back_ref` with their `_mut` variants.
+- `HashMap`: added `get_or_insert`, `contains_borrowed`, `keys`, `values`, and `==`. Enum keys with `DefaultEquatable` are compared by value; previously, they were compared by address.
+- `HashSet`: added `is_subset`, `is_disjoint`, and `==`.
+- In debug mode, inserting past the end of a `Vector` panics.
+- `Deque`: added `get`, `front`, and `back`.
 - `Vector` and `Deque` support `==` and `<`, and can be used as `HashMap` keys.
-- `shrink_to_fit` supports empty collections. Previously, it could crash for `Vector`, leak memory for `HashMap`, and panic in debug mode for `Deque`. It also shrinks a `HashMap` with only a few elements.
 
 #### Strings, formatting, and parsing
 
 - Added string functions: `lines`, `split_once`, `rsplit_once`, `split_whitespace`, `splitn`, `rfind`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic`, and `is_alphanumeric`.
-- Added formatting functions:
-  - `precision(n)` sets the number of decimal places of a floating point number, and `scientific()` uses scientific notation, e.g. `1.5e3`.
-  - `center` and `pad_end` pad a value.
-  - `.hex().uppercase()` and `.hex().with_prefix()` output `FF` and `0xff`.
-  - `.debug().pretty()` outputs each field and element on its own line.
-- `debug()` formats collections as lists and maps, supports cyclic data structures, and does not escape valid UTF-8 text.
-- `zero_pad(n)` includes the sign in the width: `(-5).zero_pad(4)` is `-005`. Previously, it was `-0005`.
+- Added `precision(n)`, which sets the number of decimal places of a floating point number, and `pad_end`.
+- `debug()` formats collections as lists and maps, and supports cyclic data structures.
 - **Breaking:** `write!` and `writeln!` to a file or a socket return an `io::Result` with the underlying error instead of a `fmt::Result`. To convert the error, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
-- Added `parse_prefix` for numbers, which parses a number at the start of a string and returns the remainder: `f64::parse_prefix("1.5em")`.
-- Integer parsing accepts a leading `+` and rejects a sign without digits. `f64::parse` accepts `infinity` and `+inf`, and is case-insensitive.
-- Floating point numbers with many digits are parsed correctly, also in source code. Parsing is about 10 times faster for typical numbers, and at least 100 times faster for numbers with many digits and a large exponent.
-- Fixed infinite loops in `split("")` and `replace("", ...)`, multi-byte characters in `utf8_chars` and reverse iteration, `print!("{{}}")` without arguments, and a debug mode panic when formatting an empty string into a full buffer.
+- Integer parsing accepts a leading `+` and rejects a sign without digits.
+- Fixed infinite loops in `split("")` and `replace("", ...)`, multi-byte characters in `utf8_chars` and reverse iteration, and `print!("{{}}")` without arguments.
 
 #### Regular expressions
 
@@ -126,9 +183,6 @@ The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` ge
 - Added iterator methods: `min_by_key`, `max_by_key`, `product`, and `partition`.
 - Added `pow` for integers, and `saturating_add`, `to_le_bytes`, `from_be_bytes`, and related methods for unsigned integers.
 - Added `Option::filter`, `Option::expect`, `Result::expect`, `Pcg32::from_u64`, and the `todo!` macro.
-- Ranges support bounds of any type. Only integer ranges can be iterated over; iterating over `bool` and enum ranges is no longer supported.
-- Untyped ranges are inferred from `RangeOf<T>` parameters: `map.range(1..5)` for a map with `u64` keys, or `let x: u64 = rng.next(0..10)`.
-- `slice::alloc(0)`, `alloc_zeroed(0)`, and `realloc(0)` return `slice::empty()` without allocating, and `slice::free` is a no-op for empty slices, including empty subslices of an allocated slice.
 - Heap allocations respect `#[align]` values greater than 16 bytes.
 
 #### Coroutines
@@ -140,34 +194,19 @@ The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` ge
 
 #### Platform support
 
-- macOS programs require macOS 14.4 or newer. An older `MACOSX_DEPLOYMENT_TARGET` is raised to 14.4.
-- The `libc` bindings match the latest version of Rust's `libc` crate. The layout of packed structs is correct, which includes `epoll_event` on x86_64 and `kevent_t` on macOS. `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major`, and similar functions work.
-
-#### `json` library
-
-- Missing and extra commas are rejected, e.g. `[1 2]` and `[,1]`.
-- The maximum nesting depth is 128. Previously, deeply nested input caused a stack overflow.
-- If an object contains duplicate keys, the last value is used, and the others are freed.
+- Fixed `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major`, and similar functions in `libc`.
 
 ### Tools
 
-- `alumina-doc` has been rewritten on top of the compiler's frontend:
-  - Links in doc comments are resolved with the compiler's name resolution. Unresolved links, unknown code block types, and unterminated code blocks are errors with a source location and, where possible, a hint.
-  - Doc comments support tables, nested lists, block quotes, and links with inline code.
-  - Platform-specific items show their `#[cfg(...)]` conditions. Declarations show the values of enum variants and short constants.
-  - Syntax highlighting no longer requires JavaScript, and the generated HTML is well-formed.
-  - Command line options replace the environment variables; see `alumina-doc --help`.
 - The compiler accepts directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` reports errors and warnings without generating code, and also checks unused functions. `--diagnostics json` outputs them in a machine-readable format.
-- `aluminac -S -masm=intel` emits x86 assembly in Intel syntax.
 - Many errors include a hint with a suggested fix.
 - New warnings for functions that return a pointer to a local variable, and for variables that are used before they are initialized.
 - Unresolved imports in functions are errors, even if the import is not used.
 - Errors and warnings are sorted by source location, and fewer errors are reported that are caused by a previous one.
 - Optimized programs are faster and smaller, especially those that chain iterators. The compiler binary is 25% smaller.
 - `aluminac main.alu -o main` no longer overwrites an existing `main.o`.
-- Programs can be compiled [to WebAssembly](./README.md#webassembly) with WASI (`--target wasm32-wasip1`). The `CC` environment variable selects the C compiler that is used for linking.
 - The Visual Studio Code extension shows errors and warnings in the editor.
 - `alumina-lldb` runs lldb with formatters for standard library types.
 - Releases are relocatable archives. An installation script (`install.sh`) and container images are also available.
