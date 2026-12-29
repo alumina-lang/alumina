@@ -2,12 +2,14 @@ const index = [
 ["::","","/"],
 ["library","A library that uses all features of doc comments","/library/"],
 ["library::shapes","Other shapes; see also Shape","/library/shapes/"],
+["library::units","Re-exported with a star import","/library/units/"],
 ["library::Measurable","Something that can be measured","/library/Measurable.html"],
 ["library::Shape","A shape","/library/Shape.html"],
 ["library::Handle","","/library/Handle.html"],
 ["library::Circle","A circle, with a radius of 0","/library/Circle.html"],
 ["library::area","Inline code with escaping, a < b, and a link with brackets, array[1]","/library/#item.area"],
 ["library::without_a_comment","","/library/#item.without_a_comment"],
+["library::length","See METER and name, which are imported with *.","/library/#item.length"],
 ["library::Pair","","/library/#item.Pair"],
 ["library::Color","","/library/Color.html"],
 ["library::pair","Creates a Pair.","/library/pair.html"],
@@ -24,6 +26,10 @@ const index = [
 ["library::Shape::size","The size","/library/Shape.html#item.size"],
 ["library::Shape::half","","/library/Shape.html#item.half"],
 ["library::Shape::old","","/library/Shape.html#item.old"],
-["library::shapes::Circle","A circle, with a radius of 0","/library/shapes/Circle.html"]
+["library::shapes::Circle","A circle, with a radius of 0","/library/shapes/Circle.html"],
+["library::Unit","","/library/units/Unit.html"],
+["library::METER","Listed as library::METER in the search results","/library/units/#item.METER"],
+["library::units::SMALLEST","Shadowed by SMALLEST","/library/units/#item.SMALLEST"],
+["library::Unit::name","","/library/units/Unit.html#item.name"]
 ];
 if (typeof window.loadSearchIndex !== "undefined") { window.loadSearchIndex(index); }

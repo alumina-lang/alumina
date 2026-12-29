@@ -80,6 +80,8 @@ Code blocks are compiled and run as unit tests by default. To change this, speci
 
 If a module imports an item from a nested module, the item is documented as a re-export. Imports from other modules are not shown, except in `std::prelude`.
 
+If a module star-imports a nested module, e.g. `use bindings::*;` in `libc`, its page has a link to the nested module instead of a copy of each item. Search results show the shorter path, e.g. `libc::memcpy` instead of `libc::bindings::memcpy`, unless the name is shadowed in the importing module.
+
 ## Implementation
 
 The frontend of `aluminac` parses the source files and resolves names. See the module documentation in [`main.alu`](./main.alu) for an overview of the pipeline. Items are documented for all platforms: variants of an item with different `#[cfg(...)]` attributes are documented separately, and each shows its conditions.

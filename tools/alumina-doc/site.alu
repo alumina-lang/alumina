@@ -167,8 +167,7 @@ impl Site {
             }
             let item = item.unwrap();
             let from = item.parent.unwrap();
-            let is_inside = from.path.len() > module.path.len() && starts_with_path(from.path, module.path);
-            if from.kind != ItemKind::Module || from.is_in_hidden() || !is_inside && module.path != prelude {
+            if from.kind != ItemKind::Module || from.is_in_hidden() || !is_nested(from, module) && module.path != prelude {
                 continue;
             }
             for variant in from.children {
@@ -177,6 +176,57 @@ impl Site {
                 }
             }
         }
+    }
+
+    /// Returns the nested modules whose items a module re-exports with star imports, directly or through
+    /// another star import.
+    ///
+    /// The items are not listed individually, because the module can be large (e.g. `libc::bindings`).
+    /// The star import of the prelude in the root module is not a re-export.
+    fn star_reexports(self: &Site, module: &Item) -> Vector<&mut Item> {
+        let found: Vector<&mut Item> = Vector::new();
+        if module.kind != ItemKind::Module || module.path.is_empty() {
+            return found;
+        }
+        for scope in self.links.front.scopes.get(module.scope).star_imports {
+            let from = self.links.library.by_scope.get(&scope);
+            if from.is_some() && from.unwrap().home.is_some() && is_nested(from.unwrap(), module) {
+                found.push(from.unwrap());
+            }
+        }
+        found
+    }
+
+    /// Returns the path that an entry is listed under in the search results. If the entry is in a module
+    /// that is re-exported with a star import, this is the path in the outermost module that re-exports
+    /// it.
+    fn search_path(self: &Site, page: &Page, entry: &Entry) -> &[&[u8]] {
+        let result = entry.path;
+        let outer = page.parent;
+        while outer.is_some() {
+            let module = outer.unwrap().entry.item;
+            let reexports = self.star_reexports(module);
+            for from in reexports {
+                if starts_with_path(entry.path, from.path) && self.is_visible_in(module, from, entry.path[from.path.len()]) {
+                    result = path_with(self.arena(), module.path, entry.path[from.path.len()]);
+                    for segment in entry.path[from.path.len() + 1..] {
+                        result = path_with(self.arena(), result, segment);
+                    }
+                    break;
+                }
+            }
+            reexports.free();
+            outer = outer.unwrap().parent;
+        }
+        result
+    }
+
+    /// Whether `name` refers to the same item in `module` and in the module `from` that it star-imports,
+    /// i.e. is not shadowed.
+    fn is_visible_in(self: &Site, module: &Item, from: &Item, name: &[u8]) -> bool {
+        let found = self.links.resolve(module, &[name]);
+        let original = self.links.resolve(from, &[name]);
+        found.is_some() && original.is_some() && found.unwrap() == original.unwrap()
     }
 
     /// Renders all pages. Errors are reported through the diagnostics of the frontend.
@@ -201,15 +251,18 @@ impl Site {
     fn write_search_index(self: &mut Site) -> OutputFile {
         let out = StringBuf::new();
         out.extend_from_slice("const index = [\n");
-        self.write_search_entry(&out, &self.pages[0].entry);
+        self.write_search_entry(&out, &self.pages[0].entry, &[]);
         // Variants of an item for different platforms share a path. Only the first one is included.
         let written: HashSet<&[u8]> = HashSet::new();
         defer written.free();
         for page in self.pages {
             for member in page.members.iter_ref() {
-                if member.item.kind.is_in_search() && !member.item.is_unlisted
-                    && written.insert(path_name(self.arena(), member.path)) {
-                    self.write_search_entry(&out, member);
+                if !member.item.kind.is_in_search() || member.item.is_unlisted {
+                    continue;
+                }
+                let path = self.search_path(page, member);
+                if written.insert(path_name(self.arena(), path)) {
+                    self.write_search_entry(&out, member, path);
                 }
             }
         }
@@ -219,14 +272,14 @@ impl Site {
         OutputFile { path: "html/search_index.js", contents: out }
     }
 
-    fn write_search_entry(self: &mut Site, out: &mut StringBuf, entry: &Entry) {
+    fn write_search_entry(self: &mut Site, out: &mut StringBuf, entry: &Entry, path: &[&[u8]]) {
         let url = StringBuf::new();
         defer url.free();
         write_url_at(&url, entry.item, entry.path);
         let summary = self.summary(entry.item);
         defer summary.free();
         w!(out, "[{},{},{}],\n",
-            JsonString { value: path_name(self.arena(), entry.path) },
+            JsonString { value: path_name(self.arena(), path) },
             JsonString { value: summary[..] },
             JsonString { value: url[..] });
     }
@@ -247,6 +300,11 @@ impl Site {
         }
         text
     }
+}
+
+/// Whether `module` contains `inner`, directly or in another module.
+fn is_nested(inner: &Item, module: &Item) -> bool {
+    inner.path.len() > module.path.len() && starts_with_path(inner.path, module.path)
 }
 
 fn set_home(entry: &Entry) {
