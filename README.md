@@ -230,7 +230,7 @@ Build from source to work on the compiler, or if there is no release for your pl
 ## Prerequisites
 
 - A C compiler (GCC or Clang) and Make
-- A Rust toolchain for `alumina-boot` (`rustup install stable`)
+- A Rust toolchain for `alumina-boot` (`rustup install stable`), unless you [build with an existing `aluminac`](#building-with-an-existing-aluminac)
 - LLVM 22 (e.g. `apt install llvm-22-dev` from [apt.llvm.org](https://apt.llvm.org), or `brew install llvm`). If `llvm-config-22` is not on your `PATH`, pass `LLVM_CONFIG=/path/to/llvm-config` to `make`.
 - Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli@0.26.5` or `cargo install tree-sitter-cli --version 0.26.5`)
 - The Tree-sitter library:
@@ -264,6 +264,17 @@ This builds `alumina-boot`, bootstraps `aluminac`, and creates a symbolic link `
 | `make dist` | Builds a release archive, with LLVM linked statically. |
 | `make boot` | Builds only `alumina-boot`. |
 | `make install-boot` | Installs `alumina-boot`. |
+
+## Building with an existing aluminac
+
+An existing `aluminac` can be used instead of `alumina-boot`, so that Rust is not required. `make stage0` downloads a suitable release:
+
+```bash
+make stage0
+make STAGE0=build/stage0/bin/aluminac
+```
+
+If there is no release for your platform, compile `aluminac` for it on another platform. See [Bootstrapping without alumina-boot](./docs/internals/README.md#bootstrapping-without-alumina-boot).
 
 # Using the compiler
 
@@ -299,19 +310,38 @@ Common options:
 | `--cfg <key>[=<value>]` | Sets a `cfg` key for conditional compilation. |
 | `--cfg threading` | Enables multithreading, e.g. for [`examples/threading.alu`](./examples/threading.alu). |
 | `--cfg coroutines` | Enables coroutines, e.g. for [`examples/coroutines.alu`](./examples/coroutines.alu). |
-| `--target <triple>` | Compiles for another platform. The linker, set by the `CC` environment variable (default: `cc`), must be Clang. |
+| `--target <triple>` | Compiles for another platform. See [Cross-compilation](#cross-compilation). |
 | `--target-cpu native` | Optimizes for the CPU of the host. By default, programs run on any CPU of the target architecture. |
 | `-Z deny-warnings`, `-Z allow-warnings` | Treats warnings as errors, or suppresses them. |
 | `-c`, `-S`, `--emit-llvm` | Emits an object file, assembly, or LLVM IR instead of an executable. For Intel syntax, add `-masm=intel`. |
 
 For a complete list, run `aluminac --help`.
 
-## WebAssembly
+## Cross-compilation
 
-With `--target wasm32-wasip1`, programs run in WebAssembly runtimes that support [WASI](https://wasi.dev), such as Wasmtime and Node.js. Linking requires Clang from the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk):
+`aluminac` can compile programs for the following platforms on any other supported platform:
+
+| Platform | Target |
+| --- | --- |
+| Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
+| Linux (musl) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` |
+| macOS | `aarch64-apple-darwin` |
+| WebAssembly | `wasm32-wasip1` |
+
+Linking requires a C compiler that supports the target. [Zig](https://ziglang.org) supports all of them and includes the C libraries. If `zig` is in `PATH`, no configuration is required:
 
 ```bash
-CC=/opt/wasi-sdk/bin/clang aluminac --target wasm32-wasip1 hello.alu -o hello.wasm
+aluminac --target x86_64-unknown-linux-musl hello.alu -o hello
+```
+
+For Linux targets, a GCC cross-compiler such as `aarch64-linux-gnu-gcc` is preferred if one is installed. To use a different C compiler, set the `CC` environment variable, e.g. `CC="zig cc"` or `CC=/opt/wasi-sdk/bin/clang`.
+
+## WebAssembly
+
+With `--target wasm32-wasip1`, programs run in WebAssembly runtimes that support [WASI](https://wasi.dev), such as Wasmtime and Node.js. Linking requires Zig, or Clang from the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk). See [Cross-compilation](#cross-compilation).
+
+```bash
+aluminac --target wasm32-wasip1 hello.alu -o hello.wasm
 wasmtime hello.wasm
 ```
 

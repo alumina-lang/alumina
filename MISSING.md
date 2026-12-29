@@ -80,9 +80,6 @@ For more details and the history, see the [development log](./docs/internals/dev
     - So far it's looking good. Stdlib is ~70k lines of code and it compiles with tests in half a second. With serialized AST it's even faster and the bottleneck is mono, which means that even as stlib grows, small programs will still be fast to compile.
 - AST expression should have a convenience builder, like the one for IR expressions. `expressions.rs` is overly verbose right now, especially with all the span tagging.
 - Most panics should probably use `ice!` macro to report the source span where the compiler panicked
-- Cross-compilation
-  - Should be easy enough, as generated C code has almost no platform dependencies. This is more of a concern for the standard library to ensure `cfg` attributes are sprinkled around appropriately.
-    - const eval needs to adjust usizes etc. to the target platform
 
 ## Exploratory
 

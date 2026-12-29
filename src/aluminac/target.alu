@@ -109,6 +109,14 @@ impl Os {
     fn is_apple(self: Os) -> bool {
         self == Os::MacOs
     }
+
+    /// Whether object files have the ELF format.
+    fn has_elf(self: Os) -> bool {
+        switch self {
+            Os::MacOs, Os::Windows, Os::Wasi => false,
+            _ => true,
+        }
+    }
 }
 
 /// C library / ABI environment. Apple and Android targets have none,
@@ -246,7 +254,7 @@ struct Target {
     arch: Arch,
     os: Os,
     env: Env,
-    /// Whether this is the machine the compiler runs on, i.e. whether the
+    /// Whether programs run on the machine the compiler runs on, so that the
     /// host CPU (and its features) may be targeted.
     is_host: bool,
 }
@@ -257,9 +265,15 @@ impl Target {
     /// `aarch64-linux-android`). The vendor component is optional.
     fn parse(triple: &[u8]) -> Result<Target, TargetError> {
         let target = Target::parse_foreign(triple)?;
-        let host = host_triple();
-        defer host.free();
-        target.is_host = host.as_slice() == triple;
+        let triple = host_triple();
+        defer triple.free();
+        // (Not the triples: there are several for the same platform.)
+        let host = Target::parse_foreign(triple.as_slice());
+        if host.is_ok() {
+            let host = host.unwrap();
+            defer host.free();
+            target.is_host = host.arch == target.arch && host.os == target.os && host.env == target.env;
+        }
         Result::ok(target)
     }
 
@@ -278,12 +292,20 @@ impl Target {
         // `arch-os-env` spellings.
         let os: Option<Os> = Option::none();
         let env = Env::None;
+        // (LLVM identifies components by their position, so that a missing
+        // vendor has to be added.)
+        let vendor: Option<&[u8]> = Option::none();
+        let index = 0usize;
         // (What to replace in the triple.)
         let macos: Option<&[u8]> = Option::none();
         let macos_version: Option<StringBuf> = Option::none();
         for component in components {
+            index += 1;
             if os.is_none() {
                 os = Os::parse(component);
+                if os.is_some() && index == 1 {
+                    vendor = Option::some(if os.unwrap().is_apple() { "apple" } else { "unknown" });
+                }
                 if os.is_some() && os.unwrap() == Os::MacOs {
                     macos = Option::some(component);
                     macos_version = supported_macos(component);
@@ -314,6 +336,14 @@ impl Target {
         } else {
             CString::from_slice(triple)
         };
+        if vendor.is_some() {
+            let end = std::string::find(triple.as_slice(), "-").unwrap();
+            let complete = std::fmt::format!("{}-{}{}",
+                triple.as_slice()[..end], vendor.unwrap(), triple.as_slice()[end..]).unwrap();
+            defer complete.free();
+            triple.free();
+            triple = CString::from_slice(complete.as_slice());
+        }
         Result::ok(Target {
             triple: triple,
             arch: arch,
@@ -436,6 +466,37 @@ mod tests {
             defer t.free();
             assert_eq!(t.triple.as_slice(), expected);
         }
+    }
+
+    #[test]
+    fn test_missing_vendor() {
+        let cases = [
+            ("x86_64-linux-gnu", "x86_64-unknown-linux-gnu"),
+            ("aarch64-linux-android", "aarch64-unknown-linux-android"),
+            ("wasm32-wasip1", "wasm32-unknown-wasip1"),
+            ("aarch64-macos15.0", "aarch64-apple-macos15.0"),
+            ("x86_64-alpine-linux-musl", "x86_64-alpine-linux-musl"),
+        ];
+        for (triple, expected) in cases {
+            let t = Target::parse(triple).unwrap();
+            defer t.free();
+            assert_eq!(t.triple.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn test_host() {
+        let host = Target::host().unwrap();
+        defer host.free();
+        assert!(host.is_host);
+
+        let same = std::fmt::format!("{}-{}-{}", host.arch.name(),
+            host.os.name(), host.env.name()).unwrap();
+        defer same.free();
+        let t = Target::parse(same.as_slice()).unwrap();
+        defer t.free();
+        assert!(t.is_host);
+        assert!(!Target::parse("wasm32-wasip1").unwrap().is_host);
     }
 
     #[test]
