@@ -324,6 +324,29 @@ map.insert(StringBuf::from_slice("one"), 1);
 println!("{}", map.get_borrowed("one").unwrap()); // 1
 ```
 
+## Keep things sorted, and find what is in a range
+
+```rust
+use std::collections::BTreeMap;
+
+let events: BTreeMap<i32, &[u8]> = BTreeMap::new();
+defer events.free();
+events.insert(1969, "Moon landing");
+events.insert(1903, "first flight");
+events.insert(1957, "Sputnik");
+
+// Always in the order of the keys, however they were inserted.
+for (year, event) in events {
+    println!("{} {}", year, event);
+}
+
+println!("{}", events.range(1950..1970).count()); // 2
+println!("{}", events.range(..1950).next_back().unwrap().1); // first flight
+println!("{}", events.pop_first().unwrap().0); // 1903
+```
+
+`BTreeSet` is the same without values. Both need keys that can be compared with `<`, see [below](#compare-my-own-type-with--or-use-it-as-a-key).
+
 ## Transform, filter and search
 
 Iterators do it one element at a time, without intermediate lists. The types of the function's parameter and result are always written:

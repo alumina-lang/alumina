@@ -1,0 +1,565 @@
+use cmp::{Comparable, Equatable, Ordering};
+use option::{Option, try};
+use iter::{Iterator, Iterable};
+use builtins::RangeOf;
+use btreemap::{BTreeMap, Items};
+
+/// A set of elements in ascending order, implemented as a B-tree.
+///
+/// `BTreeSet<T>` is a wrapper around `BTreeMap<T, ()>`. Elements must satisfy the [Comparable]
+/// protocol. See [collections::HashSet] for a set in which elements are found faster, but which are
+/// in no particular order.
+///
+/// ## Example
+/// ```
+/// use std::collections::BTreeSet;
+///
+/// let set: BTreeSet<i32> = BTreeSet::new();
+/// defer set.free();
+///
+/// set.insert(3);
+/// set.insert(1);
+/// set.insert(2);
+///
+/// assert!(set.contains(&1));
+/// assert!(!set.contains(&4));
+///
+/// for x in set {
+///     println!("{}", x); // prints 1, 2 and 3
+/// }
+/// ```
+struct BTreeSet<T: Comparable<T>> {
+    _inner: BTreeMap<T, ()>
+}
+
+impl BTreeSet<T: Comparable<T>> {
+    /// Creates an empty set
+    ///
+    /// Will not allocate until the first element is inserted.
+    fn new() -> BTreeSet<T> {
+        BTreeSet::<T> { _inner: BTreeMap::new() }
+    }
+
+    /// Inserts a value into the set.
+    ///
+    /// Returns `true` if the value was newly inserted and `false` if the
+    /// set already contained the value.
+    fn insert(self: &mut BTreeSet<T>, item: T) -> bool {
+        self._inner.insert(item, ()).is_none()
+    }
+
+    /// Removes a value from the set.
+    ///
+    /// Returns `true` if the value was present in the set, `false` otherwise.
+    fn remove(self: &mut BTreeSet<T>, item: &T) -> bool {
+        self._inner.remove(item).is_some()
+    }
+
+    /// Returns `true` if the set contains the value, `false` otherwise.
+    fn contains(self: &BTreeSet<T>, item: &T) -> bool {
+        self._inner.contains(item)
+    }
+
+    /// Returns the lowest element.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    ///
+    /// let set: BTreeSet<i32> = BTreeSet::from_iter(&[5, 3, 8].iter());
+    /// defer set.free();
+    ///
+    /// assert_eq!(set.first(), Option::some(3));
+    /// assert_eq!(set.last(), Option::some(8));
+    /// ```
+    fn first(self: &BTreeSet<T>) -> Option<T> {
+        self.iter().next()
+    }
+
+    /// Returns the highest element.
+    fn last(self: &BTreeSet<T>) -> Option<T> {
+        self.iter().next_back()
+    }
+
+    /// Removes the lowest element and returns it.
+    fn pop_first(self: &mut BTreeSet<T>) -> Option<T> {
+        Option::some(self._inner.pop_first()?.0)
+    }
+
+    /// Removes the highest element and returns it.
+    fn pop_last(self: &mut BTreeSet<T>) -> Option<T> {
+        Option::some(self._inner.pop_last()?.0)
+    }
+
+    /// Returns the number of elements in the set.
+    #[inline]
+    fn len(self: &BTreeSet<T>) -> usize {
+        self._inner.len()
+    }
+
+    /// Returns `true` if the set is empty, `false` otherwise.
+    #[inline]
+    fn is_empty(self: &BTreeSet<T>) -> bool {
+        self._inner.is_empty()
+    }
+
+    /// Removes all elements from the set, and frees its memory.
+    fn clear(self: &mut BTreeSet<T>) {
+        self._inner.clear();
+    }
+
+    /// Returns an iterator over the elements, in ascending order. (Use
+    /// [iter::DoubleEndedIteratorExt::rev] for descending order.)
+    ///
+    /// The set must not be modified while it is iterated over. See [retain] too.
+    fn iter(self: &BTreeSet<T>) -> BTreeSetIterator<T> {
+        BTreeSetIterator::<T> { _items: self._inner._items() }
+    }
+
+    /// @ iter::IterableRef::iter_ref
+    fn iter_ref(self: &BTreeSet<T>) -> BTreeSetRefIterator<T> {
+        BTreeSetRefIterator::<T> { _items: self._inner._items() }
+    }
+
+    /// Returns an iterator over the elements in a range, in ascending order.
+    ///
+    /// See [collections::BTreeMap::range].
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    ///
+    /// let primes: BTreeSet<i32> = BTreeSet::from_iter(&[2, 3, 5, 7, 11, 13].iter());
+    /// defer primes.free();
+    ///
+    /// for p in primes.range(3..11) {
+    ///     println!("{}", p); // prints 3, 5 and 7
+    /// }
+    ///
+    /// assert_eq!(primes.range(..10).next_back(), Option::some(7)); // the last one below 10
+    /// assert_eq!(primes.range(10..).next(), Option::some(11)); // the first one from 10 on
+    /// ```
+    fn range<R: RangeOf<T>>(self: &BTreeSet<T>, range: R) -> BTreeSetIterator<T> {
+        BTreeSetIterator::<T> { _items: self._inner._range(range) }
+    }
+
+    /// Like [range], with pointers to the elements.
+    fn range_ref<R: RangeOf<T>>(self: &BTreeSet<T>, range: R) -> BTreeSetRefIterator<T> {
+        BTreeSetRefIterator::<T> { _items: self._inner._range(range) }
+    }
+
+    /// Returns an iterator over the elements that are in `self`, in `other`, or in both, in ascending
+    /// order. Of equal elements, only that of `self` is returned.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    ///
+    /// let a: BTreeSet<i32> = BTreeSet::from_iter(&[1, 3, 5].iter());
+    /// defer a.free();
+    /// let b: BTreeSet<i32> = BTreeSet::from_iter(&[2, 3, 4].iter());
+    /// defer b.free();
+    ///
+    /// for x in a.union(&b) {
+    ///     println!("{}", x); // prints 1, 2, 3, 4 and 5
+    /// }
+    /// ```
+    fn union(self: &BTreeSet<T>, other: &BTreeSet<T>) -> BTreeSetUnion<T> {
+        BTreeSetUnion::<T> { _first: self._inner._items(), _second: other._inner._items() }
+    }
+
+    /// Returns an iterator over the elements of `self` that are also in `other`, in ascending order.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    ///
+    /// let a: BTreeSet<i32> = BTreeSet::from_iter(&(0..5));
+    /// defer a.free();
+    /// let b: BTreeSet<i32> = BTreeSet::from_iter(&(3..8));
+    /// defer b.free();
+    ///
+    /// assert_eq!(a.intersection(&b).sum(), 3 + 4);
+    /// assert_eq!(a.difference(&b).sum(), 0 + 1 + 2);
+    /// ```
+    fn intersection(self: &BTreeSet<T>, other: &BTreeSet<T>) -> BTreeSetIntersection<T> {
+        // (What is iterated over is the smaller one.)
+        if self.len() <= other.len() {
+            BTreeSetIntersection::<T> { _items: self.iter_ref(), _other: other, _is_other: false }
+        } else {
+            BTreeSetIntersection::<T> { _items: other.iter_ref(), _other: self, _is_other: true }
+        }
+    }
+
+    /// Returns an iterator over the elements of `self` that are not in `other`, in ascending order.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    fn difference(self: &BTreeSet<T>, other: &BTreeSet<T>) -> BTreeSetDifference<T> {
+        BTreeSetDifference::<T> { _items: self.iter_ref(), _other: other }
+    }
+
+    /// Removes the elements not matching the given predicate, which is called in ascending order.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    ///
+    /// let set: BTreeSet<i32> = BTreeSet::from_iter(&(0..10));
+    /// defer set.free();
+    ///
+    /// set.retain(|x: &i32| -> bool { *x % 3 == 0 });
+    ///
+    /// assert_eq!(set.iter().sum(), 0 + 3 + 6 + 9);
+    /// ```
+    fn retain<F: Fn(&T) -> bool>(self: &mut BTreeSet<T>, func: F) {
+        self._inner.retain(|&func, key: &T, _value: &()| -> bool { func(key) });
+    }
+
+    /// Returns `true` if all elements of `self` are in `other`.
+    fn is_subset(self: &BTreeSet<T>, other: &BTreeSet<T>) -> bool {
+        self.len() <= other.len() && self.difference(other).next().is_none()
+    }
+
+    /// Returns `true` if the sets have no elements in common.
+    fn is_disjoint(self: &BTreeSet<T>, other: &BTreeSet<T>) -> bool {
+        self.intersection(other).next().is_none()
+    }
+
+    /// Returns `true` if both sets have the same elements (which `==` and `assert_eq!` use).
+    fn equals(self: &BTreeSet<T>, other: &BTreeSet<T>) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let others = other.iter_ref();
+        for item in self.iter_ref() {
+            if item.compare(others.next().unwrap()) != Ordering::Equal {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// @ std::mem::Freeable::free
+    fn free(self: &mut BTreeSet<T>) {
+        self._inner.free();
+    }
+
+    /// Helper for collections that own heap-allocated objects. This is used to
+    /// be able to do `defer col.free_all()` without much boilerplate.
+    fn free_all(self: &mut BTreeSet<T>) {
+        self._inner.free_all();
+    }
+
+    /// @ std::mem::Movable::move
+    fn move(self: &mut BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::<T> { _inner: self._inner.move() }
+    }
+
+    /// @ mem::Clonable::clone
+    fn clone(self: &BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::<T> { _inner: self._inner.clone() }
+    }
+
+    mixin Equatable<BTreeSet<T>>;
+}
+
+impl BTreeSet<T: mem::Borrowable<T, B>, B: Comparable<B>> {
+    /// Returns `true` if the set contains the value, given a borrowing of it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::BTreeSet;
+    /// use std::string::StringBuf;
+    ///
+    /// let set: BTreeSet<StringBuf> = BTreeSet::new();
+    /// defer set.free_all();
+    ///
+    /// set.insert(StringBuf::from_slice("one"));
+    ///
+    /// assert!(set.contains_borrowed("one"));
+    /// assert!(!set.contains_borrowed("two"));
+    /// ```
+    fn contains_borrowed(self: &BTreeSet<T>, key: B) -> bool {
+        self._inner.contains_borrowed(key)
+    }
+
+    /// Removes a value from the set by given borrowing of it, and returns it if it was there.
+    fn remove_borrowed(self: &mut BTreeSet<T>, key: B) -> Option<T> {
+        Option::some(self._inner.remove_borrowed(key)?.0)
+    }
+
+    /// Like [range], with a range of borrowings of elements.
+    fn range_borrowed<R: RangeOf<B>>(self: &BTreeSet<T>, range: R) -> BTreeSetIterator<T> {
+        BTreeSetIterator::<T> { _items: self._inner._range_borrowed::<T, (), B, R>(range) }
+    }
+
+    /// Like [range_borrowed], with pointers to the elements.
+    fn range_borrowed_ref<R: RangeOf<B>>(self: &BTreeSet<T>, range: R) -> BTreeSetRefIterator<T> {
+        BTreeSetRefIterator::<T> { _items: self._inner._range_borrowed::<T, (), B, R>(range) }
+    }
+}
+
+impl BTreeSet<T: Comparable<T>, I: Iterator<I, T>> {
+    /// Creates a set from an iterator, whose elements can be in any order.
+    fn from_iter(iter: &mut I) -> BTreeSet<T> {
+        let set = BTreeSet::new::<T>();
+        set.extend(iter);
+        set
+    }
+
+    /// Inserts additional elements into the set from an iterator.
+    fn extend(self: &mut BTreeSet<T>, iter: &mut I) {
+        for item in iter {
+            self.insert(item);
+        }
+    }
+}
+
+/// Iterator over the elements of a [BTreeSet], see [BTreeSet::iter] and [BTreeSet::range].
+struct BTreeSetIterator<T> {
+    _items: Items<T, ()>
+}
+
+impl BTreeSetIterator<T> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeSetIterator<T>) -> Option<T> {
+        let item = self._items.next()?;
+        Option::some(*item.key())
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeSetIterator<T>) -> Option<T> {
+        let item = self._items.next_back()?;
+        Option::some(*item.key())
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeSetIterator<T>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeSetIterator<T>, T>;
+    mixin iter::IteratorExt<BTreeSetIterator<T>, T>;
+    mixin iter::DoubleEndedIterator<BTreeSetIterator<T>, T>;
+    mixin iter::DoubleEndedIteratorExt<BTreeSetIterator<T>, T>;
+}
+
+/// Iterator over pointers to the elements of a [BTreeSet].
+struct BTreeSetRefIterator<T> {
+    _items: Items<T, ()>
+}
+
+impl BTreeSetRefIterator<T> {
+    /// @ iter::Iterator::next
+    #[inline]
+    fn next(self: &mut BTreeSetRefIterator<T>) -> Option<&T> {
+        let item = self._items.next()?;
+        Option::some(item.key() as &T)
+    }
+
+    /// @ iter::DoubleEndedIterator::next_back
+    #[inline]
+    fn next_back(self: &mut BTreeSetRefIterator<T>) -> Option<&T> {
+        let item = self._items.next_back()?;
+        Option::some(item.key() as &T)
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &BTreeSetRefIterator<T>) -> Option<usize> {
+        self._items.remaining
+    }
+
+    mixin iter::Iterator<BTreeSetRefIterator<T>, &T>;
+    mixin iter::IteratorExt<BTreeSetRefIterator<T>, &T>;
+    mixin iter::DoubleEndedIterator<BTreeSetRefIterator<T>, &T>;
+    mixin iter::DoubleEndedIteratorExt<BTreeSetRefIterator<T>, &T>;
+}
+
+/// Iterator over the elements in either of two sets, see [BTreeSet::union].
+struct BTreeSetUnion<T: Comparable<T>> {
+    _first: Items<T, ()>,
+    _second: Items<T, ()>
+}
+
+impl BTreeSetUnion<T: Comparable<T>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut BTreeSetUnion<T>) -> Option<T> {
+        // (Those in front are the next ones of each.)
+        if self._second.front.is_none() {
+            return Option::some(*self._first.next()?.key());
+        }
+        if self._first.front.is_none() {
+            return Option::some(*self._second.next()?.key());
+        }
+        let ordering = self._first.front.key().compare(self._second.front.key());
+        if ordering == Ordering::Greater {
+            return Option::some(*self._second.next()?.key());
+        }
+        if ordering == Ordering::Equal {
+            self._second.next();
+        }
+        Option::some(*self._first.next()?.key())
+    }
+
+    mixin iter::Iterator<BTreeSetUnion<T>, T>;
+    mixin iter::IteratorExt<BTreeSetUnion<T>, T>;
+}
+
+/// Iterator over the elements in both of two sets, see [BTreeSet::intersection].
+struct BTreeSetIntersection<T: Comparable<T>> {
+    _items: BTreeSetRefIterator<T>,
+    _other: &BTreeSet<T>,
+    _is_other: bool
+}
+
+impl BTreeSetIntersection<T: Comparable<T>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut BTreeSetIntersection<T>) -> Option<T> {
+        loop {
+            let item = self._items.next()?;
+            let same = self._other._inner._find(item);
+            if same.found {
+                return Option::some(if self._is_other { *same.position.key() } else { *item });
+            }
+        }
+    }
+
+    mixin iter::Iterator<BTreeSetIntersection<T>, T>;
+    mixin iter::IteratorExt<BTreeSetIntersection<T>, T>;
+}
+
+/// Iterator over the elements in one set but not in another one, see [BTreeSet::difference].
+struct BTreeSetDifference<T: Comparable<T>> {
+    _items: BTreeSetRefIterator<T>,
+    _other: &BTreeSet<T>
+}
+
+impl BTreeSetDifference<T: Comparable<T>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut BTreeSetDifference<T>) -> Option<T> {
+        loop {
+            let item = self._items.next()?;
+            if !self._other.contains(item) {
+                return Option::some(*item);
+            }
+        }
+    }
+
+    mixin iter::Iterator<BTreeSetDifference<T>, T>;
+    mixin iter::IteratorExt<BTreeSetDifference<T>, T>;
+}
+
+#[cfg(all(test_std, test))]
+#[docs(hide)]
+mod tests {
+    use random::Pcg32;
+
+    #[test]
+    fn test_basic() {
+        let set: BTreeSet<i32> = BTreeSet::new();
+        defer set.free();
+
+        assert!(set.is_empty());
+        assert!(set.insert(2));
+        assert!(set.insert(1));
+        assert!(!set.insert(2));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&1) && !set.contains(&3));
+        assert!(set.remove(&1));
+        assert!(!set.remove(&1));
+        assert_eq!(set.first(), Option::some(2));
+        assert_eq!(set.last(), Option::some(2));
+        assert_eq!(set.pop_last(), Option::some(2));
+        assert_eq!(set.pop_first(), Option::none());
+        assert_eq!(set.first(), Option::none());
+        set.insert(1);
+        set.clear();
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn test_operations() {
+        let rng = Pcg32::from_u64(1);
+        for n in 0..100 {
+            let a: BTreeSet<i32> = BTreeSet::new();
+            let b: BTreeSet<i32> = BTreeSet::new();
+            for _ in 0..rng.next(0..=n) { a.insert(rng.next(0..100)); }
+            for _ in 0..rng.next(0..=n) { b.insert(rng.next(0..100)); }
+
+            let union = a.union(&b);
+            let intersection = a.intersection(&b);
+            let difference = a.difference(&b);
+            let is_subset = true;
+            let is_disjoint = true;
+            for i in 0..100 {
+                let (in_a, in_b) = (a.contains(&i), b.contains(&i));
+                if in_a || in_b { assert_eq!(union.next(), Option::some(i)); }
+                if in_a && in_b { assert_eq!(intersection.next(), Option::some(i)); }
+                if in_a && !in_b { assert_eq!(difference.next(), Option::some(i)); }
+                is_subset = is_subset && (!in_a || in_b);
+                is_disjoint = is_disjoint && !(in_a && in_b);
+            }
+            assert!(union.next().is_none() && intersection.next().is_none() && difference.next().is_none());
+            assert_eq!(a.is_subset(&b), is_subset);
+            assert_eq!(a.is_disjoint(&b), is_disjoint);
+            a.free();
+            b.free();
+        }
+    }
+
+    #[test]
+    fn test_whose_elements() {
+        use std::string::StringBuf;
+
+        // Of equal elements, those of the first set are returned.
+        let a: BTreeSet<StringBuf> = BTreeSet::new();
+        defer a.free_all();
+        let b: BTreeSet<StringBuf> = BTreeSet::new();
+        defer b.free_all();
+        for s in ["a", "b", "c"] { a.insert(StringBuf::from_slice(s)); }
+        for s in ["b", "c", "d", "e"] { b.insert(StringBuf::from_slice(s)); }
+
+        let ours = a.range_borrowed("b"..).next().unwrap();
+        assert!(a.intersection(&b).next().unwrap()[..].as_ptr() == ours[..].as_ptr());
+        assert!(a.union(&b).nth(1).unwrap()[..].as_ptr() == ours[..].as_ptr());
+        let theirs = b.first().unwrap();
+        assert!(b.intersection(&a).next().unwrap()[..].as_ptr() == theirs[..].as_ptr());
+
+        assert!(b.contains_borrowed("e"));
+        b.remove_borrowed("e").unwrap().free();
+        assert!(b.remove_borrowed("e").is_none());
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.range_borrowed_ref("c"..="d").count(), 2);
+    }
+
+    #[test]
+    fn test_copies() {
+        let set: BTreeSet<i32> = BTreeSet::from_iter(&(0..100).rev());
+        let copy = set.clone();
+        defer copy.free();
+
+        assert_eq!(set, copy);
+        copy.remove(&50);
+        assert_ne!(set, copy);
+        copy.insert(1000);
+        assert_ne!(set, copy);
+
+        let moved = set.move();
+        defer moved.free();
+        assert!(set.is_empty());
+        assert_eq!(moved.len(), 100);
+        assert_eq!(moved.iter_ref().size_hint(), Option::some(100usize));
+        assert_eq!(moved.range_ref(10..20).size_hint(), Option::none());
+        moved.retain(|x: &i32| -> bool { *x >= 98 });
+        for (i, x) in moved.iter().rev().enumerate() {
+            assert_eq!(x, 99 - i as i32);
+        }
+        assert_eq!(moved.len(), 2);
+    }
+}
