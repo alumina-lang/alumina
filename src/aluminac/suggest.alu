@@ -98,6 +98,21 @@ fn longer_name_hint(scopes: &ScopeArena, module: u32, segments: &[&[u8]], failin
 
 /// A hint for a path that does not resolve in a scope.
 fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wanted) -> Option<&[u8]> {
+    let known = known_path_hint(scopes, scope_idx, segments, wanted);
+    if known.is_some() || segments.len() < 2 {
+        return known;
+    }
+    let name = segments[0];
+    if name.is_empty() || name[0] < 'a' || name[0] > 'z' || scopes.resolve_scoped(scope_idx, name).is_some() {
+        return Option::none();
+    }
+    Option::some(format!("if `{0}` is a module of the program, give its file to aluminac too: `aluminac main.alu {0}.alu`", name)
+        .unwrap().as_slice())
+}
+
+/// Like [path_hint], but only suggests names that are declared. [path_hint] can also suggest that the
+/// source file of a module is missing from the command line.
+fn known_path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wanted) -> Option<&[u8]> {
     if segments.is_empty() {
         return Option::none();
     }
@@ -214,10 +229,6 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     }
     if module.is_none() && name == "super" {
         return Option::some("there is no `super`: what is in the modules around this one can be used as it is");
-    }
-    if best.best.is_none() && module.is_none() && last > 0 && name[0] >= 'a' && name[0] <= 'z' {
-        return Option::some(format!("if `{0}` is a module of the program, give its file to aluminac too: `aluminac main.alu {0}.alu`", name)
-            .unwrap().as_slice());
     }
     let similar = best.best?;
     if failing < last && module.is_some() {

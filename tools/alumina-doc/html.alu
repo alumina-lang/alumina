@@ -1,0 +1,81 @@
+//! HTML and URL encoding
+
+use std::fmt::{Formatter, Result, write};
+use std::string::StringBuf;
+
+/// Writes formatted text to a [StringBuf]. The result is unwrapped, because this cannot fail.
+macro w($out, $format, $args...) {
+    std::fmt::write!($out, $format, $args$...).unwrap()
+}
+
+/// Text escaped for use in HTML, including in attribute values
+struct Escaped {
+    text: &[u8],
+}
+
+impl Escaped {
+    fn fmt<F: Formatter<F>>(self: &Escaped, f: &mut F) -> Result {
+        let written = 0usize;
+        for (i, c) in self.text.iter().enumerate() {
+            let entity: &[u8] = switch c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                _ => continue,
+            };
+            f.write_str(self.text[written..i])?;
+            f.write_str(entity)?;
+            written = i + 1;
+        }
+        f.write_str(self.text[written..])
+    }
+}
+
+fn escaped(text: &[u8]) -> Escaped {
+    Escaped { text: text }
+}
+
+/// Percent-encoded text for use in a URL component
+struct UrlEncoded {
+    text: &[u8],
+}
+
+impl UrlEncoded {
+    use std::fmt::hex;
+    use std::string::is_alphanumeric;
+
+    fn fmt<F: Formatter<F>>(self: &UrlEncoded, f: &mut F) -> Result {
+        for c in self.text {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~' {
+                f.write_byte(c)?;
+            } else {
+                write!(f, "%{}", c.hex().zero_pad(2))?;
+            }
+        }
+        Result::ok(())
+    }
+}
+
+fn url_encoded(text: &[u8]) -> UrlEncoded {
+    UrlEncoded { text: text }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::format;
+
+    #[test]
+    fn test_escaped() {
+        let text = format!("{}", escaped("a < b && \"c\" -> d")).unwrap();
+        defer text.free();
+        assert_eq!(text[..], "a &lt; b &amp;&amp; &quot;c&quot; -&gt; d");
+    }
+
+    #[test]
+    fn test_url_encoded() {
+        let text = format!("{}", url_encoded("a_b\n = \"\u{17e}\"")).unwrap();
+        defer text.free();
+        assert_eq!(text[..], "a_b%0a%20%3d%20%22%c5%be%22");
+    }
+}

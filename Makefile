@@ -259,7 +259,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-guide test-wasi check-sysroot cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-alumina-doc test-guide test-wasi check-sysroot cross-check
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -326,7 +326,7 @@ test-wasi: $(TESTS_DIR)/std.wasm $(TESTS_DIR)/lang.wasm
 	node tests/wasi.mjs $(TESTS_DIR)/std.wasm $(TEST_FILTER)
 	node tests/wasi.mjs $(TESTS_DIR)/lang.wasm $(TEST_FILTER)
 
-test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-guide check-sysroot
+test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-alumina-doc test-guide check-sysroot
 
 # The feature tests compiled with alumina-boot: they must behave the same.
 cross-check: $(BOOT)
@@ -338,16 +338,33 @@ ALUMINA_DOC = $(BUILD_DIR)/alumina-doc
 ALUMINA_DOC_SOURCES := $(shell find tools/alumina-doc -type f -name '*.alu')
 DOC_INPUTS = $(call alumina_modules,$(SYSROOT_FILES),$(SYSROOT)/,/) $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
-$(ALUMINA_DOC): $(ALUMINAC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) $(ALUMINA_DOC_SOURCES) $(PARSER)
-	$(ALUMINAC_CMD) --link-args "$(TREE_SITTER_LIBS) $(PARSER)" -o $@ \
-		$(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/) \
-		$(call alumina_modules,$(ALUMINA_DOC_SOURCES),tools/,/)
+# alumina-doc uses the compiler's frontend, which does not depend on LLVM.
+ALUMINA_DOC_MODULES = \
+	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
+	$(call alumina_modules,$(filter-out src/aluminac/main.alu src/aluminac/codegen/%,$(ALUMINAC_SOURCES)),src/,/) \
+	$(call alumina_modules,$(ALUMINA_DOC_SOURCES),tools/,/)
+ALUMINA_DOC_LINK = $(TREE_SITTER_LIBS) $(PARSER)
+
+$(ALUMINA_DOC): $(ALUMINAC) $(ALUMINAC_DEPS) $(ALUMINA_DOC_SOURCES)
+	$(ALUMINAC_CMD) --link-args "$(ALUMINA_DOC_LINK)" -o $@ $(ALUMINA_DOC_MODULES)
+
+# The test binary also contains the unit tests of the compiler, which depend on
+# LLVM.
+$(TESTS_DIR)/alumina-doc: $(ALUMINAC) $(ALUMINAC_DEPS) $(ALUMINA_DOC_SOURCES)
+	@mkdir -p $(@D)
+	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINA_DOC_MODULES)
+
+# Unit tests of the documentation generator, and golden tests of its output for
+# the files in tests/alumina-doc.
+test-alumina-doc: $(TESTS_DIR)/alumina-doc $(ALUMINA_DOC)
+	$< --filter alumina_doc
+	python3 tests/alumina-doc/run.py $(ALUMINA_DOC)
 
 # The HTML (build/<profile>/html) and the examples in it as tests (doctest.alu),
 # written together.
 $(BUILD_DIR)/doctest.alu: $(ALUMINA_DOC) $(SYSROOT_FILES) $(LIBRARY_SOURCES) tools/alumina-doc/static/*
 	@rm -rf $(BUILD_DIR)/~doctest && mkdir -p $(BUILD_DIR)/~doctest
-	ALUMINA_DOC_OUTPUT_DIR=$(BUILD_DIR)/~doctest $(ALUMINA_DOC) $(DOC_INPUTS)
+	$(ALUMINA_DOC) --output $(BUILD_DIR)/~doctest $(if $(ALUMINA_DOC_BASE_PATH),--base-url $(ALUMINA_DOC_BASE_PATH)) $(DOC_INPUTS)
 	@cp -R tools/alumina-doc/static $(BUILD_DIR)/~doctest/html/
 	@rm -rf $(BUILD_DIR)/html $(BUILD_DIR)/doctest.alu
 	@mv $(BUILD_DIR)/~doctest/* $(BUILD_DIR)/ && rmdir $(BUILD_DIR)/~doctest

@@ -1,0 +1,314 @@
+//! Site structure: the set of pages and the items listed on them
+
+use alumina_doc::collect::Library;
+use alumina_doc::content::write_plain;
+use alumina_doc::doctest::Doctests;
+use alumina_doc::html::w;
+use alumina_doc::item::{Item, ItemKind, path_name, path_with, starts_with_path};
+use alumina_doc::links::{Links, write_url_at};
+use alumina_doc::page::PageWriter;
+use aluminac::diagnostics::JsonString;
+use aluminac::frontend::Frontend;
+use aluminac::scope::{NamedItem, NamedItemTag};
+use aluminac_common::arena::Arena;
+use std::cmp::sort_by;
+use std::collections::{HashSet, Vector};
+use std::string::{StringBuf, ends_with, starts_with};
+
+/// Maximum length of the summary of an item in bytes, excluding the ellipsis
+const MAX_SUMMARY_LEN: usize = 200;
+
+struct Options {
+    /// Base URL of the published website, used for canonical links
+    base_url: Option<&[u8]>,
+    /// Base URL for links to source files
+    source_url: &[u8],
+    /// URL of the playground, used for links to run the examples
+    playground_url: &[u8],
+}
+
+/// An item listed under a path, which is either its own path or that of a re-export
+struct Entry {
+    path: &[&[u8]],
+    item: &mut Item,
+}
+
+struct Page {
+    entry: Entry,
+    /// Page of the parent item
+    parent: Option<&Page>,
+    /// Items listed on the page
+    members: &[Entry],
+}
+
+/// An output file, with its path relative to the output directory
+struct OutputFile {
+    path: &[u8],
+    contents: StringBuf,
+}
+
+struct Site {
+    links: &mut Links,
+    options: &Options,
+    pages: Vector<&Page>,
+    doctests: Doctests,
+}
+
+impl Site {
+    fn new(links: &mut Links, options: &Options) -> Site {
+        let site = Site {
+            links: links,
+            options: options,
+            pages: Vector::new(),
+            doctests: Doctests::new(),
+        };
+        site.add_page(Entry { path: &[], item: links.library.root }, Option::none());
+        // Search results are listed in this order. Parents sort before their members.
+        site.pages[..].sort_by(|a: &&Page, b: &&Page| -> std::cmp::Ordering {
+            a.entry.path.compare(&b.entry.path)
+        });
+        site
+    }
+
+    fn arena(self: &Site) -> &mut Arena {
+        &self.links.front.arena
+    }
+
+    fn add_page(self: &mut Site, entry: Entry, parent: Option<&Page>) {
+        let page = self.arena().alloc::<Page>(Page { entry: entry, parent: parent, members: &[] }) as &mut Page;
+        if parent.is_none() {
+            set_home(&entry);
+        }
+        page.members = self.members(&entry);
+        self.pages.push(page);
+        for member in page.members.iter_ref() {
+            set_home(member);
+            if member.item.kind.has_page() {
+                self.add_page(*member, Option::some(page as &Page));
+            }
+        }
+    }
+
+    /// Returns the members of an item, grouped by kind. Modules are sorted by name, because the order of
+    /// source files on the command line is not meaningful. Other items are in source order.
+    fn members(self: &Site, entry: &Entry) -> &[Entry] {
+        let item = entry.item;
+        if !item.kind.has_members() {
+            return &[];
+        }
+        let found: Vector<Entry> = Vector::new();
+        defer found.free();
+        for child in item.children {
+            self.add_member(entry, child, child.name, &found);
+        }
+        if item.variant > 0 {
+            for child in item.parent.unwrap().member(item.name).unwrap().children {
+                if child.impl_block.is_some() && child.impl_block.unwrap().is_shared {
+                    self.add_member(entry, child, child.name, &found);
+                }
+            }
+        }
+        if item.kind == ItemKind::Module {
+            self.add_reexports(entry, &found);
+        }
+
+        let sorted = self.arena().alloc_slice::<Entry>(found.len());
+        let count = 0usize;
+        for kind in (ItemKind::Module as i32)..=(ItemKind::Mixin as i32) {
+            for member in found {
+                if member.item.kind as i32 == kind {
+                    sorted[count] = member;
+                    count += 1;
+                }
+            }
+        }
+        let modules = sorted.iter().take_while(|member: Entry| -> bool { member.item.kind == ItemKind::Module }).count();
+        sorted[..modules].sort_by(|a: &Entry, b: &Entry| -> std::cmp::Ordering {
+            (a.item.name, a.item.variant).compare(&(b.item.name, b.item.variant))
+        });
+        sorted
+    }
+
+    fn add_member(self: &Site, entry: &Entry, item: &mut Item, name: &[u8], members: &mut Vector<Entry>) {
+        if item.is_public() {
+            // Reuse the path of the item unless this is a re-export.
+            let is_own = entry.path == entry.item.path && name == item.name && item.parent.unwrap() == entry.item;
+            members.push(Entry { path: if is_own { item.path } else { path_with(self.arena(), entry.path, name) }, item: item });
+        }
+    }
+
+    /// Adds the items that a module re-exports.
+    ///
+    /// Alumina has no syntax that distinguishes re-exports from imports for internal use. An import is
+    /// considered a re-export if the item is declared in a nested module that is not hidden. In the
+    /// prelude, the item can be from any module that is not hidden.
+    fn add_reexports(self: &Site, entry: &Entry, members: &mut Vector<Entry>) {
+        let module = entry.item;
+        let imports: Vector<NamedItem> = Vector::new();
+        defer imports.free();
+        for (_, named) in self.links.front.scopes.get(module.scope).items {
+            if named.kind.tag == NamedItemTag::UseAlias && !named.name.starts_with("_") {
+                imports.push(named);
+            }
+        }
+        imports[..].sort_by(|a: &NamedItem, b: &NamedItem| -> std::cmp::Ordering {
+            (a.span.file_id, a.span.start).compare(&(b.span.file_id, b.span.start))
+        });
+
+        let prelude: &[&[u8]] = &["std", "prelude"];
+        for import in imports {
+            let named = self.links.front.scopes.follow_use_alias(import);
+            if named.is_none() {
+                continue;
+            }
+            let item = self.links.library.find(named.unwrap());
+            if item.is_none() || item.unwrap().parent.is_none() {
+                continue;
+            }
+            let item = item.unwrap();
+            let from = item.parent.unwrap();
+            if from.kind != ItemKind::Module || from.is_in_hidden() || !is_nested(from, module) && module.path != prelude {
+                continue;
+            }
+            for variant in from.children {
+                if variant.name == item.name {
+                    self.add_member(entry, variant, import.name, members);
+                }
+            }
+        }
+    }
+
+    /// Returns the nested modules whose items a module re-exports with star imports, directly or through
+    /// another star import.
+    ///
+    /// The items are not listed individually, because the module can be large (e.g. `libc::bindings`).
+    /// The star import of the prelude in the root module is not a re-export.
+    fn star_reexports(self: &Site, module: &Item) -> Vector<&mut Item> {
+        let found: Vector<&mut Item> = Vector::new();
+        if module.kind != ItemKind::Module || module.path.is_empty() {
+            return found;
+        }
+        for scope in self.links.front.scopes.get(module.scope).star_imports {
+            let from = self.links.library.by_scope.get(&scope);
+            if from.is_some() && from.unwrap().home.is_some() && is_nested(from.unwrap(), module) {
+                found.push(from.unwrap());
+            }
+        }
+        found
+    }
+
+    /// Returns the path that an entry is listed under in the search results. If the entry is in a module
+    /// that is re-exported with a star import, this is the path in the outermost module that re-exports
+    /// it.
+    fn search_path(self: &Site, page: &Page, entry: &Entry) -> &[&[u8]] {
+        let result = entry.path;
+        let outer = page.parent;
+        while outer.is_some() {
+            let module = outer.unwrap().entry.item;
+            let reexports = self.star_reexports(module);
+            for from in reexports {
+                if starts_with_path(entry.path, from.path) && self.is_visible_in(module, from, entry.path[from.path.len()]) {
+                    result = path_with(self.arena(), module.path, entry.path[from.path.len()]);
+                    for segment in entry.path[from.path.len() + 1..] {
+                        result = path_with(self.arena(), result, segment);
+                    }
+                    break;
+                }
+            }
+            reexports.free();
+            outer = outer.unwrap().parent;
+        }
+        result
+    }
+
+    /// Whether `name` refers to the same item in `module` and in the module `from` that it star-imports,
+    /// i.e. is not shadowed.
+    fn is_visible_in(self: &Site, module: &Item, from: &Item, name: &[u8]) -> bool {
+        let found = self.links.resolve(module, &[name]);
+        let original = self.links.resolve(from, &[name]);
+        found.is_some() && original.is_some() && found.unwrap() == original.unwrap()
+    }
+
+    /// Renders all pages. Errors are reported through the diagnostics of the frontend.
+    fn write_pages(self: &mut Site) -> Vector<OutputFile> {
+        let files: Vector<OutputFile> = Vector::new();
+        for page in self.pages {
+            let contents = StringBuf::new();
+            let writer = PageWriter { out: &contents, site: self, links: self.links, page: page };
+            writer.write();
+
+            let path = StringBuf::from_slice("html");
+            write_url_at(&path, page.entry.item, page.entry.path);
+            if path[..].ends_with("/") {
+                path.extend_from_slice("index.html");
+            }
+            files.push(OutputFile { path: path[..], contents: contents });
+        }
+        files
+    }
+
+    /// Generates the search index for the website: `[path, summary, url]` for each item.
+    fn write_search_index(self: &mut Site) -> OutputFile {
+        let out = StringBuf::new();
+        out.extend_from_slice("const index = [\n");
+        self.write_search_entry(&out, &self.pages[0].entry, &[]);
+        // Variants of an item for different platforms share a path. Only the first one is included.
+        let written: HashSet<&[u8]> = HashSet::new();
+        defer written.free();
+        for page in self.pages {
+            for member in page.members.iter_ref() {
+                if !member.item.kind.is_in_search() || member.item.is_unlisted {
+                    continue;
+                }
+                let path = self.search_path(page, member);
+                if written.insert(path_name(self.arena(), path)) {
+                    self.write_search_entry(&out, member, path);
+                }
+            }
+        }
+        out.truncate(out.len() - ",\n".len());
+        out.extend_from_slice("\n];\n");
+        out.extend_from_slice("if (typeof window.loadSearchIndex !== \"undefined\") { window.loadSearchIndex(index); }\n");
+        OutputFile { path: "html/search_index.js", contents: out }
+    }
+
+    fn write_search_entry(self: &mut Site, out: &mut StringBuf, entry: &Entry, path: &[&[u8]]) {
+        let url = StringBuf::new();
+        defer url.free();
+        write_url_at(&url, entry.item, entry.path);
+        let summary = self.summary(entry.item);
+        defer summary.free();
+        w!(out, "[{},{},{}],\n",
+            JsonString { value: path_name(self.arena(), path) },
+            JsonString { value: summary[..] },
+            JsonString { value: url[..] });
+    }
+
+    /// Returns the first paragraph of an item's documentation as plain text, truncated to
+    /// [MAX_SUMMARY_LEN].
+    fn summary(self: &mut Site, item: &mut Item) -> StringBuf {
+        let (document, _) = self.links.document(item);
+        let text = StringBuf::new();
+        write_plain(&text, document.summary());
+        if text.len() > MAX_SUMMARY_LEN {
+            let end = MAX_SUMMARY_LEN;
+            while end > 0 && text[end] != ' ' {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.extend_from_slice("...");
+        }
+        text
+    }
+}
+
+/// Whether `module` contains `inner`, directly or in another module.
+fn is_nested(inner: &Item, module: &Item) -> bool {
+    inner.path.len() > module.path.len() && starts_with_path(inner.path, module.path)
+}
+
+fn set_home(entry: &Entry) {
+    if entry.item.home.is_none() || entry.path == entry.item.path {
+        entry.item.home = Option::some(entry.path);
+    }
+}
