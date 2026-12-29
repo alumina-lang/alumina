@@ -825,6 +825,8 @@ impl ScopeArena {
             if scope.kind == ScopeKind::Function || scope.kind == ScopeKind::Block {
                 continue;
             }
+            // (The first one in the source.)
+            let in_cycle: Option<Span> = Option::none();
             for pair in scope.items {
                 let item = pair.1;
                 if item.kind.tag != NamedItemTag::UseAlias || item.span.is_empty() {
@@ -833,13 +835,16 @@ impl ScopeArena {
                 ALIAS_CYCLE = false;
                 let target = self.follow_use_alias(item);
                 if ALIAS_CYCLE && !self.is_hidden_by_import(item) {
-                    if !cycle_reported {
-                        diag.emit(diagnostics::CodeDiagnostic::generic_error(item.span, "cycle detected while resolving aliases"));
-                        cycle_reported = true;
+                    if in_cycle.is_none() || item.span.start < in_cycle.unwrap().start {
+                        in_cycle = Option::some(item.span);
                     }
                 } else if target.is_none() {
                     self.report_unresolved_alias(item, diag);
                 }
+            }
+            if in_cycle.is_some() && !cycle_reported {
+                diag.emit(diagnostics::CodeDiagnostic::generic_error(in_cycle.unwrap(), "cycle detected while resolving aliases"));
+                cycle_reported = true;
             }
         }
     }

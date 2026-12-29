@@ -874,11 +874,15 @@ impl BTreeMapEntry<K: Comparable<K>, V> {
         let position = self._place.existing()?;
         let item = (*position.key(), *position.value());
         self._map._remove_at(position);
-        self._place = self._map._find(&self._key);
+        // (Where the key would be is only looked for when it is inserted: it may have been freed.)
+        self._place = Place::<K, V> { position: Position::none(), found: false };
         Option::some(item)
     }
 
     fn _insert(self: &mut BTreeMapEntry<K, V>, value: V) {
+        if self._place.position.node == null {
+            self._place = self._map._find(&self._key);
+        }
         self._place = Place::<K, V> {
             position: self._map._insert_at(self._place.position, self._key, value),
             found: true
@@ -1796,6 +1800,47 @@ mod tests {
             assert!(large.get_ref(&i).unwrap().bytes[99] == i);
             let pointer = aligned.get_ref(&i).unwrap();
             assert!(pointer.x == i as i32 && pointer as usize % 64 == 0);
+        }
+    }
+
+    #[test]
+    fn test_entry_remove_with_freed_key() {
+        use string::StringBuf;
+
+        let map: BTreeMap<StringBuf, i32> = BTreeMap::new();
+        defer map.free_all();
+        for i in 0..100 {
+            map.insert(fmt::format!("key {}", i).unwrap(), i);
+        }
+        for i in 0..50 {
+            let key = fmt::format!("key {}", i).unwrap();
+            let entry = map.entry(key);
+            assert!(entry.is_occupied());
+            key[..].fill('?');
+            key.free();
+            let (removed, value) = entry.remove().unwrap();
+            assert_eq!(value, i);
+            removed.free();
+            assert!(!entry.is_occupied());
+            assert!(entry.remove().is_none());
+        }
+        assert_eq!(map.len(), 50);
+    }
+
+    #[test]
+    fn test_entry_insert_after_remove() {
+        let map: BTreeMap<i32, i32> = BTreeMap::new();
+        defer map.free();
+        for n in 0..60 {
+            for i in 0..=n {
+                let entry = map.entry(i);
+                entry.insert(1);
+                assert_eq!(entry.remove(), Option::some((i, 1)));
+                assert_eq!(*entry.or_insert(2), 2);
+                assert_eq!(entry.get(), Option::some(2));
+            }
+            assert_eq!(map.len(), n as usize + 1);
+            assert_eq!(map.keys().sum(), n * (n + 1) / 2);
         }
     }
 }

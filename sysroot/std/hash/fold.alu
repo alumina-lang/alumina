@@ -99,7 +99,10 @@ impl FoldHash {
                 return;
             }
             fold(read_u64(input, 0) ^ state, read_u64(input, len - 8) ^ MULTIPLIER)
-        } else if len >= 4 {
+        } else if len == 4 {
+            fold(read_u32(input, 0) ^ state, MULTIPLIER)
+        } else if len > 4 {
+            // (Twice the same four bytes would not be spread well.)
             let value = read_u32(input, 0) | (read_u32(input, len - 4) << 32);
             fold(value ^ state, MULTIPLIER)
         } else if len > 0 {
@@ -186,14 +189,14 @@ mod tests {
 
     // The table uses the low bits to choose the slot and the high ones to compare: both have to be
     // spread also if the keys only differ in a few bits.
-    fn check_spread<F: Fn(u64) -> u64>(key: F) {
+    fn check_spread<F: Fn(u64) -> u64>(hash_key: F) {
         const KEYS: usize = 4096;
         let low: [bool; KEYS];
         let high: [usize; 128];
         low[..].fill(false);
         high[..].fill(0);
         for i in 0usize..KEYS {
-            let hash = hash_of(&key(i as u64));
+            let hash = hash_key(i as u64);
             low[hash as usize % KEYS] = true;
             high[(hash >> 57) as usize] += 1;
         }
@@ -212,9 +215,35 @@ mod tests {
     #[test]
     fn test_spread() {
         for shift in 0u32..=52 {
-            check_spread(|=shift, i: u64| -> u64 { i << shift });
+            check_spread(|=shift, i: u64| -> u64 { hash_of(&(i << shift)) });
         }
-        check_spread(|i: u64| -> u64 { i * 0x100000001 });
-        check_spread(|i: u64| -> u64 { ~i });
+        for shift in 0u32..=20 {
+            check_spread(|=shift, i: u64| -> u64 { hash_of(&((i << shift) as u32)) });
+        }
+        for shift in 0u32..=4 {
+            check_spread(|=shift, i: u64| -> u64 { hash_of(&((i << shift) as u16)) });
+        }
+        check_spread(|i: u64| -> u64 { hash_of(&(i * 0x100000001)) });
+        check_spread(|i: u64| -> u64 { hash_of(&~i) });
+        check_spread(|i: u64| -> u64 { hash_of(&(0u32, i as u32)) });
+        check_spread(|i: u64| -> u64 { hash_of(&(i as u32, 0u32)) });
+        check_spread(|i: u64| -> u64 { hash_of(&(i as f32).to_bits()) });
+    }
+
+    #[test]
+    fn test_spread_strings() {
+        // Of a few letters, which are at each of the places.
+        for length in 4usize..=20 {
+            for start in 0usize..=length - 4 {
+                check_spread(|=length, =start, i: u64| -> u64 {
+                    let text: [u8; 20];
+                    text[..].fill('x');
+                    for place in 0usize..4 {
+                        text[start + place] = 'a' + ((i >> ((3 * place) as u32)) & 7) as u8;
+                    }
+                    hash_of(&(text[..length] as &[u8]))
+                });
+            }
+        }
     }
 }
