@@ -181,7 +181,7 @@ Download the archive for your platform from the [latest release](https://github.
 Extract the archive into `/usr/local`:
 
 ```bash
-sudo tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
+sudo tar -xzf aluminac-0.2.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
 ```
 
 - **Other locations:** the archive can be extracted into any directory, e.g. `~/.local`. Add its `bin` directory to your `PATH`. The compiler locates the standard library relative to its executable.

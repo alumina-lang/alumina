@@ -15,7 +15,7 @@ Prebuilt releases are available for Linux (x86_64 and aarch64) and macOS 15 or n
 3. Extract the archive into `/usr/local`, and verify the installation. For example, on x86_64 Linux:
 
 ```bash
-sudo tar -xzf aluminac-0.1.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
+sudo tar -xzf aluminac-0.2.0-x86_64-linux.tar.gz --strip-components=1 -C /usr/local
 aluminac --version
 ```
 
