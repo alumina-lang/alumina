@@ -377,9 +377,6 @@ fn registers(context: &void) -> (usize, &Frame, usize) {
 
 /// Says why the program ends, and ends it by the same signal, which has its default effect by then.
 fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
-    // (`SA_RESETHAND` does this, but not in all emulators.)
-    libc::signal(signal, libc::SIG_DFL);
-
     // (Sent by `kill`, rather than caused by an instruction. macOS does not tell, but the processor
     // does: the last exception is a system call then.)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -389,8 +386,16 @@ fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void
     #[cfg(not(target_os = "macos"))]
     let is_sent = info.si_code <= 0;
 
+    // (Other threads may cause it too, and end the process, so they wait here until this one has said what
+    // there is to say about a panic. `SA_RESETHAND` would be too early, and not all emulators have it.)
     if !is_sent {
         panicking::internal::end_alone();
+    }
+    libc::signal(signal, libc::SIG_DFL);
+
+    if !is_sent {
+        // (If it is the hook that did this)
+        panicking::internal::print_unprinted();
         let formatter = PanicFormatter::new();
         let _ = print_invalid_access(&formatter, info, context);
     }
@@ -495,7 +500,7 @@ fn install_handler() {
         }
         let handler: fn(libc::c_int, &libc::siginfo_t, &void) = on_invalid_access;
         action.sa_sigaction = util::transmute(handler);
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&action.sa_mask);
         libc::sigaction(signal, &action, null);
     }

@@ -435,6 +435,48 @@ ALU
 "$ALUMINAC" --debug --test overflow_in_test.alu -o overflow_in_test
 check stack_overflow_test 1 "stack overflow: " ./overflow_in_test
 
+# While the panic hook runs, neither the hook nor another thread can end the program without the message.
+cat > hook.alu <<'ALU'
+use std::panicking::{PanicInfo, set_hook};
+use std::sync::{Atomic, Ordering};
+use std::thread::{sleep, spawn};
+use std::time::Duration;
+
+static IN_HOOK: Atomic<bool>;
+fn wait_for_hook() { while !IN_HOOK.load(Ordering::Acquire) { sleep(Duration::from_millis(1)); } }
+fn value(p: &i32) -> i32 { *p }
+fn slow(_info: &PanicInfo) {
+    IN_HOOK.store(true, Ordering::Release);
+    sleep(Duration::from_millis(300));
+    eprintln!("hook is over");
+}
+fn main(args: &[&[u8]]) {
+    set_hook(slow);
+    switch args[1] {
+        "return" => {
+            spawn(|| { panic!("the reason"); }).detach();
+            wait_for_hook();
+        }
+        "crash" => {
+            for _ in 0..2 {
+                spawn(|| { wait_for_hook(); println!("{}", value(null)); }).detach();
+            }
+            panic!("the reason");
+        }
+        "crash_in_hook" => {
+            set_hook(|_info: &PanicInfo| { println!("{}", value(null)); });
+            panic!("the reason");
+        }
+        _ => {}
+    }
+}
+ALU
+"$ALUMINAC" --debug --cfg threading hook.alu -o hook
+hook() { ./hook "$1" 2>&1 | tr '\n' ' '; return "${PIPESTATUS[0]}"; }
+check hook_main_returns 134 "hook is over panic at hook.alu:18:24: the reason" hook return
+check hook_threads_crash 134 "hook is over panic at hook.alu:25:13: the reason" hook crash
+check hook_crashes 139 ": the reason invalid memory access: a null pointer was used" hook crash_in_hook
+
 # An object file next to the program is left alone.
 echo 'int answer(void) { return 42; }' > answer.c
 cc -c answer.c -o answer.o

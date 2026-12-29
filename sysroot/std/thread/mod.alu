@@ -464,7 +464,7 @@ mod internal {
 mod tests {
     use panicking::{PanicInfo, catch_panic, set_hook};
     use process::{Forked, Stdio};
-    use string::{split, starts_with};
+    use string::{contains, split, starts_with};
     use test::assert_terminates;
     use time::Duration;
 
@@ -625,6 +625,23 @@ mod tests {
 
         assert!(output[..].starts_with("hook 0: oh no\npanic at "));
         assert_eq!(output[..].split("oh no").count(), 3);
+    }
+
+    #[test]
+    fn test_hook_waits_for_panicked_thread() {
+        let output = output_of!({
+            panicking::internal::PATIENCE = 100;
+            set_hook(|_info: &PanicInfo| {
+                // It has a panic of its own, and waits for the hook.
+                spawn(|| { panic!("second"); }).join();
+            });
+            spawn(|| { panic!("first"); }).join();
+        });
+        defer output.free();
+
+        assert!(output[..].starts_with("panic at "));
+        assert!(output[..].contains(": first\n"));
+        assert_eq!(output[..].split("panic at ").count(), 2);
     }
 
     #[test]
