@@ -373,10 +373,12 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
             if index == initial_index {
                 assert!(grow);
 
-                // We wrapped around because of deleted items, we don't
-                // need to grow the hashmap, but we need to get rid of the
-                // tombstones by rehashing.
-                self.rehash(self._buckets.len());
+                // We wrapped around because of deleted items. If there are enough
+                // of them, we don't need to grow the hashmap, but we need to get
+                // rid of the tombstones by rehashing.
+                if !self.reserve(1) {
+                    self.rehash(self._buckets.len());
+                }
                 return self._insert(item, false);
             }
         }
@@ -1128,6 +1130,36 @@ mod tests {
 
         // Did not reallocate
         assert_eq!(&map._buckets[0], ptr);
+    }
+
+    fn check_insert_after_shrink(length: i32, replaced: i32) {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..length {
+            map.insert(i, i);
+        }
+        map.shrink_to_fit();
+        for i in 0..replaced {
+            map.remove(&i);
+            map.insert(i + length, i);
+        }
+        for i in 100..110 {
+            map.insert(i, i);
+        }
+        assert_eq!(map.len(), length as usize + 10);
+        for i in 100..110 {
+            assert_eq!(map.get(&i), Option::some(i));
+        }
+    }
+
+    #[test]
+    fn test_insert_after_shrink() {
+        // A table that was made as small as possible fills up with deleted entries.
+        for length in 1..6 {
+            for replaced in 0..20 {
+                check_insert_after_shrink(length, replaced);
+            }
+        }
     }
 
     #[test]
