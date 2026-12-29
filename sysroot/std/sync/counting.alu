@@ -81,9 +81,11 @@ impl Semaphore {
     }
 
     /// Gives back a permit, or adds one.
+    #[track_caller]
     fn release(self: &mut Semaphore) {
         let state = self._state.fetch_add(1, Ordering::Release);
-        if low_half(state) == i32::max_value() as u32 {
+        if low_half(state) >= i32::max_value() as u32 {
+            self._state.fetch_sub(1, Ordering::Relaxed);
             panic!("too many permits");
         }
         if state >= HIGH_ONE {
@@ -205,6 +207,8 @@ impl WaitGroup {
     }
 
     /// Waits until everything that was added is done.
+    ///
+    /// If several threads wait, the group has to be there until all of them have returned.
     fn wait(self: &mut WaitGroup) {
         thread::internal::ensure_threading!();
 
@@ -332,6 +336,15 @@ mod internal {
 mod tests {
     use test::assert_panics;
     use thread::{JoinHandle, spawn, sleep, yield_thread};
+
+    #[test]
+    fn test_semaphore_too_many() {
+        let semaphore = Semaphore::new(i32::max_value() as usize);
+        for _ in 0..2 {
+            assert_panics!(semaphore.release());
+            assert_eq!(semaphore.available(), i32::max_value() as usize);
+        }
+    }
 
     #[test]
     fn test_semaphore() {

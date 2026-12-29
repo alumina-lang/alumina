@@ -227,6 +227,8 @@ impl Thread {
     }
 
     /// Returns the name of the thread, if it was given one with [Builder::name].
+    ///
+    /// It is a part of the thread: once the thread was joined, it is no longer there.
     fn name(self: &Thread) -> Option<&[u8]> {
         self.inner.name
     }
@@ -895,13 +897,16 @@ mod tests {
         let t = spawn(|| -> bool { Thread::current().name().is_none() });
         assert!(t.join());
 
-        // Longer than any system has (the 15th byte is the second one of a character)
-        const LONG: &[u8] = "0123456789012\u{e9}5678901234567890123456789012345678901234567890123456789";
+        // Longer than any system has: it would be cut in the middle of a character, the 15th and 16th byte or
+        // the 63rd and 64th.
+        const LONG: &[u8] = "01234567890123\u{e9}6789012345678901234567890123456789012345678901\u{e9}456789";
+        #[cfg(target_os = "macos")]
+        const LENGTH: usize = 62;
+        #[cfg(not(target_os = "macos"))]
+        const LENGTH: usize = 14;
         Builder::new().name(LONG).spawn(|| {
             let buf: [u8; 64];
-            let name = system_name(&buf);
-            assert!(name.len() == 13 || name.len() == 15 || name.len() == 63);
-            assert!(LONG.starts_with(name));
+            assert_eq!(system_name(&buf), LONG[..LENGTH]);
             assert_eq!(Thread::current().name(), Option::some(LONG));
         }).unwrap().join();
     }

@@ -546,7 +546,8 @@ impl Mutex {
     ///
     /// On macOS, where the system has no function for this, the thread looks whether the mutex is free every
     /// now and then, at least every millisecond. If other threads use it all the time, they are more likely
-    /// to get it.
+    /// to get it. With musl, it can take longer if the system's clock is set back meanwhile. With glibc, this
+    /// needs version 2.30.
     ///
     /// ## Example
     /// ```
@@ -586,8 +587,8 @@ impl Mutex {
             #[cfg(not(target_os = "macos"))]
             {
                 // The point in time is one of the system's clock, except in glibc, which has a function for
-                // others. If it is set forward, the rest of the time is left. (If it is set back, what musl
-                // has already found to be left does not change.)
+                // others. If it is set forward, the rest of the time is left. If it is set back, musl waits
+                // for longer if it has to look again (after a signal, or if another thread was faster).
                 #[cfg(target_env = "gnu")]
                 let ret = internal::pthread_mutex_clocklock(&self.inner, libc::CLOCK_MONOTONIC, &deadline.spec);
                 #[cfg(not(target_env = "gnu"))]
