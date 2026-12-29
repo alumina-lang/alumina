@@ -236,7 +236,7 @@ impl StringBuf {
     /// `str.truncate(0)` is equivalent to `str.clear()`.
     #[inline]
     fn truncate(self: &mut StringBuf, new_size: usize) {
-        self._inner.truncate(new_size);
+        self._inner.set_len(new_size);
     }
 
     /// @ iter::Iterable::iter
@@ -1030,6 +1030,25 @@ fn join_fmt<It: iter::Iterator<It, &[u8]>>(self: &[u8], iter: &mut It) -> JoinAd
 ///
 /// See also [std::builtins::internal::IntegerParsable], a mixin available on all integer types
 fn parse_integer<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<T> {
+    use option::try;
+
+    let (value, rest) = parse_integer_prefix::<T>(s, radix)?;
+    if rest.len() == 0 { Option::some(value) } else { Option::none() }
+}
+
+/// Parses the integer that a string begins with, and returns it with the rest of the string.
+///
+/// If there is none, or it does not fit, `Option::none()` is returned.
+///
+/// ## Example
+/// ```
+/// use std::string::parse_integer_prefix;
+///
+/// let (color, rest) = parse_integer_prefix::<u32>("ff8000;", 16).unwrap();
+/// assert_eq!(color, 0xff8000);
+/// assert_eq!(rest, ";");
+/// ```
+fn parse_integer_prefix<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<(T, &[u8])> {
     assert!(radix >= 2 && radix <= 36);
 
     const RADIX_LOOKUP: [u8; 256] = [
@@ -1054,79 +1073,96 @@ fn parse_integer<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<T> {
     use builtins::unsigned_of;
     use option::try;
 
-    if s.len() == 0 {
-        return Option::none();
+    let i = 0usize;
+    let negative = false;
+    if s.len() > 0 && (s[0] == '+' || (typing::is_signed::<T>() && s[0] == '-')) {
+        negative = s[0] == '-';
+        i = 1;
     }
 
-    // (The sign is not a number yet.)
-    let negative = typing::is_signed::<T>() && s[0] == '-';
-    if negative || s[0] == '+' {
-        s = s[1..];
-        if s.len() == 0 {
-            return Option::none();
-        }
-    }
-
+    let start = i;
     let result: unsigned_of<T> = 0;
     let radix = radix as unsigned_of<T>;
-    for ch in s {
-        let digit = RADIX_LOOKUP[ch as usize] as unsigned_of<T>;
+    while i < s.len() {
+        let digit = RADIX_LOOKUP[s[i] as usize] as unsigned_of<T>;
         if digit >= radix {
-            return Option::none();
+            break;
         }
         result = result
             .checked_mul(radix)?
             .checked_add(digit)?;
+        i += 1;
+    }
+    if i == start {
+        // (A sign is not a number yet.)
+        return Option::none();
     }
 
-    when typing::is_signed::<T>() {
+    let value = when typing::is_signed::<T>() {
         // We only need to check for unsigned-to-signed conversion overflow, other
         // cases have already been handled.
-        if negative {
-            if result > (T::max_value() as unsigned_of<T>) + 1 {
-                Option::none()
-            } else {
-                Option::some(-(result as T))
-            }
-        } else {
-            if result > T::max_value() as unsigned_of<T> {
-                Option::none()
-            } else {
-                Option::some(result as T)
-            }
+        let max = T::max_value() as unsigned_of<T>;
+        if result > (if negative { max + 1 } else { max }) {
+            return Option::none();
         }
+        // (The smallest number is not the negative of another one.)
+        if negative { (~result).wrapping_add(1) as T } else { result as T }
     } else {
-        Option::some(result)
-    }
+        result
+    };
+    Option::some((value, s[i..]))
 }
 
 /// Parses a floating-point number.
 ///
+/// This can also be `inf`, `infinity` or `nan`, in upper or lower case, with or without a sign.
+///
 /// See also [f64::parse] and [f32::parse] associated methods
 fn parse_float<T: builtins::FloatingPoint>(s: &[u8]) -> Option<T> {
+    let prefix = parse_float_prefix::<T>(s);
+    if prefix.is_some() {
+        let (value, rest) = prefix.unwrap();
+        return if rest.len() == 0 { Option::some(value) } else { Option::none() };
+    }
+
+    let negative = s.len() > 0 && s[0] == '-';
+    if negative || (s.len() > 0 && s[0] == '+') {
+        s = s[1..];
+    }
+    if s.equals_ignore_case("inf") || s.equals_ignore_case("infinity") {
+        Option::some(if negative { T::neg_infinity() } else { T::infinity() })
+    } else if s.equals_ignore_case("nan") {
+        Option::some(T::nan())
+    } else {
+        Option::none()
+    }
+}
+
+/// Parses the floating-point number that a string begins with, and returns it with the rest of
+/// the string.
+///
+/// Infinity and NaN are not recognized here, as they could be the beginning of a word.
+///
+/// ## Example
+/// ```
+/// use std::string::parse_float_prefix;
+///
+/// let (value, rest) = parse_float_prefix::<f64>("2.5e3 m").unwrap();
+/// assert_eq!(value, 2500.0);
+/// assert_eq!(rest, " m");
+///
+/// // An `e` without an exponent is not a part of the number.
+/// let (value, rest) = parse_float_prefix::<f64>("2.5em").unwrap();
+/// assert_eq!(value, 2.5);
+/// assert_eq!(rest, "em");
+/// ```
+fn parse_float_prefix<T: builtins::FloatingPoint>(s: &[u8]) -> Option<(T, &[u8])> {
     // Correctly-rounded, arbitrary-length decimal -> binary conversion.
-    // (The Ryu s2d/s2f port only accepts <=17 mantissa digits; dec2flt has no
-    // such limit, so this handles every well-formed literal.)
-    let res = when typing::matches::<T, f64>() {
+    when typing::matches::<T, f64>() {
         fmt::dec2flt::parse_f64(s)
     } else {
         fmt::dec2flt::parse_f32(s)
-    };
-
-    if res.is_some() {
-        return res;
     }
-
-    // Non-numeric forms handled separately.
-    if s == "inf" || s == "Inf" || s == "INF" {
-        return Option::some(T::infinity());
-    } else if s == "-inf" || s == "-Inf" || s == "-INF" {
-        return Option::some(T::neg_infinity());
-    } else if s == "nan" || s == "NaN" || s == "NAN" {
-        return Option::some(T::nan());
-    }
-
-    Option::none()
 }
 
 
@@ -1244,8 +1280,62 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_prefix() {
+        fn check<T: cmp::Equatable<T>>(actual: Option<(T, &[u8])>, value: T, rest: &[u8]) {
+            assert!(actual.is_some());
+            assert_eq!(actual.unwrap().0, value);
+            assert_eq!(actual.unwrap().1, rest);
+        }
+        check(parse_integer_prefix::<i32>("-12+3", 10), -12, "+3");
+        check(parse_integer_prefix::<u8>("255", 10), 255u8, "");
+        check(parse_integer_prefix::<u32>("12ab,", 2), 1u32, "2ab,");
+        check(parse_integer_prefix::<i8>("-128.", 10), i8::min_value(), ".");
+        assert!(parse_integer_prefix::<u8>("256 ", 10).is_none());
+        assert!(parse_integer_prefix::<i8>("128 ", 10).is_none());
+        for s in &["", "-", "+", "--1", " 1", "x"] {
+            assert!(parse_integer_prefix::<i32>(s, 10).is_none());
+            assert!(parse_float_prefix::<f64>(s).is_none());
+        }
+        assert!(parse_integer_prefix::<u32>("-1", 10).is_none());
+
+        check(parse_float_prefix::<f64>("1.5.2"), 1.5, ".2");
+        check(parse_float_prefix::<f64>("-.5e2e3"), -50.0, "e3");
+        check(parse_float_prefix::<f64>("1.e"), 1.0, "e");
+        check(parse_float_prefix::<f64>("1e+"), 1.0, "e+");
+        check(parse_float_prefix::<f32>("0x10"), 0.0f32, "x10");
+        assert!(parse_float_prefix::<f64>("inf").is_none());
+        assert!(parse_float_prefix::<f64>(".e1").is_none());
+    }
+
+    // (alumina-boot cannot parse integers in constants.)
+    #[test]
+    #[cfg(not(boot))]
+    fn test_parse_integer_in_constant() {
+        const SMALLEST: Option<i8> = i8::parse("-128");
+        const NEGATIVE: Option<i64> = i64::parse("-17");
+        const TOO_SMALL: Option<i8> = i8::parse("-129");
+        assert_eq!(SMALLEST, Option::some(i8::min_value()));
+        assert_eq!(NEGATIVE, Option::some(-17i64));
+        assert_eq!(TOO_SMALL, Option::none());
+    }
+
+    #[test]
+    fn test_parse_float_not_finite() {
+        for s in &["inf", "+inf", "INF", "Infinity", "+infinity"] {
+            assert_eq!(parse_float::<f64>(s), Option::some(f64::infinity()));
+        }
+        assert_eq!(parse_float::<f32>("-Infinity"), Option::some(f32::neg_infinity()));
+        for s in &["nan", "+NaN", "-nan"] {
+            assert!(parse_float::<f64>(s).unwrap().is_nan());
+        }
+        for s in &["in", "infin", "infinityx", "--inf", "+-inf", "+", "nano", "1x", "1e"] {
+            assert!(parse_float::<f64>(s).is_none());
+        }
+    }
+
+    #[test]
     fn test_parse_float() {
-        /// Basic sanity tests only. Comprehensive tests are in the `std::fmt::ryu` module.
+        /// Basic sanity tests only. Comprehensive tests are in the `std::fmt::dec2flt` module.
 
         assert_eq!(parse_float::<f64>("3.1415"), Option::some(3.1415));
         assert_eq!(parse_float::<f32>("3.1415"), Option::some(3.1415f32));

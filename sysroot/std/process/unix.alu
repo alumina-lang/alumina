@@ -324,9 +324,7 @@ impl Forked {
 
         let pid = errno_try!(libc::fork());
         if pid == 0 {
-            // If we forked a child thread, we want the panic to
-            // abort the whole process.
-            std::panicking::internal::PANIC_HOOK = mem::zeroed();
+            std::panicking::internal::init_forked();
             #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
             std::runtime::stack_trace::init_forked();
 
@@ -473,7 +471,9 @@ impl Command {
 
         let pid = errno_try!(libc::fork());
         if pid == 0 {
-            std::panicking::internal::PANIC_HOOK = mem::zeroed();
+            std::panicking::internal::init_forked();
+            // (Not for what fails between here and `exec`.)
+            std::panicking::take_hook();
 
             stdin.install(libc::STDIN_FILENO).unwrap();
             stdout.install(libc::STDOUT_FILENO).unwrap();

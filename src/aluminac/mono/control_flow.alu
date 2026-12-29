@@ -446,6 +446,12 @@ fn lower_loop(self: &mut Mono, expr: &Expr) -> &IrExpr {
     }
 }
 
+fn report_range_not_iterable(self: &mut Mono, element: &IrTy, span: Span) -> &IrExpr {
+    self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
+        std::fmt::format!("a range of `{}` cannot be iterated over, only those of integers can", self.type_name(element)).unwrap().as_slice()));
+    self.mk_error()
+}
+
 fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
     // `for i in a..b { body }` (with both bounds; any other range is an
     // iterator) is
@@ -462,6 +468,9 @@ fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
         self.range_bound_hint = Option::some(self.ctx.intern_builtin_ty(BuiltinType::USize));
     }
     let (ir_start, ir_end, iter_ty) = self.lower_range_bounds(range_expr);
+    if !iter_ty.is_never() && (iter_ty.tag != IrTyTag::Builtin || !iter_ty.builtin().is_integer()) {
+        return self.report_range_not_iterable(iter_ty, range_expr.span);
+    }
 
     let loop_var_id = expr.id();
     let counter_id = self.ctx.id_gen.next_id();
@@ -621,6 +630,11 @@ fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
 
     if !self.is_range_ty(iterable_ty) {
         self.ctx.loop_elements.insert(expr.id()._value);
+    } else {
+        let args = iterable_ty.type_args();
+        if args.len() == 1 && !args[0].is_void() && (args[0].tag != IrTyTag::Builtin || !args[0].builtin().is_integer()) {
+            return self.report_range_not_iterable(args[0], expr.lhs().span);
+        }
     }
 
     // Try calling .iter() on the iterable to get an iterator.

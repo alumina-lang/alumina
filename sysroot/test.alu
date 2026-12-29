@@ -503,23 +503,20 @@ macro assert_terminates($inner) {
 /// ```
 #[cfg(not(target_os = "wasi"))]
 macro assert_panics($inner) {
-    use std::panicking::internal::{
-        jmp_buf, setjmp, set_panic_hook, PANIC_HOOK, PANICKING
-    };
+    use std::panicking::internal::{STATE, State, jmp_buf, setjmp};
 
     let panicked = false;
-    let prev_panic_hook = PANIC_HOOK;
+    let previous = STATE;
 
     let buf: jmp_buf;
-    set_panic_hook(&buf as &mut void, internal::assert_panic_hook);
+    STATE = State::catching(&buf as &mut void, internal::assert_panic_hook);
     if setjmp(&buf) == 0 {
         $inner;
     } else {
         panicked = true;
     };
 
-    PANIC_HOOK = prev_panic_hook;
-    PANICKING = false;
+    STATE = previous;
 
     if !panicked {
         panic!("assertion failed: block did not panic");
@@ -528,15 +525,15 @@ macro assert_panics($inner) {
 
 #[cfg(target_os = "wasi")]
 macro assert_panics($inner) {
-    use std::panicking::internal::{set_panic_hook, PANIC_HOOK};
+    use std::panicking::internal::{STATE, State};
 
-    let prev_panic_hook = PANIC_HOOK;
-    set_panic_hook(null, internal::end_test_hook);
+    let previous = STATE;
+    STATE = State::catching(null, internal::end_test_hook);
     $inner;
 
     #[allow(dead_code)]
     {
-        PANIC_HOOK = prev_panic_hook;
+        STATE = previous;
         panic!("assertion failed: block did not panic");
     }
 }

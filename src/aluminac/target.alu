@@ -5,7 +5,7 @@
 //! is derived from a single [Target], parsed once from an LLVM target
 //! triple. Nothing else in the compiler should sniff triple strings.
 
-use std::string::{split, starts_with};
+use std::string::{StringBuf, split, starts_with};
 use std::fmt::{Formatter, Result as FmtResult, write};
 use std::ffi::CString;
 use aluminac::cfg::CfgSet;
@@ -160,6 +160,44 @@ impl TargetError {
     }
 }
 
+/// The oldest macOS that programs run on: the standard library uses functions
+/// that older ones do not have (see std::sync::futex). Programs have it as their
+/// deployment target if another one is not given or older, so that an older
+/// system says that they are for a newer one.
+const OLDEST_MACOS: &[u8] = "14.4";
+
+/// What to have instead of a component of a triple with the version of macOS or
+/// its kernel, or none: a version of macOS that is not older than [OLDEST_MACOS].
+/// Nothing if it is one already.
+///
+/// The kernel is always replaced. LLVM ignores its minor version, and clang all
+/// of it if there is a `MACOSX_DEPLOYMENT_TARGET`.
+fn supported_macos(component: &[u8]) -> Option<StringBuf> {
+    use std::string::is_digit;
+
+    let start = 0usize;
+    while start < component.len() && !component[start].is_digit() {
+        start += 1;
+    }
+    let parts = component[start..].split(".");
+    let major = i32::parse(parts.next().unwrap_or("")).unwrap_or(0);
+    let minor = i32::parse(parts.next().unwrap_or("")).unwrap_or(0);
+
+    let is_kernel = component.starts_with("darwin");
+    if is_kernel {
+        // (24 is the one of macOS 15, 25 of macOS 26, and 27 of macOS 27. LLVM takes that for 28.)
+        major = if major >= 26 { major } else if major == 25 { 26 } else { major - 9 };
+        minor = 0;
+    }
+    if major < 14 || (major == 14 && minor < 4) {
+        Option::some(std::fmt::format!("macosx{}", OLDEST_MACOS).unwrap())
+    } else if is_kernel {
+        Option::some(std::fmt::format!("macosx{}.{}", major, minor).unwrap())
+    } else {
+        Option::none()
+    }
+}
+
 /// The triple of the host: LLVM's default one, except on macOS.
 ///
 /// There LLVM's names the kernel (`arm64-apple-darwin27.3.0`), whose version
@@ -240,9 +278,16 @@ impl Target {
         // `arch-os-env` spellings.
         let os: Option<Os> = Option::none();
         let env = Env::None;
+        // (What to replace in the triple.)
+        let macos: Option<&[u8]> = Option::none();
+        let macos_version: Option<StringBuf> = Option::none();
         for component in components {
             if os.is_none() {
                 os = Os::parse(component);
+                if os.is_some() && os.unwrap() == Os::MacOs {
+                    macos = Option::some(component);
+                    macos_version = supported_macos(component);
+                }
                 if os.is_some() && os.unwrap() == Os::Wasi {
                     // (Part of the same component; `wasm32-wasi` is the older name.)
                     env = Env::P1;
@@ -257,8 +302,20 @@ impl Target {
         }
 
         let os = os.ok_or(TargetError::UnsupportedOs)?;
+        let triple = if macos_version.is_some() {
+            let component = macos.unwrap();
+            let version = macos_version.unwrap();
+            defer version.free();
+            let start = std::string::find(triple, component).unwrap();
+            let replaced = std::fmt::format!("{}{}{}",
+                triple[..start], version, triple[start + component.len()..]).unwrap();
+            defer replaced.free();
+            CString::from_slice(replaced.as_slice())
+        } else {
+            CString::from_slice(triple)
+        };
         Result::ok(Target {
-            triple: CString::from_slice(triple),
+            triple: triple,
             arch: arch,
             os: os,
             env: env,
@@ -357,6 +414,28 @@ mod tests {
         assert!(t.arch == Arch::AArch64);
         assert!(t.os == Os::MacOs);
         assert!(t.env == Env::None);
+    }
+
+    #[test]
+    fn test_oldest_macos() {
+        let cases = [
+            ("arm64-apple-darwin27.3.0", "arm64-apple-macosx27.0"),
+            ("arm64-apple-darwin25", "arm64-apple-macosx26.0"),
+            ("arm64-apple-darwin24.1.0", "arm64-apple-macosx15.0"),
+            ("arm64-apple-darwin23.4", "arm64-apple-macosx14.4"),
+            ("arm64-apple-darwin23.3.0", "arm64-apple-macosx14.4"),
+            ("aarch64-apple-darwin", "aarch64-apple-macosx14.4"),
+            ("arm64-apple-macosx27.3", "arm64-apple-macosx27.3"),
+            ("arm64-apple-macosx15", "arm64-apple-macosx15"),
+            ("arm64-apple-macosx14.4.1", "arm64-apple-macosx14.4.1"),
+            ("arm64-apple-macosx14", "arm64-apple-macosx14.4"),
+            ("arm64-apple-macos11.0", "arm64-apple-macosx14.4"),
+        ];
+        for (triple, expected) in cases {
+            let t = Target::parse(triple).unwrap();
+            defer t.free();
+            assert_eq!(t.triple.as_slice(), expected);
+        }
     }
 
     #[test]

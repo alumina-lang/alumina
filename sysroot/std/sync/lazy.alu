@@ -1,0 +1,217 @@
+//! Values that are initialized when they are first needed
+
+/// A place for a value that is set once, by whichever thread gets there first.
+///
+/// It works in programs without threads too.
+///
+/// ## Example
+/// ```
+/// use std::sync::OnceCell;
+///
+/// static name: OnceCell<&[u8]> = OnceCell::new();
+///
+/// assert!(name.get_ref().is_none());
+/// assert!(name.set("Alumina").is_ok());
+/// assert_eq!(*name.get_ref().unwrap(), "Alumina");
+///
+/// // There is a value already
+/// assert_eq!(name.set("Bauxite").unwrap_err(), "Bauxite");
+/// ```
+struct OnceCell<T> {
+    _once: Once,
+    _value: T
+}
+
+impl OnceCell<T> {
+    /// Creates a cell without a value.
+    fn new() -> OnceCell<T> {
+        OnceCell::<T> {
+            _once: Once::new(),
+            _value: mem::uninitialized()
+        }
+    }
+
+    /// Creates a cell with a value.
+    fn from_value(value: T) -> OnceCell<T> {
+        let ret: OnceCell<T> = OnceCell::new();
+        let _ = ret.set(value);
+        ret
+    }
+
+    /// Returns a pointer to the value, if there is one.
+    ///
+    /// This does not wait for a thread that is about to set it.
+    fn get_ref(self: &OnceCell<T>) -> Option<&T> {
+        if self._once.is_completed() {
+            Option::some(&self._value)
+        } else {
+            Option::none()
+        }
+    }
+
+    /// Returns a mutable pointer to the value, if there is one.
+    ///
+    /// All threads get the same one: if some of them change the value, use a [std::sync::Mutex].
+    fn get_mut(self: &mut OnceCell<T>) -> Option<&mut T> {
+        if self._once.is_completed() {
+            Option::some(&self._value)
+        } else {
+            Option::none()
+        }
+    }
+
+    /// Returns a pointer to the value. If there is none yet, it becomes what the function returns.
+    ///
+    /// If another thread is about to do that, this waits for it. The function must not use the same cell,
+    /// and must not panic (see [Once::call_once]).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::sync::OnceCell;
+    ///
+    /// let cell: OnceCell<i32> = OnceCell::new();
+    /// assert_eq!(*cell.get_or_init(|| -> i32 { 1 }), 1);
+    /// assert_eq!(*cell.get_or_init(|| -> i32 { 2 }), 1);
+    /// ```
+    fn get_or_init<F: Fn() -> T>(self: &mut OnceCell<T>, f: F) -> &mut T {
+        self._once.call_once(|=self, &f| {
+            self._value = f();
+        });
+        &self._value
+    }
+
+    /// Sets the value, if there is none yet. Otherwise, returns `value` as an error.
+    fn set(self: &mut OnceCell<T>, value: T) -> Result<(), T> {
+        let is_set = false;
+        self._once.call_once(|=self, &value, &is_set| {
+            self._value = value;
+            is_set = true;
+        });
+
+        if is_set {
+            Result::ok(())
+        } else {
+            Result::err(value)
+        }
+    }
+}
+
+/// A value that a function makes when it is first needed, in whichever thread that is.
+///
+/// This is for statics that take time or memory to initialize, or that need something that is not there when
+/// the program starts. (The initializer of a static that is not a constant is executed before `main`.)
+///
+/// It works in programs without threads too.
+///
+/// ## Example
+/// ```
+/// use std::collections::HashMap;
+/// use std::sync::Lazy;
+///
+/// static colors: Lazy<HashMap<&[u8], u32>> = Lazy::new(|| -> HashMap<&[u8], u32> {
+///     println!("(This is printed once.)");
+///     let map: HashMap<&[u8], u32> = HashMap::new();
+///     map.insert("red", 0xff0000);
+///     map.insert("lime", 0x00ff00);
+///     map
+/// });
+///
+/// assert_eq!(colors.get_ref().get(&"red"), Option::some(0xff0000u32));
+/// assert_eq!(colors.get_ref().get(&"lime"), Option::some(0x00ff00u32));
+/// ```
+struct Lazy<T> {
+    _cell: OnceCell<T>,
+    _init: fn() -> T
+}
+
+impl Lazy<T> {
+    /// Creates a value that `init` makes.
+    ///
+    /// The function must not use the same value, and must not panic (see [Once::call_once]).
+    fn new(init: fn() -> T) -> Lazy<T> {
+        Lazy::<T> {
+            _cell: OnceCell::new(),
+            _init: init
+        }
+    }
+
+    /// Returns a pointer to the value, which is made if this is the first time.
+    fn get_ref(self: &mut Lazy<T>) -> &T {
+        self.get_mut()
+    }
+
+    /// Returns a mutable pointer to the value, which is made if this is the first time.
+    ///
+    /// All threads get the same one: if some of them change the value, use a [std::sync::Mutex].
+    fn get_mut(self: &mut Lazy<T>) -> &mut T {
+        self._cell.get_or_init(self._init)
+    }
+
+    /// Whether the value was made already.
+    fn is_initialized(self: &Lazy<T>) -> bool {
+        self._cell.get_ref().is_some()
+    }
+}
+
+#[cfg(all(test, test_std))]
+#[docs(hide)]
+mod tests {
+    static CALLS: Atomic<i32>;
+    static NUMBERS: Lazy<collections::Vector<i32>> = Lazy::new(make_numbers);
+    static CELL: OnceCell<i32> = OnceCell::new();
+
+    fn make_numbers() -> collections::Vector<i32> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        collections::Vector::from_slice(&[1, 2, 3])
+    }
+
+    #[test]
+    fn test_lazy() {
+        assert!(!NUMBERS.is_initialized());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+        assert_eq!(NUMBERS.get_ref().len(), 3);
+        assert!(NUMBERS.is_initialized());
+        NUMBERS.get_mut().push(4);
+        assert_eq!(NUMBERS.get_ref().len(), 4);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_once_cell() {
+        assert!(CELL.get_ref().is_none());
+        assert!(CELL.get_mut().is_none());
+        assert_eq!(*CELL.get_or_init(|| -> i32 { 1 }), 1);
+        assert_eq!(CELL.set(2), Result::err(2));
+        *CELL.get_mut().unwrap() += 2;
+        assert_eq!(*CELL.get_ref().unwrap(), 3);
+
+        let cell = OnceCell::from_value("a");
+        assert_eq!(*cell.get_ref().unwrap(), "a");
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_set_in_threads() {
+        // One of them sets it, and the others get the same value.
+        for _ in 0..200 {
+            let cell: OnceCell<usize> = OnceCell::new();
+            let winners = Atomic::new(0);
+            let threads: [thread::JoinHandle<usize>; 4];
+            for i in 0usize..threads.len() {
+                threads[i] = thread::spawn(|=i, &cell, &winners| -> usize {
+                    if cell.set(i + 1).is_ok() {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                    *cell.get_ref().unwrap()
+                });
+            }
+            for t in threads {
+                // (Before the cell is looked at: C does not say which argument comes first.)
+                let value = t.join();
+                assert_eq!(value, *cell.get_ref().unwrap());
+            }
+            assert_eq!(winners.load(Ordering::Relaxed), 1);
+        }
+    }
+}

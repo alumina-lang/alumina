@@ -95,7 +95,7 @@ impl bool {
 
     /// @ hash::Hashable::hash
     fn hash<H: Hasher<H>>(self: &bool, hasher: &mut H) {
-        hasher.write(mem::slice::from_raw(self as &u8, 1));
+        (*self as u8).hash(hasher);
     }
 
     /// @ fmt::Formattable::fmt
@@ -482,6 +482,23 @@ impl f32 {
         string::parse_float::<f32>(s)
     }
 
+    /// Parses the floating point number that a string begins with, and returns it with the
+    /// rest of the string.
+    ///
+    /// Infinity and NaN are not recognized here, as they could be the beginning of a word.
+    ///
+    /// ## Example
+    /// ```
+    /// let (size, rest) = f32::parse_prefix("1.5em").unwrap();
+    /// assert_eq!(size, 1.5);
+    /// assert_eq!(rest, "em");
+    /// assert!(f32::parse_prefix("em").is_none());
+    /// ```
+    #[inline]
+    fn parse_prefix(s: &[u8]) -> Option<(f32, &[u8])> {
+        string::parse_float_prefix::<f32>(s)
+    }
+
     /// Returns `true` if the number has a negative sign, `false` otherwise.
     #[inline(always)]
     fn is_sign_negative(self: f32) -> bool {
@@ -813,6 +830,23 @@ impl f64 {
     #[inline]
     fn parse(s: &[u8]) -> Option<f64> {
         string::parse_float::<f64>(s)
+    }
+
+    /// Parses the floating point number that a string begins with, and returns it with the
+    /// rest of the string.
+    ///
+    /// Infinity and NaN are not recognized here, as they could be the beginning of a word.
+    ///
+    /// ## Example
+    /// ```
+    /// let (size, rest) = f64::parse_prefix("1.5em").unwrap();
+    /// assert_eq!(size, 1.5);
+    /// assert_eq!(rest, "em");
+    /// assert!(f64::parse_prefix("em").is_none());
+    /// ```
+    #[inline]
+    fn parse_prefix(s: &[u8]) -> Option<(f64, &[u8])> {
+        string::parse_float_prefix::<f64>(s)
     }
 
     /// @ f32::is_sign_negative
@@ -1604,7 +1638,7 @@ type function_pointer_of<Args: Tuple, Ret = ()>;
 #[lang(proto_pointer_of)] protocol PointerOf<T> {}
 
 /// Range over `T`
-#[lang(proto_range_of)] protocol RangeOf<T: Integer> {}
+#[lang(proto_range_of)] protocol RangeOf<T> {}
 
 /// All protocols
 #[lang(proto_meta)] protocol Protocol {}
@@ -1684,6 +1718,23 @@ mod internal {
         fn parse_with_radix(s: &[u8], radix: u16) -> Option<Self> {
             string::parse_integer::<Self>(s, radix)
         }
+
+        /// Parses the base-10 integer that a string begins with, and returns it with the rest of
+        /// the string.
+        ///
+        /// If there is none, or it does not fit, `Option::none()` is returned.
+        ///
+        /// ## Example
+        /// ```
+        /// let (width, rest) = i32::parse_prefix("10px").unwrap();
+        /// assert_eq!(width, 10);
+        /// assert_eq!(rest, "px");
+        /// assert!(i32::parse_prefix("px").is_none());
+        /// ```
+        #[inline]
+        fn parse_prefix(s: &[u8]) -> Option<(Self, &[u8])> {
+            string::parse_integer_prefix::<Self>(s, 10)
+        }
     }
 
     /// String formatting mixin for integers.
@@ -1691,7 +1742,7 @@ mod internal {
         /// @ fmt::Formattable::fmt
         #[inline]
         fn fmt(self: &Self, formatter: &mut F) -> Result<(), fmt::Error> {
-            fmt::internal::format_integer(*self, 10, 0, formatter)
+            fmt::internal::format_integer(*self, formatter)
         }
     }
 

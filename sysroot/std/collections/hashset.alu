@@ -43,14 +43,21 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Creates a set with a specific number of buckets.
+    /// Creates a set with a specific number of buckets, or the next power of two (at least 8).
     ///
-    /// As [HashSet] uses amortized growth strategy, prefer to use [with_capacity] unless
-    /// you want to strictly control the size of the underlying array.
+    /// Not all of them can be used. As [HashSet] uses amortized growth strategy, prefer to use
+    /// [with_capacity] unless you want to strictly control the size of the underlying array.
     fn with_size(size: usize) -> HashSet<K, H> {
         HashSet::<K, H> {
             _inner: hashmap::HashMap::with_size::<K, (), H>(size)
         }
+    }
+
+    /// Returns the number of elements that the set can have without reallocating, if
+    /// none are removed.
+    #[inline]
+    fn capacity(self: &HashSet<K, H>) -> usize {
+        self._inner.capacity()
     }
 
     /// Reserves space for at least `additional` more elements to be inserted without
@@ -62,11 +69,9 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         self._inner.reserve(additional);
     }
 
-    /// Resizes the underlying array to exactly the given `new_capacity`.
+    /// Moves the elements to a new table that has space for `new_capacity` of them.
     ///
-    /// Note that this could lead to poor performance if the resulting load factor
-    /// is close to 1. Prefer to use [reserve] to grow the map and [shrink_to_fit] to
-    /// shrink it.
+    /// Prefer to use [reserve] to grow the set and [shrink_to_fit] to shrink it.
     ///
     /// Panics if the new capacity is lower than the current size.
     ///
@@ -141,7 +146,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
     /// ```
     #[inline]
     fn contains(self: &HashSet<K, H>, item: &K) -> bool {
-        self._inner.get(item).is_some()
+        self._inner.contains(item)
     }
 
     /// Retreives the number of elements in the set.
@@ -223,6 +228,91 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         HashSetRefIterator::<K> {
             inner: self._inner.iter_ref()
         }
+    }
+
+    /// Returns an iterator that removes the elements from the set and returns them, in no particular
+    /// order.
+    ///
+    /// Each element is removed when the iterator returns it, so if the iterator is not used up, the
+    /// other ones stay in the set. The set must not be modified by other means in the meantime.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// let set: HashSet<i32> = HashSet::from_iter(&(0..5));
+    /// defer set.free();
+    ///
+    /// assert_eq!(set.drain().sum(), 10);
+    /// assert!(set.is_empty());
+    /// ```
+    fn drain(self: &mut HashSet<K, H>) -> HashSetDrain<K> {
+        HashSetDrain::<K> { inner: self._inner.drain() }
+    }
+
+    /// Returns an iterator over the elements that are in either of the sets, or in both. The latter
+    /// are taken from `self`.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// let a: HashSet<i32> = HashSet::from_iter(&(0..5));
+    /// defer a.free();
+    /// let b: HashSet<i32> = HashSet::from_iter(&(3..8));
+    /// defer b.free();
+    ///
+    /// let all: HashSet<i32> = HashSet::from_iter(&a.union(&b));
+    /// defer all.free();
+    /// assert_eq!(all.len(), 8);
+    /// ```
+    fn union(self: &HashSet<K, H>, other: &HashSet<K, H>) -> HashSetUnion<K, H> {
+        HashSetUnion::<K, H> { first: self.iter(), rest: other.difference(self) }
+    }
+
+    /// Returns an iterator over the elements of `self` that are also in `other`.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// let a: HashSet<i32> = HashSet::from_iter(&(0..5));
+    /// defer a.free();
+    /// let b: HashSet<i32> = HashSet::from_iter(&(3..8));
+    /// defer b.free();
+    ///
+    /// assert_eq!(a.intersection(&b).sum(), 3 + 4);
+    /// ```
+    fn intersection(self: &HashSet<K, H>, other: &HashSet<K, H>) -> HashSetIntersection<K, H> {
+        // (What is iterated over is the smaller one.)
+        if self.len() <= other.len() {
+            HashSetIntersection::<K, H> { items: self.iter_ref(), other: other, is_other: false }
+        } else {
+            HashSetIntersection::<K, H> { items: other.iter_ref(), other: self, is_other: true }
+        }
+    }
+
+    /// Returns an iterator over the elements of `self` that are not in `other`.
+    ///
+    /// Neither set may be modified while the iterator is used.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// let a: HashSet<i32> = HashSet::from_iter(&(0..5));
+    /// defer a.free();
+    /// let b: HashSet<i32> = HashSet::from_iter(&(3..8));
+    /// defer b.free();
+    ///
+    /// assert_eq!(a.difference(&b).sum(), 0 + 1 + 2);
+    /// ```
+    fn difference(self: &HashSet<K, H>, other: &HashSet<K, H>) -> HashSetDifference<K, H> {
+        HashSetDifference::<K, H> { items: self.iter_ref(), other: other }
     }
 
     /// Removes the elements not mathing the given predicate.
@@ -308,12 +398,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
     /// assert!(!low.is_disjoint(&low));
     /// ```
     fn is_disjoint(self: &HashSet<K, H>, other: &HashSet<K, H>) -> bool {
-        for item in self.iter_ref() {
-            if other.contains(item) {
-                return false;
-            }
-        }
-        true
+        self.intersection(other).next().is_none()
     }
 
     /// @ mem::Freeable::free
@@ -396,7 +481,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, I: Iterator<I, K>, H: Hasher<H> =
 impl HashSet<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, H: Hasher<H> = DefaultHash> {
     /// Checks if the value is present in the map by given borrowing of a key.
     fn contains_borrowed(self: &HashSet<K, H>, key: B) -> bool {
-        self._inner.get_borrowed(key).is_some()
+        self._inner.contains_borrowed(key)
     }
 
     /// Removes the element from the set by given borrowing of a key.
@@ -460,6 +545,87 @@ impl HashSetRefIterator<K> {
     mixin iter::IteratorExt<HashSetRefIterator<K>, &K>;
     mixin iter::DoubleEndedIterator<HashSetRefIterator<K>, &K>;
     mixin iter::DoubleEndedIteratorExt<HashSetRefIterator<K>, &K>;
+}
+
+/// Iterator that removes the elements of a [HashSet], see [HashSet::drain].
+struct HashSetDrain<K> {
+    inner: hashmap::HashMapDrain<K, ()>
+}
+
+impl HashSetDrain<K> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashSetDrain<K>) -> Option<K> {
+        self.inner.next().map(|v: (K, ())| -> K { v.0 })
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &HashSetDrain<K>) -> Option<usize> {
+        self.inner.size_hint()
+    }
+
+    mixin iter::Iterator<HashSetDrain<K>, K>;
+    mixin iter::IteratorExt<HashSetDrain<K>, K>;
+}
+
+/// Iterator over the elements in either of two sets, see [HashSet::union].
+struct HashSetUnion<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    first: HashSetIterator<K>,
+    rest: HashSetDifference<K, H>
+}
+
+impl HashSetUnion<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashSetUnion<K, H>) -> Option<K> {
+        let item = self.first.next();
+        if item.is_some() { item } else { self.rest.next() }
+    }
+
+    mixin iter::Iterator<HashSetUnion<K, H>, K>;
+    mixin iter::IteratorExt<HashSetUnion<K, H>, K>;
+}
+
+/// Iterator over the elements in both of two sets, see [HashSet::intersection].
+struct HashSetIntersection<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    items: HashSetRefIterator<K>,
+    other: &HashSet<K, H>,
+    is_other: bool
+}
+
+impl HashSetIntersection<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashSetIntersection<K, H>) -> Option<K> {
+        loop {
+            let item = self.items.next()?;
+            let same = self.other._inner._find(item);
+            if same.is_some() {
+                return Option::some(if self.is_other { same.unwrap().0 } else { *item });
+            }
+        }
+    }
+
+    mixin iter::Iterator<HashSetIntersection<K, H>, K>;
+    mixin iter::IteratorExt<HashSetIntersection<K, H>, K>;
+}
+
+/// Iterator over the elements in one set but not in another one, see [HashSet::difference].
+struct HashSetDifference<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    items: HashSetRefIterator<K>,
+    other: &HashSet<K, H>
+}
+
+impl HashSetDifference<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashSetDifference<K, H>) -> Option<K> {
+        loop {
+            let item = self.items.next()?;
+            if !self.other.contains(item) {
+                return Option::some(*item);
+            }
+        }
+    }
+
+    mixin iter::Iterator<HashSetDifference<K, H>, K>;
+    mixin iter::IteratorExt<HashSetDifference<K, H>, K>;
 }
 
 #[cfg(all(test, test_std))]
@@ -658,5 +824,70 @@ mod tests {
         k.free();
 
         assert_eq!(set.len(), 1);
+    }
+
+    #[test]
+    fn test_hashset_drain() {
+        let set: HashSet<i32> = HashSet::from_iter(&(0..10));
+        defer set.free();
+
+        let first = set.drain().next().unwrap();
+        assert!(!set.contains(&first));
+        assert_eq!(set.len(), 9);
+        assert_eq!(set.drain().sum(), 45 - first);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn test_hashset_operations() {
+        macro check($iter, $expected) {
+            let found: HashSet<i32> = HashSet::from_iter(&$iter);
+            defer found.free();
+            let expected: HashSet<i32> = HashSet::from_iter(&$expected);
+            defer expected.free();
+            assert!(found == expected);
+            assert_eq!($iter.count(), expected.len());
+        }
+
+        let empty: HashSet<i32> = HashSet::new();
+        let small: HashSet<i32> = HashSet::from_iter(&(5..15));
+        defer small.free();
+        let large: HashSet<i32> = HashSet::from_iter(&(10..100));
+        defer large.free();
+
+        check!(small.union(&large), 5..100);
+        check!(large.union(&small), 5..100);
+        check!(small.union(&empty), 5..15);
+        check!(empty.union(&small), 5..15);
+        check!(small.intersection(&large), 10..15);
+        check!(large.intersection(&small), 10..15);
+        check!(small.intersection(&empty), 0..0);
+        check!(empty.intersection(&small), 0..0);
+        check!(small.difference(&large), 5..10);
+        check!(large.difference(&small), 15..100);
+        check!(small.difference(&empty), 5..15);
+        check!(empty.difference(&small), 0..0);
+
+        assert!(!small.is_disjoint(&large));
+        assert!(small.is_disjoint(&empty));
+    }
+
+    #[test]
+    fn test_hashset_whose_elements() {
+        use std::string::StringBuf;
+
+        // Of equal elements, those of the first set are returned.
+        let small: HashSet<StringBuf> = HashSet::new();
+        defer small.free_all();
+        small.insert(StringBuf::from_slice("a"));
+        let large: HashSet<StringBuf> = HashSet::new();
+        defer large.free_all();
+        large.insert(StringBuf::from_slice("a"));
+        large.insert(StringBuf::from_slice("b"));
+
+        let of_small = small.iter().next().unwrap().as_slice().as_ptr();
+        assert_eq!(small.intersection(&large).next().unwrap().as_slice().as_ptr(), of_small);
+        assert_eq!(small.union(&large).next().unwrap().as_slice().as_ptr(), of_small);
+        assert!(large.intersection(&small).next().unwrap().as_slice().as_ptr() != of_small);
     }
 }

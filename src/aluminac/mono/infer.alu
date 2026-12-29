@@ -10,7 +10,8 @@
 // - the type arguments the receiver's type implies (for methods);
 // - untyped literals (`5`, `2.5`), whose types are only defaults: so
 //   `let x: u8 = id(5)` and `same(1, 2u8)` are `u8` (alumina-boot has
-//   `i32` and reports a mismatch);
+//   `i32` and reports a mismatch). Those of a range (`1..5`) are what the
+//   parameter's `RangeOf<T>` bound says, if T is known by then;
 // - the protocol bounds of the type parameters, until nothing more follows:
 //   `F: Fn(A) -> R` with F known gives A and R (and a callable argument that
 //   cannot be typed on its own is lowered with the bound as its hint),
@@ -21,11 +22,11 @@
 use mono::*;
 use mono::lower::Mono;
 use mono::bounds::{infer_callables_from_bounds, infer_from_callable_bounds, method_def, infer_from_pointer_bounds, infer_from_range_of_bounds, unify_type_for_inference};
-use mono::types::{resolve_type, enter_type, leave_type, bind_type_params};
+use mono::types::{resolve_type, enter_type, leave_type, bind_type_params, dyn_protocols};
 use ast::*;
 use ir::*;
 use std::collections::Vector;
-use std::option::Option;
+use std::option::{Option, try};
 
 /// The type arguments of a generic item, as they are inferred.
 struct Inference {
@@ -65,6 +66,25 @@ impl Inference {
             return Option::none();
         }
         self.params.iter().find_index(|=ty, p: GenericParam| -> bool { p.id._value == ty.id()._value })
+    }
+
+    /// A type written in terms of the parameters, all of which are known.
+    fn resolve(self: &Inference, m: &mut Mono, ty: &Ty) -> &IrTy {
+        let param = self.parameter(ty);
+        if param.is_some() {
+            return self.types[param.unwrap()];
+        }
+        let outer_type_map = m.type_map;
+        m.type_map = outer_type_map.clone();
+        for (i, param) in self.params.iter().enumerate() {
+            if self.found[i] {
+                m.type_map.insert(param.id._value, self.types[i]);
+            }
+        }
+        let ret = m.resolve_type(ty);
+        m.type_map.free();
+        m.type_map = outer_type_map;
+        ret
     }
 
     fn found_count(self: &Inference) -> usize {
@@ -123,6 +143,32 @@ fn has_default_type(e: &Expr) -> bool {
         ExprTag::ArrayLit => e.args().iter().all(|a: &Expr| -> bool { has_no_type(a) || has_default_type(a) }),
         _ => is_untyped_constant(e),
     }
+}
+
+/// Whether an expression is a range whose bounds, if any, are untyped constants.
+fn is_untyped_range(e: &Expr) -> bool {
+    e.tag == ExprTag::Range
+        && (e.lhs() as &void == null || is_untyped_constant(e.lhs()))
+        && (e.rhs() as &void == null || is_untyped_constant(e.rhs()))
+}
+
+/// The T of the `RangeOf<T>` bound of the type of a parameter, if it has one and T is known.
+fn range_element(m: &mut Mono, inf: &Inference, ty: &Ty) -> Option<&IrTy> {
+    let param = inf.parameter(ty)?;
+    for bound in inf.params[param].bounds {
+        if bound.tag != TyTag::Generic || bound.elems().len() != 1 {
+            continue;
+        }
+        let element = bound.elems()[0];
+        if mono::lower::mentions_unknown_param(element, inf.params, inf.found) {
+            continue;
+        }
+        let proto = m.resolve_type(bound);
+        if proto.tag == IrTyTag::Protocol && m.ctx.is_lang_item(proto.proto_id(), "proto_range_of") {
+            return Option::some(inf.resolve(m, element));
+        }
+    }
+    Option::none()
 }
 
 fn is_simple(e: &Expr) -> bool {
@@ -227,6 +273,8 @@ fn infer_call(
     defer literals.free();
     let untyped: Vector<(usize, &IrTy)> = Vector::new();
     defer untyped.free();
+    let ranges: Vector<usize> = Vector::new();
+    defer ranges.free();
     // The type parameters that were bound by an argument of that type.
     let direct: Vector<usize> = Vector::new();
     defer direct.free();
@@ -244,6 +292,10 @@ fn infer_call(
     } else {
         for i in 0usize..std::cmp::min(params.len(), args.len()) {
             let arg = args[i];
+            if is_untyped_range(arg) {
+                ranges.push(i);
+                continue;
+            }
             let ty = m.lower_expr_tentative(arg).ty;
             // (An argument whose own inference was incomplete says nothing.)
             if m.tentative_incomplete {
@@ -279,6 +331,18 @@ fn infer_call(
         if !ty.is_void() {
             inf.bind(i, ty);
         }
+    }
+    if !ranges.is_empty() {
+        // (`T` can also follow from another bound: `f(1..2, |x: u8| { ... })`.)
+        from_bounds(m, inf, params, args);
+    }
+    for i in ranges {
+        m.inside_arg_inference = true;
+        m.range_bound_hint = range_element(m, inf, params[i].ty);
+        let ty = m.lower_expr_tentative(args[i]).ty;
+        m.range_bound_hint = Option::none();
+        m.inside_arg_inference = saved_inside;
+        inf.unify(m, params[i].ty, ty);
     }
     for (i, ty) in literals {
         inf.unify(m, params[i].ty, ty);
@@ -334,6 +398,11 @@ fn from_hint(m: &mut Mono, inf: &mut Inference, ret: &Ty) {
     // (A result that is a type parameter itself takes no hint meant for an
     // enclosing call, which an argument lowered for inference would see.)
     if ret.tag == TyTag::Placeholder && m.inside_arg_inference {
+        return;
+    }
+    // (A pointer to any type with the protocols can become a `&dyn P`: this
+    // does not say which one it is.)
+    if ret.tag == TyTag::Pointer && m.dyn_protocols(hint).is_some() {
         return;
     }
     // (`&dyn P` is written as one type, the pointer to the `dyn` struct.)

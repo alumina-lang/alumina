@@ -43,6 +43,7 @@ fn lower_intrinsic(m: &mut Mono, name: &[u8], type_args: &[&Ty], ir_type_args: &
         "atomic_fetch_xor" => lower_atomic(m, ir_type_args, expr, "rmw:xor"),
         "atomic_cmpxchg" => lower_atomic(m, ir_type_args, expr, "cmpxchg"),
         "atomic_fence" => lower_atomic(m, ir_type_args, expr, "fence"),
+        "atomic_compiler_fence" => lower_atomic(m, ir_type_args, expr, "compiler_fence"),
         "const_panic" => lower_const_panic(m, expr),
         "const_warning" => lower_const_diag_tag(m, expr, IrTag::ConstWarning, m.ctx.void_ty),
         "const_note" => lower_const_diag_tag(m, expr, IrTag::ConstNote, m.ctx.void_ty),
@@ -299,9 +300,9 @@ fn lower_atomic(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr, op: &[u8]) ->
     //   store(ptr, value, ordering)
     //   rmw(op_code, ptr, value, ordering) -> T
     //   cmpxchg(ptr, expected, desired, weak, succ_ord, fail_ord) -> bool
-    //   fence(ordering)
+    //   fence(ordering), compiler_fence(ordering)
     let ret_ty = if !ir_type_args.is_empty() { ir_type_args[0] } else { m.ctx.void_ty };
-    if op == "store" || op == "fence" {
+    if op == "store" || op == "fence" || op == "compiler_fence" {
         ret_ty = m.ctx.void_ty;
     } else if op == "cmpxchg" {
         ret_ty = m.ctx.bool_ty;
@@ -913,23 +914,20 @@ fn lower_attributed(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExp
     let elem_tys: Vector<&IrTy> = Vector::new();
     defer elem_tys.free();
 
-    let it = m.ctx.fn_defs.iter();
-    loop {
-        let pair_opt = it.next();
-        if pair_opt.is_none() { break; }
-        let pair = pair_opt.unwrap();
-        let def = pair.1;
-        // Match by Attribute::Custom(name).
-        let matched = false;
-        for ai in 0usize..def.attributes.len() {
-            let a = def.attributes[ai];
-            if a.tag == AttrTag::Custom && a.str_val() == attr_name {
-                matched = true;
+    // In the order of their ids, not in that of the map.
+    let matching: Vector<&FnDef> = Vector::new();
+    defer matching.free();
+    for def in m.ctx.fn_defs.values() {
+        for attribute in def.attributes {
+            if attribute.tag == AttrTag::Custom && attribute.str_val() == attr_name {
+                matching.push(def);
                 break;
             }
         }
-        if !matched { continue; }
+    }
+    std::cmp::sort_by_key(matching[..], |def: &&FnDef| -> usize { (*def).id._value });
 
+    for def in matching {
         // Mono the matched function with the Args type-args. The Fn ZST
         // is the item type for the descriptor.
         let fn_idx = m.mono_function(def, args_ty);

@@ -1,5 +1,7 @@
 use cmp::{Comparable, Equatable, Ordering};
 use hash::{Hashable, Hasher};
+use builtins::RangeOf;
+use range::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
 
 /// Growable heap-allocated array.
 ///
@@ -52,11 +54,7 @@ impl Vector<T> {
     /// Create a vector that can hold up to `capacity` elements without reallocating.
     fn with_capacity(capacity: usize) -> Vector<T> {
         Vector {
-            _data: if capacity == 0 {
-                slice::empty()
-            } else {
-                slice::alloc::<T>(capacity)
-            },
+            _data: slice::alloc::<T>(capacity),
             _length: 0,
         }
     }
@@ -99,15 +97,24 @@ impl Vector<T> {
     }
 
     /// Reserve capacity for at least `additional` elements.
+    ///
+    /// If the capacity is not enough, the new one is at least twice the length, so that adding
+    /// elements one by one takes constant time on average, and at least a few elements. Use
+    /// [with_capacity] for an exact one.
     fn reserve(self: &mut Vector<T>, additional: usize) {
         if self._length + additional > self._data.len() {
-            let new_size = cmp::max(self._length * 2, self._length + additional);
-            if self._data.is_empty() {
-                self._data = mem::slice::alloc(new_size);
-            } else {
-                self._data = self._data.realloc(new_size);
-            }
+            self._grow(additional);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn _grow(self: &mut Vector<T>, additional: usize) {
+        // (Allocations are of 16 bytes or more in any case. Few large elements are not worth it.)
+        let size = mem::size_of::<T>();
+        let minimum: usize = if size == 1 { 8 } else if size <= 1024 { 4 } else { 1 };
+        let new_size = cmp::max(self._length * 2, self._length + additional);
+        self._data = self._data.realloc(cmp::max(new_size, minimum));
     }
 
     /// Extend the vector with the elements from a slice, which must not be one of the vector itself.
@@ -228,6 +235,75 @@ impl Vector<T> {
         value
     }
 
+    /// Remove the element at the given index and put the last one in its place.
+    ///
+    /// This is faster than [remove], which keeps the order of the elements.
+    ///
+    /// The index must be less than the length of the vector (checked in debug mode).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    ///
+    /// let vec = Vector::from_slice(&[1, 2, 3, 4]);
+    /// defer vec.free();
+    ///
+    /// assert_eq!(vec.swap_remove(0), 1);
+    /// assert_eq!(vec[..], &[4, 2, 3]);
+    /// ```
+    #[track_caller]
+    fn swap_remove(self: &mut Vector<T>, index: usize) -> T {
+        let value = self.as_slice()[index];
+        self._length -= 1;
+        self._data[index] = self._data[self._length];
+        value
+    }
+
+    /// Remove the elements in a range of indices, and return an iterator over them.
+    ///
+    /// They are removed at once, whether or not the iterator is used. It returns them from the
+    /// buffer of the vector, which must not be modified before that.
+    ///
+    /// The range must not end after the length of the vector, or before it starts (checked in debug
+    /// mode).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    ///
+    /// let vec = Vector::from_slice(&[1, 2, 3, 4, 5]);
+    /// defer vec.free();
+    ///
+    /// for x in vec.drain(1..3) {
+    ///     println!("{}", x); // prints 2 and 3
+    /// }
+    ///
+    /// assert_eq!(vec[..], &[1, 4, 5]);
+    /// ```
+    #[track_caller]
+    fn drain<R: RangeOf<usize>>(self: &mut Vector<T>, range: R) -> mem::SliceIterator<&T> {
+        let (start, end) = range_bounds(range, self._length);
+        let taken = self.as_slice_mut()[start..end];
+        let length = self._length - taken.len();
+        if start < end && end < self._length {
+            // Move them behind the ones that stay, in the same order.
+            let rest = self._data[end..self._length];
+            if taken.len() <= 16 && mem::size_of::<T>() <= 64 {
+                let buffer: [T; 16];
+                taken.copy_to_nonoverlapping(&buffer[0]);
+                rest.copy_to(&self._data[start]);
+                buffer[..taken.len()].copy_to_nonoverlapping(&self._data[length]);
+            } else {
+                taken.reverse();
+                rest.reverse();
+                self._data[start..self._length].reverse();
+            }
+        }
+        let ret = self._data[length..self._length] as &[T];
+        self._length = length;
+        ret.iter()
+    }
+
     /// Return the length of the vector.
     fn len(self: &Vector<T>) -> usize {
         self._length
@@ -241,7 +317,7 @@ impl Vector<T> {
     /// Returns a region of memory "after the last element".
     ///
     /// This can be used to efficiently append elements to the vector. The memory
-    /// may not be initialized. Once it is, [truncate] sets the new length.
+    /// may not be initialized. Once it is, [set_len] sets the new length.
     fn spare_capacity(self: &mut Vector<T>) -> &mut [T] {
         self._data[self._length..]
     }
@@ -262,18 +338,65 @@ impl Vector<T> {
 
     /// Truncate the vector, removing all but the first `new_size` elements.
     ///
-    /// `new_size` should not be greater than the current capacity of the vector, but it may be
-    /// greater than the current length of the vector. In this case the vector will grow to the
-    /// specified capacity.
+    /// `new_size` must not be greater than the length of the vector (checked in debug mode). See
+    /// [resize] and [set_len] for making it longer.
     ///
     /// `vec.truncate(0)` is equivalent to `vec.clear()`.
     #[track_caller]
     fn truncate(self: &mut Vector<T>, new_size: usize) {
         #[cfg(debug)]
-        if new_size > self._data.len() {
-            panic!("the new size is greater than the capacity");
+        if new_size > self._length {
+            panic!("the new size is greater than the length");
         }
 
+        self._length = new_size;
+    }
+
+    /// Set the length of the vector, without changing any elements.
+    ///
+    /// If it gets longer, the elements must have been written to [spare_capacity] before. The new
+    /// length must not be greater than the capacity (checked in debug mode).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    ///
+    /// let vec: Vector<u8> = Vector::with_capacity(10);
+    /// defer vec.free();
+    ///
+    /// "hello".copy_to_nonoverlapping(&vec.spare_capacity()[0]);
+    /// vec.set_len(5);
+    /// assert_eq!(vec[..], "hello");
+    /// ```
+    #[track_caller]
+    fn set_len(self: &mut Vector<T>, length: usize) {
+        #[cfg(debug)]
+        if length > self._data.len() {
+            panic!("the length is greater than the capacity");
+        }
+
+        self._length = length;
+    }
+
+    /// Make the vector longer, by adding copies of a value to the end, or shorter.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    ///
+    /// let vec = Vector::from_slice(&[1, 2]);
+    /// defer vec.free();
+    ///
+    /// vec.resize(4, 0);
+    /// assert_eq!(vec[..], &[1, 2, 0, 0]);
+    /// vec.resize(1, 0);
+    /// assert_eq!(vec[..], &[1]);
+    /// ```
+    fn resize(self: &mut Vector<T>, new_size: usize, value: T) {
+        if new_size > self._length {
+            self.reserve(new_size - self._length);
+            self._data[self._length..new_size].fill(value);
+        }
         self._length = new_size;
     }
 
@@ -336,19 +459,12 @@ impl Vector<T> {
 
     /// Shrink the underlying buffer to the length of the vector.
     fn shrink_to_fit(self: &mut Vector<T>) {
-        if self._length == 0 {
-            self._data.free();
-            self._data = slice::empty();
-        } else {
-            self._data = self._data.realloc(self._length);
-        }
+        self._data = self._data.realloc(self._length);
     }
 
     /// @ std::mem::Freeable::free
     fn free(self: &mut Vector<T>) {
-        if !self._data.is_empty() {
-            self._data.free();
-        }
+        self._data.free();
     }
 
     /// Helper for collections that own heap-allocated objects. This is used to
@@ -390,10 +506,30 @@ impl Vector<T> {
 
     /// @ mem::Clonable::clone
     fn clone(self: &Vector<T>) -> Vector<T> {
-        let vec = Vector::new::<T>();
-        vec.extend_from_slice(self[..]);
-        vec
+        from_slice(self[..])
     }
+}
+
+/// The first index in a range of those of `length` elements, and the one after the last.
+#[track_caller]
+fn range_bounds<R: RangeOf<usize>>(range: R, length: usize) -> (usize, usize) {
+    let lower = when range is Range<usize> || range is RangeInclusive<usize> || range is RangeFrom<usize> {
+        range.lower
+    } else {
+        0usize
+    };
+    let upper = when range is Range<usize> || range is RangeTo<usize> {
+        range.upper
+    } else when range is RangeInclusive<usize> || range is RangeToInclusive<usize> {
+        #[cfg(debug)]
+        if range.upper == usize::max_value() {
+            panic!("the range ends after the length");
+        }
+        range.upper + 1
+    } else {
+        length
+    };
+    (lower, upper)
 }
 
 impl Vector<T: Equatable<T>> {
@@ -414,6 +550,35 @@ impl Vector<T: Equatable<T>> {
     /// ```
     fn equals(self: &Vector<T>, other: &Vector<T>) -> bool {
         self[..] == other[..]
+    }
+
+    /// Remove elements that are equal to the one before them. In a sorted vector, that is all but one
+    /// of each.
+    ///
+    /// If the elements own memory, this does not free it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::Vector;
+    ///
+    /// let vec = Vector::from_slice(&[1, 1, 2, 3, 3, 3, 1]);
+    /// defer vec.free();
+    ///
+    /// vec.dedup();
+    /// assert_eq!(vec[..], &[1, 2, 3, 1]);
+    /// ```
+    fn dedup(self: &mut Vector<T>) {
+        if self._length == 0 {
+            return;
+        }
+        let kept = 1usize;
+        for i in 1usize..self._length {
+            if !self._data[i].equals(&self._data[kept - 1]) {
+                self._data[kept] = self._data[i];
+                kept += 1;
+            }
+        }
+        self._length = kept;
     }
 
     mixin Equatable<Vector<T>>;
@@ -613,6 +778,30 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_shrink_to_fit() {
+        let vec: Vector<i32> = Vector::new();
+        defer vec.free();
+
+        // Nothing was allocated, so there is nothing to free.
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 0);
+
+        vec.reserve(10);
+        vec.push(1);
+        vec.push(2);
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 2);
+        assert_eq!(vec[..], &[1, 2]);
+
+        vec.clear();
+        vec.shrink_to_fit();
+        vec.shrink_to_fit();
+        assert_eq!(vec.capacity(), 0);
+        vec.push(3);
+        assert_eq!(vec[..], &[3]);
+    }
+
+    #[test]
     fn test_vector_get() {
         let vec = Vector::from_slice(&[1, 2, 3]);
         defer vec.free();
@@ -676,5 +865,198 @@ mod tests {
 
         vec.retain(|_x: &i32| -> bool { false });
         assert_eq!(vec[..], &[]);
+    }
+
+    #[test]
+    fn test_capacity_grows() {
+        struct Large { bytes: [u8; 2000] }
+
+        let small: Vector<u8> = Vector::new();
+        defer small.free();
+        small.push(1);
+        assert_eq!(small.capacity(), 8);
+
+        let vec: Vector<i32> = Vector::new();
+        defer vec.free();
+        let sizes = 0;
+        let previous = 0usize;
+        for i in 0..100 {
+            vec.push(i);
+            sizes += (vec.capacity() != previous) as i32;
+            previous = vec.capacity();
+        }
+        assert_eq!(vec.capacity(), 128);
+        assert_eq!(sizes, 6);
+
+        let large: Vector<Large> = Vector::new();
+        defer large.free();
+        large.reserve(1);
+        assert_eq!(large.capacity(), 1);
+
+        let exact: Vector<i32> = Vector::with_capacity(1);
+        defer exact.free();
+        assert_eq!(exact.capacity(), 1);
+        exact.push(1);
+        let copy = exact.clone();
+        defer copy.free();
+        assert_eq!(copy.capacity(), 1);
+    }
+
+    #[test]
+    fn test_swap_remove() {
+        let vec = Vector::from_slice(&[1, 2, 3]);
+        defer vec.free();
+
+        assert_eq!(vec.swap_remove(2), 3);
+        assert_eq!(vec[..], &[1, 2]);
+        assert_eq!(vec.swap_remove(0), 1);
+        assert_eq!(vec[..], &[2]);
+        assert_eq!(vec.swap_remove(0), 2);
+        assert!(vec.is_empty());
+    }
+
+    #[test]
+    fn test_drain() {
+        // All ranges in vectors of several lengths.
+        for n in 0..8 {
+            for lower in 0..=n {
+                for upper in lower..=n {
+                    let vec: Vector<i32> = Vector::from_iter(&(0..n));
+                    let expected: Vector<i32> = Vector::from_iter(&(0..lower).chain(&(upper..n)));
+
+                    let items = vec.drain(lower as usize..upper as usize);
+                    assert_eq!(vec, expected);
+                    assert_eq!(items.size_hint(), Option::some((upper - lower) as usize));
+                    for i in lower..upper {
+                        assert_eq!(items.next(), Option::some(i));
+                    }
+                    assert_eq!(items.next(), Option::none());
+                    vec.free();
+                    expected.free();
+                }
+            }
+        }
+
+        let vec: Vector<i32> = Vector::from_iter(&(0..10));
+        defer vec.free();
+        assert_eq!(vec.drain(8usize..).sum(), 8 + 9);
+        assert_eq!(vec.drain(..2usize).sum(), 0 + 1);
+        assert_eq!(vec.drain(1usize..=2).rev().next(), Option::some(4));
+        assert_eq!(vec[..], &[2, 5, 6, 7]);
+        assert_eq!(vec.drain(..=0usize).next(), Option::some(2));
+        assert_eq!(vec.drain(0usize..vec.len()).sum(), 5 + 6 + 7);
+        assert!(vec.is_empty());
+        vec.push(1);
+        assert_eq!(vec[..], &[1]);
+    }
+
+    #[test]
+    fn test_drain_large() {
+        // Those that are many or large are moved in another way.
+        struct Large { id: usize, rest: [usize; 20] }
+
+        let vec: Vector<Large> = Vector::new();
+        defer vec.free();
+        for i in 0usize..10 {
+            let large: Large;
+            large.id = i;
+            large.rest[..].fill(i);
+            vec.push(large);
+        }
+        let expected = 2usize;
+        for large in vec.drain(2usize..5) {
+            assert_eq!(large.id, expected);
+            assert_eq!(large.rest[19], expected);
+            expected += 1;
+        }
+        assert_eq!(expected, 5);
+        assert_eq!(vec.len(), 7);
+        assert_eq!(vec[1].id, 1);
+        assert_eq!(vec[2].id, 5);
+        assert_eq!(vec[6].id, 9);
+
+        for n in 15..19 {
+            let numbers: Vector<i32> = Vector::from_iter(&(0..50));
+            let items = numbers.drain(3usize..3 + n as usize);
+            for i in 3..3 + n {
+                assert_eq!(items.next(), Option::some(i));
+            }
+            assert!(items.next().is_none());
+            assert_eq!(numbers.len(), 50 - n as usize);
+            for i in 0..numbers.len() as i32 {
+                assert_eq!(numbers[i as usize], if i < 3 { i } else { i + n });
+            }
+            numbers.free();
+        }
+    }
+
+    #[test]
+    fn test_constant() {
+        use runtime::const_bake;
+
+        const NUMBERS: &[i32] = {
+            let vec: Vector<i32> = Vector::from_iter(&(0..40));
+            vec.drain(1usize..4);
+            vec.drain(5usize..30);
+            vec.swap_remove(0);
+            vec.resize(8, 7);
+            vec.extend_from_slice(&[7, 7, 1]);
+            vec.dedup();
+            vec[..].const_bake!()
+        };
+        // 0 4 5 6 7 33..=39, then 39 instead of 0
+        assert_eq!(NUMBERS, &[39, 4, 5, 6, 7, 33, 34, 35, 7, 1]);
+    }
+
+    #[test]
+    fn test_dedup() {
+        let vec: Vector<i32> = Vector::new();
+        defer vec.free();
+        vec.dedup();
+        assert!(vec.is_empty());
+        vec.push(1);
+        vec.dedup();
+        assert_eq!(vec[..], &[1]);
+        vec.extend_from_slice(&[1, 1]);
+        vec.dedup();
+        assert_eq!(vec[..], &[1]);
+        vec.extend_from_slice(&[2, 2, 1, 1, 3]);
+        vec.dedup();
+        assert_eq!(vec[..], &[1, 2, 1, 3]);
+    }
+
+    #[test]
+    fn test_lengths() {
+        let vec: Vector<i32> = Vector::new();
+        defer vec.free();
+        vec.resize(0, 1);
+        assert_eq!(vec.capacity(), 0);
+        vec.resize(3, 1);
+        assert_eq!(vec[..], &[1, 1, 1]);
+        vec.resize(5, 2);
+        assert_eq!(vec[..], &[1, 1, 1, 2, 2]);
+        vec.truncate(4);
+        vec.truncate(4);
+        assert_eq!(vec[..], &[1, 1, 1, 2]);
+        vec.resize(1, 7);
+        assert_eq!(vec[..], &[1]);
+        vec.set_len(4);
+        assert_eq!(vec[..], &[1, 1, 1, 2]);
+        vec.truncate(0);
+        assert!(vec.is_empty());
+    }
+
+    #[cfg(debug)]
+    #[test]
+    fn test_lengths_are_checked() {
+        let vec: Vector<i32> = Vector::with_capacity(10);
+        defer vec.free();
+        test::assert_panics!(vec.truncate(1));
+        test::assert_panics!(vec.set_len(11));
+        test::assert_panics!(vec.swap_remove(0));
+        test::assert_panics!(vec.drain(0usize..1));
+        test::assert_panics!(vec.drain(..=usize::max_value()));
+        vec.resize(5, 0);
+        test::assert_panics!(vec.drain(3usize..1));
     }
 }
