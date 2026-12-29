@@ -64,7 +64,21 @@ impl JoinHandle<T> {
 /// A thread builder.
 ///
 /// Use this struct to customize the way a thread is spawned.
+///
+/// ## Example
+/// ```
+/// use std::thread::{Builder, Thread};
+///
+/// let t = Builder::new()
+///     .name("worker")
+///     .stack_size(256 * 1024)
+///     .spawn(|| { println!("Hello from {}", Thread::current().name().unwrap()); })
+///     .unwrap();
+///
+/// t.join();
+/// ```
 struct Builder {
+    _name: Option<&[u8]>,
     _stack_size: Option<usize>
 }
 
@@ -72,8 +86,17 @@ impl Builder {
     /// Create a new default [Builder] instance.
     fn new() -> Builder {
         Builder {
+            _name: Option::none(),
             _stack_size: Option::none()
         }
+    }
+
+    /// Sets the name of the new thread, which debuggers and tools such as `top` show.
+    ///
+    /// The system has at most the first 15 bytes on Linux, and 63 on macOS. [Thread::name] has all of them.
+    fn name(self: &mut Builder, name: &[u8]) -> &mut Builder {
+        self._name = Option::some(name);
+        self
     }
 
     /// Sets the size of the stack for the new thread.
@@ -87,7 +110,7 @@ impl Builder {
     /// Spawn a thread in joinable state.
     fn spawn<T, F: Fn() -> T>(self: &Builder, func: F) -> Result<JoinHandle<T>, Error> {
         // (For the handle and for the thread.)
-        let handle: &mut internal::ThreadHandle<T> = internal::ThreadHandle::create(func, 2);
+        let handle: &mut internal::ThreadHandle<T> = internal::ThreadHandle::create(func, 2, self._name);
         let ret = self._create(handle, internal::_run_thread::<T, F>, libc::PTHREAD_CREATE_JOINABLE);
         if ret.is_err() {
             handle.free();
@@ -101,7 +124,7 @@ impl Builder {
 
     /// Spawn a thread in detached state.
     fn spawn_detached<F: Fn()>(self: &Builder, func: F) -> Result<(), Error> {
-        let handle: &mut internal::ThreadHandle<()> = internal::ThreadHandle::create(func, 1);
+        let handle: &mut internal::ThreadHandle<()> = internal::ThreadHandle::create(func, 1, self._name);
         let ret = self._create(handle, internal::_run_thread::<(), F>, libc::PTHREAD_CREATE_DETACHED);
         if ret.is_err() {
             handle.free();
@@ -201,6 +224,13 @@ impl Thread {
     /// Returns the native thread id of a thread.
     fn id(self: &Thread) -> libc::pthread_t {
         self.inner.id()
+    }
+
+    /// Returns the name of the thread, if it was given one with [Builder::name].
+    ///
+    /// It is a part of the thread: once the thread was joined, it is no longer there.
+    fn name(self: &Thread) -> Option<&[u8]> {
+        self.inner.name
     }
 
     /// Suspends the current thread until another thread calls [Thread::unpark].
@@ -318,6 +348,46 @@ fn yield_thread() {
     libc::sched_yield();
 }
 
+/// How many threads can run at the same time: the number of processors that the program may use. At least 1.
+///
+/// This is a good number of threads for a [pool::ThreadPool], if the tasks have something to calculate. It is
+/// not limited by how much time on them the program gets, e.g. in a container.
+///
+/// ## Example
+/// ```
+/// use std::thread::available_parallelism;
+/// use std::thread::pool::ThreadPool;
+///
+/// let pool = ThreadPool::unbounded(available_parallelism());
+/// defer pool.join();
+/// ```
+fn available_parallelism() -> usize {
+    #[cfg(target_os = "wasi")]
+    {
+        1
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        // (`taskset` and containers can limit the program to some of them.)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let set: libc::cpu_set_t = mem::zeroed();
+            // (It fails if there are more processors than it has space for.)
+            if libc::sched_getaffinity(0, mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+                let count = 0usize;
+                for word in mem::slice::from_raw(&set as &u64, mem::size_of::<libc::cpu_set_t>() / 8) {
+                    count += word.count_ones() as usize;
+                }
+                if count > 0 {
+                    return count;
+                }
+            }
+        }
+
+        cmp::max(libc::sysconf(libc::_SC_NPROCESSORS_ONLN), 1) as usize
+    }
+}
+
 #[docs(no_index)]
 mod internal {
     /// Compile-time assert that threading is enabled.
@@ -348,18 +418,54 @@ mod internal {
         // (Set by the thread that creates it and by itself, whichever is the first.)
         // (An integer or a pointer, depending on the system.)
         _id: Atomic<usize>,
+        // (A copy)
+        name: Option<&[u8]>,
         parker: parker::Parker
     }
 
     impl ThreadInfo {
-        fn create() -> &mut ThreadInfo {
+        fn create(name: Option<&[u8]>) -> &mut ThreadInfo {
             let ret = mem::alloc::<internal::ThreadInfo>();
             ret.init();
+            if name.is_some() {
+                let copy = mem::slice::alloc::<u8>(name.unwrap().len());
+                name.unwrap().copy_to_nonoverlapping(copy.as_ptr());
+                ret.name = Option::some(copy as &[u8]);
+            }
             ret
         }
 
         fn init(self: &mut ThreadInfo) {
+            self.name = Option::none();
             self.parker = parker::Parker::new();
+        }
+
+        /// Tells the system the name of the thread, which is this one.
+        fn set_system_name(self: &ThreadInfo) {
+            if self.name.is_none() {
+                return;
+            }
+            let name = self.name.unwrap();
+
+            // (Longer ones are errors.)
+            #[cfg(target_os = "macos")]
+            const MAX_LENGTH: usize = 63;
+            #[cfg(not(target_os = "macos"))]
+            const MAX_LENGTH: usize = 15;
+
+            let length = cmp::min(name.len(), MAX_LENGTH);
+            // Not in the middle of a character
+            while length < name.len() && length > 0 && name[length] & 0xc0 == 0x80 {
+                length -= 1;
+            }
+            let c_name: [u8; MAX_LENGTH + 1];
+            name[..length].copy_to_nonoverlapping(&c_name[0]);
+            c_name[length] = 0;
+
+            #[cfg(target_os = "macos")]
+            libc::pthread_setname_np(&c_name[0] as &libc::c_char);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            libc::pthread_setname_np(libc::pthread_self(), &c_name[0] as &libc::c_char);
         }
 
         fn id(self: &ThreadInfo) -> libc::pthread_t {
@@ -371,6 +477,9 @@ mod internal {
         }
 
         fn free(self: &mut ThreadInfo) {
+            if self.name.is_some() {
+                (self.name.unwrap() as &mut [u8]).free();
+            }
             mem::free(self);
         }
     }
@@ -398,11 +507,11 @@ mod internal {
     }
 
     impl ThreadHandle<T> {
-        fn create<F: Fn() -> T>(func: F, ref_count: usize) -> &mut ThreadHandle<T> {
+        fn create<F: Fn() -> T>(func: F, ref_count: usize, name: Option<&[u8]>) -> &mut ThreadHandle<T> {
             let handle = mem::alloc::<ThreadHandleFunc<F, T>>();
             handle.callback = func;
             handle.inner.ref_count = Atomic::new(ref_count);
-            handle.inner.thread_info = ThreadInfo::create();
+            handle.inner.thread_info = ThreadInfo::create(name);
             handle.inner.has_returned = false;
             &handle.inner
         }
@@ -442,6 +551,7 @@ mod internal {
 
         handle.thread_info.set_id(libc::pthread_self());
         THREAD_INFO = handle.thread_info;
+        THREAD_INFO.set_system_name();
         #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
         let signal_stack = runtime::stack_trace::init_thread();
 
@@ -765,6 +875,47 @@ mod tests {
         let t2 = f.join();
 
         assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn test_name() {
+        /// The name that the system has for this thread.
+        fn system_name(buf: &mut [u8]) -> &[u8] {
+            assert_eq!(libc::pthread_getname_np(libc::pthread_self(), &buf[0] as &mut libc::c_char, buf.len()), 0);
+            ffi::CString::from_raw(&buf[0] as &libc::c_char)[..]
+        }
+
+        let t = Builder::new().name("worker 1").spawn(|| {
+            let buf: [u8; 64];
+            assert_eq!(system_name(&buf), "worker 1");
+            assert_eq!(Thread::current().name(), Option::some("worker 1"));
+        }).unwrap();
+        assert_eq!(t.thread().name(), Option::some("worker 1"));
+        t.join();
+
+        assert!(Thread::current().name().is_none());
+        let t = spawn(|| -> bool { Thread::current().name().is_none() });
+        assert!(t.join());
+
+        // Longer than any system has: it would be cut in the middle of a character, the 15th and 16th byte or
+        // the 63rd and 64th.
+        const LONG: &[u8] = "01234567890123\u{e9}6789012345678901234567890123456789012345678901\u{e9}456789";
+        #[cfg(target_os = "macos")]
+        const LENGTH: usize = 62;
+        #[cfg(not(target_os = "macos"))]
+        const LENGTH: usize = 14;
+        Builder::new().name(LONG).spawn(|| {
+            let buf: [u8; 64];
+            assert_eq!(system_name(&buf), LONG[..LENGTH]);
+            assert_eq!(Thread::current().name(), Option::some(LONG));
+        }).unwrap().join();
+    }
+
+    #[test]
+    fn test_available_parallelism() {
+        let count = available_parallelism();
+        assert!(count >= 1);
+        assert!(count <= libc::sysconf(libc::_SC_NPROCESSORS_CONF) as usize);
     }
 
     #[test]
