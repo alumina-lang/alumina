@@ -43,12 +43,24 @@ If you have used `alumina-boot`:
 ### Standard library
 
 - New: `first`, `last`, `reverse` and `copy_from_slice` of slices; `Pcg32::from_u64`; `==` for `PathBuf`; `lines`, `split_once`, `split_whitespace`, `to_lowercase`, `to_uppercase`, `equals_ignore_case`, `is_alphabetic` and `is_alphanumeric` for strings; `min_by_key` and `max_by_key` of iterators; `File::write_string`; `pow` of integers; `Option::filter`, and `expect` of `Option` and `Result`; `HashMap::get_or_insert`, `contains_borrowed`, `keys` and `values`; `get`, `front` and `back` of `Deque`; `Path::join`; `todo!`; `saturating_add`, `to_le_bytes`, `from_be_bytes` and the like of unsigned integers; `HashSet::is_subset` and `is_disjoint`; `==` for `HashMap` and `HashSet`; `rfind` and `rsplit_once` for strings; `FileAttr::modified`; `fs::rename` and `fs::exists`; `OpenOptions::open`; `windows` of slices; `splitn` for strings; `product` and `partition` of iterators; `Command::current_dir`, and `Command::output`, which collects what a program writes; `io::read_line`; `fmt::pad_end`; `time::unix_time` and `Duration::total_millis`.
+- A panic in any thread ends the program, and `JoinHandle::join` returns what the thread's function returned: `t.join()` instead of `t.join().unwrap()`. `JoinError` and `thread::Builder::catch_panic` are gone. To have the panic when the thread is joined, catch it there: `spawn(|| -> Result<i32, PanicInfo> { catch_panic(work) })`.
+- `std::panicking::set_hook` sets a function that is called before a panic ends the program, e.g. to write a crash log. If several threads panic, only the first one prints its message.
+- The `PanicInfo` that `catch_panic` returns has the `message` of the panic. It used to point to arguments that were no longer there.
+- Detaching a thread that has already ended frees all of it, and `spawn_detached` does not write to memory of a thread that has.
+- Setting the system's clock does not change how long `CondVar::wait_timeout` (and `recv_timeout` and `send_timeout` of channels) waits, and `sync::compiler_fence` is not an instruction anymore.
+- `Event`, `Oneshot` and `Once` are a single word in memory that threads sleep on. Threads that Alumina did not create can wait for them too, `Event::set` does not use memory of a thread that has ended, and `Once` works in programs without threads.
+- New in `std::sync`: `Lazy`, a value that is made when it is first needed, and `OnceCell`, a place for one that is set once; `Semaphore`, `WaitGroup` and `Barrier`; `Mutex::lock_timeout`. In `std::thread`: `Builder::name` and `Thread::name`, and `available_parallelism`.
+- Programs need macOS 14.4 or newer, which is also what they are linked for if `MACOSX_DEPLOYMENT_TARGET` is older.
 - `Channel` and `ThreadPool::bounded` do not get stuck when several threads wait.
 - A coroutine keeps its arguments when the first `send` has a value, does not run if it is closed before it was started, and can receive and yield values of more than 1 KB.
 - `Regex::compile` says what is wrong with a pattern, and where. It accepted some that are not valid, such as `a)`.
 - Regular expressions find the leftmost match, and the longest of those that begin there; `^` and `$` can be anywhere in a pattern, `\d` and the like in `[...]`, and groups are those of the match. A number of patterns matched something else.
 - Regular expressions that would need a very large table are matched without one.
 - `precision(n)` formats floating point numbers with a number of digits.
+- `scientific()` formats them as `1.5e3`, `center` pads on both sides, `.hex().uppercase()` and `.hex().with_prefix()` write `FF` and `0xff`, and `.debug().pretty()` writes each field and element on its own line.
+- `parse_prefix` of numbers parses the one that a string begins with, and returns the rest: `f64::parse_prefix("1.5em")`. `f64::parse` accepts `infinity`, `+inf` and any mix of upper and lower case.
+- `zero_pad(n)` counts the sign: `(-5).zero_pad(4)` is `-005`. It was `-0005`.
+- `debug()` prints text that is not ASCII as it is. Only bytes that are not valid UTF-8, and control characters, are escaped.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
@@ -67,10 +79,14 @@ If you have used `alumina-boot`:
 - An untyped range has the type that a function with a `RangeOf<T>` parameter takes: `map.range(1..5)` for a map with `u64` keys, or `let x: u64 = rng.next(0..10)`.
 - `slice::free` does nothing for empty slices, and `slice::alloc(0)`, `alloc_zeroed(0)` and `realloc(0)` return `slice::empty()` instead of allocating. (Freeing an empty part of an allocated slice does not free anything, either.)
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- Panics with an empty string in their message print all of it: `panic!("[{}]", "")` panicked again after the `[`.
+- Formatting an empty string into a buffer that is exactly full is not a panic in debug mode: `format_in!(&buf, "hello{}", "")` with 5 bytes.
 - `Command` finds programs by their name in `PATH`.
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
 - The bindings in `libc` are those of the newest version of Rust's `libc` crate, and structs that are packed in C are packed: `epoll_event` on x86_64, and `kevent_t` and others on macOS, had the wrong size.
 - `split("")` and `replace("", ...)` end; a coroutine that overflows its stack panics instead of corrupting memory; `utf8_chars` prints all of the characters; the panics of threads are printed; `FD_SET`, `CMSG_DATA`, `CPU_SET`, `major` and others in `libc` work; `BufferedReader::read_exact` compiles; `print!("{{}}")` without arguments prints `{}`; a panic in a coroutine that runs in a thread is that of the thread.
+- Floating point numbers with many digits are parsed right, also in source code: `0.5` followed by 1000 more digits was almost 0. Close to the largest numbers, 70 digits were enough for that.
+- Parsing floating point numbers is much faster: about 10 times for those such as `1234.56`, and 100 times and more for those with many digits and a large exponent.
 - The `json` library accepts no missing or additional commas (`[1 2]`, `[,1]`), and arrays and objects nested up to 128 deep: more was a stack overflow. The last one of several members with the same name counts, and the others are freed.
 
 ### Tools

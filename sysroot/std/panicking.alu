@@ -1,6 +1,6 @@
 //! Panic support macros and functions
 
-/// Ungracefully terminate the thread or process with an error message.
+/// Ungracefully terminate the process with an error message.
 ///
 /// Use this macro to bail on conditions that the program cannot reasonably be expected to
 /// recover from (e.g. when a condition means a certain programming bug).
@@ -8,9 +8,10 @@
 /// Since panics usually cannot be recovered from, prefer to use [structured error handling](std::result::Result) as
 /// a general purpose failure handling mechanism.
 ///
-/// Panicking in Alumina does not perform any stack unwinding.
+/// Panicking in Alumina does not perform any stack unwinding: what was `defer`red is not executed.
+/// A panic in any thread ends the whole process, unless it is caught with [catch_panic].
 ///
-/// See also [thread::spawn] for details on how panics are handled in a multithreaded program.
+/// See also [set_hook] for doing something else before the process ends, such as writing a crash log.
 ///
 /// When compiled in debug mode, `panic` prints the provided message along with the stack trace (on platforms
 /// that support it)
@@ -40,6 +41,8 @@ macro panic($reason, $args...) {
 }
 
 /// Where a panic occurred and what it said.
+///
+/// It has a copy of the message, so that it can be kept and be returned from a thread.
 struct PanicInfo {
     /// Source file where the panic occurred.
     file: &[u8],
@@ -47,10 +50,77 @@ struct PanicInfo {
     line: i32,
     /// Column number where the panic occurred.
     column: i32,
-    /// Formatting arguments passed to the panic macro.
+
+    _message: [u8; internal::MAX_MESSAGE_LENGTH],
+    _message_length: usize
+}
+
+impl PanicInfo {
+    use fmt::{Formatter, Result, write};
+
+    /// The message of the panic.
     ///
-    /// See [fmt::format_args] for details.
-    args: &[&dyn fmt::Formattable<Self, internal::PanicFormatter>]
+    /// What is beyond the first kilobyte is left out (it ends with `...` then).
+    ///
+    /// ## Example
+    /// ```
+    /// use std::panicking::catch_panic;
+    ///
+    /// let info = catch_panic(|| { panic!("{} is too many", 42); }).unwrap_err();
+    /// assert_eq!(info.message(), "42 is too many");
+    /// ```
+    fn message(self: &PanicInfo) -> &[u8] {
+        self._message[..self._message_length]
+    }
+
+    /// @ fmt::Formattable::fmt
+    fn fmt<F: Formatter<F>>(self: &PanicInfo, f: &mut F) -> Result {
+        write!(f, "panic at {}:{}:{}: {}", self.file, self.line, self.column, self.message())
+    }
+}
+
+/// Sets a function that is called when the program is about to end because of a panic, in any thread.
+///
+/// It can write a crash log, for example. The message of the panic is printed after it returns, and then
+/// the process ends. (If the hook ends it, with [std::process::exit], the message is not printed.)
+/// Returns the hook that was set before, if any.
+///
+/// The hook is called in the thread that panicked, while the others are still running. Nothing was cleaned
+/// up: a [std::sync::Mutex] that the thread has locked, for example, is still locked, and waiting for it
+/// takes forever. If several threads panic, only the first one calls the hook and prints its message. If the
+/// hook panics too, both messages are printed.
+///
+/// If another thread panics, uses an invalid address or returns from `main` meanwhile, it waits for the hook,
+/// but not forever, as the hook may be waiting for that thread: after ten seconds, the message is printed
+/// and the process ends.
+///
+/// It is not called for panics that are caught with [catch_panic], nor when the process ends in another
+/// way, e.g. because of an invalid memory access or a stack overflow.
+///
+/// ## Example
+/// ```
+/// use std::fs::{File, Path};
+/// use std::panicking::{PanicInfo, set_hook, take_hook};
+///
+/// fn write_crash_log(info: &PanicInfo) {
+///     // (Errors are ignored: there is not much to do about them now.)
+///     let _ = File::create(Path::new("crash.log"))
+///         .map(|=info, file: File| {
+///             let _ = std::fmt::writeln!(&file, "{}", info);
+///         });
+/// }
+///
+/// assert!(set_hook(write_crash_log).is_none());
+/// // ...
+/// assert!(take_hook().is_some());
+/// ```
+fn set_hook(hook: fn(&PanicInfo)) -> Option<fn(&PanicInfo)> {
+    internal::replace_hook(util::transmute(hook))
+}
+
+/// Removes the function that was set with [set_hook], and returns it.
+fn take_hook() -> Option<fn(&PanicInfo)> {
+    internal::replace_hook(0)
 }
 
 /// Catch a panic and return it as a result.
@@ -61,7 +131,8 @@ struct PanicInfo {
 /// This is primarily meant to support unit tests that need to verify that a certain function
 /// panics under certain conditions.
 ///
-/// `catch_panic` only affects the panics occurring on the calling thread.
+/// `catch_panic` only affects the panics occurring on the calling thread. Nothing is printed for those
+/// that it catches.
 ///
 /// ## Example
 /// ```
@@ -71,7 +142,21 @@ struct PanicInfo {
 ///     panic!("test panic");
 /// });
 ///
-/// assert!(result.is_err());
+/// assert_eq!(result.unwrap_err().message(), "test panic");
+/// ```
+///
+/// A panic in a thread ends the whole process. To have it when the thread is joined instead, catch it
+/// in the thread:
+///
+/// ```
+/// use std::panicking::{PanicInfo, catch_panic};
+/// use std::thread::spawn;
+///
+/// let thread = spawn(|| -> Result<i32, PanicInfo> {
+///     catch_panic(|| -> i32 { panic!("test panic") })
+/// });
+///
+/// assert!(thread.join().is_err());
 /// ```
 ///
 /// It is **not recommended** to use this function for general
@@ -98,28 +183,25 @@ fn catch_panic<T, F: Fn() -> T>(f: F) -> Result<T, PanicInfo> {
     #[cfg(target_os = "wasi")]
     compile_fail!("panics cannot be caught in WebAssembly");
 
-    use internal::{jmp_buf, setjmp, longjmp};
+    use internal::{STATE, State, jmp_buf, setjmp, longjmp};
 
-    let ret: Result<T, PanicInfo>;
-    let prev_panic_hook = internal::PANIC_HOOK;
+    // (Also what the thread is panicking with right now, if a hook calls this.)
+    let previous = STATE;
 
-    let buf: jmp_buf;
+    let end: jmp_buf;
     let panic_info: PanicInfo;
-    internal::set_panic_hook.invoke(|&buf, &panic_info, pi: &PanicInfo| {
-            panic_info = *pi;
-            longjmp(&buf, 1);
+    STATE = State::catching.invoke(|&end, &panic_info, info: &PanicInfo| {
+            panic_info = *info;
+            longjmp(&end, 1);
         }.as_callback()
     );
-    let ret = if setjmp(&buf) == 0 {
+    let ret: Result<T, PanicInfo> = if setjmp(&end) == 0 {
         Result::ok(f())
     } else {
         Result::err(panic_info)
     };
 
-    internal::PANIC_HOOK = prev_panic_hook;
-    // Up until this point, if anything else goes wrong after panic hook, the process
-    // will terminate.
-    internal::PANICKING = false;
+    STATE = previous;
     ret
 }
 
@@ -193,7 +275,7 @@ mod internal {
     /// initialization.
     ///
     /// If the buffer is provided, it will write the message there instead. This is used
-    /// to capture the panics when using managed threads and during constant evaluation.
+    /// for the message in [PanicInfo] and during constant evaluation.
     /// Unlike [fmt::SliceFormatter], this will try to write as much as possible to the
     /// buffer, even if it is not large enough to hold the entire message.
     struct PanicFormatter {
@@ -213,6 +295,9 @@ mod internal {
         }
 
         fn write_str(self: &mut PanicFormatter, buf: &[u8]) -> Result<(), fmt::Error> {
+            if buf.len() == 0 {
+                return Result::ok(());
+            }
             if self.buf.is_some() {
                 let tgt = self.buf.as_mut_ptr().unwrap();
                 let n = cmp::min(tgt.len(), buf.len());
@@ -244,22 +329,196 @@ mod internal {
         mixin Formatter<PanicFormatter>;
     }
 
-    #[thread_local] static PANICKING: bool;
-    #[thread_local] static PANIC_HOOK: Option<(&mut void, fn(&mut void, &PanicInfo))>;
+    /// The longest message that a [PanicInfo] has.
+    const MAX_MESSAGE_LENGTH: usize = 1024;
 
-    fn set_panic_hook(arg: &mut void, f: fn(&mut void, &PanicInfo)) {
-        PANIC_HOOK = Option::some((arg, f));
+    /// A panic, as long as the function that panicked is still there: `args` point to its variables.
+    struct Panic {
+        file: &[u8],
+        line: i32,
+        column: i32,
+        args: &[&dyn Formattable<Self, PanicFormatter>]
+    }
+
+    impl Panic {
+        /// The panic with a copy of its message.
+        fn info(self: &Panic) -> PanicInfo {
+            let info = self.info_with_message("");
+            let formatter = PanicFormatter::with_buffer(&info._message);
+            let is_whole = fmt::internal::write_fmt(self.args, &formatter).is_ok();
+            info._message_length = formatter.written;
+
+            if !is_whole && formatter.written == MAX_MESSAGE_LENGTH {
+                // (Not in the middle of a character.)
+                let end = MAX_MESSAGE_LENGTH - 3;
+                while end > 0 && info._message[end] & 0xc0 == 0x80 {
+                    end -= 1;
+                }
+                "...".copy_to_nonoverlapping(&info._message[end]);
+                info._message_length = end + 3;
+            }
+            info
+        }
+
+        fn info_with_message(self: &Panic, message: &[u8]) -> PanicInfo {
+            let info: PanicInfo;
+            info.file = self.file;
+            info.line = self.line;
+            info.column = self.column;
+            message.copy_to_nonoverlapping(&info._message[0]);
+            info._message_length = message.len();
+            info
+        }
+    }
+
+    /// What is being done about a panic. Another one can happen meanwhile.
+    enum Stage {
+        /// There is none.
+        None,
+        /// Its message is formatted, for whoever catches it.
+        Catching,
+        /// Its message is formatted, for the hook.
+        Preparing,
+        /// The hook runs (see [set_hook]).
+        Hook,
+        /// Its message is printed.
+        Printing,
+        /// The last words of a panic while printing a message.
+        Last
+    }
+
+    /// What a thread does when it panics.
+    struct State {
+        /// Called instead of ending the process. It does not return.
+        catcher: Option<(&mut void, fn(&mut void, &PanicInfo))>,
+        stage: Stage,
+        /// The one that `stage` is about.
+        panic: &Panic
+    }
+
+    impl State {
+        fn catching(arg: &mut void, f: fn(&mut void, &PanicInfo)) -> State {
+            State {
+                catcher: Option::some((arg, f)),
+                stage: Stage::None,
+                panic: null
+            }
+        }
+    }
+
+    #[thread_local] static STATE: State;
+
+    /// The address of the function set with [set_hook], or 0.
+    static HOOK: Atomic<usize>;
+
+    fn replace_hook(hook: usize) -> Option<fn(&PanicInfo)> {
+        as_hook(HOOK.exchange(hook, Ordering::AcqRel))
+    }
+
+    fn as_hook(address: usize) -> Option<fn(&PanicInfo)> {
+        if address == 0 {
+            Option::none()
+        } else {
+            Option::some(util::transmute(address))
+        }
+    }
+
+    /// Whether a thread is saying why the process ends, and whether it is this one.
+    #[cfg(threading)]
+    {
+        static IS_ENDING: Atomic<bool>;
+        #[thread_local] static IS_ENDING_HERE: bool;
+    }
+
+    /// How long the other threads wait for that, in milliseconds.
+    static PATIENCE: i64 = 10000;
+
+    /// The address of what the hook was called with, until its message is printed (or 0).
+    static UNPRINTED: Atomic<usize>;
+
+    /// To be called before anything is printed about why the process ends. Returns only in the first
+    /// thread that calls it: the others wait for the end.
+    fn end_alone() {
+        #[cfg(threading)]
+        if !IS_ENDING_HERE {
+            if IS_ENDING.exchange(true, Ordering::AcqRel) {
+                wait_for_end();
+            }
+            IS_ENDING_HERE = true;
+        }
+    }
+
+    /// To be called before the process ends for another reason. Does not return if a thread is saying why
+    /// it ends.
+    fn let_end() {
+        #[cfg(threading)]
+        if IS_ENDING.load(Ordering::Acquire) && !IS_ENDING_HERE {
+            wait_for_end();
+        }
+    }
+
+    /// Waits until the thread that says why the process ends has ended it. If that takes too long, this does
+    /// it: the hook may be waiting for something that this thread has.
+    ///
+    /// (It is also called in signal handlers.)
+    #[cfg(threading)]
+    #[cold]
+    fn wait_for_end() -> ! {
+        let start = time::Instant::now();
+        while start.elapsed() < time::Duration::from_millis(PATIENCE) {
+            // (A signal can end it early.)
+            thread::sleep(time::Duration::from_millis(10));
+        }
+        if !print_unprinted() {
+            // (It is being printed, by the thread itself or by another one that has waited.)
+            thread::sleep(time::Duration::from_secs(1));
+        }
+        libc::abort();
+    }
+
+    /// Prints the message of the panic that the hook was called for, if nobody did yet.
+    fn print_unprinted() -> bool {
+        let info = UNPRINTED.exchange(0, Ordering::AcqRel) as &PanicInfo;
+        if info == null {
+            return false;
+        }
+        let _ = fmt::writeln!(&PanicFormatter::new(), "{}", *info);
+        true
+    }
+
+    fn call_hook(hook: fn(&PanicInfo), info: &PanicInfo) {
+        STATE.stage = Stage::Hook;
+        UNPRINTED.store(info as usize, Ordering::Release);
+        hook(info);
+
+        #[allow(pure_statement)]
+        if UNPRINTED.exchange(0, Ordering::AcqRel) == 0 {
+            // Another thread has waited for too long, and prints it.
+            #[cfg(threading)]
+            wait_for_end();
+        }
+    }
+
+    /// To be called in a new process, after `fork`.
+    ///
+    /// It has only the thread that forked. Nothing is caught in it, as whoever would do that is there in the
+    /// parent process too.
+    fn init_forked() {
+        STATE.catcher = Option::none();
+        UNPRINTED.store(0, Ordering::Release);
+        #[cfg(threading)]
+        IS_ENDING.store(false, Ordering::Release);
     }
 
     #[inline(never)]
-    fn print_panic_message(info: &PanicInfo, backtrace: bool) -> Result<(), fmt::Error> {
+    fn print_panic_message(prefix: &[u8], panic: &Panic, backtrace: bool) -> Result<(), fmt::Error> {
         let formatter = PanicFormatter::new();
         fmt::write!(
             &formatter,
-            "panic at {}:{}:{}: ",
-            info.file, info.line, info.column
+            "{} at {}:{}:{}: ",
+            prefix, panic.file, panic.line, panic.column
         )?;
-        let _ = fmt::internal::write_fmt(info.args, &formatter);
+        let _ = fmt::internal::write_fmt(panic.args, &formatter);
         formatter.write_byte('\n')?;
 
         #[allow(pure_statement)]
@@ -339,7 +598,7 @@ mod internal {
                     fmt::writeln!(&formatter, "stack backtrace:")?;
                     let ret = backtrace_full(
                         state,
-                        2, // skip this function and panic_impl
+                        3, // skip this function, print_and_abort and panic_impl
                         backtrace_callback,
                         backtrace_error_callback,
                         &formatter as &mut void
@@ -402,36 +661,86 @@ mod internal {
             libc::abort();
 
             #[cfg(all(not(panic_trap), not(panic_abort)))] {
-                if mem::replace(&PANICKING, true) {
-                    // If we panic during a panic handler, nuclear abort.
-                    std::intrinsics::trap();
+                let panic = Panic { file: file, line: line, column: column, args: args };
+
+                let stage = STATE.stage;
+                if stage != Stage::None {
+                    panic_again(stage, STATE.panic, &panic);
+                }
+                STATE.panic = &panic;
+
+                if STATE.catcher.is_some() {
+                    STATE.stage = Stage::Catching;
+                    let info = panic.info();
+                    let (arg, callback) = STATE.catcher.unwrap();
+                    callback(arg, &info);
                 }
 
-                let panic_info = PanicInfo {
-                    file: file,
-                    line: line,
-                    column: column,
-                    args: args
-                };
+                end_alone();
 
-                if PANIC_HOOK.is_some() {
-                    let (state, callback) = PANIC_HOOK.unwrap();
-                    callback(state, &panic_info);
+                let hook = as_hook(HOOK.load(Ordering::Acquire));
+                if hook.is_some() {
+                    STATE.stage = Stage::Preparing;
+                    let info = panic.info();
+                    call_hook(hook.unwrap(), &info);
                 }
 
-                // Swallow errors from print_panic_message, because at this point, what can we do, panic?
-                // We still bail early if it fails.
-
-                // minicoro does not play well with unwinding, so if we are inside a coroutine,
-                // we suppress the backtrace to avoid segfaults
-                #[cfg(coroutines)]
-                let _ = print_panic_message(&panic_info, !runtime::in_coroutine());
-                #[cfg(not(coroutines))]
-                let _ = print_panic_message(&panic_info, true);
-
-                libc::abort();
+                STATE.stage = Stage::Printing;
+                print_and_abort("panic", &panic);
             }
         }
+    }
+
+    /// A panic while something is done about `first`.
+    #[cold]
+    fn panic_again(stage: Stage, first: &Panic, second: &Panic) -> ! {
+        switch stage {
+            Stage::Catching => {
+                // It is the first one that is caught.
+                let info = first.info_with_message("(another panic while formatting the message)");
+                let (arg, callback) = STATE.catcher.unwrap();
+                callback(arg, &info);
+            }
+            Stage::Preparing => {
+                let info = first.info_with_message("(another panic while formatting the message)");
+                let hook = as_hook(HOOK.load(Ordering::Acquire));
+                if hook.is_some() {
+                    call_hook(hook.unwrap(), &info);
+                }
+                STATE.stage = Stage::Printing;
+                print_and_abort("panic", first);
+            }
+            Stage::Hook => {
+                STATE.stage = Stage::Printing;
+                print_unprinted();
+                print_and_abort("panic in the panic hook", second);
+            }
+            Stage::Printing => {
+                // Not its message: that may be what panics.
+                STATE.stage = Stage::Last;
+                let _ = fmt::writeln!(
+                    &PanicFormatter::new(),
+                    "panic while printing the message of a panic, at {}:{}:{}",
+                    second.file, second.line, second.column
+                );
+            }
+            _ => {}
+        }
+        libc::abort();
+    }
+
+    fn print_and_abort(prefix: &[u8], panic: &Panic) -> ! {
+        // Swallow errors from print_panic_message, because at this point, what can we do, panic?
+        // We still bail early if it fails.
+
+        // minicoro does not play well with unwinding, so if we are inside a coroutine,
+        // we suppress the backtrace to avoid segfaults
+        #[cfg(coroutines)]
+        let _ = print_panic_message(prefix, panic, !runtime::in_coroutine());
+        #[cfg(not(coroutines))]
+        let _ = print_panic_message(prefix, panic, true);
+
+        libc::abort();
     }
 }
 
@@ -485,5 +794,138 @@ mod tests {
         });
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_panic_info() {
+        // (The arguments are on the part of the stack that is given up.)
+        fn fail(n: i32) {
+            let text = fmt::format!("{}-{}", n, n + 1).unwrap();
+            panic!("{} {}", text, [n, n * 2][1]);
+        }
+
+        let info = catch_panic(|| { fail(21); }).unwrap_err();
+        assert_eq!(info.message(), "21-22 42");
+        assert_eq!(info.file, file!());
+
+        let text = fmt::format!("{}", info).unwrap();
+        defer text.free();
+        assert!(string::starts_with(text[..], "panic at "));
+        assert!(string::ends_with(text[..], ": 21-22 42"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_long_message() {
+        let text: [u8; internal::MAX_MESSAGE_LENGTH + 1];
+        mem::slice::fill(&text, 'a');
+        // (Of two bytes, in the middle of which it would be cut.)
+        text[internal::MAX_MESSAGE_LENGTH - 4] = 0xc3;
+        text[internal::MAX_MESSAGE_LENGTH - 3] = 0xa9;
+
+        let info = catch_panic(|&text| { panic!("{}", text[..text.len() - 1]); }).unwrap_err();
+        assert_eq!(info.message(), text[..text.len() - 1]);
+
+        let info = catch_panic(|&text| { panic!("{}", text[..]); }).unwrap_err();
+        assert_eq!(info.message().len(), internal::MAX_MESSAGE_LENGTH - 1);
+        assert!(string::ends_with(info.message(), "aaa..."));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    struct Unprintable {}
+
+    #[cfg(not(target_os = "wasi"))]
+    impl Unprintable {
+        /// @ fmt::Formattable::fmt
+        fn fmt<F: fmt::Formatter<F>>(self: &Unprintable, _f: &mut F) -> fmt::Result {
+            panic!("cannot be printed")
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_panic_while_formatting() {
+        let info = catch_panic(|| { panic!("{}", Unprintable {}); }).unwrap_err();
+        assert_eq!(info.message(), "(another panic while formatting the message)");
+
+        // Another one can be caught after it.
+        assert_eq!(catch_panic(|| { panic!("a"); }).unwrap_err().message(), "a");
+    }
+
+    /// What the function prints to standard error, in a process of its own, which has to be aborted.
+    #[cfg(not(target_os = "wasi"))]
+    fn last_words(f: fn()) -> string::StringBuf {
+        use process::{Forked, Stdio};
+
+        let child = Forked::new().stderr(Stdio::Piped).spawn().unwrap();
+        if child.is_none() {
+            f();
+            process::exit(0);
+        }
+        let output = child.unwrap().wait_with_output().unwrap();
+        assert_eq!(output.status.signal(), Option::some(libc::SIGABRT));
+        output.stdout.free();
+        output.stderr
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_panic_while_printing() {
+        let output = last_words(|| { panic!("{}", Unprintable {}); });
+        defer output.free();
+        assert!(string::contains(output[..], "panic while printing the message of a panic, at "));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_set_hook() {
+        fn first(_info: &PanicInfo) { eprintln!("first"); }
+        fn second(info: &PanicInfo) { eprintln!("second: {}", info.message()); }
+
+        assert!(take_hook().is_none());
+        assert!(set_hook(first).is_none());
+        assert_eq!(set_hook(second).unwrap() as usize, first as fn(&PanicInfo) as usize);
+
+        // Not called if it is caught
+        assert!(catch_panic(|| { panic!("a"); }).is_err());
+
+        let output = last_words(|| { panic!("b"); });
+        defer output.free();
+        assert!(string::starts_with(output[..], "second: b\npanic at "));
+
+        assert!(take_hook().is_some());
+        let output = last_words(|| { panic!("c"); });
+        defer output.free();
+        assert!(string::starts_with(output[..], "panic at "));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_panic_in_hook() {
+        set_hook(|_info: &PanicInfo| {
+            // This one is caught,
+            assert_eq!(catch_panic(|| { panic!("a"); }).unwrap_err().message(), "a");
+            // and this one is not.
+            panic!("b");
+        });
+        let output = last_words(|| { panic!("c"); });
+        defer output.free();
+
+        let lines = string::split(output[..], "\n");
+        assert!(string::ends_with(lines.next().unwrap(), ": c"));
+        let line = lines.next().unwrap();
+        assert!(string::starts_with(line, "panic in the panic hook at "));
+        assert!(string::ends_with(line, ": b"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_hook_if_message_panics() {
+        set_hook(|info: &PanicInfo| { eprintln!("hook: {}", info.message()); });
+        let output = last_words(|| { panic!("{}", Unprintable {}); });
+        defer output.free();
+        assert!(string::starts_with(output[..], "hook: (another panic while formatting the message)\n"));
+        assert!(string::contains(output[..], "panic while printing the message of a panic, at "));
     }
 }

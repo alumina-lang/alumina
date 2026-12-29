@@ -99,22 +99,34 @@ println!("{}", u8::parse("300").is_none()); // true
 println!("{}", u16::parse("http").unwrap_or(80)); // 80
 ```
 
+`parse` needs the whole string to be a number. `parse_prefix` takes the one that it begins with, and returns the rest too:
+
+```rust
+let (size, unit) = f64::parse_prefix("1.5em").unwrap();
+println!("{} {}", size, unit); // 1.5 em
+```
+
 ## Align, pad and format numbers
 
 Each `{}` is replaced with the next value (`{0}` with the first one). How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
 
 ```rust
-use std::fmt::{debug, hex, pad_end, pad_with, precision, repeat, zero_pad};
+use std::fmt::{center, debug, hex, pad_end, pad_with, precision, repeat, scientific, zero_pad};
 
 println!("[{}]", 42.pad_with(6, ' ')); // [    42]
 println!("[{}]", "tea".pad_end(6, ' ')); // [tea   ]
+println!("[{}]", "tea".center(7, ' ')); // [  tea  ]
 println!("[{}]", 42.zero_pad(6)); // [000042]
 println!("[{}]", 255.hex()); // [ff]
+println!("[{}]", 255.hex().uppercase().with_prefix()); // [0xFF]
 println!("[{}]", 3.14159.precision(2)); // [3.14]
+println!("[{}]", 1234.5.scientific()); // [1.2345e3]
 println!("[{}]", "-".repeat(10)); // [----------]
 println!("{}", (1, "a").debug()); // (1, "a")
 println!("{{{}}}", 1); // {1}
 ```
+
+The lengths are in bytes, so text with other characters than ASCII is not aligned this way. `.debug().pretty()` writes each field and element on its own line.
 
 # Input and output
 
@@ -768,10 +780,10 @@ use std::thread::spawn;
 let numbers = [1, 2, 3, 4];
 let first = spawn(|&numbers| -> i32 { numbers[0] + numbers[1] });
 let second = spawn(|&numbers| -> i32 { numbers[2] + numbers[3] });
-println!("{}", first.join().unwrap() + second.join().unwrap()); // 10
+println!("{}", first.join() + second.join()); // 10
 ```
 
-`join` waits for the thread, and has what its function returned, or an error if it panicked. The variables that a thread uses have to be there until then.
+`join` waits for the thread, and has what its function returned. The variables that a thread uses have to be there until then. A panic in a thread ends the whole program, as one in `main` does.
 
 ## Change something from several threads
 
@@ -798,10 +810,28 @@ for i in 0..4 {
     }));
 }
 for thread in threads.iter_mut() {
-    thread.join().unwrap();
+    thread.join();
 }
 println!("{} {}", done.load(Ordering::Relaxed), results.len()); // 4 4
 ```
+
+## Initialize something when it is first needed
+
+```rust
+use std::collections::HashMap;
+use std::sync::Lazy;
+
+static planets: Lazy<HashMap<&[u8], i32>> = Lazy::new(|| -> HashMap<&[u8], i32> {
+    let map: HashMap<&[u8], i32> = HashMap::new();
+    map.insert("Earth", 3);
+    map.insert("Mars", 4);
+    map
+});
+
+println!("{}", planets.get_ref().get(&"Mars").unwrap()); // 4
+```
+
+The first thread that needs it makes it, and others that come meanwhile wait. This works without `--cfg threading` too.
 
 ## Send values between threads
 
@@ -818,12 +848,34 @@ let sender = spawn(|&channel| {
     }
     channel.close();
 });
-defer sender.join().unwrap();
+defer sender.join();
 
 for value in channel {
     println!("{}", value); // 1
 }
 ```
+
+## Limit how many threads do something at a time
+
+```rust
+use std::sync::Semaphore;
+use std::thread::{JoinHandle, spawn};
+
+let downloads = Semaphore::new(2);
+let threads: [JoinHandle<()>; 5];
+for i in 0usize..5 {
+    threads[i] = spawn(|&downloads| {
+        downloads.acquire(); // Waits if two others are here
+        defer downloads.release();
+        // ...
+    });
+}
+for thread in threads {
+    thread.join();
+}
+```
+
+`Barrier` lets threads wait for each other, and `WaitGroup` waits until a number of tasks are done. They are in [`std::sync`](https://docs.alumina-lang.net/std/sync), as is `Mutex`.
 
 ## Spread many small tasks over a few threads
 
