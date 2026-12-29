@@ -57,7 +57,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         with_size(buckets_for(capacity))
     }
 
-    /// Creates a hashmap with a specific number of buckets, or the next power of two.
+    /// Creates a hashmap with a specific number of buckets, or the next power of two (at least 8).
     ///
     /// Not all of them can be used. As [HashMap] uses amortized growth strategy, prefer to use
     /// [with_capacity] unless you want to strictly control the size of the underlying array.
@@ -66,13 +66,16 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         if size > 0 {
             buckets = GROUP;
             while buckets < size {
-                buckets *= 2;
+                buckets = twice(buckets);
             }
         }
         HashMap::<K, V, H> { _table: Table::new(buckets) }
     }
 
     /// Returns the number of elements that the map can have without reallocating.
+    ///
+    /// This is so if none are removed. Places of removed elements are not always used again, so
+    /// that an insertion can move all to a new table of the same size.
     ///
     /// ## Example
     /// ```
@@ -518,13 +521,16 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
             index = self._table.free_slot(hash);
         }
         self._table.occupy(index, hash);
-        *self._table.item(index) = (key, value);
+        self._table.put(index, (key, value));
         index
     }
 
     #[cold]
     #[inline(never)]
     fn _make_room(self: &mut HashMap<K, V, H>, additional: usize) {
+        if additional > usize::max_value() - self.len() {
+            capacity_overflow();
+        }
         let length = self.len() + additional;
         let capacity = self._table.capacity();
         self._resize(if length <= capacity - capacity / 4 {
@@ -553,7 +559,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
             let hash = hash_of::<K, H>(&item.unwrap().0);
             let index = other._table.free_slot(hash);
             other._table.occupy(index, hash);
-            *other._table.item(index) = *item.unwrap();
+            other._table.put(index, *item.unwrap());
         }
     }
 }
@@ -819,7 +825,8 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         }
         let item = *self._map._table.item(self._slot.index);
         self._map._table.erase(self._slot.index);
-        self._slot = self._map._find_slot(self._hash, &self._key);
+        // (This does not look at the key, which may have been freed.)
+        self._slot = Slot { index: self._map._table.free_slot(self._hash), found: false };
         Option::some(item)
     }
 
@@ -839,9 +846,22 @@ fn buckets_for(length: usize) -> usize {
     }
     let buckets = GROUP;
     while buckets - buckets / 8 < length {
-        buckets *= 2;
+        buckets = twice(buckets);
     }
     buckets
+}
+
+fn twice(buckets: usize) -> usize {
+    if buckets > usize::max_value() / 2 {
+        capacity_overflow();
+    }
+    buckets * 2
+}
+
+#[cold]
+#[inline(never)]
+fn capacity_overflow() -> ! {
+    panic!("the map is too large")
 }
 
 /// 8 control bytes, the first of which are the lowest bits.
@@ -918,8 +938,14 @@ impl Table<K, V> {
             table._items = slice::alloc::<(K, V)>(buckets).as_ptr();
         } else {
             // One allocation, with the control bytes after the items.
-            let for_ctrl = (buckets + GROUP + size_of::<(K, V)>() - 1) / size_of::<(K, V)>();
+            let for_ctrl = (buckets - 1 + GROUP) / size_of::<(K, V)>() + 1;
+            if buckets + for_ctrl > usize::max_value() / size_of::<(K, V)>() {
+                capacity_overflow();
+            }
             table._items = slice::alloc::<(K, V)>(buckets + for_ctrl).as_ptr();
+            if table._items == null {
+                panic!("out of memory");
+            }
             table._ctrl = (table._items + buckets) as &mut u8;
         }
         table.clear();
@@ -965,6 +991,13 @@ impl Table<K, V> {
     #[allow(zst_pointer_offset)]
     fn item(self: &Table<K, V>, index: usize) -> &mut (K, V) {
         self._items + index
+    }
+
+    #[inline]
+    fn put(self: &mut Table<K, V>, index: usize, item: (K, V)) {
+        when !typing::is_zero_sized::<(K, V)>() {
+            *self.item(index) = item;
+        }
     }
 
     #[inline]
@@ -1624,6 +1657,36 @@ mod tests {
         assert_eq!(map._table._items, ptr);
     }
 
+    fn check_insert_after_shrink(length: i32, replaced: i32) {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..length {
+            map.insert(i, i);
+        }
+        map.shrink_to_fit();
+        for i in 0..replaced {
+            map.remove(&i);
+            map.insert(i + length, i);
+        }
+        for i in 100..110 {
+            map.insert(i, i);
+        }
+        assert_eq!(map.len(), length as usize + 10);
+        for i in 100..110 {
+            assert_eq!(map.get(&i), Option::some(i));
+        }
+    }
+
+    #[test]
+    fn test_insert_after_shrink() {
+        // A table that was made as small as possible fills up with deleted entries.
+        for length in 1..6 {
+            for replaced in 0..20 {
+                check_insert_after_shrink(length, replaced);
+            }
+        }
+    }
+
     #[test]
     fn test_hashmap_shrink_to_fit() {
         let map: HashMap<i32, i32> = HashMap::new();
@@ -2055,5 +2118,56 @@ mod tests {
         copy.insert(100, 1);
         assert_eq!(copy.len(), 41);
         assert_eq!(copy.get(&7), Option::some(49u32));
+    }
+
+    #[test]
+    fn test_zero_sized_constant() {
+        use runtime::const_bake;
+
+        const SET: collections::HashSet<()> = {
+            let set: collections::HashSet<()> = collections::HashSet::new();
+            set.insert(());
+            set.const_bake!()
+        };
+        assert_eq!(SET.len(), 1);
+        assert!(SET.contains(&()));
+    }
+
+    #[test]
+    fn test_too_large() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        map.insert(1, 1);
+        test::assert_panics!(map.reserve(usize::max_value()));
+        test::assert_panics!(map.reserve(usize::max_value() / 2));
+        test::assert_panics!(HashMap::with_capacity::<i32, i32>(usize::max_value()));
+        test::assert_panics!(HashMap::with_size::<i32, i32>(usize::max_value()));
+        // (The number of buckets can be represented, that of bytes cannot.)
+        test::assert_panics!(HashMap::with_capacity::<u64, u64>(usize::max_value() / 16));
+        assert_eq!(map.get(&1), Option::some(1));
+    }
+
+    #[test]
+    fn test_entry_remove_with_freed_key() {
+        use string::StringBuf;
+
+        // Many, as only keys with the same tag are compared.
+        let map: HashMap<StringBuf, i32> = HashMap::new();
+        defer map.free_all();
+        for i in 0..1000 {
+            map.insert(fmt::format!("key {}", i).unwrap(), i);
+        }
+        for i in 0..500 {
+            let key = fmt::format!("key {}", i).unwrap();
+            let entry = map.entry(key);
+            assert!(entry.is_occupied());
+            key[..].fill('?');
+            key.free();
+            let (removed, value) = entry.remove().unwrap();
+            assert_eq!(value, i);
+            removed.free();
+            assert!(!entry.is_occupied());
+        }
+        assert_eq!(map.len(), 500);
     }
 }
