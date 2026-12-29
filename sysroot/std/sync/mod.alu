@@ -2,6 +2,9 @@
 
 use std::builtins::{Primitive, ZeroSized, Integer};
 
+use counting::{Barrier, Semaphore, WaitGroup};
+use lazy::{Lazy, OnceCell};
+
 /// Memory ordering
 ///
 /// Follows C++ memory model ([see here](https://en.cppreference.com/w/c/atomic/memory_order)).
@@ -534,6 +537,74 @@ impl Mutex {
             0 => true,
             libc::EBUSY => false,
             _ => panic!("pthread_mutex_trylock failed: {}", Error::from_errno_custom(ret))
+        }
+    }
+
+    /// Acquires a mutex, blocking the current thread for some time at most.
+    ///
+    /// Returns `true` if the mutex was acquired, `false` if it still was not when the time was over.
+    ///
+    /// On macOS, where the system has no function for this, the thread looks whether the mutex is free every
+    /// now and then, at least every millisecond. If other threads use it all the time, they are more likely
+    /// to get it. With musl, it can take longer if the system's clock is set back meanwhile. With glibc, this
+    /// needs version 2.30.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::sync::Mutex;
+    /// use std::time::Duration;
+    ///
+    /// let mutex = Mutex::new();
+    /// assert!(mutex.lock_timeout(Duration::from_millis(10)));
+    /// // It is locked now.
+    /// assert!(!mutex.lock_timeout(Duration::from_millis(10)));
+    /// mutex.unlock();
+    /// ```
+    fn lock_timeout(self: &mut Mutex, timeout: time::Duration) -> bool {
+        use time::{Duration, Instant};
+
+        if self.try_lock() {
+            return true;
+        }
+
+        let deadline = futex::deadline(timeout).unwrap();
+        #[cfg(target_os = "macos")]
+        let pause = Duration::from_micros(10);
+        loop {
+            let left = deadline.duration_since(&Instant::now());
+            if left <= Duration::zero() {
+                return false;
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                thread::sleep(cmp::min(pause, left));
+                pause = cmp::min(pause.add(&pause), Duration::from_millis(1));
+                if self.try_lock() {
+                    return true;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // The point in time is one of the system's clock, except in glibc, which has a function for
+                // others. If it is set forward, the rest of the time is left. If it is set back, musl waits
+                // for longer if it has to look again (after a signal, or if another thread was faster).
+                #[cfg(target_env = "gnu")]
+                let ret = internal::pthread_mutex_clocklock(&self.inner, libc::CLOCK_MONOTONIC, &deadline.spec);
+                #[cfg(not(target_env = "gnu"))]
+                let ret = {
+                    let end = time::unix_time().add(&left);
+                    libc::pthread_mutex_timedlock(&self.inner, &libc::timespec {
+                        tv_sec: util::cast(end.secs),
+                        tv_nsec: util::cast(end.nanos)
+                    })
+                };
+                switch ret {
+                    0 => return true,
+                    libc::ETIMEDOUT => {}
+                    _ => panic!("pthread_mutex_timedlock failed: {}", Error::from_errno_custom(ret))
+                }
+            }
         }
     }
 
@@ -1124,6 +1195,14 @@ impl Oneshot<T> {
 
 #[docs(no_index)]
 mod internal {
+    // (Not in `libc`'s bindings. glibc has it since version 2.30.)
+    #[cfg(target_env = "gnu")]
+    extern "C" fn pthread_mutex_clocklock(
+        mutex: &mut libc::pthread_mutex_t,
+        clock: libc::clockid_t,
+        deadline: &libc::timespec
+    ) -> libc::c_int;
+
     const INCOMPLETE: i32 = 0;
     const RUNNING: i32 = 1;
     const RUNNING_WITH_WAITERS: i32 = 2;
@@ -1259,6 +1338,57 @@ mod tests {
         a.unlock();
         assert_eq!(a.try_lock(), true);
         a.unlock();
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_mutex_timeout() {
+        use time::Instant;
+
+        let mutex = Mutex::new();
+        assert!(mutex.lock_timeout(Duration::from_secs(-1)));
+        assert!(!mutex.lock_timeout(Duration::from_secs(-1)));
+        assert!(!mutex.lock_timeout(Duration::zero()));
+
+        let start = Instant::now();
+        assert!(!mutex.lock_timeout(Duration::from_millis(30)));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        // It gets it when it is free.
+        let t = thread::spawn(|&mutex| -> bool {
+            let is_locked = mutex.lock_timeout(Duration::from_secs(i64::max_value()));
+            if is_locked { mutex.unlock(); }
+            is_locked
+        });
+        thread::sleep(Duration::from_millis(10));
+        mutex.unlock();
+        assert!(t.join());
+        assert!(mutex.try_lock());
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_mutex_timeout_many() {
+        let mutex = Mutex::new();
+        let count = 0;
+        let locked = Atomic::new(0);
+        let threads: [thread::JoinHandle<()>; 6];
+        for i in 0usize..threads.len() {
+            threads[i] = thread::spawn(|=i, &mutex, &count, &locked| {
+                for _ in 0..1000 {
+                    if i < 3 {
+                        mutex.lock();
+                    } else if !mutex.lock_timeout(Duration::from_micros(50)) {
+                        continue;
+                    }
+                    count += 1;
+                    mutex.unlock();
+                    locked.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for t in threads { t.join(); }
+        assert_eq!(count, locked.load(Ordering::Relaxed));
     }
 
     #[cfg(threading)]

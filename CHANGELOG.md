@@ -49,6 +49,7 @@ If you have used `alumina-boot`:
 - Detaching a thread that has already ended frees all of it, and `spawn_detached` does not write to memory of a thread that has.
 - Setting the system's clock does not change how long `CondVar::wait_timeout` (and `recv_timeout` and `send_timeout` of channels) waits, and `sync::compiler_fence` is not an instruction anymore.
 - `Event`, `Oneshot` and `Once` are a single word in memory that threads sleep on. Threads that Alumina did not create can wait for them too, `Event::set` does not use memory of a thread that has ended, and `Once` works in programs without threads.
+- New in `std::sync`: `Lazy`, a value that is made when it is first needed, and `OnceCell`, a place for one that is set once; `Semaphore`, `WaitGroup` and `Barrier`; `Mutex::lock_timeout`. In `std::thread`: `Builder::name` and `Thread::name`, and `available_parallelism`.
 - Programs need macOS 14.4 or newer, which is also what they are linked for if `MACOSX_DEPLOYMENT_TARGET` is older.
 - `Channel` and `ThreadPool::bounded` do not get stuck when several threads wait.
 - A coroutine keeps its arguments when the first `send` has a value, does not run if it is closed before it was started, and can receive and yield values of more than 1 KB.
