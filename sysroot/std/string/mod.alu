@@ -1105,7 +1105,8 @@ fn parse_integer_prefix<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<(T
         if result > (if negative { max + 1 } else { max }) {
             return Option::none();
         }
-        if negative { -(result as T) } else { result as T }
+        // (The smallest number is not the negative of another one.)
+        if negative { (~result).wrapping_add(1) as T } else { result as T }
     } else {
         result
     };
@@ -1304,6 +1305,18 @@ mod tests {
         check(parse_float_prefix::<f32>("0x10"), 0.0f32, "x10");
         assert!(parse_float_prefix::<f64>("inf").is_none());
         assert!(parse_float_prefix::<f64>(".e1").is_none());
+    }
+
+    // (alumina-boot cannot parse integers in constants.)
+    #[test]
+    #[cfg(not(boot))]
+    fn test_parse_integer_in_constant() {
+        const SMALLEST: Option<i8> = i8::parse("-128");
+        const NEGATIVE: Option<i64> = i64::parse("-17");
+        const TOO_SMALL: Option<i8> = i8::parse("-129");
+        assert_eq!(SMALLEST, Option::some(i8::min_value()));
+        assert_eq!(NEGATIVE, Option::some(-17i64));
+        assert_eq!(TOO_SMALL, Option::none());
     }
 
     #[test]

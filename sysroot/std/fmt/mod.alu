@@ -211,7 +211,8 @@ impl SliceFormatter {
         if self.buf_pos + buf.len() > self.buf.len() {
             return Result::err(Error::new());
         }
-        buf.copy_to(&self.buf[self.buf_pos]);
+        // (If it is full, there is no element at `buf_pos`, but an empty string still fits.)
+        buf.copy_to(self.buf[self.buf_pos..].as_ptr());
         self.buf_pos += buf.len();
 
         Result::ok(())
@@ -1140,6 +1141,8 @@ mod internal {
 /// // Each field on its own line, indented by 4 spaces
 /// println!("{}", Point { x: 1, y: 2 }.debug().pretty());
 /// ```
+///
+/// What a [DebugFormattable] type writes itself is the same with `pretty`.
 fn debug<T>(value: T) -> internal::DebugAdapter<T> {
     internal::DebugAdapter { _value: value, _pretty: false }
 }
@@ -1327,6 +1330,25 @@ mod tests {
         assert_eq!(fmt!("{1} {0}", "hello", "world"), "world hello");
         assert_eq!(fmt!("{1} {0} {} {}", "hello", "world"), "world hello hello world");
         assert_eq!(fmt!("{} {1} {0} {}", "hello", "world"), "hello world hello world");
+    }
+
+    #[test]
+    fn test_format_full_buffer() {
+        let buf: [u8; 5];
+        assert_eq!(format_in!(&buf, "hello{}", "").unwrap(), "hello");
+        assert_eq!(format_in!(&buf, "hell{}", 1.hex()).unwrap(), "hell1");
+        assert!(format_in!(&buf, "hello{}", 1.hex()).is_err());
+        assert!(format_in!(&buf, "hel{}", 1.0.scientific().precision(2)).is_err());
+        assert_eq!(format_in!(buf[..0], "{}", "").unwrap(), "");
+
+        // Padding first tries a buffer of 32 bytes.
+        struct Id { value: i32 }
+        impl Id {
+            fn fmt<F: Formatter<F>>(self: &Id, f: &mut F) -> Result {
+                write!(f, "identifier of this object is: 0x{}", self.value.hex())
+            }
+        }
+        assert_eq!(fmt!("{}", Id { value: 255 }.pad_end(36, '.')), "identifier of this object is: 0xff..");
     }
 
     #[test]
