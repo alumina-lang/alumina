@@ -40,7 +40,7 @@ fn resolve_type(self: &mut Mono, ty: &Ty) -> &IrTy {
                 let value = outcome.value.and_then(|v: ConstValue| -> Option<u64> { v.as_u64() });
                 if value.is_none() && self.ctx.diag.errors_found == errors_before {
                     self.report_const_outcome(outcome, ty.typeof_expr().span,
-                        Option::some("a `Vector`, or `std::mem::slice::alloc::<T>(n)`, can have a length that is only known at run time"));
+                        Option::some("for a length that is only known at run time, use a `Vector` or `std::mem::slice::alloc::<T>(n)`"));
                 }
                 value.unwrap_or(0) as usize
             } else {
@@ -247,7 +247,7 @@ fn check_dyn_protocol(self: &mut Mono, proto: &IrTy) -> bool {
             self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(self.type_span,
                 "builtin protocols cannot be used with `dyn`"),
                 if def.name == "Callable" {
-                    Option::some("use a pointer to a function, `fn(i32) -> i32`, or for one that captures variables, a protocol of your own with a method for the call")
+                    Option::some("use a function pointer, e.g. `fn(i32) -> i32`; if the function captures variables, declare a protocol with a method for the call")
                 } else {
                     Option::none()
                 });
@@ -510,7 +510,7 @@ fn resolve_named_type(self: &mut Mono, item_ref: ItemRef, type_args: &[&IrTy]) -
         } else if self.alias_depth <= MAX_ALIAS_DEPTH {
             result = self.resolve_type(alias.target);
         } else {
-            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(alias.span, "the type alias is defined by itself"));
+            self.emit_diag(diagnostics::CodeDiagnostic::generic_error(alias.span, "the type alias refers to itself"));
             self.ctx.diag.stopped = true;
         }
         self.alias_depth -= 1;
@@ -928,7 +928,7 @@ fn mono_enum(self: &mut Mono, def: &EnumDef) -> &IrTy {
                         }
                     }
                     self.emit_diag(diagnostics::CodeDiagnostic::generic_error(val_expr.span,
-                        std::fmt::format!("duplicate enum value (also of `{}`)", other).unwrap().as_slice()));
+                        std::fmt::format!("duplicate enum value (already used by `{}`)", other).unwrap().as_slice()));
                 }
                 variants[i].value = v;
             } else {
@@ -998,7 +998,7 @@ fn resolve_type_list(self: &mut Mono, tys: &[&Ty]) -> &[&IrTy] {
                 let name = self.ir_type_name(spread);
                 self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
                     Span::empty(),
-                    std::fmt::format!("`{}...`: only tuples can be spread", name).unwrap().as_slice(),
+                    std::fmt::format!("cannot expand `{}` with `...`, which requires a tuple", name).unwrap().as_slice(),
                 ));
             }
         }
@@ -1054,7 +1054,7 @@ fn check_layout_is_known(m: &mut Mono, ty: &IrTy, span: Span) {
     for incomplete in m.ctx.structs_in_progress {
         if contains_by_value(ty, incomplete, 0) {
             m.emit_diag(diagnostics::CodeDiagnostic::generic_error(m.ctx.use_in_program(span),
-                std::fmt::format!("the size of `{}` is needed to define it", m.ir_type_name(incomplete)).unwrap().as_slice()));
+                std::fmt::format!("the definition of `{}` depends on its own size", m.ir_type_name(incomplete)).unwrap().as_slice()));
             return;
         }
     }

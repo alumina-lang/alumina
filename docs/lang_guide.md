@@ -1,6 +1,6 @@
 # Alumina language guide <!-- omit from toc -->
 
-New to Alumina? [Getting started](./getting_started.md) goes through installing the compiler and writing a first program.
+If you are new to Alumina, see [Getting started](./getting_started.md) for how to install the compiler and write a first program.
 
 This is a short guide of the notable features of the Alumina programming language. It is not a complete reference, but it should be enough to get you started. See also the [standard library documentation](https://docs.alumina-lang.net) and the examples in the [examples folder](../examples/).
 
@@ -20,6 +20,7 @@ With regards to syntax, the language is very similar to Rust and in terms of sem
   - [Generic statics and constants](#generic-statics-and-constants)
   - [Thread-local statics](#thread-local-statics)
 - [Types](#types)
+  - [Numbers](#numbers)
   - [Fixed-size arrays](#fixed-size-arrays)
   - [Tuples](#tuples)
   - [Type aliases](#type-aliases)
@@ -31,6 +32,7 @@ With regards to syntax, the language is very similar to Rust and in terms of sem
   - [What about strings?](#what-about-strings)
   - [Zero-sized types](#zero-sized-types)
     - [Layout implications of zero-sized types](#layout-implications-of-zero-sized-types)
+    - [References to zero-sized values](#references-to-zero-sized-values)
 - [Macros](#macros)
 - [Statements and expressions](#statements-and-expressions)
   - [Variables](#variables)
@@ -87,7 +89,11 @@ mod demo {
 }
 ```
 
-There is a convention that the directory structure follows the module structure, for example the above example could equivalently be split into multiple files. The compiler does not enforce this: a file is a module of the same name, unless it is given another path on the command line (`aluminac math.alu math::regular=math/regular.alu math::indiana=math/indiana.alu demo.alu`).
+There is a convention that the directory structure follows the module structure, for example the above example could equivalently be split into multiple files. The compiler does not enforce this and any file can represent a module at any location. By default, the module has the same name as the file. To use a different module path, specify it on the command line:
+
+```bash
+aluminac math.alu math::regular=math/regular.alu math::indiana=math/indiana.alu demo.alu
+```
 
 ```
 .
@@ -203,11 +209,15 @@ mod foo {
 
 There are a small number of items from the standard library that are available in every module, such as `Option` and `assert`. See [std::prelude](https://docs.alumina-lang.net/std/prelude) for the full list. If they are shadowed by a local definition, they are still accessible using the fully qualified path (e.g. `::assert`)
 
-A path that starts with `::` starts at the root module, whatever has the same name nearby: `use ::json::json;` imports the struct `json` from the module `json`.
+Items that are not in the prelude, such as `std::debug_assert!`, must be imported or referred to with a qualified path.
 
-Others, such as `std::debug_assert!`, which only checks in debug mode, have to be imported, or written with their path.
+A path that starts with `::` is resolved from the root module. This is useful when a local name shadows a top-level module, e.g. `use ::json::json;` imports the item `json` from the top-level module `json`.
 
-`use` imports an item by its name (`use math::regular::PI;`), possibly giving it another one (`as`). `use math::*;` imports all items of a module, and what the module imports itself. What a module or a block declares or imports by name comes before what it imports with `*`.
+There are several forms of the `use` declaration:
+
+- `use math::regular::PI;` imports a single item.
+- `use math::regular::PI as REGULAR_PI;` imports an item under a different name.
+- `use math::*;` (star import) imports all items in a module, including the items that the module itself imports. Items that are declared or imported by name take precedence over star imports in the same scope.
 
 # Functions
 
@@ -223,7 +233,7 @@ fn print() {
 }
 ```
 
-The entrypoint to the program is the `main` function, which is in one of the files, outside of any `mod { ... }`. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code), or a `Result`, whose error is printed and gives the exit code 1 (and whose value, if it is an integer, is the exit code otherwise). The following examples are all valid:
+The entrypoint to the program is the `main` function, which must be declared at the top level of one of the source files, not in a nested `mod` block. Main function can optionally accept a single argument of type `&[&[u8]]` (program arguments) and return an `i32` (exit code) or a `Result`. If `main` returns an error, the program prints the error and exits with exit code 1. If it returns `Result::ok` with an integer value, the value is the exit code. The following examples are all valid:
 
 ```rust
 fn main() {
@@ -264,7 +274,7 @@ fn add<T>(x: T, y: T) -> T {
 
 The body of generic function is not type-checked until the function is monomorphized with concrete types as arguments. See [protocols and mixins](#protocols-and-mixins) for a way to constrain the type arguments to only ones meaningful for the function.
 
-The type arguments follow from the arguments and from what the result is used for, or are given with `::<...>`. With `aluminac`, they also follow from the protocols that others have to match:
+Type arguments are inferred from the function arguments and the expected return type, or can be specified explicitly with `::<...>`. `aluminac` can also infer them from protocol bounds. `alumina-boot` does not support this.
 
 ```rust
 use std::iter::Iterator;
@@ -300,7 +310,9 @@ fn main() {
 }
 ```
 
-If the function is generic, they can use its parameters. Types and constants that do are different ones for each instance of the function (`alumina-boot` supports this only for functions and protocols, not for the fields of types), but there is only one of each `static`:
+If the enclosing function is generic, the nested items can use its type parameters. Nested types and constants that use them are monomorphized separately for each instance of the enclosing function. Nested statics are not: all instances of the function share a single copy.
+
+`alumina-boot` supports this only for nested functions and protocols, but not for the fields of nested types.
 
 ```rust
 fn swapped<A, B>(a: A, b: B) -> usize {
@@ -349,14 +361,14 @@ int main() {
 }
 ```
 
-The library is compiled to an object file, and linked into the program by the C compiler (with `-lm`, which the standard library needs):
+Compile the library to an object file, and link it with the C compiler. The standard library depends on the C math library, so `-lm` is required:
 
 ```bash
 aluminac lib.alu -c -o lib.o
 cc main.c lib.o -lm -o main
 ```
 
-`extern "C"` alone does not export a function that has a body. It has the C calling convention, for a pointer to it that C is given, but no name that C could call it by, so there can be several of the same name.
+An `extern "C"` function with a body uses the C calling convention, so a pointer to it can be passed to C code, but it is not exported. Its name is mangled, so several modules can define `extern "C"` functions with the same name. To call the function from C by name, add the `#[export]` attribute.
 
 Similarly, Alumina can use foreign functions with the `extern "ABI"` syntax. Only C ABI with standard calling convention for the target platform is supported at the moment.
 
@@ -381,9 +393,11 @@ cc -c lib.c -o lib.o
 aluminac main.alu --link-args lib.o -o main
 ```
 
-`--link-args` has anything else that the linker needs, such as libraries (`--link-args "-lsqlite3"`).
+Use `--link-args` to pass additional arguments to the linker, e.g. `--link-args "-lsqlite3"` to link a library.
 
-A function that C should call is passed as it is, and declared with `extern "C"` too. `...` stands for any further arguments of a C function (Alumina's own functions cannot have them; see [macros](#macros)). What went wrong in the C library is in `errno`, which `io::Error::from_errno` makes an error of:
+- **Callbacks:** to pass an Alumina function to C, declare it with `extern "C"`, and use its name as a function pointer.
+- **Variadic functions:** foreign functions can be declared as variadic with `...`. Functions defined in Alumina cannot be variadic, but [macros](#macros) can.
+- **Error codes:** use `io::Error::from_errno` to convert the value of `errno` to an `io::Error`.
 
 ```rust
 use std::ffi::c_str;
@@ -409,7 +423,7 @@ fn main() {
 }
 ```
 
-An anonymous function that captures variables is not a pointer to a function, but many C functions also take a `void *` that they give to the callback. With it, a function in a generic function can call any anonymous function (`alumina-boot` does not support this):
+[Closures](#anonymous-functions-and-closures) cannot be coerced to function pointers. However, many C functions that take a callback also take a `void *` argument that is passed to the callback. This can be used to pass a pointer to the closure to a trampoline function, which is nested in a generic function, so that it can use the type of the closure. `alumina-boot` does not support this.
 
 ```rust
 use libc::{c_int, c_void};
@@ -434,21 +448,21 @@ fn main() {
 }
 ```
 
-The anonymous function has to be there for as long as C calls it: here it is a parameter of `for_each`.
+The closure must remain valid for as long as the foreign code can call it. In this example, the closure is a parameter of `for_each`, so it is valid until `for_each` returns.
 
-The fields of structs and unions have the same layout as in C.
+Structs and unions have the same layout as in C.
 
-Usual things in C headers, and what they are in Alumina:
+The following table shows the Alumina equivalents of common C declarations:
 
 | C | Alumina |
 | --- | --- |
-| `typedef struct db db;` (only used by pointer) | `struct db {}` and `&mut db` |
+| `typedef struct db db;` (opaque type) | `struct db {}` and `&mut db` |
 | `int open(const char *name, db **out);` | `extern "C" fn open(name: &c_char, out: &mut &mut db) -> c_int;` |
 | `void (*callback)(int, void *)` | `callback: fn(c_int, &mut c_void)` |
 | `(void *)-1` | `-1isize as usize as &mut c_void` |
-| `NULL` | `null` (`null as fn(c_int)` for a pointer to a function) |
+| `NULL` | `null`, or `null as fn(c_int)` for a function pointer |
 
-An argument that the function writes to is a pointer to a variable, which does not need a value before:
+For output parameters, pass a pointer to a variable. The variable does not need to be initialized:
 
 ```rust
 use libc::{c_char, c_int, c_long};
@@ -494,15 +508,17 @@ fn main() {
 }
 ```
 
-Programs that use coroutines are compiled with `--cfg coroutines`, which links the runtime support for them.
+Programs that use coroutines must be compiled with `--cfg coroutines`, which also links the runtime support library.
 
 Coroutines allocate memory on the heap to store the state of the coroutine and need to be freed when they are no longer needed. See [Coroutine](https://docs.alumina-lang.net/std/runtime/Coroutine.html) for more details.
 
 ### Implementation details
 
-Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. It comes with the standard library, and `aluminac` compiles and links it. The stack size of a coroutine is fixed at 56 KB (and 16 times the size of its arguments and of what it receives and yields, if that is more than 1 KB).
+Coroutines are currently implemented as stackful coroutines, using the [minicoro](https://github.com/edubart/minicoro) library. The library is included with the standard library, and `aluminac` compiles and links it automatically.
 
-The first `send` only starts the coroutine: there is no `yield` yet that would receive the value, so it is dropped. A coroutine that is closed before it was started does not run at all.
+The stack of a coroutine has a fixed size, which is 56 KB by default. If the arguments together with a received value, or a yielded value, are larger than 1 KB, the stack is enlarged by 16 times the combined size of the arguments, the received value, and the yielded value.
+
+The first call to `send` starts the coroutine. The value passed to it is discarded, because there is no suspended `yield` expression to receive it. If a coroutine is closed before it is started, its body is not executed.
 
 For CPU-bound code, coroutines that context-switch often are roughly an order of magnitude slower than hand-crafted iterators, but they can be significantly faster than using an external thread (which offers similar ergonomics). The following table shows the results of a simple benchmark that calculates the sum of 10 million random numbers with a fixed seed (numbers are generated in the iterator/coroutine/thread, and summed outside of it).
 
@@ -520,7 +536,7 @@ For CPU-bound code, coroutines that context-switch often are roughly an order of
 - `#[cold]` marks the function as unlikely to be called. Any branch that leads to the function call is marked as unlikely to be taken. Usually used on error handling functions to optimize for the happy path with regards to branch prediction.
 - `#[link_name("name")]` allows to specify the name of the function in the generated object file. This is useful for linking to C libraries that use non-standard naming conventions.
 - `#[location("file/name.alu", line)]` allows to override the location of the function in the debug information and compile errors. This is useful for functions that are generated by macros or other code generation tools.
-- `#[track_caller]` makes `file!()`, `line!()` and `column!()` in the function those of its call, so that a `panic!` or `assert!` in it names the line that called it. This is what `Option::unwrap` and `Vector`'s methods use. If the function is called by another one with the attribute, it is the call of that one. Called through a function pointer or a `&dyn`, it has its own location. The attribute does nothing for functions that are called from outside (`extern "C"`, `#[export]`, `#[link_name("...")]`, `#[static_ctor]`), for coroutines, and with `alumina-boot`.
+- `#[track_caller]` makes `file!()`, `line!()`, and `column!()` in the function body evaluate to the source location of the caller, so panics and failed assertions are reported at the call site. The standard library uses it for functions such as `Option::unwrap`. If the caller also has the attribute, the location is propagated from its own caller. If the function is called through a function pointer or a `dyn` pointer, the location is that of the function itself. The attribute has no effect on coroutines, on functions with `extern "C"`, `#[export]`, `#[link_name("...")]`, or `#[static_ctor]`, and when compiling with `alumina-boot`.
 
     ```rust
     use std::line;
@@ -569,7 +585,7 @@ const QUUX: usize = (1 + BAR) as usize;
 let arr: [u32; QUUX];
 ```
 
-A constant is evaluated where it is used. One that is called `_` is always evaluated, and there can be any number of them, which is a way to check something at compile time:
+Constants are only evaluated if they are used. Constants named `_` are an exception: they are always evaluated, and can be declared multiple times in the same scope. This is useful for compile-time assertions:
 
 ```rust
 struct Header { magic: u32, size: u32 }
@@ -599,7 +615,7 @@ Constant evaluation supports many of the language features, including variable a
   };
   ```
 - converting between pointers and integers
-- all operations[^1] that would cause undefined behavior at runtime (out of bounds array access, division by zero, reaching `std::unreachable()`, etc.), and overflow of signed integers, which [wraps around](#numbers) at runtime
+- all operations[^1] that would cause undefined behavior at runtime (out of bounds array access, division by zero, reaching `std::unreachable()`, etc.)
   - uninitialized memory is not forbidden - a constant is allowed e.g. to evaluate to a struct with an uninitialized field, but if the uninitialized value is used for computation during constant evaluation itself, this will result in a compile-time error.
     ```rust
     struct Maybe<T> { just: bool, val: T }
@@ -615,10 +631,11 @@ Constant evaluation supports many of the language features, including variable a
         x + 1 // but this is not
     };
     ```
+- signed integer overflow, even though it [wraps around](#numbers) at runtime
 
 Call to `std::runtime::in_const_context` function evaluates to `true` during constant evaluation and `false` during code generation. This can be used to make functions const-compatible (e.g. by using an implementation not relying on foreign functions).
 
-There are limits on how complex a constant expression can be. The compiler will reject constant expressions that are too complex to evaluate at compile time. The default limits are 10000000 steps and a maximum recursion depth of 100 per constant expression. These can be overridden with `-Z const-eval-max-iterations=N` and `-Z const-eval-max-depth=N` compiler flags or via the `ALUMINA_OPTIONS` environment variable, which has such options separated by spaces (e.g. `ALUMINA_OPTIONS="const-eval-max-iterations=50000000"`).
+There are limits on how complex a constant expression can be. The compiler will reject constant expressions that are too complex to evaluate at compile time. The default limits are 10000000 steps and a maximum recursion depth of 100 per constant expression. These can be overridden with `-Z const-eval-max-iterations=N` and `-Z const-eval-max-depth=N` compiler flags or via the `ALUMINA_OPTIONS` environment variable (e.g. `ALUMINA_OPTIONS="const-eval-max-iterations=50000000"`). Multiple options in `ALUMINA_OPTIONS` are separated by spaces.
 
 [^1]: If you can produce UB during const-eval, please file a bug.
 
@@ -826,7 +843,7 @@ let a: foo; // a is zero-sized. This is valid, but not at all useful.
 
 ## Numbers
 
-The type of a number follows from what it is used for. If nothing tells, it is an `i32`, or an `f64` if it has a decimal point. A suffix says which one it is: `1u8`, `0usize`, `1.5f32`.
+The type of a numeric literal is inferred from the context. If it cannot be inferred, it defaults to `i32`, or to `f64` if the literal has a decimal point. The type can be specified explicitly with a suffix, e.g. `1u8`, `0usize`, `1.5f32`.
 
 ```rust
 let a: u8 = 1; // u8
@@ -836,7 +853,7 @@ let c = 1usize; // usize
 assert_eq!(b as usize, c); // there are no implicit conversions
 ```
 
-With `aluminac`, a variable without a type that is used as an index is a `usize`:
+In `aluminac`, if a variable is initialized with an integer literal without a type and is used as an index, its type is inferred as `usize`:
 
 ```rust
 let values = [1, 2, 3];
@@ -847,7 +864,10 @@ while i < values.len() {
 }
 ```
 
-`as` converts between them. An integer that does not fit loses its upper bits, a floating point number loses its fraction and becomes the nearest number there is in the type (and NaN 0):
+Use `as` to convert between numeric types. If the value cannot be represented in the target type:
+
+- **Integer to integer:** the value is truncated to the lower bits.
+- **Floating point to integer:** the value is rounded towards zero, and saturates at the limits of the target type. NaN is converted to 0.
 
 ```rust
 assert_eq!(300 as u8, 44);
@@ -858,11 +878,13 @@ const TOO_LARGE: u8 = 300.5 as u8;
 assert_eq!(TOO_LARGE, 255);
 ```
 
-Arithmetic wraps around when the result does not fit, also with signed integers. Methods such as [`wrapping_add`, `checked_add` and `saturating_add`](https://docs.alumina-lang.net/std/builtins/i32.html) say what is meant. (With `alumina-boot`, overflow of signed integers and floating point numbers that do not fit are undefined at run time, as they are in C.)
+Integer overflow wraps around, for both signed and unsigned integers. To make the intended behavior explicit, use methods such as [`wrapping_add`, `checked_add`, and `saturating_add`](https://docs.alumina-lang.net/std/builtins/i32.html). Signed integer overflow in constants is a compile-time error.
 
-As in Rust, and unlike in C, `&`, `^` and `|` come before comparisons: `flags & MASK == 0` is `(flags & MASK) == 0`.
+Integer division by zero, and shifts by an amount that is greater than or equal to the bit width of the integer, are undefined behavior. In debug mode they panic, and in constants they are compile-time errors.
 
-Dividing by zero and shifting by at least the number of bits panic in debug mode. In constants they are errors, and so is overflow of signed integers.
+With `alumina-boot`, signed integer overflow and out-of-range conversions from floating point numbers to integers are undefined behavior at runtime, as in C.
+
+As in Rust, and unlike in C, the bitwise operators `&`, `^`, and `|` have higher precedence than comparisons: `flags & MASK == 0` is parsed as `(flags & MASK) == 0`.
 
 ## Fixed-size arrays
 
@@ -872,7 +894,7 @@ let b: [i32; 0] = [];
 let b: [(); 2] = [(), ()];
 ```
 
-There is no short form for an array with the same value many times. Declare it without a value, and fill it:
+There is no shorthand syntax for an array with all elements set to the same value. Declare the array without an initializer, and fill it:
 
 ```rust
 let a: [u8; 1024];
@@ -993,7 +1015,7 @@ enum Color {
 
 Enum members can optionally have associated values. They must be constant expressions (see [Constants](#constants)) of an integer type. The underlying type of the enum is determined by the value of the first member and defaults to `i32` if no values are specified.
 
-The members without a value are numbered from 0 among themselves, skipping the values that others have. Unlike in C, they do not go on from the member before, so an enum with numbers that matter should give all of them:
+Members without an explicit value are assigned consecutive values starting from 0, skipping the values that are explicitly assigned to other members. Unlike in C, numbering does not continue from the value of the previous member. If the underlying values are significant, specify all of them explicitly:
 
 ```rust
 enum Status {
@@ -1142,7 +1164,7 @@ let e = t[0]; // 1
 let s = t[1..3]; // [2, 3]
 ```
 
-In debug builds (`--debug`, or with `--cfg bounds_checks`), an index that is out of bounds is a panic, for arrays as well as slices. Otherwise it is undefined behavior. The same goes for integer division by zero, and for shifts by as many bits as the integer has or more (with `--debug`).
+Indexing an array or a slice out of bounds is undefined behavior. In debug mode (`--debug`), or if bounds checks are enabled separately with `--cfg bounds_checks`, it panics instead.
 
 The syntax for slices (`&[T]`) implies that it is a kind of pointer to some `[T]` type. Unlike Rust, this is **NOT** the case in Alumina and `[T]` is simply invalid syntax. Under the hood slices are [just a struct](https://docs.alumina-lang.net/std/mem/slice.html) with a pointer to the first element and a length. They are commonly passed around by value, as they already contain a pointer inside.
 
@@ -1160,7 +1182,7 @@ v[0] = v[4];
 
 Alumina does not have a native string type. String literals in the source code are converted to const slices of bytes (`&[u8]`). They are not guaranteed to be zero-terminated. See [`ffi` module](https://docs.alumina-lang.net/std/ffi/) for utilities needed when interacting with C APIs.
 
-In a literal, `\n`, `\r`, `\t`, `\0`, `\\`, `\"` and `\'` have their usual meaning, and `\x41` is any byte. A literal ends on the line where it starts. [`std::concat!`](https://docs.alumina-lang.net/std/concat.html) joins several into one, and [`std::include_bytes!`](https://docs.alumina-lang.net/std/include_bytes.html) is the content of a file, when the program is compiled:
+The supported escape sequences are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, and `\xNN` for an arbitrary byte, where `NN` are two hexadecimal digits. String literals cannot span multiple lines. Use [`std::concat!`](https://docs.alumina-lang.net/std/concat.html) to concatenate literals at compile time, and [`std::include_bytes!`](https://docs.alumina-lang.net/std/include_bytes.html) to embed the contents of a file.
 
 ```rust
 use std::concat;
@@ -1172,7 +1194,7 @@ const USAGE: &[u8] = concat!(
 assert_eq!(USAGE.len(), 41);
 ```
 
-A character in single quotes, such as `'a'` or `'\n'`, is a `u8`.
+Character literals, such as `'a'` or `'\n'`, have the type `u8`.
 
 [Standard string functions](https://docs.alumina-lang.net/std/string) are generally not Unicode-aware, unless explicitly marked as such. However, if the source code contains non-ASCII characters in string literals, they will be represented as UTF-8 bytes. String literals are not required to be valid UTF-8 (such strings have to use character escapes though, as the source code itself has to be valid UTF-8).
 
@@ -1240,9 +1262,12 @@ assert_eq!(align_of::<S2>(), 8);
 
 ### References to zero-sized values
 
-A zero-sized field or element is not stored, but it has a place in the struct, tuple, union or array that it is in, and a reference points there. Similarly, `&*p` is `p`, and a reference to a zero-sized `extern` static has the address of the linker's symbol.
+Zero-sized values do not occupy any memory, but it is still possible to take a reference to them. The address depends on the kind of the value:
 
-Variables, parameters, constants, statics and temporary values of zero-sized types are not anywhere. The address of a reference to one is the alignment of the type, which is also what [`std::mem::dangling`](https://docs.alumina-lang.net/std/mem/dangling.html) returns.
+- **Fields and elements** have an offset in the enclosing struct, tuple, union, or array, and the reference points to that offset.
+- **Dereferenced pointers** keep their address: `&*p` is equal to `p`.
+- **`extern` statics** have the address of the symbol.
+- **Variables, parameters, constants, other statics, and temporary values** do not have an address. The reference is a dangling pointer whose address is equal to the alignment of the type, same as the return value of [`std::mem::dangling`](https://docs.alumina-lang.net/std/mem/dangling.html).
 
 ```rust
 use std::mem::dangling;
@@ -1257,7 +1282,7 @@ assert_eq!(&nothing as usize, 8);
 assert_eq!(&nothing, dangling::<&mut [u64; 0]>());
 ```
 
-Different values can have the same address, such as all elements of a `[(); 3]`.
+Addresses of distinct zero-sized values are not necessarily distinct. For example, all elements of a `[(); 3]` have the same address.
 
 # Macros
 
@@ -1301,7 +1326,7 @@ fn main() {
 }
 ```
 
-A macro can have anonymous functions in it, each expansion its own. The arguments of the macro are of the calling code, so an anonymous function that uses one has to capture it, through a variable of the macro. (`alumina-boot` does not support this.)
+Macros can contain anonymous functions. An anonymous function in a macro cannot use local variables that are part of the macro arguments. Bind the argument to a variable in the macro body first, and capture that variable. `alumina-boot` does not support anonymous functions in macros.
 
 ```rust
 macro count_multiples($slice, $n) {
@@ -1349,7 +1374,7 @@ assert_eq!(
 );
 ```
 
-The arguments of a macro are expressions, not types. `typeof($x)` is the type of an argument; what needs a type of its own is better a generic function.
+Macro arguments must be expressions, not types. Use `typeof($x)` to refer to the type of an argument. If a type has to be passed explicitly, use a generic function instead.
 
 As macros operate on the AST level, they are not quite first-class citizens, however, a "reference to a macro" can be passed as a parameter to another macro.
 
@@ -1454,7 +1479,7 @@ let (x, y) = (1, 2);
 let (x, y): (i32, i32) = (1, 2); // with type annotation
 ```
 
-This works in `for` loops too, but only for one level: a tuple in a tuple needs a `let` of its own.
+Tuples can also be destructured in `for` loops. Nested patterns are not supported, so a nested tuple must be destructured with a separate `let`:
 
 ```rust
 for (i, pair) in [("a", 1), ("b", 2)].iter().enumerate() {
@@ -1570,23 +1595,6 @@ let two_ptr = &(2 + 2);
 let three = *one_ptr + *two_ptr;
 ```
 
-In the initializer of a static or a constant, literals and other values that `&` is applied to last as long as it does:
-
-```rust
-struct Command { name: &[u8], aliases: &[&[u8]] }
-
-static COMMANDS: &[Command] = &[
-    Command { name: "remove", aliases: &["rm", "delete"] },
-    Command { name: "list", aliases: &["ls"] },
-];
-
-assert_eq!(COMMANDS[0].aliases[1], "delete");
-```
-
-(With `alumina-boot`, each needs a static of its own.)
-
-In a function, such a variable is gone when the function returns. That matters for iterators: `xs.iter().rev()` has a pointer to the iterator `xs.iter()`, so a function can use it, or pass it on, but not return it.
-
 That allows the above example to work in the other direction too.
 
 ```rust
@@ -1607,7 +1615,22 @@ foo.by_pptr();
 foo.by_ppptr();
 ```
 
-(The type of `&foo` is `&mut Foo`. It can be used as a `&Foo`, but a pointer to it cannot be used as a `&&Foo`.)
+`&foo` has the type `&mut Foo`, which can be coerced to `&Foo`. Coercion only applies to the outermost pointer, so `&&mut Foo` cannot be coerced to `&&Foo`.
+
+Promoted temporaries are not valid after the function returns. This also applies to iterator adapters that store a pointer to the underlying iterator: `xs.iter().rev()` can be used in the function or passed to other functions, but cannot be returned.
+
+In the initializer of a static or a constant, promoted values have static lifetime, so nested references can be used to define tables of constant data. With `alumina-boot`, each referenced value must be declared as a separate static instead.
+
+```rust
+struct Command { name: &[u8], aliases: &[&[u8]] }
+
+static COMMANDS: &[Command] = &[
+    Command { name: "remove", aliases: &["rm", "delete"] },
+    Command { name: "list", aliases: &["ls"] },
+];
+
+assert_eq!(COMMANDS[0].aliases[1], "delete");
+```
 
 ## Function calls
 
@@ -1639,7 +1662,7 @@ let a = cast::<i32, i64>(1);
 let b: i64 = cast(1); // Turbofish not necessary as the types are inferred
 ```
 
-Either all of the type arguments are given or none. There is no `_` for the ones that should be inferred.
+Type arguments must be either all specified or all inferred. There is no `_` placeholder to infer only some of them.
 
 ## Try expression
 
@@ -1661,7 +1684,7 @@ println!("{}", add(Option::some(1), Option::some(2)).unwrap()); // 3
 println!("{}", add(Option::some(1), Option::none()).is_none()); // true
 ```
 
-The `try` that is in scope by default (from [the prelude](https://docs.alumina-lang.net/std/prelude)) is the one for `Result`. The one for `Option` is `std::option::try`, which has to be imported as above. A custom `try` macro can also be provided which will work when `?` expression is used.
+The `try` macro in [the prelude](https://docs.alumina-lang.net/std/prelude) only supports `Result`. To use the `?` operator with `Option`, import `std::option::try`, as in the example above. A custom `try` macro can also be provided which will work when `?` expression is used.
 
 ```rust,panics
 macro try($a) {
@@ -1703,7 +1726,7 @@ let b = if tmp == 1 {
 };
 ```
 
-An arm can have several values: `1, 2 => "a few",`. If the `switch` has a value, there has to be a `_` arm, also if the others are all that there can be (`_ => unreachable!()`).
+An arm can match multiple values, separated by commas, e.g. `1, 2 => "a few",`. If the value of the `switch` expression is used, the default arm (`_`) is required, even if the other arms cover all possible values. In that case, use `_ => unreachable!()`.
 
 ## Defer expressions
 
@@ -1719,7 +1742,7 @@ fn main() {
 
 `defer` expressions will execute in reverse order of declaration (not execution) and will execute only a single time (not safe to use in loops). They are primarily meant as a convenient way to clean up resources (e.g. free memory, close files) when a function can return early.
 
-To clean up after each iteration of a loop, move the body of the loop to a function of its own:
+To clean up resources after each iteration of a loop, move the loop body to a separate function:
 
 ```rust
 use std::string::StringBuf;
@@ -1784,7 +1807,7 @@ let increment = 1;
 accepts_closure(|=increment, x: i32| -> i32 { x + increment });
 ```
 
-As its type has no name, a closure cannot be returned either. A struct with the variables and a method does the same:
+Since the type of a closure cannot be named, functions cannot return closures. Use a struct with the captured variables and a method instead:
 
 ```rust
 struct Adder { n: i32 }
@@ -1976,7 +1999,7 @@ impl Point3D {
 println!("You are at {}", Point3D { x: 1, y: 2, z: 3 }); // "You are at (1, 2, 3)"
 ```
 
-Floating point numbers are printed with as many digits as it takes to read the same number again, and at least one after the point: `1.0`, `0.1`. [`precision`](https://docs.alumina-lang.net/std/fmt/precision.html) prints a given number of them.
+Floating point numbers are formatted with the smallest number of digits that uniquely identifies the value, and at least one digit after the decimal point, e.g. `1.0` and `0.1`. Use the [`precision`](https://docs.alumina-lang.net/std/fmt/precision.html) adapter for a fixed number of digits after the decimal point.
 
 `{}` is the only placeholder that is supported. The standard way to customize the display of an argument is with wrapper/adapter types, for example to format the number as hexadecimal:
 
@@ -1987,7 +2010,7 @@ println!("The number is {}", 0xdeadbeefu32.hex()); // The number is deadbeef
 println!("The number is {}", 0xdeadbeefu32.hex().uppercase().with_prefix()); // The number is 0xDEADBEEF
 ```
 
-Like the other functions for strings, the adapters work with bytes, not with characters. [`pad_with`](https://docs.alumina-lang.net/std/fmt/pad_with.html), [`pad_end`](https://docs.alumina-lang.net/std/fmt/pad_end.html) and [`center`](https://docs.alumina-lang.net/std/fmt/center.html) count the length in bytes too, so columns with text that is not ASCII do not line up.
+The adapters are not Unicode-aware. In particular, the width for [`pad_with`](https://docs.alumina-lang.net/std/fmt/pad_with.html), [`pad_end`](https://docs.alumina-lang.net/std/fmt/pad_end.html), and [`center`](https://docs.alumina-lang.net/std/fmt/center.html) is in bytes, so columns that contain non-ASCII text are not aligned correctly.
 
 There is a built-in adapter [debug](https://docs.alumina-lang.net/std/builtins/fmt.html#item.debug) that can print most values without them needing to implement the `Formattable` protocol. This is useful for debugging and logging, but may not always be the canonical or most user-friendly output.
 
@@ -2003,7 +2026,7 @@ struct Point3D {
 println!("{}", Point3D { x: 1, y: 2, z: 3 }.debug()); // "Point3D { x: 1, y: 2, z: 3 }"
 ```
 
-With `.debug().pretty()`, each field and element is on its own line.
+Use `.debug().pretty()` to print each field and element on a separate line.
 
 ## Type coercion
 
@@ -2158,7 +2181,7 @@ use std::typing::is_pointer;
 type ensure_pointer_t<T> = when is_pointer::<T>() { T } else { &T };
 
 let x: ensure_pointer_t<u8> = &5;
-let y: ensure_pointer_t<&u16> = &5; // (already a pointer)
+let y: ensure_pointer_t<&u16> = &5; // already a pointer
 let z: ensure_pointer_t<Option<i32>> = &Option::some(5);
 ```
 
@@ -2223,7 +2246,7 @@ println!("bar = {}", foo.bar);
 println!("quux = {}", foo.quux);
 ```
 
-[`is_same_base_as`](https://docs.alumina-lang.net/std/typing/is_same_base_as.html) tells whether a type is some `Vector`, or some `Option`, whatever it is of:
+[`is_same_base_as`](https://docs.alumina-lang.net/std/typing/is_same_base_as.html) checks whether two types are instances of the same generic type, regardless of their type arguments:
 
 ```rust
 use std::collections::Vector;
@@ -2306,7 +2329,7 @@ mod tests {
 }
 ```
 
-`#[test::ignore]` skips a test, for example `#[cfg_attr(not(target_os = "linux"), test::ignore)]` where it cannot work.
+Use the `#[test::ignore]` attribute to skip a test. It can be combined with `cfg_attr` to skip a test only on some platforms, e.g. `#[cfg_attr(not(target_os = "linux"), test::ignore)]`.
 
 ## Dyn pointers
 
@@ -2379,7 +2402,7 @@ dynamic.hello(); // "Hello!"
 dynamic.goodbye(); // "Goodbye!"
 ```
 
-Dyn pointers cannot currently be used with builtin protocols, such as `Fn(Args) -> Ret`. To store functions, use function pointers, `fn(Args) -> Ret`, or for functions that capture variables, a protocol with a method for the call.
+Dyn pointers cannot currently be used with builtin protocols, such as `Fn(Args) -> Ret`. To store functions of different types, use function pointers (`fn(Args) -> Ret`). For closures, define a protocol with a method for the call, store the closure in a generic struct that implements the method, and use a dyn pointer to the protocol.
 
 
 ## Operator overloading
@@ -2456,13 +2479,13 @@ Common lints:
  - `defer_in_a_loop` - A `defer` statement is used in a loop. See [this section](#defer-expressions) for more details.
  - `uninitialized_field` - A field is skipped in a struct initializer.
  - `unused_must_use` - A result of a function call is not used. This is notably used on functions that return a `Result` to guard against forgetting to handle the error case.
- - `dangling_pointer` - A function returns a pointer to one of its own variables, a slice of one, or an iterator made from one of its own (`xs.iter().rev()`), which is gone by the time the caller uses it.
- - `uninitialized_variable` - A variable is declared without a value and read before it is given one.
- - `shift_overflow` - An integer is shifted by a constant that is not less than the bits it has.
+ - `dangling_pointer` - A function returns a pointer to a local variable, a slice of a local array, or an iterator adapter that points to a local iterator (e.g. `xs.iter().rev()`). The pointer is no longer valid when the function returns.
+ - `uninitialized_variable` - A variable is declared without an initializer and read before a value is assigned to it.
+ - `shift_overflow` - An integer is shifted by a constant that is negative, or greater than or equal to its bit width.
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
- - `unused_import` - An item is imported in a function but not used.
- - `unresolved_import` - There is no module `m` for a `use m::*;`.
+ - `unused_import` - An item is imported in a function body but not used. Unused imports in modules are not reported.
+ - `unresolved_import` - A star import (`use m::*;`) refers to a module that does not exist.
 
 ## Style conventions
 

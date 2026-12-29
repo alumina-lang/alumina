@@ -43,18 +43,22 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Creates a set with a specific number of buckets, or the next power of two (at least 8).
+    /// Creates an empty set with at least `size` buckets.
     ///
-    /// Not all of them can be used. As [HashSet] uses amortized growth strategy, prefer to use
-    /// [with_capacity] unless you want to strictly control the size of the underlying array.
+    /// The number of buckets is rounded up to a power of two, with a minimum of 8. If `size` is 0,
+    /// nothing is allocated. No more than 7/8 of the buckets can be occupied.
+    ///
+    /// As [HashSet] uses an amortized growth strategy, prefer to use [with_capacity] unless you
+    /// want to strictly control the size of the underlying array.
     fn with_size(size: usize) -> HashSet<K, H> {
         HashSet::<K, H> {
             _inner: hashmap::HashMap::with_size::<K, (), H>(size)
         }
     }
 
-    /// Returns the number of elements that the set can have without reallocating, if
-    /// none are removed.
+    /// Returns the number of elements that the set can hold without reallocating.
+    ///
+    /// See [collections::HashMap::capacity] for how removing elements affects the capacity.
     #[inline]
     fn capacity(self: &HashSet<K, H>) -> usize {
         self._inner.capacity()
@@ -69,11 +73,11 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         self._inner.reserve(additional);
     }
 
-    /// Moves the elements to a new table that has space for `new_capacity` of them.
+    /// Moves the elements to a new table with a capacity of at least `new_capacity`.
     ///
     /// Prefer to use [reserve] to grow the set and [shrink_to_fit] to shrink it.
     ///
-    /// Panics if the new capacity is lower than the current size.
+    /// Panics if `new_capacity` is lower than the number of elements.
     ///
     /// ## Example
     /// ```panics
@@ -230,11 +234,12 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Returns an iterator that removes the elements from the set and returns them, in no particular
-    /// order.
+    /// Returns an iterator that removes the elements from the set and returns them, in an
+    /// unspecified order.
     ///
-    /// Each element is removed when the iterator returns it, so if the iterator is not used up, the
-    /// other ones stay in the set. The set must not be modified by other means in the meantime.
+    /// Each element is removed when the iterator returns it. If the iterator is not exhausted, the
+    /// remaining elements stay in the set. The set must not be modified by any other means while
+    /// the iterator is in use.
     ///
     /// ## Example
     /// ```
@@ -250,8 +255,8 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         HashSetDrain::<K> { inner: self._inner.drain() }
     }
 
-    /// Returns an iterator over the elements that are in either of the sets, or in both. The latter
-    /// are taken from `self`.
+    /// Returns an iterator over the elements that are in `self`, in `other`, or in both. If both
+    /// sets contain an equal element, the one from `self` is returned.
     ///
     /// Neither set may be modified while the iterator is used.
     ///
@@ -341,7 +346,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         self._inner.retain(|&func, k: &K, _v: &()| -> bool { func(k) });
     }
 
-    /// Returns `true` if all the elements are also in `other`.
+    /// Returns `true` if all elements of `self` are in `other`.
     ///
     /// ## Example
     /// ```
@@ -366,7 +371,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
         true
     }
 
-    /// Returns `true` if both have the same elements (which `==` and `assert_eq!` use).
+    /// Returns `true` if both sets contain the same elements. Implements the `==` operator.
     ///
     /// ## Example
     /// ```
@@ -384,7 +389,7 @@ impl HashSet<K: Hashable<K, H> + Equatable<K>, H: Hasher<H> = DefaultHash> {
 
     mixin Equatable<HashSet<K, H>>;
 
-    /// Returns `true` if no element is also in `other`.
+    /// Returns `true` if the sets have no elements in common.
     ///
     /// ## Example
     /// ```
@@ -567,7 +572,7 @@ impl HashSetDrain<K> {
     mixin iter::IteratorExt<HashSetDrain<K>, K>;
 }
 
-/// Iterator over the elements in either of two sets, see [HashSet::union].
+/// Iterator over the union of two sets, see [HashSet::union].
 struct HashSetUnion<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
     first: HashSetIterator<K>,
     rest: HashSetDifference<K, H>
@@ -584,7 +589,7 @@ impl HashSetUnion<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
     mixin iter::IteratorExt<HashSetUnion<K, H>, K>;
 }
 
-/// Iterator over the elements in both of two sets, see [HashSet::intersection].
+/// Iterator over the intersection of two sets, see [HashSet::intersection].
 struct HashSetIntersection<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
     items: HashSetRefIterator<K>,
     other: &HashSet<K, H>,
@@ -607,7 +612,7 @@ impl HashSetIntersection<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
     mixin iter::IteratorExt<HashSetIntersection<K, H>, K>;
 }
 
-/// Iterator over the elements in one set but not in another one, see [HashSet::difference].
+/// Iterator over the difference of two sets, see [HashSet::difference].
 struct HashSetDifference<K: Hashable<K, H> + Equatable<K>, H: Hasher<H>> {
     items: HashSetRefIterator<K>,
     other: &HashSet<K, H>

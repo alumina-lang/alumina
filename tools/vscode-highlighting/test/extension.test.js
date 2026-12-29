@@ -86,7 +86,7 @@ test("errors appear and go away", { skip: !compiler && "ALUMINAC is not set" }, 
       [0, undefined, [1, 21, 1, 24]],
       [1, "unused_variable", [3, 13, 3, 14]],
     ]);
-    assert.match(list[0].message, /^type mismatch: expected 'i32', got '&\[u8\]'/);
+    assert.match(list[0].message, /^type mismatch: expected `i32`, found `&\[u8\]`/);
 
     fs.writeFileSync(other, "fn f() -> i32 { 1 }\n");
     vscode.save(document);

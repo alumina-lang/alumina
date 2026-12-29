@@ -1,21 +1,23 @@
-//! Primitives that count: semaphores, wait groups and barriers
+//! Counting synchronization primitives: semaphores, wait groups, and barriers
 //!
-//! What they count and whether they have to wake somebody is in one place in memory, changed in one step. So
-//! a thread that lets another one go does not access it afterwards, and that one can free it.
+//! The state of each primitive, including whether there are any waiting threads, is stored in a single
+//! atomic variable and changed with a single atomic operation. A thread that releases another one does
+//! not access the primitive afterwards, so the released thread can deallocate it.
 
 use time::{Duration, Instant};
 
-/// Lets a limited number of threads do something at a time.
+/// A counting semaphore, which limits the number of threads that can access a resource at the same time.
 ///
-/// It has a number of permits, which threads take and give back. A thread that takes one when there is none
-/// left waits for it. Unlike with a [Mutex], any thread can give a permit back.
+/// A semaphore holds a number of permits. [acquire] takes a permit and blocks until one is available, and
+/// [release] returns it. Unlike a [Mutex], which must be unlocked by the thread that locked it, a permit
+/// can be released by any thread.
 ///
 /// ## Example
 /// ```
 /// use std::sync::Semaphore;
 /// use std::thread::{JoinHandle, spawn};
 ///
-/// // No more than two at a time
+/// // At most two concurrent downloads
 /// let downloads = Semaphore::new(2);
 ///
 /// let threads: [JoinHandle<()>; 5];
@@ -40,27 +42,29 @@ struct Semaphore {
 impl Semaphore {
     use internal::{HIGH_ONE, low_half, low_word};
 
-    /// Creates a semaphore with a number of permits, which can be 0.
+    /// Creates a semaphore with the given number of permits, which can be 0.
+    ///
+    /// Panics if `permits` is greater than `i32::max_value()`.
     #[track_caller]
     fn new(permits: usize) -> Semaphore {
         if permits > i32::max_value() as usize {
-            panic!("a semaphore cannot have {} permits", permits);
+            panic!("too many permits for a semaphore: {}", permits);
         }
         Semaphore {
             _state: Atomic::new(permits as u64)
         }
     }
 
-    /// Takes a permit, and waits for it if there is none.
+    /// Acquires a permit, blocking the current thread until one is available.
     fn acquire(self: &mut Semaphore) {
         if !self.try_acquire() {
             self._wait(Option::none());
         }
     }
 
-    /// Takes a permit if there is one, without waiting.
+    /// Attempts to acquire a permit without blocking.
     ///
-    /// Returns `true` if it did, `false` otherwise.
+    /// Returns `true` if a permit was acquired, `false` if none were available.
     fn try_acquire(self: &mut Semaphore) -> bool {
         let state = self._state.load(Ordering::Relaxed);
         while low_half(state) > 0 {
@@ -73,27 +77,30 @@ impl Semaphore {
         false
     }
 
-    /// Takes a permit, and waits for it for some time if there is none.
+    /// Acquires a permit, blocking the current thread for at most `timeout`.
     ///
-    /// Returns `true` if it got one, `false` otherwise.
+    /// Returns `true` if a permit was acquired, `false` if the timeout expired.
     fn acquire_timeout(self: &mut Semaphore, timeout: Duration) -> bool {
         self.try_acquire() || self._wait(futex::deadline(timeout))
     }
 
-    /// Gives back a permit, or adds one.
+    /// Releases a permit, waking up one of the threads that wait for it.
+    ///
+    /// The permit does not have to have been acquired before, so this can also be used to increase the
+    /// number of permits. Panics if the number of permits would exceed `i32::max_value()`.
     #[track_caller]
     fn release(self: &mut Semaphore) {
         let state = self._state.fetch_add(1, Ordering::Release);
         if low_half(state) >= i32::max_value() as u32 {
             self._state.fetch_sub(1, Ordering::Relaxed);
-            panic!("too many permits");
+            panic!("semaphore counter overflow");
         }
         if state >= HIGH_ONE {
             futex::wake_one(low_word(&self._state));
         }
     }
 
-    /// The number of permits that are left right now.
+    /// Returns the number of permits that are currently available.
     fn available(self: &Semaphore) -> usize {
         low_half(self._state.load(Ordering::Relaxed)) as usize
     }
@@ -137,10 +144,11 @@ impl Semaphore {
     }
 }
 
-/// Waits until a number of things are done, whichever threads do them.
+/// Waits for a number of tasks to complete, regardless of which threads execute them.
 ///
-/// To wait for threads, [thread::JoinHandle::join] is enough. This is for tasks that are not threads of
-/// their own, or for detached threads.
+/// A wait group is a counter of pending tasks. It is useful for tasks that do not have a thread of their
+/// own, such as those in a [thread::pool::ThreadPool], and for detached threads. To wait for a single
+/// thread, use [thread::JoinHandle::join] instead.
 ///
 /// ## Example
 /// ```
@@ -170,34 +178,37 @@ struct WaitGroup {
 }
 
 impl WaitGroup {
-    /// Creates a group with nothing to wait for.
+    /// Creates a wait group without any pending tasks.
     fn new() -> WaitGroup {
         WaitGroup {
             _state: Atomic::new(0)
         }
     }
 
-    /// Adds `count` things to wait for.
+    /// Adds `count` pending tasks.
     ///
-    /// Call this before starting them, and not in them: [wait] may be there first. To use the group again,
-    /// call it after all threads have returned from [wait].
+    /// This must be called before the tasks are started, not by the tasks themselves, because [wait]
+    /// could otherwise return before a task is added. To reuse the wait group, only call `add` after all
+    /// threads have returned from the previous [wait].
+    ///
+    /// Panics if the number of pending tasks would exceed `2^30 - 1`.
     #[track_caller]
     fn add(self: &mut WaitGroup, count: usize) {
         let left = (self._state.load(Ordering::Relaxed) >> 1) as usize;
         if count > (i32::max_value() >> 1) as usize - left {
-            panic!("too many things to wait for");
+            panic!("wait group counter overflow");
         }
         self._state.fetch_add(count as i32 << 1, Ordering::Relaxed);
     }
 
-    /// One of the things is done.
+    /// Marks one pending task as completed.
     ///
-    /// Panics if there are more of them than were added.
+    /// Panics if there are no pending tasks.
     #[track_caller]
     fn done(self: &mut WaitGroup) {
         let state = self._state.fetch_sub(2, Ordering::Release);
         if state < 2 {
-            panic!("more things are done than were added");
+            panic!("`WaitGroup::done` called without a pending task");
         }
 
         // (The last one, and someone waits)
@@ -206,9 +217,9 @@ impl WaitGroup {
         }
     }
 
-    /// Waits until everything that was added is done.
+    /// Blocks the current thread until all pending tasks are completed.
     ///
-    /// If several threads wait, the group has to be there until all of them have returned.
+    /// If multiple threads are waiting, the wait group must remain valid until all of them have returned.
     fn wait(self: &mut WaitGroup) {
         thread::internal::ensure_threading!();
 
@@ -227,10 +238,10 @@ impl WaitGroup {
     }
 }
 
-/// A point that a number of threads have to reach before any of them goes on.
+/// A barrier, which blocks threads until a given number of them have reached the same point.
 ///
-/// Afterwards, it can be used again, for the next time that they meet. It has to be there until all of
-/// them have returned from [wait].
+/// A barrier can be reused after all threads have been released. It must remain valid until all threads
+/// have returned from [wait].
 ///
 /// ## Example
 /// ```
@@ -245,7 +256,7 @@ impl WaitGroup {
 ///     threads[i] = spawn(|&barrier, &ready| {
 ///         ready.fetch_add(1, Ordering::Relaxed);
 ///         barrier.wait();
-///         // All of them are
+///         // All threads have incremented the counter
 ///         assert_eq!(ready.load(Ordering::Relaxed), 3);
 ///     });
 /// }
@@ -263,11 +274,13 @@ struct Barrier {
 impl Barrier {
     use internal::{HIGH_ONE, low_half, high_word};
 
-    /// Creates a barrier for `count` threads, at least 1.
+    /// Creates a barrier for `count` threads.
+    ///
+    /// Panics if `count` is 0 or greater than `i32::max_value()`.
     #[track_caller]
     fn new(count: usize) -> Barrier {
         if count == 0 || count > i32::max_value() as usize {
-            panic!("a barrier cannot be for {} threads", count);
+            panic!("invalid number of threads for a barrier: {}", count);
         }
         Barrier {
             _count: count as u32,
@@ -275,9 +288,9 @@ impl Barrier {
         }
     }
 
-    /// Waits until as many threads as the barrier is for have called this.
+    /// Blocks the current thread until `count` threads have called this method.
     ///
-    /// Returns `true` in one of them (the last one), and `false` in the others.
+    /// Returns `true` in exactly one of the threads, the last one to arrive, and `false` in the others.
     fn wait(self: &mut Barrier) -> bool {
         thread::internal::ensure_threading!();
 
@@ -309,7 +322,7 @@ impl Barrier {
 
 #[docs(no_index)]
 mod internal {
-    /// One in the upper half
+    /// The value 1 in the upper 32 bits
     const HIGH_ONE: u64 = 1u64 << 32;
 
     #[inline]
@@ -317,7 +330,8 @@ mod internal {
         state as u32
     }
 
-    /// Where the lower half is, to wait for it. (All platforms are little-endian.)
+    /// Returns a pointer to the lower 32 bits, for use with [futex::wait]. All supported platforms are
+    /// little-endian.
     #[inline]
     fn low_word(state: &Atomic<u64>) -> &Atomic<i32> {
         #[cfg(target_endian = "big")]

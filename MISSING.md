@@ -1,21 +1,21 @@
 # List of known bugs and missing features
 
-What is about one compiler only is in the sections "aluminac" and "alumina-boot". The rest is about the language, the standard library and the tools.
+Issues that affect only one of the compilers are listed under "aluminac" and "alumina-boot". The other sections cover the language, the standard library, and the tools.
 
 ## aluminac
 
-- Every program is compiled from source in full, including what it uses from the standard library
-- A cycle of protocol bounds (`protocol P<T: P<T>>`) is an error, "recursive protocol bounds are not supported"
-- An error can cause others that go away with it, e.g. "expression is not callable" for a variable whose type was wrong
-- A generic function's variables with static storage are shared by all of its instances (as in `alumina-boot`)
-- On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset cannot be linked (other statics can)
-- A pointer to a variable in the initializer of a static points to memory that is gone: `static P: &i32 = { let v = 7; &v };` (pointers to literals and other values are fine)
-- A `#[thread_local]` static whose initializer calls a function that keeps a pointer to a literal (`W::new(&[1, 2, 3])`, but not a string) is an error (other statics can do that)
-- If the definition of `A` has the size of `B` in it, and `B` has a pointer to `A` (`struct A { n: [u8; size_of::<B>()] }`, `struct B { a: &A }`), it works if `A` is used first, but if `B` is, the error is "the size of `B` is needed to define it"
-- The type arguments of a generic type are ignored if its associated function is used as a value: with `type I = G<i32>;`, `I::n()` can be called, but `let f = I::n;` (or `G::<i32>::n`) is the error "type hint required". `G::n::<i32>` works
-- If a macro uses an argument twice and its type is wrong in both places, only the first error is shown
+- No separate or incremental compilation. Every program is compiled from source, including the parts of the standard library that it uses
+- Recursive protocol bounds (`protocol P<T: P<T>>`) are not supported
+- Some errors cause spurious follow-up errors, e.g. "expression is not callable" for a variable whose type could not be determined
+- Statics in a generic function are shared by all of its instances (also in `alumina-boot`)
+- On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset causes a linker error. Other statics are not affected
+- A pointer to a local variable in the initializer of a static is dangling: `static P: &i32 = { let v = 7; &v };`. Pointers to literals and other rvalues are valid
+- The initializer of a `#[thread_local]` static cannot call a function that stores a pointer to a literal other than a string, e.g. `W::new(&[1, 2, 3])`. Other statics are not affected
+- If the definition of `A` contains the size of `B`, and `B` contains a pointer to `A` (`struct A { n: [u8; size_of::<B>()] }`, `struct B { a: &A }`), the result depends on which type is used first. If it is `B`, the error is "the definition of `B` depends on its own size"
+- Generic arguments of a type are ignored if its associated function is used as a value. With `type I = G<i32>;`, `I::n()` is valid, but `let f = I::n;` and `let f = G::<i32>::n;` report "type hint required". As a workaround, use `G::n::<i32>`
+- If a macro uses an argument twice and both uses cause a type error, only the first error is reported
 
-[Its development log](./docs/internals/development_log.md) has more, with the history.
+For more details and the history, see the [development log](./docs/internals/development_log.md).
 
 ## Language
 

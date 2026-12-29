@@ -1,8 +1,8 @@
-//! A fast hash for tables, made of multiplications to 128 bits
+//! Fast non-cryptographic hash for hash tables
 //!
-//! It is in the style of wyhash: what is hashed goes into a 64-bit state by "folded"
-//! multiplications, which combine the high and the low half of the 128-bit product. An integer
-//! costs a single one, and so does a string of up to 16 bytes.
+//! The algorithm is similar to wyhash. The input is mixed into a 64-bit state with folded
+//! multiplications, which XOR the high and the low half of a 128-bit product. Each write of up to
+//! 16 bytes, such as an integer or a short string, takes a single multiplication.
 
 // (Digits of pi.)
 const SEED: u64 = 0x243f6a8885a308d3;
@@ -15,7 +15,7 @@ fn fold(a: u64, b: u64) -> u64 {
     (product as u64) ^ ((product >> 64) as u64)
 }
 
-/// The integer made of the 8 bytes at `offset`, the first of which is the lowest one.
+/// Reads 8 bytes at `offset` as a little-endian integer.
 #[inline]
 fn read_u64(input: &[u8], offset: usize) -> u64 {
     let at = input.as_ptr() + offset;
@@ -28,7 +28,7 @@ fn read_u64(input: &[u8], offset: usize) -> u64 {
     }
 }
 
-/// The integer made of the 4 bytes at `offset`.
+/// Reads 4 bytes at `offset` as a little-endian integer.
 #[inline]
 fn read_u32(input: &[u8], offset: usize) -> u64 {
     let at = input.as_ptr() + offset;
@@ -40,7 +40,7 @@ fn read_u32(input: &[u8], offset: usize) -> u64 {
     }
 }
 
-/// The state after more than 16 bytes.
+/// Returns the state after writing an input of more than 16 bytes.
 #[inline(never)]
 fn write_long(state: u64, input: &[u8]) -> u64 {
     let last = input.len() - 16;
@@ -55,14 +55,17 @@ fn write_long(state: u64, input: &[u8]) -> u64 {
     fold(state, MULTIPLIER)
 }
 
-/// The hash that collections use if none is specified ([DefaultHash]).
+/// Fast non-cryptographic hasher. This is the [DefaultHash], which hash-based collections use if no
+/// other hasher is specified.
 ///
-/// It is not cryptographic, and always gives the same result for the same input: who can choose
-/// the keys of a [collections::HashMap] can choose many with the same hash. The results can be
-/// different in other versions of the standard library, so they should not be stored; see
-/// [xxhash::Xxh64] for a hash that stays the same.
+/// The hash is deterministic and not seeded, so it does not protect against hash flooding: an
+/// attacker who controls the keys of a [collections::HashMap] can construct many keys with the same
+/// hash.
 ///
-/// The result depends on how the input is divided into calls of [write](FoldHash::write).
+/// The hashes can change between versions of the standard library, so they should not be stored.
+/// Use [xxhash::Xxh64] if a stable hash is needed.
+///
+/// The hash depends on how the input is split into calls to [write](FoldHash::write).
 ///
 /// ## Example
 /// ```

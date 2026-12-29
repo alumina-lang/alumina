@@ -1,18 +1,22 @@
 # Alumina for Visual Studio Code
 
 - Syntax highlighting
-- Errors and warnings of the compiler in the editor, when a file is opened or saved. This needs `aluminac` ([how to install it](https://github.com/alumina-lang/alumina#installation)).
+- Compiler errors and warnings in the editor when a file is opened or saved. This requires `aluminac`; see the [installation instructions](https://github.com/alumina-lang/alumina#installation).
 
 ## Settings
 
-- `alumina.compiler`: the compiler, if it is not `aluminac` in `PATH`.
-- `alumina.check.files`: the files of the program. By default, these are all files in the directory of the one that is checked. If yours are in several directories, name the one that has them all, for example `["src"]`. In it, `net/http.alu` is the module `net::http`. Files can also be listed as for the compiler: `["main.alu", "net::http=net/http.alu"]`.
-- `alumina.check.options`: more options for the compiler, for example `["--test", "--cfg", "threading"]`. `--test`, the default, also checks the tests.
-- `alumina.check.enabled`: whether to check at all.
+| Setting | Description |
+| --- | --- |
+| `alumina.compiler` | Name or path of the compiler. Default: `aluminac` in `PATH`. |
+| `alumina.check.enabled` | Enables or disables checking. |
+| `alumina.check.files` | Source files or directories of the program, relative to the workspace folder. Default: all files in the directory of the current file. |
+| `alumina.check.options` | Additional compiler options, e.g. `["--test", "--cfg", "threading"]`. The default is `["--test"]`, which also checks unit tests. |
+
+If the source files are in multiple directories, set `alumina.check.files` to the common parent directory, e.g. `["src"]`. The file `src/net/http.alu` is then the module `net::http`. To specify module paths explicitly, use the syntax of the command line: `["main.alu", "net::http=net/http.alu"]`.
 
 ## Tasks
 
-The problem matcher `$aluminac` finds the errors in the output of a build. In `.vscode/tasks.json`:
+The `$aluminac` problem matcher detects errors and warnings in the output of a build task. Example for `.vscode/tasks.json`:
 
 ```json
 {
@@ -25,4 +29,4 @@ The problem matcher `$aluminac` finds the errors in the output of a build. In `.
 
 ## Development
 
-`npm test` runs the tests. `npx @vscode/vsce package` makes the `.vsix` file, and `code --install-extension <file>` installs it.
+To run the tests, use `npm test`. To build the extension, use `npx @vscode/vsce package`, and install the resulting `.vsix` file with `code --install-extension <file>`.

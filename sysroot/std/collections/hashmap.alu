@@ -19,9 +19,10 @@ const HIGH_BITS: u64 = 0x8080808080808080;
 
 /// A map (dictionary) implemented as a hash table.
 ///
-/// Keys must satisfy the [Hashable] and [Equatable] protocols. There are no restriction on the value
-/// type. The items are in no particular order. For keys in ascending order and ranges of them, see
-/// [collections::BTreeMap].
+/// Keys must satisfy the [Hashable] and [Equatable] protocols. There are no restrictions on the
+/// value type.
+///
+/// The iteration order is unspecified. See [collections::BTreeMap] for a map that is sorted by key.
 ///
 /// ## Example
 /// ```
@@ -57,10 +58,13 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         with_size(buckets_for(capacity))
     }
 
-    /// Creates a hashmap with a specific number of buckets, or the next power of two (at least 8).
+    /// Creates an empty hash map with at least `size` buckets.
     ///
-    /// Not all of them can be used. As [HashMap] uses amortized growth strategy, prefer to use
-    /// [with_capacity] unless you want to strictly control the size of the underlying array.
+    /// The number of buckets is rounded up to a power of two, with a minimum of 8. If `size` is 0,
+    /// nothing is allocated. No more than 7/8 of the buckets can be occupied.
+    ///
+    /// As [HashMap] uses an amortized growth strategy, prefer to use [with_capacity] unless you
+    /// want to strictly control the size of the underlying array.
     fn with_size(size: usize) -> HashMap<K, V, H> {
         let buckets = 0usize;
         if size > 0 {
@@ -72,10 +76,11 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         HashMap::<K, V, H> { _table: Table::new(buckets) }
     }
 
-    /// Returns the number of elements that the map can have without reallocating.
+    /// Returns the number of elements that the map can hold without reallocating.
     ///
-    /// This is so if none are removed. Places of removed elements are not always used again, so
-    /// that an insertion can move all to a new table of the same size.
+    /// This only applies if no elements are removed. Removing an element can leave a tombstone,
+    /// which can take up capacity until the map is rehashed, so an insertion can reallocate even if
+    /// the map has fewer elements than its capacity.
     ///
     /// ## Example
     /// ```
@@ -120,11 +125,11 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Moves the elements to a new table that has space for `new_capacity` of them.
+    /// Moves the elements to a new table with a capacity of at least `new_capacity`.
     ///
     /// Prefer to use [reserve] to grow the map and [shrink_to_fit] to shrink it.
     ///
-    /// Panics if the new capacity is lower than the current size.
+    /// Panics if `new_capacity` is lower than the number of elements.
     ///
     /// ## Example
     /// ```panics
@@ -171,8 +176,9 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
 
     /// Inserts a value into the map under a given key.
     ///
-    /// If there is a value under an equal key already, it is replaced and returned. The map keeps
-    /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
+    /// If the map already contains an equal key, its value is replaced and the previous value is
+    /// returned. The key in the map is not replaced, so if keys own memory, the caller has to free
+    /// `key` in this case.
     fn insert(self: &mut HashMap<K, V, H>, key: K, value: V) -> Option<V> {
         let hash = hash_of::<K, H>(&key);
         let slot = self._find_slot(hash, &key);
@@ -184,7 +190,8 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Returns a pointer to the value under a given key, after inserting `value` if there is none.
+    /// Returns a pointer to the value for the given key. If the key is not in the map, it is
+    /// inserted with `value` first.
     ///
     /// The pointer is valid until the map is modified.
     ///
@@ -206,10 +213,11 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         self.entry(key).or_insert(value)
     }
 
-    /// Returns a pointer to the value under a given key. If there is none, what `make` returns is
-    /// inserted first.
+    /// Returns a pointer to the value for the given key. If the key is not in the map, it is
+    /// inserted with the value returned by `make` first.
     ///
-    /// The pointer is valid until the map is modified. `make` must not modify it.
+    /// `make` is only called if the key is not in the map, and must not modify the map. The pointer
+    /// is valid until the map is modified.
     ///
     /// ## Example
     /// ```
@@ -228,8 +236,8 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         self.entry(key).or_insert_with(make)
     }
 
-    /// Looks for a key, and returns its place in the map: that of its value, or where it can be
-    /// inserted. This way, a key is only searched for once.
+    /// Returns the entry for the given key, which can be used to read, insert, or remove its value
+    /// with a single lookup.
     ///
     /// See [HashMapEntry].
     fn entry(self: &mut HashMap<K, V, H>, key: K) -> HashMapEntry<K, V, H> {
@@ -242,7 +250,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         }
     }
 
-    /// Retrieves the value by given key.
+    /// Returns the value for the given key, or `Option::none()` if the key is not in the map.
     fn get(self: &HashMap<K, V, H>, key: &K) -> Option<V> {
         Option::some(self._find(key)?.1)
     }
@@ -316,10 +324,11 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         self._table.clear();
     }
 
-    /// Returns an iterator over the keys and values, in no particular order.
+    /// Returns an iterator over the keys and values, in an unspecified order.
     ///
-    /// Nothing may be inserted into the map while it is iterated over, and of the elements, only the
-    /// one that the iterator returned last may be removed. See [retain] and [drain] too.
+    /// Inserting an element invalidates the iterator, and so does removing any element other than
+    /// the one that the iterator returned last. Use [retain] or [drain] to remove elements while
+    /// iterating.
     fn iter(self: &HashMap<K, V, H>) -> HashMapIterator<K, V> {
         HashMapIterator::<K, V> { inner: self._table.items() }
     }
@@ -334,7 +343,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         HashMapMutIterator::<K, V> { inner: self._table.items() }
     }
 
-    /// An iterator over the keys, in the order of [iter].
+    /// Returns an iterator over the keys, in the same order as [iter].
     ///
     /// ## Example
     /// ```
@@ -352,7 +361,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         HashMapKeys { inner: self.iter_ref() }
     }
 
-    /// An iterator over the values, in the order of [iter].
+    /// Returns an iterator over the values, in the same order as [iter].
     ///
     /// ## Example
     /// ```
@@ -369,13 +378,14 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         HashMapValues { inner: self.iter_ref() }
     }
 
-    /// Returns an iterator that removes the elements from the map and returns them, in no particular
-    /// order.
+    /// Returns an iterator that removes the elements from the map and returns them, in an
+    /// unspecified order.
     ///
-    /// Each element is removed when the iterator returns it, so if the iterator is not used up, the
-    /// other ones stay in the map. The map must not be modified by other means in the meantime.
+    /// Each element is removed when the iterator returns it. If the iterator is not exhausted, the
+    /// remaining elements stay in the map. The map must not be modified by any other means while
+    /// the iterator is in use.
     ///
-    /// The map keeps its storage, call [shrink_to_fit] afterwards if this is not desired.
+    /// Does not remove excess capacity, call [shrink_to_fit] afterwards, if this is desired.
     ///
     /// ## Example
     /// ```
@@ -512,7 +522,8 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         self._table.find_slot(hash, |=key, c: &K| -> bool { c.equals(key) })
     }
 
-    /// Inserts a key that the map does not have, where [_find_slot] said. Returns its bucket.
+    /// Inserts a key that is not in the map into the bucket returned by [_find_slot]. Returns the
+    /// index of the bucket, which is different if the map was rehashed.
     #[inline]
     fn _insert_at(self: &mut HashMap<K, V, H>, hash: u64, index: usize, key: K, value: V) -> usize {
         // (The bucket of a deleted item can be used even if there is no room for more.)
@@ -548,7 +559,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         *self = new;
     }
 
-    /// Copies the items to a map that has none of them, and room for all.
+    /// Copies the items to `other`, which must be empty and have enough capacity for all of them.
     fn _copy_to(self: &HashMap<K, V, H>, other: &mut HashMap<K, V, H>) {
         let items = self._table.items();
         loop {
@@ -565,8 +576,8 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
 }
 
 impl HashMap<K: Hashable<K, H> + Equatable<K>, V: Equatable<V>, H: Hasher<H> = DefaultHash> {
-    /// Returns `true` if both have the same keys with the same values (which `==` and `assert_eq!`
-    /// use).
+    /// Returns `true` if both maps contain the same keys with equal values. Implements the `==`
+    /// operator.
     ///
     /// ## Example
     /// ```
@@ -597,7 +608,8 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V: Equatable<V>, H: Hasher<H> = D
 }
 
 impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: Hasher<H> = DefaultHash> {
-    /// Retreives the value by given borrowing of a key.
+    /// Returns the value for a key given in its borrowed form, e.g. a slice if the keys are
+    /// [string::StringBuf], or `Option::none()` if the key is not in the map.
     ///
     /// ## Example
     /// ```
@@ -615,7 +627,7 @@ impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: H
         Option::some(self._table.item(self._find_borrowed(&key)?).1)
     }
 
-    /// Returns `true` if there is a value under a key, given a borrowing of it.
+    /// Returns `true` if the map contains an entry with the given key in its borrowed form.
     ///
     /// ## Example
     /// ```
@@ -696,9 +708,10 @@ impl HashMap<
     }
 }
 
-/// The place of a key in a [HashMap], see [HashMap::entry].
+/// An entry for a key in a [HashMap], which is either occupied or vacant. Returned by
+/// [HashMap::entry].
 ///
-/// The entry is valid until the map is modified by other means.
+/// The entry is invalidated if the map is modified by any means other than the entry itself.
 ///
 /// ## Example
 /// ```
@@ -712,7 +725,7 @@ impl HashMap<
 ///     let key = StringBuf::from_slice(name);
 ///     let entry = stock.entry(key);
 ///     if entry.is_occupied() {
-///         // The map has an equal key already, and keeps it.
+///         // The map already contains an equal key, so the new one is not needed.
 ///         *entry.get_mut().unwrap() += 1;
 ///         key.free();
 ///     } else {
@@ -731,13 +744,14 @@ struct HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultH
 }
 
 impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
-    /// Returns `true` if the map has the key.
+    /// Returns `true` if the entry is occupied, i.e. the map contains the key.
     #[inline]
     fn is_occupied(self: &HashMapEntry<K, V, H>) -> bool {
         self._slot.found
     }
 
-    /// The key: that of the map, or the one that was looked for if the map does not have it.
+    /// Returns a pointer to the key. For an occupied entry, this is the key stored in the map,
+    /// otherwise the key passed to [HashMap::entry].
     fn key(self: &HashMapEntry<K, V, H>) -> &K {
         if self._slot.found {
             &self._map._table.item(self._slot.index).0
@@ -746,7 +760,7 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         }
     }
 
-    /// Returns the value, if the map has the key.
+    /// Returns the value, or `Option::none()` if the entry is vacant.
     fn get(self: &HashMapEntry<K, V, H>) -> Option<V> {
         if self._slot.found {
             Option::some(self._map._table.item(self._slot.index).1)
@@ -755,7 +769,7 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         }
     }
 
-    /// Returns a pointer to the value, if the map has the key.
+    /// Returns a mutable pointer to the value, or `Option::none()` if the entry is vacant.
     ///
     /// The pointer is valid until the map is modified.
     fn get_mut(self: &mut HashMapEntry<K, V, H>) -> Option<&mut V> {
@@ -766,7 +780,8 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         }
     }
 
-    /// Sets the value. The one that the map had before under this key is returned.
+    /// Sets the value and returns the previous one. If the entry is vacant, the key is inserted
+    /// with `value`, and `Option::none()` is returned.
     fn insert(self: &mut HashMapEntry<K, V, H>, value: V) -> Option<V> {
         if self._slot.found {
             return Option::some(mem::replace(&self._map._table.item(self._slot.index).1, value));
@@ -775,7 +790,7 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         Option::none()
     }
 
-    /// Returns a pointer to the value, after inserting `value` if there is none.
+    /// Returns a pointer to the value. If the entry is vacant, `value` is inserted first.
     ///
     /// ## Example
     /// ```
@@ -796,7 +811,8 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         &self._map._table.item(self._slot.index).1
     }
 
-    /// Returns a pointer to the value. If there is none, what `make` returns is inserted first.
+    /// Returns a pointer to the value. If the entry is vacant, the value returned by `make` is
+    /// inserted first.
     fn or_insert_with<F: Fn() -> V>(self: &mut HashMapEntry<K, V, H>, make: F) -> &mut V {
         if !self._slot.found {
             self._insert(make());
@@ -804,7 +820,8 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
         &self._map._table.item(self._slot.index).1
     }
 
-    /// Removes the element from the map and returns it, if the map has the key.
+    /// Removes the element from the map and returns its key and value, or `Option::none()` if the
+    /// entry is vacant.
     ///
     /// ## Example
     /// ```
@@ -839,7 +856,7 @@ impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHas
     }
 }
 
-/// How many buckets a table needs for `length` items, with at most 7/8 of them used.
+/// Returns the number of buckets needed for `length` items with a maximum load factor of 7/8.
 fn buckets_for(length: usize) -> usize {
     if length == 0 {
         return 0;
@@ -861,10 +878,10 @@ fn twice(buckets: usize) -> usize {
 #[cold]
 #[inline(never)]
 fn capacity_overflow() -> ! {
-    panic!("the map is too large")
+    panic!("capacity overflow")
 }
 
-/// 8 control bytes, the first of which are the lowest bits.
+/// Loads a group of 8 control bytes as a little-endian integer.
 #[inline]
 fn load_group(ctrl: &u8, index: usize) -> u64 {
     if runtime::in_const_context() {
@@ -877,13 +894,13 @@ fn load_group(ctrl: &u8, index: usize) -> u64 {
     }
 }
 
-/// The highest bit of each control byte that is `EMPTY`.
+/// Returns a mask with the highest bit set in each control byte that is `EMPTY`.
 #[inline]
 fn match_empty(group: u64) -> u64 {
     group & (group << 1) & HIGH_BITS
 }
 
-/// The number of the byte that has the lowest bit. There has to be one.
+/// Returns the index of the byte that contains the lowest set bit. `bits` must not be 0.
 #[inline]
 fn first_match(bits: u64) -> usize {
     if runtime::in_const_context() {
@@ -896,21 +913,25 @@ fn first_match(bits: u64) -> usize {
     (bits.trailing_zeros() / 8) as usize
 }
 
-/// Where a key is, or where it can be inserted.
+/// Result of looking up a key: the index of its bucket if the key was found, otherwise of the
+/// bucket where it can be inserted.
 struct Slot {
     index: usize,
     found: bool,
 }
 
-/// The table of a [HashMap], which knows nothing about how keys are hashed and compared.
+/// The table of a [HashMap]. The hashes and the equality predicate for the keys are supplied by the
+/// caller.
 struct Table<K, V> {
-    /// The control bytes.
+    /// Control bytes
     _ctrl: &mut u8,
     _items: &mut (K, V),
-    /// The number of buckets (a power of two) less one, or 0 if there are none.
+    /// Number of buckets minus one, or 0 if there are no buckets. The number of buckets is a power
+    /// of two.
     _mask: usize,
     _length: usize,
-    /// How many empty buckets can still be used (deleted ones count as used).
+    /// Number of empty buckets that can be occupied before the table has to be resized. Deleted
+    /// buckets do not count as empty.
     _room: usize
 }
 
@@ -1024,7 +1045,7 @@ impl Table<K, V> {
         }
     }
 
-    /// The bucket of a key.
+    /// Returns the index of the bucket that contains a key.
     #[inline]
     fn find<Eq: Fn(&K) -> bool>(self: &Table<K, V>, hash: u64, equals: Eq) -> Option<usize> {
         if self._length == 0 {
@@ -1057,8 +1078,8 @@ impl Table<K, V> {
         }
     }
 
-    /// The bucket of a key, or one where it can be inserted (which is the first one of a deleted
-    /// item, if there is any).
+    /// Returns the bucket that contains a key. If the key is not found, returns the first empty or
+    /// deleted bucket in its probe sequence.
     #[inline]
     fn find_slot<Eq: Fn(&K) -> bool>(self: &Table<K, V>, hash: u64, equals: Eq) -> Slot {
         let slot = Slot { index: 0, found: false };
@@ -1094,7 +1115,7 @@ impl Table<K, V> {
         }
     }
 
-    /// Where a key can be inserted that is not in the table.
+    /// Returns the index of the first empty or deleted bucket for a key that is not in the table.
     #[inline]
     fn free_slot(self: &Table<K, V>, hash: u64) -> usize {
         let index = hash as usize & self._mask;
@@ -1121,7 +1142,7 @@ impl Table<K, V> {
         *(self._ctrl + ((index - GROUP) & self._mask) + GROUP) = value;
     }
 
-    /// Marks a free bucket as used by an item, which the caller puts there.
+    /// Marks an empty or deleted bucket as occupied. The caller must write the item to the bucket.
     #[inline]
     fn occupy(self: &mut Table<K, V>, index: usize, hash: u64) {
         // (The lowest bit is what differs between `EMPTY` and `DELETED`.)
@@ -1130,7 +1151,8 @@ impl Table<K, V> {
         self._length += 1;
     }
 
-    /// Marks a bucket as free. The item is still there afterwards.
+    /// Marks a bucket as empty or deleted. The item is not overwritten, so the caller can still
+    /// read it.
     fn erase(self: &mut Table<K, V>, index: usize) {
         // A search that came by this bucket had to go on only if all of a group with it was used.
         // If there is no such group, the bucket can be as if it never was.

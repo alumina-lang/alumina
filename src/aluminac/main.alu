@@ -149,7 +149,7 @@ impl Compiler {
             if option.is_empty() {
                 report_error!(self, "cannot read `{}`: {}", path, result.unwrap_err());
             } else {
-                report_error!(self, "there is no command or file `{}`: use `{}`", path, option);
+                report_error!(self, "file `{}` not found; aluminac has no subcommands, use `{}`", path, option);
             }
             return false;
         }
@@ -260,7 +260,7 @@ impl Compiler {
             return false;
         }
         if self.front.sources.len() == before {
-            report_error!(self, "there are no Alumina files (`.alu`) in `{}`", arg.path);
+            report_error!(self, "no Alumina source files (`.alu`) found in `{}`", arg.path);
             return false;
         }
         true
@@ -481,7 +481,7 @@ impl Compiler {
 
         let link_ok = run_shell(cmd.as_slice());
         if !link_ok {
-            report_error!(self, "linking failed (with the C compiler, `{}`): `{}`", c_compiler(), cmd);
+            report_error!(self, "linking failed (C compiler: `{}`, command: `{}`)", c_compiler(), cmd);
         }
 
         // On macOS, debug information stays in the object files (the
@@ -511,7 +511,7 @@ impl Compiler {
         }
         let ok = run_shell(cmd.as_slice());
         if !ok {
-            report_error!(self, "cannot compile the runtime support for coroutines (with the C compiler, `{}`): `{}`", c_compiler(), cmd);
+            report_error!(self, "could not compile the coroutine runtime (C compiler: `{}`, command: `{}`)", c_compiler(), cmd);
         }
         ok
     }
@@ -570,7 +570,7 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
             "--run" => options.run = true,
             "--" => {
                 if !options.run {
-                    usage_error("only for the arguments of a program that is run (`--run`):", arg);
+                    usage_error("program arguments require `--run`:", arg);
                 }
                 options.program_args = args[i + 1..];
                 break;
@@ -579,7 +579,7 @@ fn parse_args(args: &[&[u8]]) -> (CompilerOptions, Vector<SourceArg>) {
                 switch value!(arg) {
                     "json" => options.json = true,
                     "text" => options.json = false,
-                    _ => usage_error("expected `text` or `json`, not", args[i]),
+                    _ => usage_error("expected `text` or `json`, found", args[i]),
                 }
             },
             "--emit-bc" => options.output_format = OutputFormat::Bitcode,
@@ -808,7 +808,7 @@ fn run_program(program: &[u8], args: &[&[u8]]) -> i32 {
     if signal.is_some() {
         // (As a shell: these are nothing unusual.)
         if signal.unwrap() != libc::SIGINT && signal.unwrap() != libc::SIGPIPE {
-            eprintln!("error: the program was ended by signal {}", signal.unwrap());
+            eprintln!("error: the program was terminated by signal {}", signal.unwrap());
         }
         return 128 + signal.unwrap();
     }
@@ -835,36 +835,36 @@ const USAGE: &[u8] = std::concat!(
     "  -o <file>           Output file (default: a.out)\n",
     "  -c                  Emit an object file\n",
     "  -S                  Emit assembly\n",
-    "  --run               Run the program, with the arguments after `--`:\n",
-    "                      aluminac --run hello.alu -- argument\n",
-    "  --check             Only show errors and warnings, also those of functions\n",
-    "                      that the program does not use\n",
+    "  --run               Compile and run the program; arguments after `--` are\n",
+    "                      passed to it: aluminac --run hello.alu -- argument\n",
+    "  --check             Report errors and warnings without generating code; also\n",
+    "                      checks functions that the program does not use\n",
     "  --emit-llvm         Emit LLVM IR\n",
     "  --emit-bc           Emit LLVM bitcode\n",
     "  -O/-O1/-O2/-O3/-Os  Optimization level (default: -O0)\n",
-    "  -g                  Emit DWARF debug info\n",
-    "  -d, --debug         Debug mode (enables cfg(debug), e.g. bounds checks)\n",
-    "  --sysroot <dir>     Path to the standard library (default: $ALUMINA_SYSROOT,\n",
-    "                      or the one installed with aluminac)\n",
+    "  -g                  Emit DWARF debug information\n",
+    "  -d, --debug         Set cfg(debug), which enables e.g. bounds checks\n",
+    "  --sysroot <dir>     Standard library directory (default: $ALUMINA_SYSROOT, or\n",
+    "                      the standard library installed with aluminac)\n",
     "  --no-sysroot        Compile without the standard library\n",
     "  --target <triple>   Target triple (default: the host)\n",
-    "  --target-cpu <cpu>  CPU to compile for, `native` for the host's (default:\n",
-    "                      programs run on any CPU of the architecture)\n",
-    "  -masm=<att|intel>   Syntax of assembly for x86 (default: att)\n",
+    "  --target-cpu <cpu>  Target CPU; `native` selects the CPU of the host (default:\n",
+    "                      the baseline CPU of the target architecture)\n",
+    "  -masm=<att|intel>   Assembly syntax for x86 targets (default: att)\n",
     "  --cfg <key[=value]> Set a conditional compilation key\n",
-    "  --test              Build the unit test runner\n",
-    "  --link-args <args>  Extra arguments for the linker\n",
+    "  --test              Build the unit tests and the test runner\n",
+    "  --link-args <args>  Additional arguments for the linker\n",
     "  --diagnostics json  Print errors and warnings as JSON, one per line\n",
-    "  -Z allow-warnings   Do not show warnings\n",
-    "  -Z deny-warnings    Make warnings errors\n",
+    "  -Z allow-warnings   Suppress warnings\n",
+    "  -Z deny-warnings    Treat warnings as errors\n",
     "  -Z const-eval-max-iterations=<n>, -Z const-eval-max-depth=<n>\n",
-    "                      Limits of constant evaluation (also of loops that do\n",
-    "                      not end; default: 10000000 expressions, 100 calls deep)\n",
-    "                      (-Z options can also be given in $ALUMINA_OPTIONS)\n",
+    "                      Limits for constant evaluation (default: 10000000\n",
+    "                      expressions, 100 nested calls)\n",
+    "                      -Z options are also read from $ALUMINA_OPTIONS\n",
     "  --dump-ir           Dump LLVM IR to stderr\n",
-    "  --no-verify         Skip IR verification (aluminac's and LLVM's)\n",
-    "  -h, --help          Show this help\n",
-    "  -V, --version       Show the versions of aluminac and LLVM\n",
+    "  --no-verify         Skip verification of Alumina IR and LLVM IR\n",
+    "  -h, --help          Print this help\n",
+    "  -V, --version       Print the versions of aluminac and LLVM\n",
 );
 
 /// The version of aluminac.
@@ -926,7 +926,7 @@ fn run(args: &[&[u8]]) -> i32 {
     }
     let target = target_result.unwrap();
     if options.target_cpu == Option::some("native") && !target.is_host {
-        eprintln!("error: `--target-cpu native` is for the host, not `{}`", target);
+        eprintln!("error: `--target-cpu native` cannot be used when cross-compiling (target: `{}`)", target);
         return 1i32;
     }
 
@@ -937,11 +937,11 @@ fn run(args: &[&[u8]]) -> i32 {
 
     if options.run {
         if options.output_format != OutputFormat::Executable {
-            eprintln!("error: `--run` needs a program, not another kind of output");
+            eprintln!("error: `--run` cannot be combined with an option that selects another output format");
             return 1i32;
         }
         if !target.is_host {
-            eprintln!("error: programs for `{}` do not run here", target);
+            eprintln!("error: `--run` cannot be used when cross-compiling (target: `{}`)", target);
             return 1i32;
         }
     }

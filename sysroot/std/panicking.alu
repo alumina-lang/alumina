@@ -8,10 +8,10 @@
 /// Since panics usually cannot be recovered from, prefer to use [structured error handling](std::result::Result) as
 /// a general purpose failure handling mechanism.
 ///
-/// Panicking in Alumina does not perform any stack unwinding: what was `defer`red is not executed.
-/// A panic in any thread ends the whole process, unless it is caught with [catch_panic].
+/// Alumina panics do not unwind the stack, so `defer` statements are not executed. A panic in any thread
+/// terminates the entire process, unless it is caught with [catch_panic].
 ///
-/// See also [set_hook] for doing something else before the process ends, such as writing a crash log.
+/// To run custom code before the process is terminated, e.g. to write a crash log, see [set_hook].
 ///
 /// When compiled in debug mode, `panic` prints the provided message along with the stack trace (on platforms
 /// that support it)
@@ -40,9 +40,10 @@ macro panic($reason, $args...) {
     )
 }
 
-/// Where a panic occurred and what it said.
+/// Location and message of a panic
 ///
-/// It has a copy of the message, so that it can be kept and be returned from a thread.
+/// The message is copied, so `PanicInfo` remains valid after the panic has been caught, and can be
+/// returned from a thread.
 struct PanicInfo {
     /// Source file where the panic occurred.
     file: &[u8],
@@ -58,9 +59,9 @@ struct PanicInfo {
 impl PanicInfo {
     use fmt::{Formatter, Result, write};
 
-    /// The message of the panic.
+    /// Returns the panic message.
     ///
-    /// What is beyond the first kilobyte is left out (it ends with `...` then).
+    /// Messages longer than 1024 bytes are truncated and end with `...`.
     ///
     /// ## Example
     /// ```
@@ -79,23 +80,25 @@ impl PanicInfo {
     }
 }
 
-/// Sets a function that is called when the program is about to end because of a panic, in any thread.
+/// Sets the panic hook, a function that is called when a thread panics, before the process is terminated.
+/// Returns the previous hook, if any.
 ///
-/// It can write a crash log, for example. The message of the panic is printed after it returns, and then
-/// the process ends. (If the hook ends it, with [std::process::exit], the message is not printed.)
-/// Returns the hook that was set before, if any.
+/// The hook can be used to write a crash log, for example. After the hook returns, the panic message is
+/// printed and the process is aborted. If the hook itself terminates the process, e.g. with
+/// [std::process::exit], the message is not printed.
 ///
-/// The hook is called in the thread that panicked, while the others are still running. Nothing was cleaned
-/// up: a [std::sync::Mutex] that the thread has locked, for example, is still locked, and waiting for it
-/// takes forever. If several threads panic, only the first one calls the hook and prints its message. If the
-/// hook panics too, both messages are printed.
+/// The hook is not called for panics that are caught with [catch_panic], or if the process is terminated
+/// for another reason, such as an invalid memory access or a stack overflow.
 ///
-/// If another thread panics, uses an invalid address or returns from `main` meanwhile, it waits for the hook,
-/// but not forever, as the hook may be waiting for that thread: after ten seconds, the message is printed
-/// and the process ends.
-///
-/// It is not called for panics that are caught with [catch_panic], nor when the process ends in another
-/// way, e.g. because of an invalid memory access or a stack overflow.
+/// - **Locks:** the hook is called in the thread that panicked, without unwinding the stack. Any
+///   [std::sync::Mutex] that is locked by the thread remains locked, and locking it in the hook is a
+///   deadlock.
+/// - **Other threads** continue to run while the hook is running. If multiple threads panic, the hook is
+///   only called for the first panic, and only the message of the first panic is printed.
+/// - **Nested panics:** if the hook panics, both messages are printed.
+/// - **Timeout:** if another thread panics or returns from `main` while the hook is running, it waits for
+///   the hook to finish. In debug builds, the same applies to invalid memory accesses. As the hook may in
+///   turn be waiting for that thread, the message is printed and the process is aborted after 10 seconds.
 ///
 /// ## Example
 /// ```
@@ -103,7 +106,7 @@ impl PanicInfo {
 /// use std::panicking::{PanicInfo, set_hook, take_hook};
 ///
 /// fn write_crash_log(info: &PanicInfo) {
-///     // (Errors are ignored: there is not much to do about them now.)
+///     // Errors are ignored, as the process is about to be terminated.
 ///     let _ = File::create(Path::new("crash.log"))
 ///         .map(|=info, file: File| {
 ///             let _ = std::fmt::writeln!(&file, "{}", info);
@@ -118,7 +121,7 @@ fn set_hook(hook: fn(&PanicInfo)) -> Option<fn(&PanicInfo)> {
     internal::replace_hook(util::transmute(hook))
 }
 
-/// Removes the function that was set with [set_hook], and returns it.
+/// Removes the panic hook and returns it, if it was set with [set_hook].
 fn take_hook() -> Option<fn(&PanicInfo)> {
     internal::replace_hook(0)
 }
@@ -131,8 +134,8 @@ fn take_hook() -> Option<fn(&PanicInfo)> {
 /// This is primarily meant to support unit tests that need to verify that a certain function
 /// panics under certain conditions.
 ///
-/// `catch_panic` only affects the panics occurring on the calling thread. Nothing is printed for those
-/// that it catches.
+/// `catch_panic` only affects the panics occurring on the calling thread. No message is printed for
+/// panics that are caught.
 ///
 /// ## Example
 /// ```
@@ -145,8 +148,8 @@ fn take_hook() -> Option<fn(&PanicInfo)> {
 /// assert_eq!(result.unwrap_err().message(), "test panic");
 /// ```
 ///
-/// A panic in a thread ends the whole process. To have it when the thread is joined instead, catch it
-/// in the thread:
+/// A panic in a thread terminates the entire process. To handle the panic when the thread is joined
+/// instead, catch it in the thread:
 ///
 /// ```
 /// use std::panicking::{PanicInfo, catch_panic};
@@ -181,7 +184,7 @@ fn take_hook() -> Option<fn(&PanicInfo)> {
 #[inline(never)]
 fn catch_panic<T, F: Fn() -> T>(f: F) -> Result<T, PanicInfo> {
     #[cfg(target_os = "wasi")]
-    compile_fail!("panics cannot be caught in WebAssembly");
+    compile_fail!("`catch_panic` is not supported on WebAssembly");
 
     use internal::{STATE, State, jmp_buf, setjmp, longjmp};
 
@@ -329,10 +332,11 @@ mod internal {
         mixin Formatter<PanicFormatter>;
     }
 
-    /// The longest message that a [PanicInfo] has.
+    /// Maximum length of the message in a [PanicInfo], in bytes
     const MAX_MESSAGE_LENGTH: usize = 1024;
 
-    /// A panic, as long as the function that panicked is still there: `args` point to its variables.
+    /// A panic that is being handled. `args` point to variables of the function that panicked, so a
+    /// `Panic` is only valid while that function is on the stack.
     struct Panic {
         file: &[u8],
         line: i32,
@@ -341,7 +345,7 @@ mod internal {
     }
 
     impl Panic {
-        /// The panic with a copy of its message.
+        /// Returns the panic information, with a copy of the message.
         fn info(self: &Panic) -> PanicInfo {
             let info = self.info_with_message("");
             let formatter = PanicFormatter::with_buffer(&info._message);
@@ -371,28 +375,28 @@ mod internal {
         }
     }
 
-    /// What is being done about a panic. Another one can happen meanwhile.
+    /// Stage of handling a panic, which determines how a nested panic is handled
     enum Stage {
-        /// There is none.
+        /// No panic is being handled.
         None,
-        /// Its message is formatted, for whoever catches it.
+        /// The message is being formatted for [catch_panic].
         Catching,
-        /// Its message is formatted, for the hook.
+        /// The message is being formatted for the panic hook.
         Preparing,
-        /// The hook runs (see [set_hook]).
+        /// The panic hook is running (see [set_hook]).
         Hook,
-        /// Its message is printed.
+        /// The message is being printed.
         Printing,
-        /// The last words of a panic while printing a message.
+        /// A nested panic occurred while a message was being printed.
         Last
     }
 
-    /// What a thread does when it panics.
+    /// Panic handling state of a thread
     struct State {
-        /// Called instead of ending the process. It does not return.
+        /// Called instead of terminating the process. This function must not return.
         catcher: Option<(&mut void, fn(&mut void, &PanicInfo))>,
         stage: Stage,
-        /// The one that `stage` is about.
+        /// The panic that is being handled, unless `stage` is `None`
         panic: &Panic
     }
 
@@ -408,7 +412,7 @@ mod internal {
 
     #[thread_local] static STATE: State;
 
-    /// The address of the function set with [set_hook], or 0.
+    /// Address of the panic hook, or 0 if it is not set
     static HOOK: Atomic<usize>;
 
     fn replace_hook(hook: usize) -> Option<fn(&PanicInfo)> {
@@ -423,21 +427,24 @@ mod internal {
         }
     }
 
-    /// Whether a thread is saying why the process ends, and whether it is this one.
+    /// Whether any thread is reporting why the process is being terminated, and whether it is the current
+    /// thread
     #[cfg(threading)]
     {
         static IS_ENDING: Atomic<bool>;
         #[thread_local] static IS_ENDING_HERE: bool;
     }
 
-    /// How long the other threads wait for that, in milliseconds.
+    /// Maximum time that other threads wait for the report to complete, in milliseconds
     static PATIENCE: i64 = 10000;
 
-    /// The address of what the hook was called with, until its message is printed (or 0).
+    /// Address of the [PanicInfo] that the hook was called with, or 0 if there is no hook running or the
+    /// message has already been printed
     static UNPRINTED: Atomic<usize>;
 
-    /// To be called before anything is printed about why the process ends. Returns only in the first
-    /// thread that calls it: the others wait for the end.
+    /// Ensures that only one thread reports why the process is being terminated. This must be called
+    /// before anything is printed. Only returns in the first thread that calls it, and blocks the others
+    /// until the process is terminated.
     fn end_alone() {
         #[cfg(threading)]
         if !IS_ENDING_HERE {
@@ -448,8 +455,8 @@ mod internal {
         }
     }
 
-    /// To be called before the process ends for another reason. Does not return if a thread is saying why
-    /// it ends.
+    /// Must be called before the process is terminated for another reason. Does not return if another
+    /// thread is reporting why the process is being terminated.
     fn let_end() {
         #[cfg(threading)]
         if IS_ENDING.load(Ordering::Acquire) && !IS_ENDING_HERE {
@@ -457,10 +464,11 @@ mod internal {
         }
     }
 
-    /// Waits until the thread that says why the process ends has ended it. If that takes too long, this does
-    /// it: the hook may be waiting for something that this thread has.
+    /// Waits until the thread that is reporting why the process is being terminated has terminated it.
+    /// Aborts the process if that takes too long, as the panic hook may be waiting for a resource that is
+    /// held by the current thread.
     ///
-    /// (It is also called in signal handlers.)
+    /// This function is also called in signal handlers.
     #[cfg(threading)]
     #[cold]
     fn wait_for_end() -> ! {
@@ -476,7 +484,8 @@ mod internal {
         libc::abort();
     }
 
-    /// Prints the message of the panic that the hook was called for, if nobody did yet.
+    /// Prints the message of the panic that the hook was called for, unless it has already been printed.
+    /// Returns `true` if the message was printed.
     fn print_unprinted() -> bool {
         let info = UNPRINTED.exchange(0, Ordering::AcqRel) as &PanicInfo;
         if info == null {
@@ -499,10 +508,10 @@ mod internal {
         }
     }
 
-    /// To be called in a new process, after `fork`.
+    /// Resets the panic state in a child process. This must be called after `fork`.
     ///
-    /// It has only the thread that forked. Nothing is caught in it, as whoever would do that is there in the
-    /// parent process too.
+    /// The forked thread is the only thread in the child process. Panics are not caught in the child
+    /// process, because the code that would handle them also runs in the parent process.
     fn init_forked() {
         STATE.catcher = Option::none();
         UNPRINTED.store(0, Ordering::Release);
@@ -691,7 +700,7 @@ mod internal {
         }
     }
 
-    /// A panic while something is done about `first`.
+    /// Handles a panic that occurred while `first` was being handled.
     #[cold]
     fn panic_again(stage: Stage, first: &Panic, second: &Panic) -> ! {
         switch stage {
@@ -720,7 +729,7 @@ mod internal {
                 STATE.stage = Stage::Last;
                 let _ = fmt::writeln!(
                     &PanicFormatter::new(),
-                    "panic while printing the message of a panic, at {}:{}:{}",
+                    "panic while printing a panic message at {}:{}:{}",
                     second.file, second.line, second.column
                 );
             }
@@ -874,7 +883,7 @@ mod tests {
     fn test_panic_while_printing() {
         let output = last_words(|| { panic!("{}", Unprintable {}); });
         defer output.free();
-        assert!(string::contains(output[..], "panic while printing the message of a panic, at "));
+        assert!(string::contains(output[..], "panic while printing a panic message at "));
     }
 
     #[test]
@@ -926,6 +935,6 @@ mod tests {
         let output = last_words(|| { panic!("{}", Unprintable {}); });
         defer output.free();
         assert!(string::starts_with(output[..], "hook: (another panic while formatting the message)\n"));
-        assert!(string::contains(output[..], "panic while printing the message of a panic, at "));
+        assert!(string::contains(output[..], "panic while printing a panic message at "));
     }
 }

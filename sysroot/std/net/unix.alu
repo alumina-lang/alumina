@@ -118,8 +118,8 @@ impl NameLookup {
 /// sock.set_reuse_address(true).unwrap();
 /// sock.set_reuse_port(true).unwrap();
 ///
-/// // Now bind it, listen, and make it a listener with `TcpListener::from_socket`
-/// // (see `Socket::bind`)
+/// // Call `Socket::bind` and `Socket::listen`, and convert the socket to a listener
+/// // with `TcpListener::from_socket`.
 /// ```
 struct Socket {
     fd: FileDescriptor,
@@ -177,7 +177,7 @@ impl Socket {
         internal::set_opt_int(self, libc::SOL_SOCKET, libc::SO_REUSEPORT, reuse as libc::c_int)
     }
 
-    /// Binds the socket to an address (of the family that it was created with).
+    /// Binds the socket to an address. The address family must match that of the socket.
     ///
     /// ## Example
     /// ```
@@ -196,14 +196,16 @@ impl Socket {
         Result::ok(())
     }
 
-    /// Starts to listen for connections, of which up to `backlog` wait until they are accepted.
+    /// Starts listening for incoming connections. `backlog` is the maximum length of the queue of
+    /// connections that have not been accepted yet.
     fn listen(self: &Socket, backlog: i32) -> Result<()> {
         errno_try!(libc::listen(self.fd.value, backlog));
         Result::ok(())
     }
 
-    /// Receives data and the address that it comes from, with flags for the system call
-    /// (`libc::MSG_...`).
+    /// Receives data and returns the address of the sender.
+    ///
+    /// `flags` is a combination of `libc::MSG_*` constants.
     fn recv_from_with_flags(
         self: &Socket,
         buf: &mut [u8],
@@ -226,7 +228,7 @@ impl Socket {
         Result::ok((n as usize, internal::sockaddr_to_addr(&storage, addrlen).unwrap()))
     }
 
-    /// Receives data, with flags for the system call (`libc::MSG_...`).
+    /// Receives data. `flags` is a combination of `libc::MSG_*` constants.
     fn recv_with_flags(self: &Socket, buf: &mut [u8], flags: libc::c_int) -> Result<usize> {
         let n = errno_try!(
             libc::recv(
@@ -570,8 +572,8 @@ impl TcpListener {
 
     /// Creates a new TCP listener bound to the specified address.
     ///
-    /// The address can be one that connections of a program that has ended still use (it is bound
-    /// with `SO_REUSEADDR`), so that a server can be restarted.
+    /// The socket option `SO_REUSEADDR` is enabled. This allows a server to be restarted immediately,
+    /// even if connections of the previous process still occupy the address.
     ///
     /// ## Example
     /// ```no_run

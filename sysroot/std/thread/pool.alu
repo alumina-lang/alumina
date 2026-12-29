@@ -10,7 +10,7 @@ impl TaskHandle<T> {
     ///
     /// If the task has not completed yet, this method will block the current thread.
     ///
-    /// The handle must not be used afterwards.
+    /// The handle must not be used after this method returns.
     fn wait(self: &TaskHandle<T>) -> T {
         let ret = self.inner.ret.recv();
         self.inner.free();
@@ -19,9 +19,9 @@ impl TaskHandle<T> {
 
     /// Tries to return the result of the task.
     ///
-    /// This method will not block the current thread. If the task has not completed yet,
-    /// this method will return [sync::channel::ChannelError::WouldBlock], and the handle can
-    /// be used again. Once it has returned the result, the handle must not be used anymore.
+    /// This method will not block the current thread. If the task has not completed yet, this method will
+    /// return [sync::channel::ChannelError::WouldBlock], and the handle remains valid. The handle must
+    /// not be used after this method has returned the result.
     fn try_wait(self: &TaskHandle<T>) -> Result<T, sync::channel::ChannelError> {
         let ret = self.inner.ret.try_recv()?;
         self.inner.free();
@@ -30,8 +30,8 @@ impl TaskHandle<T> {
 
     /// Ignores the result of the task.
     ///
-    /// This will free the resources associated with the task. The handle must not be used
-    /// afterwards.
+    /// This will free the resources associated with the task. The handle must not be used after this
+    /// method returns.
     fn detach(self: &TaskHandle<T>) {
         self.inner.free();
     }
@@ -95,8 +95,10 @@ impl ThreadPool {
 
     /// Creates a new thread pool with a bounded task queue.
     ///
-    /// `max_in_flight` is the maximum length of the task queue, at least 1. If the queue is full,
-    /// calling [spawn] will block.
+    /// `max_in_flight` is the maximum length of the task queue. If the queue is full, calling [spawn]
+    /// will block.
+    ///
+    /// Panics if `max_in_flight` is 0.
     #[track_caller]
     fn bounded(num_threads: usize, max_in_flight: usize) -> ThreadPool {
         let inner = mem::alloc::<internal::ThreadPoolInner>();
@@ -124,7 +126,7 @@ impl ThreadPool {
 
     /// Spawns a new task on the thread pool, returning a handle that can be used to wait for the result.
     ///
-    /// A panic in a task ends the program, as one in the main thread does.
+    /// A panic in a task terminates the entire process.
     fn spawn<T, F: Fn() -> T>(self: &ThreadPool, f: F) -> Result<TaskHandle<T>, ChannelError> {
         let (task, handle) = internal::Task::new_joinable(f);
         let sent = self.inner.send(task);

@@ -8,8 +8,9 @@
 //!
 //! Each test case is executed in a subprocess.
 //!
-//! WebAssembly has none, so there a test program runs a single test, `--exact <NAME>`, and `--list` prints the
-//! names of all. `tests/wasi.mjs` in Alumina's repository runs each of them in an instance of its own.
+//! WebAssembly does not support subprocesses. When compiled for WebAssembly, the test runner executes a
+//! single test, specified with `--exact <NAME>`, or prints the names of all tests with `--list`. The
+//! `tests/wasi.mjs` script in the Alumina repository runs each test in a separate WebAssembly instance.
 //!
 //! ## Example
 //! ```bare
@@ -182,7 +183,8 @@ impl TestResult {
 
 /// Test runner entrypoint.
 ///
-/// (Not `main`: a program can have a module `test` with a `main` of its own.)
+/// The function is not called `main`, because a program can have a module named `test` with its own
+/// `main` function.
 #[cfg(all(test, not(custom_test_framework), not(target_os = "wasi")))]
 #[test_main]
 fn _run_tests(args: &[&[u8]]) -> i32 {
@@ -425,7 +427,7 @@ fn _run_tests(args: &[&[u8]]) -> i32 {
     let is_list = args.len() == 2 && args[1] == "--list";
     if !is_list && !(args.len() == 3 && args[1] == "--exact") {
         eprintln!("usage: {} --list | --exact <NAME>", args.get(0).unwrap_or("tests"));
-        eprintln!("(WebAssembly has no processes that tests could run in: see `tests/wasi.mjs` in Alumina's repository.)");
+        eprintln!("WebAssembly does not support subprocesses, so each test has to be run separately. See `tests/wasi.mjs` in the Alumina repository.");
         return 2;
     }
 
@@ -445,7 +447,7 @@ fn _run_tests(args: &[&[u8]]) -> i32 {
     }
 
     if !is_list {
-        eprintln!("there is no test `{}`", args[2]);
+        eprintln!("test `{}` not found", args[2]);
         return 2;
     }
     0
@@ -487,8 +489,8 @@ macro assert_terminates($inner) {
 ///
 /// If the block does not panic, the macro will.
 ///
-/// In WebAssembly, where panics cannot be caught, the test ends when the block does panic: nothing after it is
-/// executed.
+/// On WebAssembly, panics cannot be caught. If the block panics, the test succeeds immediately, and the
+/// code after the assertion is not executed.
 ///
 /// ## Example
 /// ```bare

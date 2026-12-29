@@ -138,9 +138,9 @@ impl StringBuf {
         self._inner.insert(index, value);
     }
 
-    /// Remove and return the byte at the given index, moving those after it.
+    /// Removes and returns the byte at the given index, shifting all bytes after it to the left.
     ///
-    /// The index must be less than the length of the string (checked in debug mode).
+    /// `index` must be less than the length of the string. This is only checked in debug mode.
     ///
     /// ## Example
     /// ```
@@ -381,7 +381,7 @@ fn to_upper(self: u8) -> u8 {
     }
 }
 
-/// Returns a copy of the string with the ASCII letters in lower case.
+/// Returns a copy of the string with all ASCII letters converted to lower case.
 ///
 /// ## Example
 /// ```
@@ -400,7 +400,7 @@ fn to_lowercase(self: &[u8]) -> StringBuf {
     result
 }
 
-/// Returns a copy of the string with the ASCII letters in upper case.
+/// Returns a copy of the string with all ASCII letters converted to upper case.
 ///
 /// ## Example
 /// ```
@@ -419,7 +419,7 @@ fn to_uppercase(self: &[u8]) -> StringBuf {
     result
 }
 
-/// Returns `true` if the strings are equal when upper and lower case ASCII letters are the same.
+/// Returns `true` if the strings are equal, ignoring the case of ASCII letters.
 ///
 /// ## Example
 /// ```
@@ -699,12 +699,12 @@ struct SplitIterator {
     data: &[u8],
     sep: &[u8],
     done: bool,
-    /// Whether the empty separator at the start is still to come.
+    /// Whether the empty separator at the start of the string has not been matched yet
     at_start: bool
 }
 
 impl SplitIterator {
-    /// Creates an iterator over the parts of `data` that are separated by `sep`, see [split].
+    /// Creates an iterator over the parts of `data` separated by `sep`. See [split] for details.
     fn new(data: &[u8], sep: &[u8]) -> SplitIterator {
         SplitIterator {
             data: data,
@@ -749,7 +749,8 @@ impl SplitIterator {
 
 /// Returns an iterator over the parts of the string split by the given delimiter.
 ///
-/// An empty delimiter is before and after each byte: the parts of `"ab"` are `""`, `"a"`, `"b"` and `""`.
+/// An empty delimiter matches at the start and after each byte of the string, so `"ab"` is split into
+/// `""`, `"a"`, `"b"`, and `""`.
 ///
 /// ## Example
 /// ```
@@ -766,7 +767,7 @@ fn split(self: &[u8], sep: &[u8]) -> SplitIterator {
     SplitIterator::new(self, sep)
 }
 
-/// Iterator over the parts of a string split into at most a number of them.
+/// Iterator over the parts of a string, with a limited number of parts
 ///
 /// See [splitn] for usage.
 struct SplitNIterator {
@@ -791,8 +792,8 @@ impl SplitNIterator {
     mixin iter::IteratorExt<SplitNIterator, &[u8]>;
 }
 
-/// Returns an iterator over the parts of the string split by the given delimiter, but at most `n`
-/// of them: the last has the rest of the string.
+/// Returns an iterator over at most `n` parts of the string split by the given delimiter. The last part
+/// contains the remainder of the string.
 ///
 /// ## Example
 /// ```
@@ -809,7 +810,8 @@ fn splitn(self: &[u8], n: usize, sep: &[u8]) -> SplitNIterator {
 
 /// Splits the string at the first occurrence of the delimiter.
 ///
-/// Returns the parts before and after it, or `Option::none()` if the string does not contain it.
+/// Returns the parts before and after the delimiter, or `Option::none()` if the string does not contain
+/// it.
 ///
 /// ## Example
 /// ```
@@ -826,7 +828,8 @@ fn split_once(self: &[u8], sep: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Splits the string at the last occurrence of the delimiter.
 ///
-/// Returns the parts before and after it, or `Option::none()` if the string does not contain it.
+/// Returns the parts before and after the delimiter, or `Option::none()` if the string does not contain
+/// it.
 ///
 /// ## Example
 /// ```
@@ -867,8 +870,8 @@ impl LinesIterator {
 
 /// Returns an iterator over the lines of the string, without the line endings (`\n` or `\r\n`).
 ///
-/// The last line may or may not have a line ending. To read lines from a file or the standard input,
-/// see [std::io::BufferedReader].
+/// The line ending of the last line is optional. To read lines from a file or the standard input, see
+/// [std::io::BufferedReader].
 ///
 /// ## Example
 /// ```
@@ -1036,9 +1039,10 @@ fn parse_integer<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<T> {
     if rest.len() == 0 { Option::some(value) } else { Option::none() }
 }
 
-/// Parses the integer that a string begins with, and returns it with the rest of the string.
+/// Parses an integer at the start of the string. Returns the integer and the remainder of the string.
 ///
-/// If there is none, or it does not fit, `Option::none()` is returned.
+/// Returns `Option::none()` if the string does not start with an integer, or if the integer is out of
+/// range for `T`.
 ///
 /// ## Example
 /// ```
@@ -1115,7 +1119,7 @@ fn parse_integer_prefix<T: builtins::Integer>(s: &[u8], radix: u16) -> Option<(T
 
 /// Parses a floating-point number.
 ///
-/// This can also be `inf`, `infinity` or `nan`, in upper or lower case, with or without a sign.
+/// `inf`, `infinity`, and `nan` are also accepted, case-insensitively and with an optional sign.
 ///
 /// See also [f64::parse] and [f32::parse] associated methods
 fn parse_float<T: builtins::FloatingPoint>(s: &[u8]) -> Option<T> {
@@ -1138,10 +1142,11 @@ fn parse_float<T: builtins::FloatingPoint>(s: &[u8]) -> Option<T> {
     }
 }
 
-/// Parses the floating-point number that a string begins with, and returns it with the rest of
-/// the string.
+/// Parses a floating-point number at the start of the string. Returns the number and the remainder of the
+/// string.
 ///
-/// Infinity and NaN are not recognized here, as they could be the beginning of a word.
+/// Unlike [parse_float], this function does not accept infinity and NaN, because `inf` and `nan` can also
+/// be the start of a word.
 ///
 /// ## Example
 /// ```
@@ -1151,7 +1156,7 @@ fn parse_float<T: builtins::FloatingPoint>(s: &[u8]) -> Option<T> {
 /// assert_eq!(value, 2500.0);
 /// assert_eq!(rest, " m");
 ///
-/// // An `e` without an exponent is not a part of the number.
+/// // An `e` without an exponent is not part of the number.
 /// let (value, rest) = parse_float_prefix::<f64>("2.5em").unwrap();
 /// assert_eq!(value, 2.5);
 /// assert_eq!(rest, "em");

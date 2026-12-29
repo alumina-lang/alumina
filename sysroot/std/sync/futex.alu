@@ -1,19 +1,23 @@
 #![docs(no_index)]
 
-//! Sleeping until something in memory changes, which the other primitives are made of.
+//! Futex operations, used to implement the blocking synchronization primitives
 //!
-//! A thread that waits for a word gives the value that it has seen, and only sleeps if that is still
-//! there: whoever changes the word and wakes the others afterwards cannot be missed.
+//! [wait] takes the value that the calling thread has last observed and only blocks if the word still has
+//! that value. If another thread changes the word first and then calls [wake_one] or [wake_all], the
+//! wakeup cannot be lost.
 //!
-//! The memory is not accessed when others are woken, so it may be gone by then (e.g. if one of them has
-//! noticed the change without sleeping). If something else is in its place, that is woken for no reason,
-//! so whoever waits has to look at the word again.
+//! [wake_one] and [wake_all] only use the address of the word and do not access the memory, so they can
+//! be called after the word has been deallocated. If the memory has been reused for another futex,
+//! threads that wait on it can wake up spuriously. The caller of [wait] must therefore always check the
+//! word again.
 //!
-//! This is `futex` on Linux, and `os_sync_wait_on_address` on macOS, which has it since version 14.4.
+//! This is implemented with `futex` on Linux and `os_sync_wait_on_address` on macOS, which requires macOS
+//! 14.4 or later.
 
 use time::{Duration, Instant};
 
-/// When a timeout that starts now is over, for [wait].
+/// Returns the deadline for a timeout that starts now, for use with [wait]. Negative timeouts are treated
+/// as zero.
 fn deadline(timeout: Duration) -> Option<Instant> {
     if timeout.is_negative() {
         timeout = Duration::zero();
@@ -23,9 +27,10 @@ fn deadline(timeout: Duration) -> Option<Instant> {
     Option::some(Instant::now().add(&timeout))
 }
 
-/// Sleeps if `word` is `expected`, until another thread calls [wake_one] or [wake_all].
+/// Blocks the current thread if `word` is equal to `expected`, until another thread calls [wake_one] or
+/// [wake_all].
 ///
-/// It can also return for no reason. Returns `false` if it is because of the deadline.
+/// Returns `false` if the deadline has passed, and `true` otherwise. May return spuriously.
 fn wait(word: &Atomic<i32>, expected: i32, deadline: Option<Instant>) -> bool {
     let timeout: Option<Duration> = Option::none();
     if deadline.is_some() {
@@ -38,12 +43,12 @@ fn wait(word: &Atomic<i32>, expected: i32, deadline: Option<Instant>) -> bool {
     system::wait(word, expected, timeout)
 }
 
-/// Wakes one of the threads that [wait] for `word`, if there are any.
+/// Wakes up one thread that is blocked in [wait] on `word`, if there is any.
 fn wake_one(word: &Atomic<i32>) {
     system::wake(word, false);
 }
 
-/// Wakes all threads that [wait] for `word`.
+/// Wakes up all threads that are blocked in [wait] on `word`.
 fn wake_all(word: &Atomic<i32>) {
     system::wake(word, true);
 }
@@ -131,7 +136,8 @@ mod system {
     }
 }
 
-/// Elsewhere (WebAssembly, which has no threads), whoever waits looks at the word every millisecond.
+/// Fallback for platforms without futexes (WebAssembly, which has no threads). `wait` sleeps for at most
+/// 1 millisecond, so that the caller polls the word.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 mod system {
     fn wait(word: &Atomic<i32>, expected: i32, timeout: Option<Duration>) -> bool {

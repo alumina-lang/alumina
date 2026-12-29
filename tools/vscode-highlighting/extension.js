@@ -55,8 +55,8 @@ function show(key, diagnostics) {
 async function reportFailure(compiler, error) {
   const message =
     error.code === "ENOENT"
-      ? `Cannot run \`${compiler}\` to check Alumina files. Install aluminac, or set where it is.`
-      : `\`${compiler}\` cannot check Alumina files (${error.signal || error.code}). See the output "Alumina".`;
+      ? `Could not find the Alumina compiler \`${compiler}\`. Install aluminac, or specify its path in the settings.`
+      : `The Alumina compiler \`${compiler}\` failed (${error.signal || error.code}). See the "Alumina" output channel for details.`;
   // (Once, not each time that a file is saved.)
   if (reported === message) {
     return;

@@ -44,13 +44,13 @@ protocol Clonable<Self> {
     fn clone(self: &Self) -> Self;
 }
 
-/// Types that contain another value and give a pointer to it, to look at.
+/// Types that can be borrowed as an immutable view of the value that they contain.
 protocol Borrowable<Self, C> {
     /// Returns a view to the object.
     fn borrow(self: &Self) -> C;
 }
 
-/// Types that contain another value and give a pointer to it, to change it.
+/// Types that can be borrowed as a mutable view of the value that they contain.
 protocol BorrowableMut<Self, M> {
     /// Returns a mutable view to the object.
     fn borrow_mut(self: &mut Self) -> M;
@@ -174,8 +174,8 @@ impl slice {
 
     /// Allocates an array of specified size on the heap.
     ///
-    /// The values are not initialized. Nothing is allocated for a length of 0, the result is
-    /// [empty] then (which [free] accepts).
+    /// The elements are not initialized. If `len` is 0, no memory is allocated and the function returns
+    /// [empty], which can also be passed to [free].
     ///
     /// ## Example
     /// ```
@@ -204,7 +204,7 @@ impl slice {
 
     /// Allocates an array of specified size on the heap.
     ///
-    /// The values are zero-initialized. Nothing is allocated for a length of 0, as with [alloc].
+    /// The elements are zero-initialized. If `len` is 0, no memory is allocated, like in [alloc].
     ///
     /// ## Example
     /// ```
@@ -239,8 +239,8 @@ impl slice {
     /// If the new size is larger than the old size, the new elements are
     /// uninitialized.
     ///
-    /// The original array can be [empty], which allocates a new one, and a new size of 0 frees the
-    /// original array and returns [empty].
+    /// If the original array is [empty], a new array is allocated. If the new size is 0, the original
+    /// array is freed and the function returns [empty].
     ///
     /// ## Example
     /// ```
@@ -294,7 +294,9 @@ impl slice {
         copy_nonoverlapping(src._ptr, dst, src.len());
     }
 
-    /// Copies the elements of `src`, which has to have the same length. They may overlap.
+    /// Copies all elements of `src` into the slice. The slices may overlap.
+    ///
+    /// Panics if the slices have different lengths.
     ///
     /// ## Example
     /// ```
@@ -434,7 +436,7 @@ impl slice {
         SliceRefIterator { inner: self }
     }
 
-    /// The first element of the slice, or `Option::none()` if it is empty.
+    /// Returns the first element of the slice, or `Option::none()` if the slice is empty.
     ///
     /// ## Example
     /// ```
@@ -445,7 +447,7 @@ impl slice {
         self.get(0)
     }
 
-    /// The last element of the slice, or `Option::none()` if it is empty.
+    /// Returns the last element of the slice, or `Option::none()` if the slice is empty.
     ///
     /// ## Example
     /// ```
@@ -456,9 +458,9 @@ impl slice {
         if self.is_empty() { Option::none() } else { Option::some(self[self.len() - 1]) }
     }
 
-    /// Returns an iterator over all the parts of `n` elements that follow each other.
+    /// Returns an iterator over all contiguous windows of `n` elements. The windows overlap.
     ///
-    /// There are none if the slice is shorter. `n` cannot be 0.
+    /// If the slice is shorter than `n`, the iterator is empty. Panics if `n` is 0.
     ///
     /// ## Example
     /// ```
@@ -474,7 +476,8 @@ impl slice {
 
     /// Reverses the order of the elements in the slice.
     ///
-    /// To only iterate in reverse, use `slice.iter().rev()`.
+    /// To iterate over the elements in reverse order without modifying the slice, use
+    /// `slice.iter().rev()`.
     ///
     /// ## Example
     /// ```
@@ -580,11 +583,11 @@ impl slice {
 
     /// Frees the slice.
     ///
-    /// This requires that the slice was allocated with [alloc], [alloc_zeroed] or [realloc], or that
-    /// it is empty: nothing is done then, since nothing was allocated.
+    /// The slice must have been allocated with [alloc], [alloc_zeroed], or [realloc], or be empty.
+    /// Freeing an empty slice has no effect.
     ///
-    /// The slice has to be the one that was returned: if it is only a part of it, the behavior is
-    /// undefined, and if the part is empty, the memory is not freed.
+    /// The slice must be the entire slice that was returned by the allocation function. Freeing a part of
+    /// it is undefined behavior, unless the part is empty, in which case the memory is leaked.
     ///
     /// ## Example
     /// ```
@@ -652,7 +655,7 @@ impl SliceIterator<Ptr: builtins::Pointer> {
     mixin iter::DoubleEndedIteratorExt<SliceIterator<Ptr>, *Ptr>;
 }
 
-/// Iterator over the parts of a slice that have a number of elements and follow each other.
+/// Iterator over overlapping windows of a slice
 ///
 /// See [slice::windows] for usage.
 struct WindowsIterator<T> {
@@ -738,10 +741,11 @@ impl SliceRefIterator<Ptr: builtins::Pointer> {
 mod internal {
     use builtins::{Primitive, Pointer, RangeOf};
 
-    /// What `malloc` aligns to.
+    /// Alignment guaranteed by `malloc`
     const MALLOC_ALIGN: usize = 16;
 
-    /// Allocates memory for `len` values, aligned as their type is (`#[align(64)]`).
+    /// Allocates memory for `len` values, taking the alignment of the type into account (e.g.
+    /// `#[align(64)]`).
     fn allocate<T>(len: usize) -> &mut T {
         #[allow(constant_condition)]
         if align_of::<T>() <= MALLOC_ALIGN {
@@ -835,7 +839,7 @@ mod internal {
         a._ptr + idx
     }
 
-    /// Bounds check for arrays.
+    /// Bounds checking for arrays
     ///
     /// Compiler will convert `array[i]` to `array[array_index(array.len(), i)]`, if this function
     /// exists.
@@ -849,7 +853,7 @@ mod internal {
         idx
     }
 
-    /// Check of the divisor in divisions of integers.
+    /// Division by zero checking for integers
     ///
     /// Compiler will convert `a / b` to `a / divisor(b)` (and similar for `%`), if this function
     /// exists.
@@ -873,7 +877,7 @@ mod internal {
         panic!("division by zero")
     }
 
-    /// Check of the right operand of shifts.
+    /// Overflow checking for shifts
     ///
     /// Compiler will convert `a << b` to `a << shift_amount::<A, B>(b)` (and similar for `>>`), if
     /// this function exists.
@@ -1116,11 +1120,13 @@ fn stack_alloc<T>(len: usize) -> &mut [T] {
     }, len)
 }
 
-/// Aluminac uses a dedicated `intrinsics::stack_alloc` (declared under
-/// `#[cfg(not(boot))]` in std/intrinsics.alu) rather than the C-codegen-only
-/// `codegen_func("__builtin_alloca", ...)` path. The function-level cfg
-/// gate is the cleanest way to keep one declaration per compiler without
-/// dragging both branches through name resolution.
+/// Allocates an array of specified size on the stack.
+///
+/// The values are not initialized. The array is allocated on the stack, so it will be deallocated when
+/// the function returns.
+///
+/// Care must be taken to ensure that the array is not accessed after the function returns. Additionally,
+/// there is no protection against stack overflow, so allocated arrays should not be too large.
 #[cfg(not(boot))]
 #[inline(ir)]
 fn stack_alloc<T>(len: usize) -> &mut [T] {
@@ -1163,63 +1169,57 @@ fn free<T>(a: &mut T) {
     }
 }
 
-/// Free-function aliases for slice operations. The canonical sysroot form
-/// is `slice::empty()` / `slice::alloc(len)` etc. — methods on the
-/// lang(slice) struct. These aliases parameterise on the element type
-/// (rather than the pointer-to-element). Both forms compile under
-/// alumina-boot; aluminac codepaths historically used the free-function
-/// shape.
 
-/// Empty mutable slice. Equivalent to `slice::empty::<&mut T>()`.
+/// Returns an empty mutable slice. Alias for [slice::empty].
 #[inline]
 fn slice_empty<T>() -> &mut [T] {
     slice::empty::<&mut T>()
 }
 
-/// Construct a mutable slice from a raw pointer + length.
+/// Creates a mutable slice from a raw pointer and length. Alias for [slice::from_raw].
 #[inline]
 fn slice_from_raw<T>(ptr: &mut T, len: usize) -> &mut [T] {
     slice::from_raw::<&mut T>(ptr, len)
 }
 
-/// Construct an immutable slice from a raw pointer + length.
+/// Creates an immutable slice from a raw pointer and length. Alias for [slice::from_raw].
 #[inline]
 fn slice_from_raw_const<T>(ptr: &T, len: usize) -> &[T] {
     slice::from_raw::<&T>(ptr, len)
 }
 
-/// Heap-allocate a slice of `T`.
+/// Allocates an array on the heap. Alias for [slice::alloc].
 #[inline]
 fn slice_alloc<T>(len: usize) -> &mut [T] {
     slice::alloc::<T>(len)
 }
 
-/// Heap-allocate a zero-initialised slice of `T`.
+/// Allocates a zero-initialized array on the heap. Alias for [slice::alloc_zeroed].
 #[inline]
 fn slice_alloc_zeroed<T>(len: usize) -> &mut [T] {
     slice::alloc_zeroed::<T>(len)
 }
 
-/// Resize a heap-allocated slice in place.
+/// Resizes a heap-allocated array, which may move it to a different address. Alias for [slice::realloc].
 #[inline]
 fn slice_realloc<T>(data: &mut [T], new_len: usize) -> &mut [T] {
     slice::realloc::<T>(data, new_len)
 }
 
-/// Free a heap-allocated slice.
+/// Frees a heap-allocated array. Alias for [slice::free].
 #[inline]
 fn slice_free<T>(data: &mut [T]) {
     data.free();
 }
 
-/// Free a heap-allocated single object. Aluminac-historical name for `free`.
+/// Frees a heap-allocated object. Alias for [free].
 #[inline]
 fn free_obj<T>(a: &mut T) {
     free::<T>(a)
 }
 
-/// Raw memcpy wrapper. Untyped (byte) copy, semantics identical to
-/// `libc::memcpy`.
+/// Copies `n` bytes from `src` to `dst`. The regions must not overlap. Alias for
+/// [libc::memcpy](libc::bindings::memcpy).
 #[inline]
 fn memcpy(dst: &mut void, src: &void, n: usize) {
     libc::memcpy(dst, src, n);
@@ -1492,9 +1492,9 @@ fn write_unaligned<T>(ptr: &mut T, val: T) {
 /// empty slices where the pointer is never dereferenced, but `null` cannot be used
 /// for whatever reason.
 ///
-/// This is the pointer that is returned when taking the address of a variable, a
-/// parameter, a constant or a temporary value that has a zero-sized type. It is not the
-/// one to a zero-sized field or element of something else, which points to where that is.
+/// This is also the address of any variable, parameter, constant, or temporary value of a zero-sized
+/// type. It is not the address of zero-sized fields and elements, which point to the location inside the
+/// containing object.
 ///
 /// If the pointer points to a sized type, dereferencing it is undefined behavior. If
 /// the pointer points to a zero-sized type, dereferencing it is no-op.

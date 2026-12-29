@@ -13,7 +13,7 @@ type Result = std::result::Result<(), Error>;
 struct Error {}
 
 impl Error {
-    /// Creates a formatting error (it says nothing more than that).
+    /// Creates a new formatting error. It does not contain any further details.
     fn new() -> Error {
         Error {}
     }
@@ -23,7 +23,8 @@ impl Error {
         f.write_str("error occurred during formatting")
     }
 
-    /// The formatting error for any other error, e.g. for `.map_err(...)`.
+    /// Converts any error to a formatting error, e.g. with `.map_err(...)`. The original error is
+    /// discarded.
     fn from<T>(_: T) -> Error {
         Error {}
     }
@@ -112,10 +113,11 @@ protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
 
 /// Write a formatted string into a given formatter.
 ///
-/// It can also be written directly to a stream, i.e. what implements [io::Writable], such as a
-/// [std::fs::File]; the result is an [io::Result] then. This is not buffered: use an
-/// [io::BufferedWriter] to write a lot. That is a [Formatter] too, so the result is a [Result],
-/// which [io::Error::from_fmt] converts: `write!(&writer, ...).map_err(io::Error::from_fmt)?`.
+/// The target can also be a stream that implements [io::Writable], such as a [std::fs::File]. In this
+/// case, the macro returns an [io::Result]. The writes are not buffered, so use an [io::BufferedWriter]
+/// for writing larger amounts of data. `BufferedWriter` is itself a [Formatter], so the macro returns a
+/// [Result], which can be converted with [io::Error::from_fmt]:
+/// `write!(&writer, ...).map_err(io::Error::from_fmt)?`.
 ///
 /// ## Example
 /// ```
@@ -257,7 +259,7 @@ impl NullFormatter {
 /// in order to avoid performance penalty as string formatting usually performs many small writes.
 struct StreamFormatter<W: io::Writable<W>> {
     inner: &mut W,
-    /// What the stream returned when it could not be written to.
+    /// Error returned by the stream, if writing to it failed
     error: Option<io::Error>,
 }
 
@@ -270,7 +272,8 @@ impl StreamFormatter<W: io::Writable<W>> {
         }
     }
 
-    /// The result of having formatted something, with the error of the stream if there was one.
+    /// Converts the result of a formatting operation to an [io::Result]. If writing to the stream failed,
+    /// the original error of the stream is returned.
     fn finish(self: &StreamFormatter<W>, result: Result) -> io::Result<()> {
         if result.is_ok() {
             return io::Result::ok(());
@@ -306,7 +309,7 @@ mod internal {
         self
     }
 
-    /// Whether to write to what `fmt` points to through a [StreamFormatter].
+    /// Whether `fmt` is a pointer to a stream. Streams are wrapped in a [StreamFormatter].
     #[allow(unused_parameter)]
     #[inline(ir)]
     fn is_stream<T>(fmt: T) -> bool {
@@ -377,7 +380,7 @@ mod internal {
         )
     }
 
-    /// Writes the digits of a number, without its sign, at the end of `buf`, and returns them.
+    /// Writes the digits of the absolute value of an integer to the end of `buf`, and returns them.
     fn integer_digits<T: builtins::Integer>(val: T, radix: u16, buf: &mut [u8; 128]) -> &mut [u8] {
         assert!(radix >= 2 && radix <= 36);
 
@@ -421,7 +424,7 @@ mod internal {
         })
     }
 
-    /// Writes the shortest decimal number that is read back as the same value.
+    /// Writes the shortest decimal representation that round-trips to the same value.
     fn format_float<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
         if !val.is_finite() {
             return format_non_finite(val, fmt);
@@ -438,7 +441,8 @@ mod internal {
         fmt.write_str(buf[..written])
     }
 
-    /// Writes the shortest decimal number that is read back as the same value, as `1.5e3`.
+    /// Writes the shortest representation in scientific notation that round-trips to the same value, e.g.
+    /// `1.5e3`.
     fn format_float_scientific<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
         if !val.is_finite() {
             return format_non_finite(val, fmt);
@@ -469,7 +473,7 @@ mod internal {
         write_scientific(digits[..len], exponent, fmt)
     }
 
-    /// Writes digits with a decimal point after the first one, and an exponent.
+    /// Writes digits in scientific notation, with the decimal point after the first digit.
     fn write_scientific<F: Formatter<F>>(digits: &[u8], exponent: i32, fmt: &mut F) -> Result {
         fmt.write_byte(digits[0])?;
         if digits.len() > 1 {
@@ -485,17 +489,17 @@ mod internal {
     const INTEGER_GROUPS: usize = 35;
     const FRACTION_GROUPS: usize = 120;
 
-    /// All of the digits of a floating point number.
+    /// Exact decimal representation of a floating-point number
     struct FloatDigits {
-        /// The first one is a 0 that may become a 1 when rounding.
+        /// ASCII digits. The first digit is a leading zero, which can become 1 when rounding.
         digits: [u8; 1 + 9 * (INTEGER_GROUPS + FRACTION_GROUPS)],
         len: usize,
-        /// How many of them are before the decimal point.
+        /// Number of digits before the decimal point
         point: usize
     }
 
     impl FloatDigits {
-        /// Set it to the digits of a finite number, without its sign.
+        /// Sets the digits to those of the absolute value of a finite number.
         fn set<T: builtins::FloatingPoint>(self: &mut FloatDigits, val: T) {
             // The value is `mantissa * 2^exponent`.
             #[allow(unnecessary_cast)]
@@ -562,8 +566,7 @@ mod internal {
             self.point = 1 + 9 * (INTEGER_GROUPS - first);
         }
 
-        /// Keep the first `end` digits, correctly rounded (if it is exactly between two numbers,
-        /// to the one with an even last digit).
+        /// Rounds the number to the first `end` digits, with ties to even.
         fn round(self: &mut FloatDigits, end: usize) {
             if end >= self.len {
                 return;
@@ -585,7 +588,7 @@ mod internal {
             }
         }
 
-        /// The index of the first digit that is not 0, or `len`.
+        /// Returns the index of the first non-zero digit, or `len` if all digits are zero.
         fn first_nonzero(self: &FloatDigits) -> usize {
             let i = 0usize;
             while i < self.len && self.digits[i] == '0' {
@@ -595,8 +598,8 @@ mod internal {
         }
     }
 
-    /// Writes a number with the given number of digits after the decimal point, and zeros on the
-    /// left if it is shorter than `width`.
+    /// Writes a number in fixed-point notation with `precision` fractional digits, padded with leading
+    /// zeros to at least `width` characters.
     fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
         val: T, precision: u16, width: usize, fmt: &mut F
     ) -> Result {
@@ -631,7 +634,7 @@ mod internal {
         Result::ok(())
     }
 
-    /// Writes a number as `1.50e3`, with the given number of digits after the decimal point.
+    /// Writes a number in scientific notation with `precision` fractional digits, e.g. `1.50e3`.
     fn format_float_scientific_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
         val: T, precision: u16, fmt: &mut F
     ) -> Result {
@@ -719,37 +722,39 @@ mod internal {
             fmt.write_str(digits)
         }
 
-        /// Write it as a hexadecimal number.
+        /// Formats the number in hexadecimal.
         fn hex(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
             self._radix = 16;
             self
         }
 
-        /// Write it as an octal number.
+        /// Formats the number in octal.
         fn oct(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
             self._radix = 8;
             self
         }
 
-        /// Write it as a binary number.
+        /// Formats the number in binary.
         fn bin(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
             self._radix = 2;
             self
         }
 
-        /// Write zeros before the digits if it is shorter than `width`, with its sign and prefix.
+        /// Pads the number with leading zeros to at least `width` characters, including the sign and the
+        /// prefix.
         fn zero_pad(self: NumFormatAdapter<T>, width: usize) -> NumFormatAdapter<T> {
             self._width = width;
             self
         }
 
-        /// Write the digits after 9 as `A`, `B`, ...
+        /// Uses upper case letters for digits greater than 9.
         fn uppercase(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
             self._uppercase = true;
             self
         }
 
-        /// Write `0x`, `0o` or `0b` before the digits (or nothing, if it is a decimal number).
+        /// Adds the prefix `0x`, `0o`, or `0b`, depending on the radix. Decimal numbers do not have a
+        /// prefix.
         fn with_prefix(self: NumFormatAdapter<T>) -> NumFormatAdapter<T> {
             self._prefix = true;
             self
@@ -767,8 +772,8 @@ mod internal {
             format_float_fixed::<T, F>(self.value, self._precision, self._width, fmt)
         }
 
-        /// Write zeros before the digits if it is shorter than `width`, with its sign. (This does
-        /// not change infinity and NaN.)
+        /// Pads the number with leading zeros to at least `width` characters, including the sign.
+        /// Infinity and NaN are not padded.
         fn zero_pad(self: FloatFormatAdapter<T>, width: usize) -> FloatFormatAdapter<T> {
             self._width = width;
             self
@@ -789,7 +794,7 @@ mod internal {
             }
         }
 
-        /// Write a fixed number of digits after the decimal point.
+        /// Sets the number of digits after the decimal point.
         fn precision(self: ScientificAdapter<T>, prec: u16) -> ScientificAdapter<T> {
             self._precision = Option::some(prec);
             self
@@ -810,7 +815,7 @@ mod internal {
         }
     }
 
-    /// Where a value that is shorter than its padding is.
+    /// Alignment of a value that is shorter than the padded length
     enum Alignment {
         Left,
         Center,
@@ -870,7 +875,7 @@ mod internal {
     }
 
     impl StackGuard {
-        /// What is before an item of a list.
+        /// Writes the separator and indentation before an item of a list.
         fn begin_item<F: Formatter<F>>(self: &StackGuard, is_first: bool, f: &mut F) -> Result {
             if !self.pretty {
                 return if is_first { Result::ok(()) } else { f.write_str(", ") };
@@ -879,7 +884,7 @@ mod internal {
             write_repeated(' ', 4 * (self.level + 1), f)
         }
 
-        /// What is after the last item.
+        /// Writes the trailing separator and indentation after the last item of a list.
         fn end_items<F: Formatter<F>>(self: &StackGuard, is_empty: bool, f: &mut F) -> Result {
             if !self.pretty || is_empty {
                 return Result::ok(());
@@ -888,7 +893,7 @@ mod internal {
             write_repeated(' ', 4 * self.level, f)
         }
 
-        /// The one for the items.
+        /// Returns the guard for the items of a list, which are indented one level further.
         fn nested(self: &StackGuard) -> StackGuard {
             let ret = *self;
             ret.level += 1;
@@ -913,7 +918,7 @@ mod internal {
         }
     }
 
-    /// The types of which `T` is one, with any parameters.
+    /// All instances of the generic type that `T` is an instance of
     type AnyOf<T> = builtins::SameBaseAs<T>;
 
     struct DebugAdapter<T> {
@@ -921,8 +926,8 @@ mod internal {
         _pretty: bool
     }
 
-    /// Writes a string in quotes. Bytes that are not valid UTF-8, and control characters, are
-    /// escaped.
+    /// Writes a quoted string. Control characters, quotes, backslashes, and bytes that are not valid
+    /// UTF-8 are escaped.
     fn write_debug_string<F: Formatter<F>>(value: &[u8], f: &mut F) -> Result {
         f.write_byte('"')?;
         let i = 0usize;
@@ -952,7 +957,7 @@ mod internal {
         f.write_byte('"')
     }
 
-    /// The debug representations of what an iterator's pointers point to.
+    /// Writes the debug representation of a list. `items` is an iterator over pointers to the items.
     fn write_debug_items<I, F: Formatter<F>>(
         items: I, open: &[u8], close: &[u8], f: &mut F, stack_guard: &StackGuard
     ) -> Result {
@@ -982,7 +987,7 @@ mod internal {
             DebugAdapter::write(self._value, f, &root)
         }
 
-        /// Write each item, field and element on its own line.
+        /// Writes each item, field, and element on a separate line.
         fn pretty(self: DebugAdapter<T>) -> DebugAdapter<T> {
             self._pretty = true;
             self
@@ -1142,7 +1147,7 @@ mod internal {
 /// println!("{}", Point { x: 1, y: 2 }.debug().pretty());
 /// ```
 ///
-/// What a [DebugFormattable] type writes itself is the same with `pretty`.
+/// `pretty` does not affect the output of types that implement [DebugFormattable].
 fn debug<T>(value: T) -> internal::DebugAdapter<T> {
     internal::DebugAdapter { _value: value, _pretty: false }
 }
@@ -1155,7 +1160,7 @@ fn debug<T>(value: T) -> internal::DebugAdapter<T> {
 /// use std::fmt::hex;
 ///
 /// println!("{}", 42.hex()); // prints '2a'
-/// // A negative number has a sign: for its bits, make it unsigned
+/// // Negative numbers are written with a sign. Cast to an unsigned type to get the two's complement.
 /// println!("{}", (-1).hex()); // prints '-1'
 /// println!("{}", (-1i32 as u32).hex()); // prints 'ffffffff'
 ///
@@ -1192,9 +1197,9 @@ fn oct<T: builtins::Integer>(val: T) -> internal::NumFormatAdapter<T> {
     internal::NumFormatAdapter::new(val, 8)
 }
 
-/// Writes zeros before the digits of a number if it is shorter than `width`.
+/// Pads an integer with leading zeros to at least `width` characters.
 ///
-/// Its sign, and its prefix if it has one, count too.
+/// The width includes the sign and the prefix, if there is one.
 ///
 /// ## Example
 /// ```
@@ -1208,7 +1213,9 @@ fn zero_pad<T: builtins::Integer>(val: T, width: usize) -> internal::NumFormatAd
     internal::NumFormatAdapter::new(val, 10).zero_pad(width)
 }
 
-/// Writes a floating point number with a fixed number of digits after the decimal point.
+/// Formats a floating-point number with a fixed number of digits after the decimal point.
+///
+/// The number is correctly rounded, with ties to even.
 ///
 /// ## Example
 /// ```
@@ -1223,10 +1230,10 @@ fn precision<T: builtins::FloatingPoint>(val: T, prec: u16) -> internal::FloatFo
     internal::FloatFormatAdapter { _precision: prec, _width: 0, value: val }
 }
 
-/// Writes a floating point number with one digit before the decimal point, and an exponent.
+/// Formats a floating-point number in scientific notation.
 ///
-/// It has as many digits as it takes to read the same number again, or a fixed number of them
-/// after the decimal point with `precision`.
+/// By default, the number is written with the minimum number of digits required to round-trip to the same
+/// value. Use `precision` to set the number of digits after the decimal point.
 ///
 /// ## Example
 /// ```
@@ -1254,7 +1261,8 @@ fn repeat<T: Formattable<T>>(inner: T, times: usize) -> internal::RepeatAdapter<
 
 /// Pads arbitrary formattable value on the left with a specified character.
 ///
-/// `len` is the length in bytes. A character that is not ASCII has several of them.
+/// `len` is the length in bytes, not in characters. Characters outside of ASCII are encoded as multiple
+/// bytes.
 ///
 /// ## Example
 /// ```
@@ -1270,7 +1278,8 @@ fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::Generic
 
 /// Pads arbitrary formattable value on the right with a specified character.
 ///
-/// `len` is the length in bytes. A character that is not ASCII has several of them.
+/// `len` is the length in bytes, not in characters. Characters outside of ASCII are encoded as multiple
+/// bytes.
 ///
 /// ## Example
 /// ```
@@ -1287,9 +1296,10 @@ fn pad_end<T: Formattable<T>>(val: T, len: usize, pad: u8) -> internal::GenericP
 
 /// Pads arbitrary formattable value on both sides with a specified character.
 ///
-/// If the number of characters to add is odd, there is one more on the right.
+/// If the amount of padding is odd, the additional padding character is added on the right.
 ///
-/// `len` is the length in bytes. A character that is not ASCII has several of them.
+/// `len` is the length in bytes, not in characters. Characters outside of ASCII are encoded as multiple
+/// bytes.
 ///
 /// ## Example
 /// ```

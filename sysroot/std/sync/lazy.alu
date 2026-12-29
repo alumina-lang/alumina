@@ -1,8 +1,9 @@
-//! Values that are initialized when they are first needed
+//! Lazily initialized values
 
-/// A place for a value that is set once, by whichever thread gets there first.
+/// A cell that can be written to only once.
 ///
-/// It works in programs without threads too.
+/// If multiple threads try to set the value, only the first one succeeds. `OnceCell` can also be used in
+/// programs that are compiled without threading support.
 ///
 /// ## Example
 /// ```
@@ -14,7 +15,7 @@
 /// assert!(name.set("Alumina").is_ok());
 /// assert_eq!(*name.get_ref().unwrap(), "Alumina");
 ///
-/// // There is a value already
+/// // The value is already set
 /// assert_eq!(name.set("Bauxite").unwrap_err(), "Bauxite");
 /// ```
 struct OnceCell<T> {
@@ -23,7 +24,7 @@ struct OnceCell<T> {
 }
 
 impl OnceCell<T> {
-    /// Creates a cell without a value.
+    /// Creates an empty cell.
     fn new() -> OnceCell<T> {
         OnceCell::<T> {
             _once: Once::new(),
@@ -31,16 +32,17 @@ impl OnceCell<T> {
         }
     }
 
-    /// Creates a cell with a value.
+    /// Creates a cell that is initialized with `value`.
     fn from_value(value: T) -> OnceCell<T> {
         let ret: OnceCell<T> = OnceCell::new();
         let _ = ret.set(value);
         ret
     }
 
-    /// Returns a pointer to the value, if there is one.
+    /// Returns a pointer to the value, or `none` if the cell is empty.
     ///
-    /// This does not wait for a thread that is about to set it.
+    /// This method does not block. If another thread is currently initializing the cell, it returns
+    /// `none`.
     fn get_ref(self: &OnceCell<T>) -> Option<&T> {
         if self._once.is_completed() {
             Option::some(&self._value)
@@ -49,9 +51,10 @@ impl OnceCell<T> {
         }
     }
 
-    /// Returns a mutable pointer to the value, if there is one.
+    /// Returns a mutable pointer to the value, or `none` if the cell is empty.
     ///
-    /// All threads get the same one: if some of them change the value, use a [std::sync::Mutex].
+    /// All threads get a pointer to the same value. If the value is modified by multiple threads, access
+    /// to it must be synchronized, e.g. with a [std::sync::Mutex].
     fn get_mut(self: &mut OnceCell<T>) -> Option<&mut T> {
         if self._once.is_completed() {
             Option::some(&self._value)
@@ -60,10 +63,12 @@ impl OnceCell<T> {
         }
     }
 
-    /// Returns a pointer to the value. If there is none yet, it becomes what the function returns.
+    /// Returns a mutable pointer to the value, initializing it with the result of `f` if the cell is
+    /// empty.
     ///
-    /// If another thread is about to do that, this waits for it. The function must not use the same cell,
-    /// and must not panic (see [Once::call_once]).
+    /// If another thread is currently initializing the cell, this method blocks until the value is
+    /// available. `f` must not access the same cell and must not panic. See [Once::call_once] for
+    /// details.
     ///
     /// ## Example
     /// ```
@@ -80,7 +85,7 @@ impl OnceCell<T> {
         &self._value
     }
 
-    /// Sets the value, if there is none yet. Otherwise, returns `value` as an error.
+    /// Sets the value if the cell is empty. Otherwise, returns `value` as an error.
     fn set(self: &mut OnceCell<T>, value: T) -> Result<(), T> {
         let is_set = false;
         self._once.call_once(|=self, &value, &is_set| {
@@ -96,12 +101,13 @@ impl OnceCell<T> {
     }
 }
 
-/// A value that a function makes when it is first needed, in whichever thread that is.
+/// A value that is initialized on first access.
 ///
-/// This is for statics that take time or memory to initialize, or that need something that is not there when
-/// the program starts. (The initializer of a static that is not a constant is executed before `main`.)
+/// `Lazy` is useful for statics that are expensive to initialize, or that depend on something that is not
+/// available when the program starts. If a static has an initializer that is not a constant, the
+/// initializer is executed before `main`.
 ///
-/// It works in programs without threads too.
+/// `Lazy` can also be used in programs that are compiled without threading support.
 ///
 /// ## Example
 /// ```
@@ -125,9 +131,9 @@ struct Lazy<T> {
 }
 
 impl Lazy<T> {
-    /// Creates a value that `init` makes.
+    /// Creates a lazy value that is initialized with the result of `init`.
     ///
-    /// The function must not use the same value, and must not panic (see [Once::call_once]).
+    /// `init` must not access the same value and must not panic. See [Once::call_once] for details.
     fn new(init: fn() -> T) -> Lazy<T> {
         Lazy::<T> {
             _cell: OnceCell::new(),
@@ -135,19 +141,20 @@ impl Lazy<T> {
         }
     }
 
-    /// Returns a pointer to the value, which is made if this is the first time.
+    /// Returns a pointer to the value, initializing it if necessary.
     fn get_ref(self: &mut Lazy<T>) -> &T {
         self.get_mut()
     }
 
-    /// Returns a mutable pointer to the value, which is made if this is the first time.
+    /// Returns a mutable pointer to the value, initializing it if necessary.
     ///
-    /// All threads get the same one: if some of them change the value, use a [std::sync::Mutex].
+    /// All threads get a pointer to the same value. If the value is modified by multiple threads, access
+    /// to it must be synchronized, e.g. with a [std::sync::Mutex].
     fn get_mut(self: &mut Lazy<T>) -> &mut T {
         self._cell.get_or_init(self._init)
     }
 
-    /// Whether the value was made already.
+    /// Returns `true` if the value has already been initialized.
     fn is_initialized(self: &Lazy<T>) -> bool {
         self._cell.get_ref().is_some()
     }

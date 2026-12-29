@@ -16,12 +16,14 @@ use range::{Range, RangeFrom, RangeInclusive, RangeTo, RangeToInclusive};
 const MIN_LENGTH: usize = 5;
 const CAPACITY: usize = 2 * MIN_LENGTH + 1;
 
-/// A map (dictionary) with its keys in ascending order, implemented as a B-tree.
+/// An ordered map (dictionary) implemented as a B-tree.
 ///
 /// Keys must satisfy the [Comparable] protocol. There are no restrictions on the value type.
 ///
-/// Looking for a key takes longer than in a [collections::HashMap], in return the items are iterated
-/// over in the order of their keys, from both ends, and those in a [range] of keys are found quickly.
+/// Lookup, insertion, and removal take `O(log n)` time, and are usually slower than in a
+/// [collections::HashMap]. In return, the elements are sorted by key: they can be iterated over in
+/// ascending or descending order, and [BTreeMap::range] efficiently finds the elements in a range
+/// of keys.
 ///
 /// ## Example
 /// ```
@@ -56,8 +58,9 @@ impl BTreeMap<K: Comparable<K>, V> {
 
     /// Inserts a value into the map under a given key.
     ///
-    /// If there is a value under an equal key already, it is replaced and returned. The map keeps
-    /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
+    /// If the map already contains an equal key, its value is replaced and the previous value is
+    /// returned. The key in the map is not replaced, so if keys own memory, the caller has to free
+    /// `key` in this case.
     ///
     /// ## Example
     /// ```
@@ -80,7 +83,8 @@ impl BTreeMap<K: Comparable<K>, V> {
         }
     }
 
-    /// Returns a pointer to the value under a given key, after inserting `value` if there is none.
+    /// Returns a pointer to the value for the given key. If the key is not in the map, it is
+    /// inserted with `value` first.
     ///
     /// The pointer is valid until the map is modified.
     ///
@@ -102,10 +106,11 @@ impl BTreeMap<K: Comparable<K>, V> {
         self.entry(key).or_insert(value)
     }
 
-    /// Returns a pointer to the value under a given key. If there is none, what `make` returns is
-    /// inserted first.
+    /// Returns a pointer to the value for the given key. If the key is not in the map, it is
+    /// inserted with the value returned by `make` first.
     ///
-    /// The pointer is valid until the map is modified. `make` must not modify it.
+    /// `make` is only called if the key is not in the map, and must not modify the map. The pointer
+    /// is valid until the map is modified.
     ///
     /// ## Example
     /// ```
@@ -124,15 +129,15 @@ impl BTreeMap<K: Comparable<K>, V> {
         self.entry(key).or_insert_with(make)
     }
 
-    /// Looks for a key, and returns its place in the map: that of its value, or where it can be
-    /// inserted. This way, a key is only searched for once.
+    /// Returns the entry for the given key, which can be used to read, insert, or remove its value
+    /// with a single lookup.
     ///
     /// See [BTreeMapEntry].
     fn entry(self: &mut BTreeMap<K, V>, key: K) -> BTreeMapEntry<K, V> {
         BTreeMapEntry::<K, V> { _map: self, _place: self._find(&key), _key: key }
     }
 
-    /// Retrieves the value by given key.
+    /// Returns the value for the given key, or `Option::none()` if the key is not in the map.
     fn get(self: &BTreeMap<K, V>, key: &K) -> Option<V> {
         Option::some(*self._find(key).existing()?.value())
     }
@@ -155,20 +160,27 @@ impl BTreeMap<K: Comparable<K>, V> {
         self._find(key).found
     }
 
-    /// Retrieves a pointer to the value by given key.
+    /// Returns a pointer to the value for the given key, or `Option::none()` if the key is not in
+    /// the map.
+    ///
+    /// The pointer is valid until the map is modified.
     fn get_ref(self: &BTreeMap<K, V>, key: &K) -> Option<&V> {
         Option::some(self._find(key).existing()?.value() as &V)
     }
 
-    /// Retrieves a mutable pointer to the value by given key.
+    /// Returns a mutable pointer to the value for the given key, or `Option::none()` if the key is
+    /// not in the map.
+    ///
+    /// The pointer is valid until the map is modified.
     fn get_mut(self: &mut BTreeMap<K, V>, key: &K) -> Option<&mut V> {
         Option::some(self._find(key).existing()?.value())
     }
 
-    /// Removes the element from the map.
+    /// Removes the element with the given key and returns its value, or `Option::none()` if the key
+    /// is not in the map.
     ///
-    /// If the element with the given key was present in the map, the corresponding value is
-    /// returned. Otherwise, `Option::none()` is returned.
+    /// If keys own memory, use [remove_borrowed] or [entry] instead, which also return the key
+    /// stored in the map.
     fn remove(self: &mut BTreeMap<K, V>, key: &K) -> Option<V> {
         let position = self._find(key).existing()?;
         let value = *position.value();
@@ -176,7 +188,7 @@ impl BTreeMap<K: Comparable<K>, V> {
         Option::some(value)
     }
 
-    /// Returns the element with the lowest key.
+    /// Returns the element with the lowest key, or `Option::none()` if the map is empty.
     ///
     /// ## Example
     /// ```
@@ -192,18 +204,19 @@ impl BTreeMap<K: Comparable<K>, V> {
         self.iter().next()
     }
 
-    /// Returns the element with the highest key.
+    /// Returns the element with the highest key, or `Option::none()` if the map is empty.
     fn last(self: &BTreeMap<K, V>) -> Option<(K, V)> {
         self.iter().next_back()
     }
 
-    /// Removes the element with the lowest key and returns it.
+    /// Removes the element with the lowest key and returns it, or `Option::none()` if the map is
+    /// empty.
     ///
     /// ## Example
     /// ```
     /// use std::collections::BTreeMap;
     ///
-    /// // Deadlines, and what is due then.
+    /// // Tasks by deadline
     /// let tasks: BTreeMap<i32, &[u8]> = BTreeMap::new();
     /// defer tasks.free();
     ///
@@ -224,7 +237,8 @@ impl BTreeMap<K: Comparable<K>, V> {
         Option::some(item)
     }
 
-    /// Removes the element with the highest key and returns it.
+    /// Removes the element with the highest key and returns it, or `Option::none()` if the map is
+    /// empty.
     fn pop_last(self: &mut BTreeMap<K, V>) -> Option<(K, V)> {
         if self.is_empty() {
             return Option::none();
@@ -248,17 +262,18 @@ impl BTreeMap<K: Comparable<K>, V> {
         self._length == 0
     }
 
-    /// Removes all elements from the map, and frees its memory.
+    /// Removes all elements from the map and frees the underlying storage.
     ///
-    /// The keys and values are not freed, see [free_all].
+    /// Memory owned by the keys and values is not freed, use [free_all] if this is desired.
     fn clear(self: &mut BTreeMap<K, V>) {
         self.free();
     }
 
-    /// Returns an iterator over the keys and values, in ascending order of the keys. (Use
-    /// [iter::DoubleEndedIteratorExt::rev] for descending order.)
+    /// Returns an iterator over the keys and values, in ascending order of the keys. Use
+    /// [iter::DoubleEndedIteratorExt::rev] for descending order.
     ///
-    /// The map must not be modified while it is iterated over, other than its values. See [retain] too.
+    /// Inserting or removing elements invalidates the iterator, but values can be modified. Use
+    /// [retain] to remove elements while iterating.
     fn iter(self: &BTreeMap<K, V>) -> BTreeMapIterator<K, V> {
         BTreeMapIterator::<K, V> { _items: self._items() }
     }
@@ -273,12 +288,12 @@ impl BTreeMap<K: Comparable<K>, V> {
         BTreeMapMutIterator::<K, V> { _items: self._items() }
     }
 
-    /// An iterator over the keys, in ascending order.
+    /// Returns an iterator over the keys, in ascending order.
     fn keys(self: &BTreeMap<K, V>) -> BTreeMapKeys<K, V> {
         BTreeMapKeys::<K, V> { _items: self._items() }
     }
 
-    /// An iterator over the values, in ascending order of the keys.
+    /// Returns an iterator over the values, in ascending order of the keys.
     ///
     /// ## Example
     /// ```
@@ -297,9 +312,10 @@ impl BTreeMap<K: Comparable<K>, V> {
 
     /// Returns an iterator over the elements whose keys are in a range, in ascending order.
     ///
-    /// The iterator is double-ended, so the last element before a key is `map.range(..key).next_back()`,
-    /// and the first one from it on is `map.range(key..).next()`. Finding the first and the last
-    /// element takes as long as looking for a key.
+    /// Creating the iterator takes `O(log n)` time. The iterator is double-ended, so it can also be
+    /// used to find the closest element to a key: `map.range(..key).next_back()` returns the last
+    /// element with a key lower than `key`, and `map.range(key..).next()` returns the first element
+    /// with a key greater than or equal to `key`.
     ///
     /// ## Example
     /// ```
@@ -322,12 +338,12 @@ impl BTreeMap<K: Comparable<K>, V> {
         BTreeMapIterator::<K, V> { _items: self._range(range) }
     }
 
-    /// Like [range], with pointers to the keys and values.
+    /// Like [range], but returns pointers to the keys and values.
     fn range_ref<R: RangeOf<K>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapRefIterator<K, V> {
         BTreeMapRefIterator::<K, V> { _items: self._range(range) }
     }
 
-    /// Like [range], with mutable pointers to the values.
+    /// Like [range], but returns pointers to the keys and mutable pointers to the values.
     ///
     /// ## Example
     /// ```
@@ -346,8 +362,8 @@ impl BTreeMap<K: Comparable<K>, V> {
         BTreeMapMutIterator::<K, V> { _items: self._range(range) }
     }
 
-    /// Removes the elements not matching the given predicate, which is called in ascending order of
-    /// the keys.
+    /// Removes the elements not matching the given predicate. The predicate is called in ascending
+    /// order of the keys.
     ///
     /// This is more efficient than calling [remove] for each element.
     ///
@@ -469,7 +485,8 @@ impl BTreeMap<K: Comparable<K>, V> {
         )
     }
 
-    /// Inserts a key that the map does not have, where [_find] said. Returns its position.
+    /// Inserts a key that is not in the map at the position returned by [_find]. Returns the new
+    /// position of the key, which is different if a node was split.
     fn _insert_at(self: &mut BTreeMap<K, V>, position: Position<K, V>, key: K, value: V) -> Position<K, V> {
         self._length += 1;
         if self._root == null {
@@ -533,8 +550,9 @@ impl BTreeMap<K: Comparable<K>, V> {
         }
     }
 
-    /// Removes an item. Returns the gap it leaves, or, if it was in an inner node, the one that the
-    /// item before it leaves, which replaces it.
+    /// Removes an item and returns the gap that it leaves in a leaf. An item in an inner node is
+    /// replaced with its predecessor, which is always in a leaf, and the returned gap is the one
+    /// left by the predecessor.
     fn _remove_at(self: &mut BTreeMap<K, V>, position: Position<K, V>) -> Position<K, V> {
         let gap = position;
         if !position.node._is_leaf {
@@ -548,8 +566,8 @@ impl BTreeMap<K: Comparable<K>, V> {
         if gap.node.len() < MIN_LENGTH { self._refill(gap) } else { gap }
     }
 
-    /// Restores the minimum length of a leaf that an item has been removed from. Returns where a gap
-    /// in it is afterwards.
+    /// Rebalances the tree after an item has been removed from the leaf that contains `gap`.
+    /// Returns the position of the same gap after rebalancing.
     #[inline(never)]
     fn _refill(self: &mut BTreeMap<K, V>, gap: Position<K, V>) -> Position<K, V> {
         let node = gap.node;
@@ -620,8 +638,8 @@ impl BTreeMap<K: Comparable<K>, V> {
 }
 
 impl BTreeMap<K: Comparable<K>, V: Equatable<V>> {
-    /// Returns `true` if both have the same keys with the same values (which `==` and `assert_eq!`
-    /// use).
+    /// Returns `true` if both maps contain the same keys with equal values. Implements the `==`
+    /// operator.
     ///
     /// ## Example
     /// ```
@@ -654,8 +672,10 @@ impl BTreeMap<K: Comparable<K>, V: Equatable<V>> {
 
 // (`B` is the last one, as it follows from the arguments and not from the type of the map.)
 impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
-    /// Retrieves the value by given borrowing of a key. (Keys must be in the same order as what is
-    /// borrowed from them.)
+    /// Returns the value for a key given in its borrowed form, e.g. a slice if the keys are
+    /// [string::StringBuf], or `Option::none()` if the key is not in the map.
+    ///
+    /// The borrowed form must have the same ordering as the keys.
     ///
     /// ## Example
     /// ```
@@ -673,25 +693,27 @@ impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
         Option::some(*self._find_borrowed(&key).existing()?.value())
     }
 
-    /// Returns `true` if there is a value under a key, given a borrowing of it.
+    /// Returns `true` if the map contains an entry with the given key in its borrowed form.
     fn contains_borrowed(self: &BTreeMap<K, V>, key: B) -> bool {
         self._find_borrowed(&key).found
     }
 
-    /// Retrieves a pointer to the value by given borrowing of a key.
+    /// Returns a pointer to the value for a key given in its borrowed form, or `Option::none()` if
+    /// the key is not in the map.
     fn get_borrowed_ref(self: &BTreeMap<K, V>, key: B) -> Option<&V> {
         Option::some(self._find_borrowed(&key).existing()?.value() as &V)
     }
 
-    /// Retrieves a mutable pointer to the value by given borrowing of a key.
+    /// Returns a mutable pointer to the value for a key given in its borrowed form, or
+    /// `Option::none()` if the key is not in the map.
     fn get_borrowed_mut(self: &mut BTreeMap<K, V>, key: B) -> Option<&mut V> {
         Option::some(self._find_borrowed(&key).existing()?.value())
     }
 
-    /// Removes the element from the map by given borrowing of a key.
+    /// Removes the element with a key given in its borrowed form.
     ///
-    /// If the element with the given key was present in the map, the corresponding value is
-    /// returned along with the key. Otherwise, `Option::none()` is returned.
+    /// Returns the key stored in the map and its value, or `Option::none()` if the key is not in
+    /// the map.
     fn remove_borrowed(self: &mut BTreeMap<K, V>, key: B) -> Option<(K, V)> {
         let position = self._find_borrowed(&key).existing()?;
         let item = (*position.key(), *position.value());
@@ -699,7 +721,7 @@ impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
         Option::some(item)
     }
 
-    /// Like [range], with a range of borrowings of keys.
+    /// Like [range], but the bounds are keys in their borrowed form.
     ///
     /// ## Example
     /// ```
@@ -721,12 +743,12 @@ impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
         BTreeMapIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
     }
 
-    /// Like [range_borrowed], with pointers to the keys and values.
+    /// Like [range_borrowed], but returns pointers to the keys and values.
     fn range_borrowed_ref<R: RangeOf<B>>(self: &BTreeMap<K, V>, range: R) -> BTreeMapRefIterator<K, V> {
         BTreeMapRefIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
     }
 
-    /// Like [range_borrowed], with mutable pointers to the values.
+    /// Like [range_borrowed], but returns pointers to the keys and mutable pointers to the values.
     fn range_borrowed_mut<R: RangeOf<B>>(self: &mut BTreeMap<K, V>, range: R) -> BTreeMapMutIterator<K, V> {
         BTreeMapMutIterator::<K, V> { _items: self._range_borrowed::<K, V, B, R>(range) }
     }
@@ -746,7 +768,7 @@ impl BTreeMap<K: mem::Borrowable<K, B>, V, B: Comparable<B>> {
 }
 
 impl BTreeMap<K: Comparable<K>, V, I: Iterator<I, (K, V)>> {
-    /// Creates a map from an iterator of key-value pairs, in any order.
+    /// Creates a map from an iterator of key-value pairs, which can be in any order.
     ///
     /// ## Example
     /// ```
@@ -765,8 +787,7 @@ impl BTreeMap<K: Comparable<K>, V, I: Iterator<I, (K, V)>> {
         map
     }
 
-    /// Inserts additional elements into the map from an iterator
-    /// of key-value pairs.
+    /// Inserts additional elements into the map from an iterator of key-value pairs.
     fn extend(self: &mut BTreeMap<K, V>, iter: &mut I) {
         for (key, value) in iter {
             self.insert(key, value);
@@ -774,9 +795,10 @@ impl BTreeMap<K: Comparable<K>, V, I: Iterator<I, (K, V)>> {
     }
 }
 
-/// The place of a key in a [BTreeMap], see [BTreeMap::entry].
+/// An entry for a key in a [BTreeMap], which is either occupied or vacant. Returned by
+/// [BTreeMap::entry].
 ///
-/// The entry is valid until the map is modified by other means.
+/// The entry is invalidated if the map is modified by any means other than the entry itself.
 ///
 /// ## Example
 /// ```
@@ -790,7 +812,7 @@ impl BTreeMap<K: Comparable<K>, V, I: Iterator<I, (K, V)>> {
 ///     let key = StringBuf::from_slice(name);
 ///     let entry = stock.entry(key);
 ///     if entry.is_occupied() {
-///         // The map has an equal key already, and keeps it.
+///         // The map already contains an equal key, so the new one is not needed.
 ///         *entry.get_mut().unwrap() += 1;
 ///         key.free();
 ///     } else {
@@ -808,30 +830,32 @@ struct BTreeMapEntry<K: Comparable<K>, V> {
 }
 
 impl BTreeMapEntry<K: Comparable<K>, V> {
-    /// Returns `true` if the map has the key.
+    /// Returns `true` if the entry is occupied, i.e. the map contains the key.
     #[inline]
     fn is_occupied(self: &BTreeMapEntry<K, V>) -> bool {
         self._place.found
     }
 
-    /// The key: that of the map, or the one that was looked for if the map does not have it.
+    /// Returns a pointer to the key. For an occupied entry, this is the key stored in the map,
+    /// otherwise the key passed to [BTreeMap::entry].
     fn key(self: &BTreeMapEntry<K, V>) -> &K {
         if self._place.found { self._place.position.key() } else { &self._key }
     }
 
-    /// Returns the value, if the map has the key.
+    /// Returns the value, or `Option::none()` if the entry is vacant.
     fn get(self: &BTreeMapEntry<K, V>) -> Option<V> {
         Option::some(*self._place.existing()?.value())
     }
 
-    /// Returns a pointer to the value, if the map has the key.
+    /// Returns a mutable pointer to the value, or `Option::none()` if the entry is vacant.
     ///
     /// The pointer is valid until the map is modified.
     fn get_mut(self: &mut BTreeMapEntry<K, V>) -> Option<&mut V> {
         Option::some(self._place.existing()?.value())
     }
 
-    /// Sets the value. The one that the map had before under this key is returned.
+    /// Sets the value and returns the previous one. If the entry is vacant, the key is inserted
+    /// with `value`, and `Option::none()` is returned.
     fn insert(self: &mut BTreeMapEntry<K, V>, value: V) -> Option<V> {
         if self._place.found {
             return Option::some(mem::replace(self._place.position.value(), value));
@@ -840,7 +864,7 @@ impl BTreeMapEntry<K: Comparable<K>, V> {
         Option::none()
     }
 
-    /// Returns a pointer to the value, after inserting `value` if there is none.
+    /// Returns a pointer to the value. If the entry is vacant, `value` is inserted first.
     ///
     /// ## Example
     /// ```
@@ -861,7 +885,8 @@ impl BTreeMapEntry<K: Comparable<K>, V> {
         self._place.position.value()
     }
 
-    /// Returns a pointer to the value. If there is none, what `make` returns is inserted first.
+    /// Returns a pointer to the value. If the entry is vacant, the value returned by `make` is
+    /// inserted first.
     fn or_insert_with<F: Fn() -> V>(self: &mut BTreeMapEntry<K, V>, make: F) -> &mut V {
         if !self._place.found {
             self._insert(make());
@@ -869,7 +894,8 @@ impl BTreeMapEntry<K: Comparable<K>, V> {
         self._place.position.value()
     }
 
-    /// Removes the element from the map and returns it, if the map has the key.
+    /// Removes the element from the map and returns its key and value, or `Option::none()` if the
+    /// entry is vacant.
     fn remove(self: &mut BTreeMapEntry<K, V>) -> Option<(K, V)> {
         let position = self._place.existing()?;
         let item = (*position.key(), *position.value());
@@ -890,7 +916,7 @@ impl BTreeMapEntry<K: Comparable<K>, V> {
     }
 }
 
-/// Whether a key is lower than any in a range.
+/// Returns `true` if a key is below the lower bound of a range.
 fn is_before_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool {
     when *range is Range<K> || *range is RangeInclusive<K> || *range is RangeFrom<K> {
         key.compare(&range.lower) == Ordering::Less
@@ -899,7 +925,7 @@ fn is_before_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool 
     }
 }
 
-/// Whether a key is higher than any in a range.
+/// Returns `true` if a key is above the upper bound of a range.
 fn is_after_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool {
     when *range is Range<K> || *range is RangeTo<K> {
         key.compare(&range.upper) != Ordering::Less
@@ -910,8 +936,8 @@ fn is_after_range<K: Comparable<K>, R: RangeOf<K>>(key: &K, range: &R) -> bool {
     }
 }
 
-/// Looks for a key, that `compare` compares those of the map with. If it is not there, the position
-/// is where it can be inserted.
+/// Looks up a key. `compare` returns the ordering of a key in the tree relative to the key that is
+/// looked up. If the key is not found, the returned position is the gap where it can be inserted.
 #[inline]
 fn find<K, V, F: Fn(&K) -> Ordering>(root: &mut Node<K, V>, compare: F) -> Place<K, V> {
     let node = root;
@@ -939,8 +965,8 @@ fn find<K, V, F: Fn(&K) -> Ordering>(root: &mut Node<K, V>, compare: F) -> Place
     }
 }
 
-/// The gap in a leaf that is after all items whose keys `is_before` holds for. (If it holds for a key,
-/// it must do so for all lower ones.)
+/// Returns the gap in a leaf that follows all items whose keys satisfy `is_before`. If a key
+/// satisfies the predicate, all lower keys must satisfy it as well.
 #[inline]
 fn find_gap<K, V, F: Fn(&K) -> bool>(root: &mut Node<K, V>, is_before: F) -> Position<K, V> {
     let node = root;
@@ -956,8 +982,8 @@ fn find_gap<K, V, F: Fn(&K) -> bool>(root: &mut Node<K, V>, is_before: F) -> Pos
     }
 }
 
-/// The items after those whose keys `is_before_start` holds for, up to the last one that
-/// `is_before_end` does.
+/// Returns the items whose keys satisfy `is_before_end`, but not `is_before_start`. If a key
+/// satisfies either predicate, all lower keys must satisfy it as well.
 fn items_between<K, V, F: Fn(&K) -> bool, G: Fn(&K) -> bool>(
     root: &mut Node<K, V>,
     is_before_start: F,
@@ -975,8 +1001,8 @@ fn items_between<K, V, F: Fn(&K) -> bool, G: Fn(&K) -> bool>(
     Items::<K, V> { front: front, back: back, remaining: Option::none() }
 }
 
-/// An item of a node. In a leaf also the gap before it, or, with the length as the index, after the
-/// last item.
+/// Position of an item in a node. In a leaf, it can also refer to the gap before the item, or to
+/// the gap after the last item if the index is equal to the length of the node.
 struct Position<K, V> {
     node: &mut Node<K, V>,
     index: usize
@@ -1008,7 +1034,7 @@ impl Position<K, V> {
         self.node == other.node && self.index == other.index
     }
 
-    /// The item after this one.
+    /// Returns the position of the next item.
     #[inline]
     fn next(self: &Position<K, V>) -> Position<K, V> {
         if self.node._is_leaf {
@@ -1018,7 +1044,7 @@ impl Position<K, V> {
         }
     }
 
-    /// The item before this one.
+    /// Returns the position of the previous item.
     #[inline]
     fn previous(self: &Position<K, V>) -> Position<K, V> {
         if self.node._is_leaf {
@@ -1029,7 +1055,7 @@ impl Position<K, V> {
         }
     }
 
-    /// The item after a gap.
+    /// Returns the position of the item after a gap.
     #[inline]
     fn item_after(self: &Position<K, V>) -> Position<K, V> {
         let node = self.node;
@@ -1041,7 +1067,7 @@ impl Position<K, V> {
         Position::<K, V> { node: node, index: index }
     }
 
-    /// The item before a gap.
+    /// Returns the position of the item before a gap.
     #[inline]
     fn item_before(self: &Position<K, V>) -> Position<K, V> {
         let node = self.node;
@@ -1054,7 +1080,8 @@ impl Position<K, V> {
     }
 }
 
-/// Where a key is, or, if it is not `found`, where it goes.
+/// Result of looking up a key: its position if the key was found, otherwise the position where it
+/// can be inserted.
 struct Place<K, V> {
     position: Position<K, V>,
     found: bool
@@ -1067,10 +1094,11 @@ impl Place<K, V> {
     }
 }
 
-/// A node of the tree. If it is not a leaf, it is the first field of an [InnerNode].
+/// A node of the tree. Inner nodes are allocated as an [InnerNode], which has a [Node] as its first
+/// field.
 struct Node<K, V> {
     _parent: &mut Node<K, V>,
-    /// Which child of its parent it is.
+    /// Index of this node among the children of its parent
     _position: u16,
     _length: u16,
     _is_leaf: bool,
@@ -1108,7 +1136,7 @@ impl Node<K, V> {
         }
     }
 
-    /// Frees the node and all below it.
+    /// Frees the node and all of its descendants.
     fn free_tree(self: &mut Node<K, V>) {
         if !self._is_leaf {
             for i in 0usize..=self.len() {
@@ -1181,7 +1209,8 @@ impl Node<K, V> {
         node
     }
 
-    /// Inserts an item into a node that has space for it. An inner node also needs a child for it.
+    /// Inserts an item into a node that is not full. For an inner node, the caller must also insert
+    /// a child.
     #[inline]
     fn insert(self: &mut Node<K, V>, index: usize, key: K, value: V) {
         let after = self.len() - index;
@@ -1192,7 +1221,7 @@ impl Node<K, V> {
         self._length += 1;
     }
 
-    /// Removes an item. That of an inner node also has a child to remove.
+    /// Removes an item from a node. For an inner node, the caller must also remove a child.
     #[inline]
     fn remove(self: &mut Node<K, V>, index: usize) {
         self._length -= 1;
@@ -1201,7 +1230,7 @@ impl Node<K, V> {
         mem::copy(self.value(index + 1), self.value(index), after);
     }
 
-    /// Inserts the child that is missing after an item has been inserted.
+    /// Inserts a child into an inner node, after an item has been inserted.
     fn insert_child(self: &mut Node<K, V>, index: usize, child: &mut Node<K, V>) {
         let i = self.len();
         while i > index {
@@ -1211,14 +1240,15 @@ impl Node<K, V> {
         self.set_child(index, child);
     }
 
-    /// Removes the child that is left over after an item has been removed.
+    /// Removes a child from an inner node, after an item has been removed.
     fn remove_child(self: &mut Node<K, V>, index: usize) {
         for i in index..=self.len() {
             self.set_child(i, self.child(i + 1));
         }
     }
 
-    /// Moves everything after an item to a new node, and removes the item.
+    /// Splits the node at `index`. The item at `index` is removed, and everything after it is moved
+    /// to a new node, which is returned.
     fn split_off(self: &mut Node<K, V>, index: usize) -> &mut Node<K, V> {
         let ret: &mut Node<K, V> = new(self._is_leaf);
         let start = index + 1;
@@ -1235,8 +1265,8 @@ impl Node<K, V> {
         ret
     }
 
-    /// Appends the item of the parent at `index`, which is the one after this node, and all of the
-    /// next node, which is freed.
+    /// Merges the next sibling into this node. The item of the parent at `index`, which separates
+    /// the two nodes, is moved between their items, and the sibling is freed.
     fn append(self: &mut Node<K, V>, index: usize) {
         let parent = self._parent;
         let right = parent.child(index + 1);
@@ -1257,7 +1287,8 @@ impl Node<K, V> {
     }
 }
 
-/// The items from one to another, that all iterators are made of.
+/// Double-ended iterator over the positions of consecutive items. All iterators over a [BTreeMap]
+/// are based on it.
 struct Items<K, V> {
     // Both are part of it. There are none left if they are not positions.
     front: Position<K, V>,
@@ -1371,7 +1402,7 @@ impl BTreeMapRefIterator<K, V> {
     mixin iter::DoubleEndedIteratorExt<BTreeMapRefIterator<K, V>, (&K, &V)>;
 }
 
-/// Iterator over pointers to the keys and values of a [BTreeMap], whose values can be changed.
+/// Iterator over pointers to the keys and mutable pointers to the values of a [BTreeMap].
 struct BTreeMapMutIterator<K, V> {
     _items: Items<K, V>
 }

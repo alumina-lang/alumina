@@ -132,9 +132,9 @@ fn checked_operand(self: &mut Mono, op: BinOp, lhs_ty: &IrTy, ir_rhs: &IrExpr, s
                 let is_negative = ir_rhs.ty.builtin().is_signed() && ir_rhs.signed_literal() < 0;
                 self.emit_diag(diagnostics::CodeDiagnostic::lint(self.ctx.diag.written_span(span), "shift_overflow",
                     if is_negative {
-                        std::fmt::format!("a shift by {}, which is negative", ir_rhs.signed_literal()).unwrap().as_slice()
+                        std::fmt::format!("shift by a negative amount ({})", ir_rhs.signed_literal()).unwrap().as_slice()
                     } else {
-                        std::fmt::format!("a shift by {}, but `{}` has only {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()
+                        std::fmt::format!("shift by {} overflows: `{}` has {} bits", ir_rhs.int_val_u128(), self.ir_type_name(lhs_ty), bits).unwrap().as_slice()
                     }));
             }
         }
@@ -345,7 +345,7 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                     std::fmt::format!("cannot apply unary `{}` to `{}`", op.symbol(), self.type_name(ty))
                         .unwrap().as_slice(),
                 ), if op == UnOp::Not && hints::is_number(ty) && !ty.builtin().is_float() {
-                    Option::some("compare the number, `x == 0`, or for the inverted bits, use `~`")
+                    Option::some("to test for zero, use `x == 0`; for bitwise negation, use `~`")
                 } else {
                     Option::none()
                 });
@@ -364,9 +364,9 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                 if !ir_lhs.is_place() {
                     self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to rvalue"),
                         if expr.lhs().tag == ExprTag::Defer {
-                            Option::some("`defer x = y` is `(defer x) = y`: use a block, `defer { x = y; };`")
+                            Option::some("`defer x = y` is parsed as `(defer x) = y`; use a block: `defer { x = y; };`")
                         } else if expr.lhs().tag == ExprTag::TupleLit {
-                            Option::some("assign to each of them, `a = x; b = y;`; two are exchanged with `std::mem::swap(&a, &b)`")
+                            Option::some("assign to each variable separately; to swap two variables, use `std::mem::swap(&a, &b)`")
                         } else {
                             Option::none()
                         });
@@ -496,8 +496,8 @@ fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let negated = if rhs.tag == ExprTag::Unary && rhs.un_op() == UnOp::Neg { rhs.lhs() } else { rhs };
     if negated.tag == ExprTag::IntLit && (negated != rhs || rhs.is_negative()) && negated.int_val_u128() != 0 {
         let value = hints::code_at(self, expr.lhs().span, "v");
-        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(rhs.span, "an index cannot be negative"),
-            Option::some(std::fmt::format!("the last element is `{0}[{0}.len() - 1]`", value).unwrap().as_slice()));
+        self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(rhs.span, "the index cannot be negative"),
+            Option::some(std::fmt::format!("for the last element, use `{0}[{0}.len() - 1]`", value).unwrap().as_slice()));
         return self.mk_error();
     }
 

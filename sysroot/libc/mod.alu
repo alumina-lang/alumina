@@ -124,14 +124,15 @@ fn errno_location() -> &mut c_int {
     __errno()
 }
 
-/// The message for an error number, in `buf`.
+/// Writes the error message for an error number to `buf`.
 ///
-/// (POSIX's: glibc's function of this name is another one, which returns the message.)
+/// This is the POSIX version of the function. The function named `strerror_r` in glibc is a GNU extension
+/// with a different signature.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[link_name("__xpg_strerror_r")]
 extern "C" fn strerror_r(errnum: c_int, buf: &mut c_char, buflen: size_t) -> c_int;
 
-/// (The handler is an address here on every platform, like `SIG_DFL` and `SIG_IGN`.)
+/// The type of `handler` is an integer on all platforms, like that of [SIG_DFL] and [SIG_IGN].
 #[cfg(target_os = "macos")]
 extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
 
@@ -139,12 +140,12 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
 
 #[cfg(not(target_os = "wasi"))]
 {
-    /// Makes a set of file descriptors, for `select`, empty.
+    /// Clears a set of file descriptors (see `select`).
     fn FD_ZERO(set: &mut fd_set) {
         *set = std::mem::zeroed();
     }
 
-    /// Adds a file descriptor, which is smaller than `FD_SETSIZE`, to a set.
+    /// Adds a file descriptor to a set. The file descriptor must be less than `FD_SETSIZE`.
     fn FD_SET(fd: c_int, set: &mut fd_set) {
         let byte = set as &mut u8 + (fd / 8) as usize;
         *byte = *byte | (1u8 << (fd % 8) as usize);
@@ -156,13 +157,13 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
         *byte = *byte & ~(1u8 << (fd % 8) as usize);
     }
 
-    /// Whether a file descriptor is in a set.
+    /// Returns `true` if a file descriptor is in a set.
     fn FD_ISSET(fd: c_int, set: &fd_set) -> bool {
         // (The first ones are in the lowest bits, and all platforms are little-endian.)
         *(set as &u8 + (fd / 8) as usize) & (1u8 << (fd % 8) as usize) != 0
     }
 
-    /// The size of `length` bytes with the padding after them, in control messages.
+    /// Returns `length` rounded up to the alignment of control messages.
     fn _cmsg_align(length: usize) -> usize {
         #[cfg(target_os = "macos")]
         let align = 4usize;
@@ -172,22 +173,22 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
         (length + align - 1) / align * align
     }
 
-    /// The `cmsg_len` of a control message with `length` bytes of data.
+    /// Returns the value of `cmsg_len` for a control message with `length` bytes of data.
     fn CMSG_LEN(length: c_uint) -> c_uint {
         _cmsg_align(std::mem::size_of::<cmsghdr>()) as c_uint + length
     }
 
-    /// The space that a control message with `length` bytes of data takes.
+    /// Returns the space occupied by a control message with `length` bytes of data, including padding.
     fn CMSG_SPACE(length: c_uint) -> c_uint {
         (_cmsg_align(std::mem::size_of::<cmsghdr>()) + _cmsg_align(length as usize)) as c_uint
     }
 
-    /// The data of a control message (see `sendmsg`).
+    /// Returns a pointer to the data of a control message (see `sendmsg`).
     fn CMSG_DATA(cmsg: &cmsghdr) -> &mut c_uchar {
         cmsg as &mut c_uchar + CMSG_LEN(0) as usize
     }
 
-    /// The first control message, or null.
+    /// Returns the first control message, or `null` if there is none.
     fn CMSG_FIRSTHDR(mhdr: &msghdr) -> &mut cmsghdr {
         #[allow(unnecessary_cast)]
         if mhdr.msg_controllen as usize >= std::mem::size_of::<cmsghdr>() {
@@ -197,7 +198,7 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
         }
     }
 
-    /// The control message after `cmsg`, or null.
+    /// Returns the control message following `cmsg`, or `null` if there is none.
     fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: &cmsghdr) -> &mut cmsghdr {
         // (It is after its padding.)
         #[allow(unnecessary_cast)]
@@ -210,12 +211,13 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
 
 #[cfg(target_os = "linux")]
 {
-    /// Makes a set of processors, for `sched_setaffinity`, empty.
+    /// Clears a set of processors (see `sched_setaffinity`).
     fn CPU_ZERO(cpuset: &mut cpu_set_t) {
         *cpuset = std::mem::zeroed();
     }
 
-    /// Adds a processor to a set (if it is not too large for one).
+    /// Adds a processor to a set. This has no effect if the number of the processor is too large for the
+    /// set.
     fn CPU_SET(cpu: usize, cpuset: &mut cpu_set_t) {
         if cpu / 8 < std::mem::size_of::<cpu_set_t>() {
             let byte = cpuset as &mut u8 + cpu / 8;
@@ -231,12 +233,12 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
         }
     }
 
-    /// Whether a processor is in a set.
+    /// Returns `true` if a processor is in a set.
     fn CPU_ISSET(cpu: usize, cpuset: &cpu_set_t) -> bool {
         cpu / 8 < std::mem::size_of::<cpu_set_t>() && *(cpuset as &u8 + cpu / 8) & (1u8 << (cpu % 8)) != 0
     }
 
-    /// The number of processors in a set.
+    /// Returns the number of processors in a set.
     fn CPU_COUNT(cpuset: &cpu_set_t) -> c_int {
         let count = 0 as c_int;
         for cpu in 0usize..8 * std::mem::size_of::<cpu_set_t>() {
@@ -247,28 +249,28 @@ extern "C" fn signal(signum: c_int, handler: sighandler_t) -> sighandler_t;
         count
     }
 
-    /// The number of an `ioctl` request (see `_IOR` and `_IOW`).
+    /// Returns the number of an `ioctl` request (see [_IOR] and [_IOW]).
     #[allow(unnecessary_cast)]
     fn _IOC(dir: u32, ty: u32, nr: u32, size: usize) -> Ioctl {
         ((dir << 30) | ((size as u32) << 16) | (ty << 8) | nr) as Ioctl
     }
 
     fn _IO(ty: u32, nr: u32) -> Ioctl { _IOC(0, ty, nr, 0) }
-    /// The number of an `ioctl` request that writes a `T`.
+    /// Returns the number of an `ioctl` request that writes a `T`.
     fn _IOW<T>(ty: u32, nr: u32) -> Ioctl { _IOC(1, ty, nr, std::mem::size_of::<T>()) }
-    /// The number of an `ioctl` request that reads a `T`.
+    /// Returns the number of an `ioctl` request that reads a `T`.
     fn _IOR<T>(ty: u32, nr: u32) -> Ioctl { _IOC(2, ty, nr, std::mem::size_of::<T>()) }
-    /// The number of an `ioctl` request that writes a `T` and reads one.
+    /// Returns the number of an `ioctl` request that both writes and reads a `T`.
     fn _IOWR<T>(ty: u32, nr: u32) -> Ioctl { _IOC(3, ty, nr, std::mem::size_of::<T>()) }
 
-    /// The kind of a device (see `makedev`).
+    /// Returns the major number of a device (see `makedev`).
     #[allow(unnecessary_cast)]
     fn major(dev: dev_t) -> c_uint {
         let dev = dev as u64;
         (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000)) as c_uint
     }
 
-    /// Which device of its kind it is (see `makedev`).
+    /// Returns the minor number of a device (see `makedev`).
     #[allow(unnecessary_cast)]
     fn minor(dev: dev_t) -> c_uint {
         let dev = dev as u64;

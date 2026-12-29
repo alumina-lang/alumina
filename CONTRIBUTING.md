@@ -1,48 +1,56 @@
 # Contributing to Alumina
 
-Issues, pull requests and feature requests are most welcome. If you want to change something large, open an issue first, so that no work is in vain.
+Issues, pull requests, and feature requests are most welcome. Before you start a large change, open an issue to discuss it.
 
 ## Reporting a bug
 
-A small program, the command and what it did instead of what you expected is all that is needed, with the output of `aluminac --version`. If you have `alumina-boot` too, it helps to know whether it behaves the same.
+Include the following information:
+
+- a minimal program that reproduces the bug
+- the command line
+- the expected and the actual behavior
+- the output of `aluminac --version`
+- if you have `alumina-boot`, whether it has the same bug
 
 ## Setting up
 
-[Building from source](./README.md#building-from-source) lists what to install. Then:
+1. Install the [prerequisites](./README.md#prerequisites).
+2. Build the compiler:
 
-```bash
-make
-```
+   ```bash
+   make
+   ```
 
-builds `alumina-boot` (written in Rust), and with it `aluminac` (written in Alumina), and leaves a link `./aluminac` to it. After a change, `make` builds only what is needed. If only the standard library changed, there is nothing to build: `./aluminac` uses the one in [`sysroot`](./sysroot).
+This builds `alumina-boot`, uses it to bootstrap `aluminac`, and creates the symbolic link `./aluminac`. Subsequent builds are incremental. Changes to the standard library do not require a rebuild, as `./aluminac` uses the sources in [`sysroot`](./sysroot).
 
-[docs/internals](./docs/internals) explains how `aluminac` works and where to look when something is wrong.
+For an overview of the architecture and for debugging tips, see [docs/internals](./docs/internals).
 
 ## Testing
 
-`make test-std` and `make test-lang` take seconds, `make test` a few minutes. [This table](./docs/internals/README.md#tests) lists all of them, and how to run only some. `make check` runs what CI does.
+`make test-std` and `make test-lang` take a few seconds, `make test` takes a few minutes, and `make check` runs all checks that CI runs. For the complete list of test suites and for running individual tests, see [Tests](./docs/internals/README.md#tests).
 
-A change should come with a test that fails without it:
+Every change should include a test that fails without it:
 
 | Change | Test |
 | --- | --- |
-| Standard library | a `#[test]` function next to it, and an example in the documentation |
-| Language, both compilers | `tests/lang` |
-| `aluminac` only, or a program that must not compile | a file in `tests/aluminac` |
-| Errors and warnings | `tests/diag`; `tests/aluminac/hints.txt` for hints |
-| Command line | `tests/aluminac/driver.sh` |
-| Documentation | code blocks marked `rust` in `docs`, and those in the library's documentation, are compiled and run |
+| Standard library | A `#[test]` function in the same file, and an example in the documentation |
+| Language (both compilers) | `tests/lang` |
+| `aluminac` only, or programs that must not compile | A file in `tests/aluminac` |
+| Errors and warnings | `tests/diag`, or `tests/aluminac/hints.txt` for hints |
+| Command line options | `tests/aluminac/driver.sh` |
+| Documentation | None. `rust` code blocks in `docs` and in the library documentation are compiled and run |
 
-## Things to know
+## Conventions
 
-- `aluminac` is built from nothing by `alumina-boot`, so its source, and the standard library that it uses, must compile with both. `make` and `make test-boot-std` find out.
-- Code for only one of the compilers is marked with `#[cfg(boot)]` or `#[cfg(not(boot))]`. There should be little of it.
-- `aluminac`'s platforms are Linux (x86_64 and aarch64) and macOS (arm64). C types and constants differ between them: they are in [`sysroot/libc`](./sysroot/libc).
-- Naming is as in Rust: `PascalCase` for types, `snake_case` for functions and variables, `UPPER_CASE` for constants. Indent with four spaces.
-- Prefer what the standard library has to writing it again, and iterators to counting loops.
-- Comments say why, not what.
-- User-visible changes get a line in [CHANGELOG.md](./CHANGELOG.md).
+- **Bootstrapping:** the source code of `aluminac`, and the parts of the standard library that it uses, must compile with both compilers. `make` and `make test-boot-std` verify this.
+- **Compiler-specific code:** use `#[cfg(boot)]` or `#[cfg(not(boot))]`, and only where it is unavoidable.
+- **Platforms:** `aluminac` supports Linux (x86_64 and aarch64) and macOS (arm64). C types and constants differ between platforms. Use the definitions in [`sysroot/libc`](./sysroot/libc).
+- **Naming:** as in Rust, use `PascalCase` for types, `snake_case` for functions and variables, and `UPPER_CASE` for constants.
+- **Formatting:** indent with four spaces.
+- **Style:** use the standard library where possible, and prefer iterators to counting loops.
+- **Comments:** explain why the code does something, not what it does.
+- **Changelog:** add user-visible changes to [CHANGELOG.md](./CHANGELOG.md).
 
 ## Ideas
 
-[MISSING.md](./MISSING.md) lists known bugs and missing features. The standard library is a good place to start: algorithms and collections, more documentation and examples, or a port to another platform.
+[MISSING.md](./MISSING.md) lists known bugs and missing features. The standard library is a good place to start, e.g. with algorithms and collections, documentation and examples, or support for another platform.

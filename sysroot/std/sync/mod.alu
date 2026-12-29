@@ -412,7 +412,8 @@ fn fence(ordering: Ordering) {
 /// This prevents the compiler from reordering memory accesses according to the
 /// memory access ordering, but does not prevent hardware reordering.
 ///
-/// It is enough between a thread and a signal handler that runs in it. Between threads, use [fence].
+/// This is sufficient to synchronize a thread with a signal handler that runs in the same thread. To
+/// synchronize multiple threads, use [fence] instead.
 #[inline(ir)]
 fn compiler_fence(ordering: Ordering) {
     if !runtime::in_const_context() {
@@ -429,7 +430,7 @@ fn compiler_fence(ordering: Ordering) {
 /// ```
 /// use std::sync::{Atomic, Ordering, spin_loop};
 ///
-/// // A lock that nobody holds
+/// // A simple spinlock, initially unlocked
 /// let is_locked = Atomic::new(false);
 /// while is_locked.exchange(true, Ordering::Acquire) {
 ///     spin_loop();
@@ -540,14 +541,18 @@ impl Mutex {
         }
     }
 
-    /// Acquires a mutex, blocking the current thread for some time at most.
+    /// Acquires a mutex, blocking the current thread for at most `timeout`.
     ///
-    /// Returns `true` if the mutex was acquired, `false` if it still was not when the time was over.
+    /// Returns `true` if the mutex was acquired, `false` if the timeout expired.
     ///
-    /// On macOS, where the system has no function for this, the thread looks whether the mutex is free every
-    /// now and then, at least every millisecond. If other threads use it all the time, they are more likely
-    /// to get it. With musl, it can take longer if the system's clock is set back meanwhile. With glibc, this
-    /// needs version 2.30.
+    /// ## Platform-specific behavior
+    ///
+    /// - **macOS:** there is no system function for this, so the mutex is polled at intervals of up to 1
+    ///   millisecond. Under contention, threads that are blocked in [lock] are more likely to acquire the
+    ///   mutex.
+    /// - **glibc:** requires glibc 2.30 or later.
+    /// - **musl:** the timeout is measured with the system clock, so the method can block for longer if
+    ///   the clock is set back during the call.
     ///
     /// ## Example
     /// ```
@@ -556,7 +561,7 @@ impl Mutex {
     ///
     /// let mutex = Mutex::new();
     /// assert!(mutex.lock_timeout(Duration::from_millis(10)));
-    /// // It is locked now.
+    /// // The mutex is already locked.
     /// assert!(!mutex.lock_timeout(Duration::from_millis(10)));
     /// mutex.unlock();
     /// ```
@@ -714,10 +719,12 @@ impl CondVar {
         }
     }
 
-    /// Whether any thread has waited yet: if not, there is none to notify.
+    /// Returns `false` if no thread has waited on the condition variable yet, in which case there is no
+    /// thread to notify.
     ///
-    /// (If a thread waits for something that another one changed with the mutex locked, before notifying it,
-    /// then either the former has initialized this with the mutex locked before that, or it sees the change.)
+    /// This cannot miss a waiting thread. If the condition is changed with the mutex locked, the waiting
+    /// thread has either initialized the condition variable before the mutex was locked, or it observes
+    /// the change.
     #[inline]
     fn _is_used(self: &CondVar) -> bool {
         #[cfg(target_os = "macos")]
@@ -730,8 +737,8 @@ impl CondVar {
         }
     }
 
-    /// To be called before waiting. (All that wait at a time have the same mutex locked, so only one does
-    /// this.)
+    /// Initializes the condition variable. This must be called before waiting, with the mutex locked,
+    /// which ensures that only one thread at a time does it.
     #[inline]
     fn _initialize(self: &mut CondVar) {
         #[cfg(not(target_os = "macos"))]
@@ -769,7 +776,7 @@ impl CondVar {
     /// condition variable can wake up spuriously, it is not guaranteed that the condition is actually
     /// satisfied.
     ///
-    /// Setting the system's clock does not change how long this waits.
+    /// The timeout is not affected by changes to the system clock.
     fn wait_timeout(self: &mut CondVar, mutex: &mut Mutex, timeout: time::Duration) -> bool {
         if timeout.is_negative() {
             return false;
@@ -828,9 +835,10 @@ impl CondVar {
     }
 }
 
-/// Something that is done only once, by whichever thread gets there first.
+/// A synchronization primitive for running a one-time initialization.
 ///
-/// It can be used for initializing global state when it is first needed.
+/// `Once` can be used to initialize global state on first use. See also [Lazy] and [OnceCell], which
+/// store the initialized value.
 ///
 /// ## Example
 /// ```
@@ -856,19 +864,22 @@ struct Once {
 impl Once {
     use internal::{INCOMPLETE, RUNNING, RUNNING_WITH_WAITERS, COMPLETE};
 
-    /// Creates a new `Once`, for which nothing has been done yet.
+    /// Creates a new `Once`, whose closure has not been called yet.
     fn new() -> Once {
         Once {
             _state: Atomic::new(INCOMPLETE)
         }
     }
 
-    /// Calls the closure if this is the first call, and returns once it is done,
-    /// even if another thread is the one doing it.
+    /// Calls the closure if this is the first call of `call_once` on this object.
     ///
-    /// The closure must not call `call_once` on the same object. It must not panic
-    /// either: if the panic is caught (with [std::panicking::catch_panic]), later calls on
-    /// the same object never return. In programs without threads, they panic in both cases.
+    /// If another thread is currently running the closure, this method blocks until the closure returns.
+    /// In either case, the initialization is complete when this method returns.
+    ///
+    /// The closure must not call `call_once` on the same object and must not panic. A recursive call
+    /// deadlocks, and so does any later call if the closure panics and the panic is caught with
+    /// [std::panicking::catch_panic]. In programs that are compiled without threading support,
+    /// `call_once` panics in both cases instead.
     #[inline]
     fn call_once<F: Fn()>(self: &mut Once, f: F) {
         if !self.is_completed() && self._begin() {
@@ -883,7 +894,8 @@ impl Once {
         self._state.load(Ordering::Acquire) == COMPLETE
     }
 
-    /// Whether this thread is the one to do it. If not, it is done when this returns.
+    /// Returns `true` if the current thread has to run the closure. If it returns `false`, the
+    /// initialization is complete.
     #[inline(never)]
     fn _begin(self: &mut Once) -> bool {
         let state = self._state.load(Ordering::Acquire);
@@ -907,7 +919,7 @@ impl Once {
             #[cfg(not(threading))]
             {
                 // (This thread is the one that is doing it, and would wait for itself.)
-                panic!("`call_once` was called by its own closure, or after the closure has panicked");
+                panic!("`Once::call_once` called recursively, or after its closure panicked");
             }
             #[cfg(threading)]
             {
@@ -1054,7 +1066,8 @@ impl Event {
 
     /// Signals the event, waking up all threads that are waiting on it.
     ///
-    /// They return from [wait] even if the event is reset right afterwards.
+    /// All threads that are waiting at the time of the call are released, even if the event is reset
+    /// immediately afterwards.
     fn set(self: &mut Event) {
         let state = self._state.load(Ordering::Relaxed);
         loop {

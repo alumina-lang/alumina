@@ -1,20 +1,21 @@
 # Tests
 
-- [`lang`](./lang/): tests of the language, compiled into one test program
-  (`make test-lang`). Both compilers must agree on them.
-- [`diag`](./diag/): programs for which the compiler should report something,
-  with the errors and warnings in comments on the lines they are for. `make
-  test-diag` checks that aluminac reports an error or warning on each of these
-  lines, `make test-boot-diag` that alumina-boot reports exactly these
-  (`tools/diag.py --fix <file> <compiler>` writes the comments).
-- [`aluminac`](./aluminac/): programs with the exit code, output or error they
-  should have in comments (`make test-features`; `make cross-check` compiles
-  them with alumina-boot).
-- [`debuginfo`](./debuginfo/): programs run in lldb, with the values it should
-  show (`make test-debuginfo`).
+- [`lang`](./lang/): language tests that are compiled into a single test program
+  (`make test-lang`). Both compilers must pass them.
+- [`diag`](./diag/): programs with comments that specify the expected errors and
+  warnings on each line. `make test-diag` checks that aluminac reports an error
+  or warning on each of these lines. `make test-boot-diag` checks that the
+  errors and warnings of alumina-boot match exactly. To generate the comments,
+  use `tools/diag.py --fix <file> <compiler>`.
+- [`aluminac`](./aluminac/): programs with comments that specify the expected
+  exit code, output, or error (`make test-features`). `make cross-check`
+  compiles them with alumina-boot.
+- [`debuginfo`](./debuginfo/): programs that are run in lldb, with the expected
+  values of variables (`make test-debuginfo`).
 
-The standard library's tests are next to its code, in
-[`sysroot`](../sysroot/) (`make test-std`), and those of aluminac itself in
-[`src/aluminac`](../src/aluminac/) (`make test-unit`). `make test` runs all of
-aluminac's tests, `make check` everything that CI does.
-`TEST_FILTER=<part of a name>` picks tests.
+Unit tests are in the same files as the code that they test: `make test-std`
+runs the tests in [`sysroot`](../sysroot/), and `make test-unit` runs the tests
+in [`src/aluminac`](../src/aluminac/). `make test` runs all tests of aluminac,
+and `make check` runs all checks that CI runs. To run
+individual tests, see [the overview of the test
+suites](../docs/internals/README.md#tests).
