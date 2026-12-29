@@ -1,19 +1,19 @@
-//! The generator of the documentation of Alumina libraries
+//! Documentation generator for Alumina libraries
 //!
-//! It writes a website with a page for each module, type, protocol and macro, from the comments in
-//! the source code (`///` before an item, and `//!` in a module), and a source file with the examples in
-//! them as tests.
+//! Generates a static website with a page for each module, type, protocol, and macro from the doc
+//! comments in the source code (`///` before an item, `//!` inside a module). Code examples in doc
+//! comments are extracted into a source file of unit tests.
 //!
-//! This is how it is done:
+//! ## Pipeline
 //!
-//! 1. The compiler's front end parses the files and declares what is in them (`aluminac::frontend`).
-//! 2. [collect] finds the items, with their comments (an [item::Item] each).
-//! 3. [site] decides which pages there are, and what is on them.
-//! 4. [page] writes a page, with [signature] for how an item is declared, and [content] for what the
-//!    comment says, which [markdown] has parsed. [links] finds out what the names in both are.
+//! 1. The compiler's frontend (`aluminac::frontend`) parses the source files and declares their items.
+//! 2. [collect] walks the syntax trees and builds a tree of [item::Item]s with their doc comments.
+//! 3. [site] determines the set of pages and the items listed on each of them.
+//! 4. [page] renders each page, using [signature] for item declarations and [content] for doc comments,
+//!    which are parsed by [markdown]. [links] resolves the names in both.
 //!
-//! Errors, such as links that lead nowhere, are given by the compiler's diagnostics, with their place
-//! in the source code. If there are any, nothing is written.
+//! Errors, such as unresolved links, are reported through the compiler's diagnostics with a source
+//! location. No output is written if there are any errors.
 
 use alumina_doc::collect::collect;
 use alumina_doc::links::Links;
@@ -30,13 +30,13 @@ use tree_sitter::Tree;
 const USAGE: &[u8] = std::concat!(
     "Usage: alumina-doc --output <directory> [options] <module>=<file>...\n",
     "\n",
-    "Write the documentation of Alumina source files, as a website.\n",
+    "Generate documentation for Alumina source files.\n",
     "\n",
     "Options:\n",
-    "  --output <directory>    where to write the pages (html/) and the examples as tests (doctest.alu)\n",
-    "  --base-url <url>        where the pages are published, for search engines\n",
-    "  --source-url <url>      where the source files are, for the links to them\n",
-    "  --playground-url <url>  where the examples can be run\n",
+    "  --output <directory>    output directory for the website (html/) and the doctests (doctest.alu)\n",
+    "  --base-url <url>        base URL of the published website, used for canonical links\n",
+    "  --source-url <url>      base URL for links to source files\n",
+    "  --playground-url <url>  URL of the playground, used for links to run the examples\n",
     "  --help                  print this help\n",
 );
 
@@ -65,14 +65,14 @@ fn main(args: &[&[u8]]) -> i32 {
         if !arg.starts_with("--") {
             let source = arg.split_once("=");
             if source.is_none() {
-                report!("`{}` has to be `<module>=<file>`", arg);
+                report!("invalid argument `{}`: expected `<module>=<file>`", arg);
                 return 1;
             }
             sources.push(source.unwrap());
             continue;
         }
         if rest.is_empty() {
-            report!("there is no value for `{}`", arg);
+            report!("missing value for `{}`", arg);
             return 1;
         }
         switch arg {
@@ -88,7 +88,7 @@ fn main(args: &[&[u8]]) -> i32 {
         rest = rest[1..];
     }
     if output.is_none() || sources.is_empty() {
-        report!("there has to be an `--output` directory, and at least one source file (see `alumina-doc --help`)");
+        report!("`--output` and at least one source file are required (see `alumina-doc --help`)");
         return 1;
     }
 
@@ -100,7 +100,7 @@ fn main(args: &[&[u8]]) -> i32 {
             report!("cannot read `{}`: {}", path, contents.unwrap_err());
             return 1;
         }
-        // (It is kept until the end.)
+        // The frontend references the contents, so they must not be freed here.
         front.add_source(path, false, contents.unwrap()[..], module.trim_prefix("::").trim_suffix("::"));
     }
 
@@ -112,7 +112,7 @@ fn main(args: &[&[u8]]) -> i32 {
         let errors = front.diag.errors.iter_ref()
             .filter(|diag: &aluminac::diagnostics::CodeDiagnostic| -> bool { diag.level == DiagLevel::Error })
             .count();
-        report!("the documentation was not written ({} {})", errors, if errors == 1 { "error" as &[u8] } else { "errors" });
+        report!("no documentation generated due to {} {}", errors, if errors == 1 { "error" as &[u8] } else { "errors" });
         return 1;
     }
 
@@ -130,7 +130,7 @@ fn main(args: &[&[u8]]) -> i32 {
     0
 }
 
-/// Generate the documentation of the files in the front end. If there are errors, the result is false.
+/// Generates the documentation for the files added to `front`. Returns `false` if there are errors.
 fn generate(front: &mut Frontend, options: &Options, files: &mut Vector<OutputFile>) -> bool {
     let trees: Vector<Tree> = Vector::new();
     defer trees.free_all();
@@ -139,7 +139,7 @@ fn generate(front: &mut Frontend, options: &Options, files: &mut Vector<OutputFi
     if !front.declare(&trees, &contexts) {
         return false;
     }
-    // (The compiler's warnings are for when it is compiled, and not for now.)
+    // Discard the compiler's warnings, so that only problems with the documentation are reported.
     front.diag.apply_lint_overrides();
 
     let library = collect(front, trees[..]);

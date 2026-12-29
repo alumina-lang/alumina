@@ -1,17 +1,19 @@
-//! Text that knows where in the source code it is from
+//! Text with source locations
 //!
-//! What a doc comment says is not one piece of the source file: each line has its `///`, and those
-//! of a list or a quote have more in front. An error in it is still to be reported at the place
-//! where it was written.
+//! The text of a doc comment is not contiguous in the source file: each line starts with `///`, and
+//! lines in lists and block quotes have an additional prefix. [Text] maps positions in the extracted
+//! text to the source file, so that errors are reported at the correct location.
 
 use aluminac::ast::Span;
 use aluminac_common::arena::Arena;
 use std::collections::Vector;
 use std::string::StringBuf;
 
-/// The bytes from `at` on (until the next piece) are those from `offset` on in the file.
+/// A range of the text that is contiguous in the source file. It ends where the next piece starts.
 struct Piece {
+    /// Start of the range in the text
     at: u32,
+    /// Start of the range in the source file
     offset: u32,
 }
 
@@ -30,7 +32,7 @@ impl Text {
         self.bytes.is_empty()
     }
 
-    /// Where a byte is in the file.
+    /// Returns the offset in the source file of the byte at `at` in the text.
     fn offset(self: &Text, at: usize) -> u32 {
         let first = 0usize;
         let last = self.pieces.len();
@@ -46,7 +48,7 @@ impl Text {
         piece.offset + (at as u32 - piece.at)
     }
 
-    /// The place in the source code of `bytes[start..end]`.
+    /// Returns the source location of `bytes[start..end]`.
     fn span(self: &Text, start: usize, end: usize) -> Span {
         if self.pieces.is_empty() {
             return Span::empty();
@@ -79,19 +81,19 @@ impl TextBuilder {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// Add a part of another text, which is without line breaks.
+    /// Appends a part of another text, which must not contain line breaks.
     fn add_part(self: &mut TextBuilder, text: &Text, start: usize, end: usize) {
         self.add(text.bytes[start..end], text.offset(start));
     }
 
-    /// Add a line of a doc comment, `/// text` or `//! text`.
+    /// Appends a line of a doc comment (`/// text` or `//! text`).
     fn add_comment(self: &mut TextBuilder, line: &[u8], offset: u32) {
         let text = line[3..].trim_prefix(" ");
         self.add(text, offset + (line.len() - text.len()) as u32);
         self.bytes.push('\n');
     }
 
-    /// The text that was added. The builder is empty afterwards.
+    /// Returns the text and clears the builder.
     fn finish(self: &mut TextBuilder, arena: &mut Arena) -> Text {
         let text = Text {
             bytes: arena.alloc_slice_copy::<u8>(self.bytes[..]),

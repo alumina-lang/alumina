@@ -338,7 +338,7 @@ ALUMINA_DOC = $(BUILD_DIR)/alumina-doc
 ALUMINA_DOC_SOURCES := $(shell find tools/alumina-doc -type f -name '*.alu')
 DOC_INPUTS = $(call alumina_modules,$(SYSROOT_FILES),$(SYSROOT)/,/) $(call alumina_modules,$(LIBRARY_SOURCES),libraries/,/)
 
-# (It uses the compiler's front end, which does not need LLVM.)
+# alumina-doc uses the compiler's frontend, which does not depend on LLVM.
 ALUMINA_DOC_MODULES = \
 	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
 	$(call alumina_modules,$(filter-out src/aluminac/main.alu src/aluminac/codegen/%,$(ALUMINAC_SOURCES)),src/,/) \
@@ -348,13 +348,14 @@ ALUMINA_DOC_LINK = $(TREE_SITTER_LIBS) $(PARSER)
 $(ALUMINA_DOC): $(ALUMINAC) $(ALUMINAC_DEPS) $(ALUMINA_DOC_SOURCES)
 	$(ALUMINAC_CMD) --link-args "$(ALUMINA_DOC_LINK)" -o $@ $(ALUMINA_DOC_MODULES)
 
-# (The tests of the compiler's modules, which are in it too, do need LLVM.)
+# The test binary also contains the unit tests of the compiler, which depend on
+# LLVM.
 $(TESTS_DIR)/alumina-doc: $(ALUMINAC) $(ALUMINAC_DEPS) $(ALUMINA_DOC_SOURCES)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINA_DOC_MODULES)
 
-# The documentation generator: its unit tests, and the pages and errors of the
-# files in tests/alumina-doc.
+# Unit tests of the documentation generator, and golden tests of its output for
+# the files in tests/alumina-doc.
 test-alumina-doc: $(TESTS_DIR)/alumina-doc $(ALUMINA_DOC)
 	$< --filter alumina_doc
 	python3 tests/alumina-doc/run.py $(ALUMINA_DOC)

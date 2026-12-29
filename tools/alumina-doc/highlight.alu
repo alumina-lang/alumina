@@ -1,14 +1,14 @@
 //! Syntax highlighting
 //!
-//! Examples in the documentation are often not whole programs, and what is in `` `...` `` can be any
-//! part of one. This goes by what the tokens look like, without a parser.
+//! Code examples are often incomplete programs, and inline code can be an arbitrary fragment. The
+//! highlighter therefore classifies tokens lexically instead of parsing the code.
 
 use alumina_doc::html::{escaped, w};
 use std::string::{
     StringBuf, contains, is_alphabetic, is_alphanumeric, is_digit, is_whitespace, starts_with, trim_start
 };
 
-/// Write Alumina code as HTML.
+/// Writes Alumina code as HTML with syntax highlighting.
 fn write_code(out: &mut StringBuf, code: &[u8]) {
     let highlighter = Highlighter { out: out, code: code, at: 0, before: "" };
     while highlighter.at < code.len() {
@@ -20,12 +20,12 @@ struct Highlighter {
     out: &mut StringBuf,
     code: &[u8],
     at: usize,
-    /// The word before (`fn` in `fn name`), if there is only space in between.
+    /// Previous word if only whitespace follows it, e.g. `fn` in `fn name`
     before: &[u8],
 }
 
 impl Highlighter {
-    /// Write the code up to `end`, as a token if there is a `class` for it.
+    /// Writes the code up to `end`, as a token with the given CSS class unless `class` is empty.
     fn write(self: &mut Highlighter, class: &[u8], end: usize) {
         let text = escaped(self.code[self.at..end]);
         if class.is_empty() {
@@ -61,7 +61,7 @@ impl Highlighter {
         } else if rest.starts_with("#[") || rest.starts_with("#![") {
             self.attribute();
         } else if c == '$' {
-            // (A parameter of a macro, whatever its name is.)
+            // Macro parameters are not highlighted, even if the name is a keyword, e.g. `$type`.
             self.write("", self.at + 1 + word_len(rest[1..]));
         } else {
             self.write("", self.at + 1);
@@ -70,7 +70,7 @@ impl Highlighter {
 
     use std::string::{find, find_char};
 
-    /// In attributes, only the strings.
+    /// Writes an attribute, in which only string literals are highlighted.
     fn attribute(self: &mut Highlighter) {
         let depth = 0;
         while self.at < self.code.len() {
@@ -122,14 +122,14 @@ impl Highlighter {
         let is_lower = word[0] >= 'a' && word[0] <= 'z' || word[0] == '_';
         let next = after.trim_start();
         if next.starts_with("::") {
-            // (`name::<T>` is a function with arguments for its generic parameters.)
+            // `name::<T>` is a function with explicit generic arguments, not a module.
             let is_generic = next[2..].trim_start().starts_with("<");
             return if !is_lower { "class-name" } else if is_generic { "function" } else { "namespace" };
         }
         if is_lower {
             return if next.starts_with("(") { "function" } else { "" };
         }
-        // (Constants are plain.)
+        // Names in upper case are constants, which are not highlighted.
         let is_constant = word.len() > 1 && word.iter().all(|c: u8| -> bool { !(c >= 'a' && c <= 'z') });
         if is_constant { "" } else { "class-name" }
     }
@@ -143,7 +143,7 @@ fn word_len(code: &[u8]) -> usize {
     code.iter().find_index(|c: u8| -> bool { !is_word_char(c) }).unwrap_or(code.len())
 }
 
-/// The length of the string that `code` starts with
+/// Returns the length of the string literal at the start of `code`.
 fn string_len(code: &[u8]) -> usize {
     let i = 1usize;
     while i < code.len() {
@@ -156,7 +156,7 @@ fn string_len(code: &[u8]) -> usize {
     code.len()
 }
 
-/// The length of the character that `code` starts with, or 0 if it is only a quote
+/// Returns the length of the character literal at the start of `code`, or 0 if there is none.
 fn char_len(code: &[u8]) -> usize {
     let i = 1usize;
     if code.len() > 2 && code[1] == '\\' {
@@ -170,7 +170,8 @@ fn char_len(code: &[u8]) -> usize {
     if i < code.len() && code[i] == '\'' && code[1] != '\'' { i + 1 } else { 0 }
 }
 
-/// The length of the number that `code` starts with (`0..n` starts with `0`, and `1.max(2)` with 1)
+/// Returns the length of the number literal at the start of `code`. A `.` is only a part of the literal
+/// if a digit follows, which excludes ranges (`0..n`) and method calls (`1.max(2)`).
 fn number_len(code: &[u8]) -> usize {
     let i = 0usize;
     let is_decimal = !code.starts_with("0x") && !code.starts_with("0b") && !code.starts_with("0o");
@@ -191,7 +192,7 @@ fn number_len(code: &[u8]) -> usize {
 mod tests {
     use std::string::replace;
 
-    /// The code with `[class text]` for each token.
+    /// Checks the highlighted code. Tokens are written as `[class text]` in `expected`.
     fn check(code: &[u8], expected: &[u8]) {
         let out = StringBuf::new();
         defer out.free();

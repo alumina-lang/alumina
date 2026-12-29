@@ -1,4 +1,4 @@
-//! What there is in the text of a block: emphasis, code, links...
+//! Inline structure: emphasis, code spans, links, and images
 
 use alumina_doc::text::Text;
 use aluminac::ast::Span;
@@ -10,17 +10,18 @@ use std::string::{StringBuf, contains, find, is_alphabetic, is_alphanumeric, is_
 enum InlineKind {
     Text,
     Code,
-    /// The end of a line, which is not one in the output
+    /// A line break in the source, which is equivalent to a space
     Space,
+    /// A hard line break (`<br>`)
     LineBreak,
     EmphasisStart,
     EmphasisEnd,
     StrongStart,
     StrongEnd,
-    /// (With the `link`, like the end.)
+    /// `link` is set for both the start and the end of a link.
     LinkStart,
     LinkEnd,
-    /// (The text is the description.)
+    /// `text` is the alternative text, and `link` has the URL.
     Image,
 }
 
@@ -45,9 +46,9 @@ impl Inline {
 }
 
 struct Link {
-    /// The path of an item, or a URL
+    /// Path of an item, or a URL
     target: &[u8],
-    /// `[path]`, without another text
+    /// Whether the link is of the form `[path]`, without a separate text
     is_reference: bool,
     span: Span,
 }
@@ -59,17 +60,18 @@ impl Link {
     }
 }
 
-/// A run of `*` or `_`, which may be the start or the end of something, or several (`***both***`).
+/// A run of `*` or `_`, which can open or close several levels of emphasis (e.g. `***both***`)
 struct Delimiter {
-    /// The place in the list of what was found.
+    /// Index of the run's placeholder in [InlineParser::found]
     index: usize,
     kind: u8,
     len: usize,
-    /// How many there are left.
+    /// Number of characters that are not matched yet
     count: usize,
     can_open: bool,
     can_close: bool,
-    /// What starts and ends here, both from the inside to the outside: whether it is strong.
+    /// Emphasis that the run opens and closes, from the innermost to the outermost. `true` is strong
+    /// emphasis.
     starts: Vector<bool>,
     ends: Vector<bool>,
 }
@@ -79,7 +81,7 @@ struct InlineParser {
     arena: &mut Arena,
     diag: &mut DiagnosticContext,
     at: usize,
-    /// Characters that are not a part of the output yet.
+    /// Literal text that is not in `found` yet
     plain: StringBuf,
     found: Vector<Inline>,
     delimiters: Vector<Delimiter>,
@@ -112,7 +114,8 @@ impl InlineParser {
         self.delimiters.free();
     }
 
-    /// Parse up to `end`, in which everything that starts also ends.
+    /// Parses the text up to `end`. Emphasis is matched separately in each part, so that it cannot start
+    /// in the text of a link and end after it.
     fn part(self: &mut InlineParser, end: usize) {
         let first = self.found.len();
         let outer = self.delimiters.move();
@@ -147,7 +150,7 @@ impl InlineParser {
         }
     }
 
-    /// Add the characters before what comes next.
+    /// Adds the pending literal text to `found`.
     fn flush(self: &mut InlineParser) {
         if !self.plain.is_empty() {
             self.found.push(Inline::with_text(InlineKind::Text, self.arena.alloc_slice_copy::<u8>(self.plain[..])));
@@ -184,7 +187,7 @@ impl InlineParser {
         true
     }
 
-    /// The length of the code that starts at `at`, or 0 if it does not end
+    /// Returns the length of the code span at `at`, or 0 if it is not terminated.
     fn code_len(text: &[u8], at: usize) -> usize {
         let len = run(text, at);
         let i = at + len;
@@ -207,7 +210,7 @@ impl InlineParser {
         let whole = InlineParser::code_len(text, self.at);
         if whole == 0 {
             self.diag.emit(CodeDiagnostic::generic_warning(self.text.span(self.at, self.at + len),
-                "this ` has no other one after it"));
+                "unterminated code span"));
             for _ in 0usize..len {
                 self.plain.push('`');
             }
@@ -220,7 +223,8 @@ impl InlineParser {
                 code[i] = ' ';
             }
         }
-        // (`` `a` `` has spaces only as there has to be something in between.)
+        // Remove one space on each side. These are needed around code that starts or ends with a backtick,
+        // e.g. `` `a` ``.
         if code.len() > 2 && code[0] == ' ' && code[code.len() - 1] == ' ' && !code.trim().is_empty() {
             code = code[1..code.len() - 1];
         }
@@ -229,7 +233,7 @@ impl InlineParser {
         true
     }
 
-    /// `<https://...>`
+    /// Parses an autolink, `<https://...>`.
     fn url(self: &mut InlineParser, text: &[u8]) -> bool {
         let rest = text[self.at + 1..];
         let end = rest.find_char('>');
@@ -248,7 +252,7 @@ impl InlineParser {
         self.add(Inline::with_link(InlineKind::LinkEnd, link));
     }
 
-    /// Where the `]` or `)` is that belongs to the bracket at `at`.
+    /// Returns the position of the `]` or `)` that matches the opening bracket at `at`.
     fn closing(text: &[u8], at: usize) -> Option<usize> {
         let open = text[at];
         let close: u8 = if open == '[' { ']' } else { ')' };
@@ -273,7 +277,7 @@ impl InlineParser {
         Option::none()
     }
 
-    /// `[text](target)`, `[path]` or `![description](target)`
+    /// Parses `[text](target)`, `[path]`, or `![description](target)`.
     fn link(self: &mut InlineParser, text: &[u8], is_image: bool) -> bool {
         let open = self.at + is_image as usize;
         let close = InlineParser::closing(text, open);
@@ -287,7 +291,7 @@ impl InlineParser {
             let end = InlineParser::closing(text, close + 1);
             if end.is_some() {
                 let target = text[close + 2..end.unwrap()];
-                // (There can be a title after it.)
+                // Ignore the optional title after the target.
                 let target_end = target.trim().iter()
                     .find_index(|c: u8| -> bool { c.is_whitespace() })
                     .unwrap_or(target.trim().len());
@@ -298,7 +302,7 @@ impl InlineParser {
                     span: self.text.span(close + 2, end.unwrap()),
                 };
                 if target.is_empty() {
-                    self.diag.emit(CodeDiagnostic::generic_error(self.text.span(open, end.unwrap() + 1), "this link has no target"));
+                    self.diag.emit(CodeDiagnostic::generic_error(self.text.span(open, end.unwrap() + 1), "link has no target"));
                 }
                 if is_image {
                     let image = Inline::with_link(InlineKind::Image, link);
@@ -324,7 +328,7 @@ impl InlineParser {
             return true;
         }
 
-        // (`values[index]` is not a link.)
+        // Brackets directly after a word or another bracket are not a link, e.g. `values[index]`.
         let is_after_word = open > 0 && (is_word_char(text[open - 1]) || text[open - 1] == ']' || text[open - 1] == ')');
         let path = item_path(content);
         if path.is_empty() || is_after_word {
@@ -343,7 +347,8 @@ impl InlineParser {
         let len = run(text, self.at);
         let before: u8 = if self.at == 0 { ' ' } else { text[self.at - 1] };
         let after: u8 = if self.at + len == text.len() { ' ' } else { text[self.at + len] };
-        // What is after a space cannot end something, and what is before one cannot start it.
+        // CommonMark's rules for left-flanking and right-flanking delimiter runs. In short, a run before
+        // whitespace cannot open emphasis, and a run after whitespace cannot close it.
         let is_left = !after.is_whitespace()
             && (!is_punctuation(after) || before.is_whitespace() || is_punctuation(before));
         let is_right = !before.is_whitespace()
@@ -354,19 +359,19 @@ impl InlineParser {
             kind: c,
             len: len,
             count: len,
-            // (`_` in the middle of a word is a part of it.)
+            // Unlike `*`, `_` inside a word does not open or close emphasis.
             can_open: is_left && (c == '*' || !is_right || is_punctuation(before)),
             can_close: is_right && (c == '*' || !is_left || is_punctuation(after)),
             starts: Vector::new(),
             ends: Vector::new(),
         });
-        // (To be replaced, see `place_delimiters`)
+        // Placeholder that is replaced by `place_delimiters`
         self.found.push(Inline::new(InlineKind::Text));
         self.at += len;
         true
     }
 
-    /// Find out what each of the runs of `*` and `_` starts and ends.
+    /// Matches the delimiter runs that open and close emphasis.
     fn match_delimiters(self: &mut InlineParser) {
         let delimiters = self.delimiters[..] as &mut [Delimiter];
         for closing in 0usize..delimiters.len() {
@@ -377,7 +382,7 @@ impl InlineParser {
                 while opening > 0 && !is_found {
                     opening -= 1;
                     let opener = &delimiters[opening];
-                    // (Of `*a**b*`, the two in the middle do not start or end anything.)
+                    // CommonMark's rule of three: `**` in `*a**b*` does not match the outer delimiters.
                     let is_other = (opener.can_close || closer.can_open)
                         && (opener.len + closer.len) % 3 == 0 && (opener.len % 3 != 0 || closer.len % 3 != 0);
                     is_found = opener.kind == closer.kind && opener.can_open && opener.count > 0 && !is_other;
@@ -392,7 +397,7 @@ impl InlineParser {
                 closer.ends.push(is_strong);
                 opener.count -= used;
                 closer.count -= used;
-                // What is in between cannot start or end anything around it.
+                // Emphasis must be nested, so runs between a matched pair cannot match runs outside of it.
                 for i in opening + 1..closing {
                     delimiters[i].can_open = false;
                     delimiters[i].can_close = false;
@@ -401,7 +406,8 @@ impl InlineParser {
         }
     }
 
-    /// Replace the runs of `*` and `_` (in what was found from `first` on) by what they are.
+    /// Replaces the placeholders of the delimiter runs, which are in `found` from the index `first`, with
+    /// the emphasis that they open and close. Unmatched characters are literal text.
     fn place_delimiters(self: &mut InlineParser, first: usize) {
         if self.delimiters.is_empty() {
             return;
@@ -434,7 +440,7 @@ impl InlineParser {
     }
 }
 
-/// How many times the character at `at` is repeated
+/// Returns the length of the run of the character at `at`.
 fn run(text: &[u8], at: usize) -> usize {
     let end = at;
     while end < text.len() && text[end] == text[at] {
@@ -456,8 +462,8 @@ fn is_web_address(text: &[u8]) -> bool {
         && !text.iter().any(|c: u8| -> bool { c.is_whitespace() })
 }
 
-/// The path in `[path]`, which can also be written `` [`path`] ``, `[path!]` or `[path()]`; or
-/// nothing, if this is not one.
+/// Returns the path in `[path]`, `` [`path`] ``, `[path!]`, or `[path()]`, given the text in the
+/// brackets. Returns an empty string if the text is not a path.
 fn item_path(text: &[u8]) -> &[u8] {
     use std::string::{trim_prefix, trim_suffix, split};
 

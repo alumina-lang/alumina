@@ -1,7 +1,7 @@
-//! What the names in the documentation refer to
+//! Name resolution and URLs
 //!
-//! They are resolved by the compiler, in the scope of the item that they are in: what is imported
-//! there does not need its whole path.
+//! Names are resolved by the compiler in the scope of the item whose documentation or declaration
+//! contains them, so imported names can be used without their full path.
 
 use alumina_doc::collect::Library;
 use alumina_doc::html::{w, url_encoded};
@@ -27,7 +27,7 @@ struct Links {
 impl Links {
     use std::option::try;
 
-    /// The item that a path refers to in the scope of another one.
+    /// Returns the item that `path` refers to in the scope of `from`.
     fn resolve(self: &Links, from: &Item, path: &[&[u8]]) -> Option<&mut Item> {
         let named = self.front.scopes.resolve_path(from.scope, path);
         if named.is_some() {
@@ -35,12 +35,12 @@ impl Links {
             if item.is_some() {
                 return item;
             }
-            // (`void`, which is a builtin type without a scope)
+            // `void` is a builtin type without a scope, so `Library::find` cannot find it.
             if named.unwrap().kind.tag == aluminac::scope::NamedItemTag::BuiltinType {
                 return self.library.root.member("std")?.member("builtins")?.member(named.unwrap().name);
             }
         }
-        // Fields are not in any scope, and neither are methods that are mixed in.
+        // Fields and mixed-in methods are not declared in any scope, so look them up in the item tree.
         let name = path[path.len() - 1];
         if path.len() > 1 {
             return self.member(self.resolve(from, path[..path.len() - 1])?, name);
@@ -75,13 +75,13 @@ impl Links {
         Option::none()
     }
 
-    /// The protocol of a mixin
+    /// Returns the protocol of a mixin.
     fn protocol_of(self: &Links, mixin: &Item) -> Option<&mut Item> {
         filter_kind!(self.resolve_name(mixin, mixin.name), ItemKind::Protocol)
     }
 
-    /// What the comment of an item says, and whose names these are: `@ path` is for the
-    /// documentation to be that of another item.
+    /// Returns the parsed documentation of an item, and the item that it was written for. These are
+    /// different items if the doc comment is `@ path`, which reuses the documentation of another item.
     fn document(self: &mut Links, item: &mut Item) -> (&Document, &mut Item) {
         let from = item;
         let depth = 0;
@@ -97,7 +97,7 @@ impl Links {
                 return (&EMPTY, item);
             }
             if depth > 16 {
-                self.front.diag.emit(CodeDiagnostic::generic_error(span, "this leads back to itself"));
+                self.front.diag.emit(CodeDiagnostic::generic_error(span, "circular documentation reference"));
                 return (&EMPTY, item);
             }
             from = target.unwrap();
@@ -111,8 +111,8 @@ impl Links {
 
     use std::string::trim_start;
 
-    /// Write the URL that a link in the documentation of an item leads to. If there is none, this
-    /// is an error, and the result is false.
+    /// Writes the URL for a link in the documentation of `from`. Returns `false` if the target is not
+    /// valid, and reports an error if it cannot be resolved.
     fn write_target(self: &mut Links, out: &mut StringBuf, from: &Item, link: &Link) -> bool {
         if link.target.is_empty() {
             return false;
@@ -127,7 +127,7 @@ impl Links {
             return false;
         }
         if item.unwrap().home.is_none() {
-            let message = format!("`{}` is not in the documentation", link.target).unwrap();
+            let message = format!("`{}` is excluded from the documentation", link.target).unwrap();
             defer message.free();
             self.error(link.span, message[..]);
             return false;
@@ -137,7 +137,7 @@ impl Links {
     }
 
     fn unresolved(self: &mut Links, from: &Item, path: &[u8], span: Span, is_reference: bool) {
-        let message = format!("there is no `{}`", path).unwrap();
+        let message = format!("could not resolve the path `{}`", path).unwrap();
         defer message.free();
         self.error(span, message[..]);
 
@@ -147,7 +147,7 @@ impl Links {
         if hint.is_some() {
             self.front.diag.hint(hint.unwrap());
         } else if is_reference && segments.len() == 1 {
-            self.front.diag.hint("if this is not a link, it is written `\\[`");
+            self.front.diag.hint("if this is not a link, escape the bracket: `\\[`");
         }
     }
 
@@ -155,7 +155,7 @@ impl Links {
         self.front.diag.emit(CodeDiagnostic::generic_error(span, self.front.arena.alloc_slice_copy::<u8>(message)));
     }
 
-    /// Write the URL of an item, which has a [Item::home].
+    /// Writes the canonical URL of an item. Its [Item::home] must be set.
     fn write_url(self: &Links, out: &mut StringBuf, item: &Item) {
         write_url_at(out, item, item.home.unwrap());
     }
@@ -169,7 +169,7 @@ macro filter_kind($item, $kind) {
 
 static EMPTY: Document = Document { blocks: &[] };
 
-/// Write the URL of an item, or of what is at `path` for it (which can be a reexport).
+/// Writes the URL of an item at `path`, which is either its own path or that of a re-export.
 fn write_url_at(out: &mut StringBuf, item: &Item, path: &[&[u8]]) {
     if !item.kind.has_page() {
         write_url_at(out, item.parent.unwrap(), path[..path.len() - 1]);
@@ -193,7 +193,7 @@ fn write_url_at(out: &mut StringBuf, item: &Item, path: &[&[u8]]) {
     out.extend_from_slice(if item.kind == ItemKind::Module { "/" } else { ".html" });
 }
 
-/// Write the ID of the element for an item on the page of what it is in.
+/// Writes the element ID of an item that is documented on the page of its parent.
 fn write_anchor(out: &mut StringBuf, item: &Item) {
     w!(out, "item.{}", item.name);
     if item.variant > 0 {

@@ -1,16 +1,16 @@
-//! Markdown, as it is written in doc comments
+//! Markdown parser for doc comments
 //!
-//! This is [CommonMark](https://commonmark.org) with the tables of GitHub, and some differences:
+//! Supports a subset of [CommonMark](https://commonmark.org) and GitHub-style tables, with the following
+//! differences:
 //!
-//! - `[path::to::item]` is a link to an item, and the target of `[text](path::to::item)` can be one.
-//! - Headings are those of a part of a page, whose title is the name of the item. A title of its own
-//!   is `#! Title`.
-//! - The word after ```` ``` ```` says what to do with an example (see [CodeKind]).
-//! - HTML is text like any other, and so are references to links that are defined elsewhere, headings
-//!   that are underlined and code that is only indented.
+//! - `[path::to::item]` is a link to an item. The target of `[text](path::to::item)` can be an item, too.
+//! - `#! Title` is a level 0 heading, for pages that have their own title.
+//! - The info string of a fenced code block specifies the kind of example (see [CodeKind]).
+//! - HTML, link reference definitions, setext headings, and indented code blocks are not supported and
+//!   are treated as text.
 //!
-//! [parse] makes a [Document] of a text, which is a tree of blocks. Those with text have it as a list
-//! of [Inline]s, in which what is around something (emphasis or a link) starts and ends.
+//! [parse] returns a [Document], which is a tree of [Block]s. The text of a block is a flat list of
+//! [Inline]s, with separate start and end markers for emphasis and links.
 
 use alumina_doc::text::Text;
 use alumina_doc::markdown::block::BlockParser;
@@ -20,17 +20,17 @@ use aluminac_common::arena::Arena;
 
 enum BlockKind {
     Paragraph,
-    /// (Of a `level`, which is 0 for a title.)
+    /// A heading of the given `level`, which is 0 for `#! Title`
     Heading,
     Code,
     Quote,
-    /// Its `children` are the items, and `level` is the number of the first one if `is_ordered`.
+    /// `children` are the items. If `is_ordered` is set, `level` is the number of the first item.
     List,
     Item,
-    /// Its `children` are the rows, first that with the names of the columns.
+    /// `children` are the rows, starting with the header row.
     Table,
     Row,
-    /// (With its alignment.)
+    /// A table cell with the given `alignment`
     Cell,
     Rule,
 }
@@ -46,7 +46,8 @@ struct Block {
     kind: BlockKind,
     level: usize,
     is_ordered: bool,
-    /// For a list, whether there are blank lines between the items.
+    /// Whether the items of a list, or the blocks in one of them, are separated by blank lines.
+    /// Paragraphs in loose lists are wrapped in `<p>`.
     is_loose: bool,
     alignment: Alignment,
     children: &[Block],
@@ -71,27 +72,27 @@ impl Block {
     }
 }
 
-/// What an example is, by the word after ```` ``` ````
+/// The kind of a code example, which is specified by the info string of the code block
 enum CodeKind {
-    /// (No word.) A test, which is to succeed
+    /// No info string: a test that must succeed
     Example,
-    /// `no_run`: it has to compile, but is not run.
+    /// `no_run`: compiled, but not run
     NoRun,
-    /// `panics`: a test, which is to panic
+    /// `panics`: a test that must panic
     Panics,
-    /// `dubious`: a test, but this is something to be careful with
+    /// `dubious`: a test that must succeed, but demonstrates error-prone code
     Dubious,
-    /// `nasaldemons`: undefined behavior, which compiles, but is not run
+    /// `nasaldemons`: undefined behavior; compiled, but not run
     NasalDemons,
-    /// `compile_fail`: it does not compile.
+    /// `compile_fail`: code that does not compile; not tested
     CompileFail,
-    /// `no_test`: it is only shown.
+    /// `no_test`: not compiled
     NoTest,
-    /// `bare`: a whole program with its `main` function, which is only shown
+    /// `bare`: a complete program with a `main` function; not compiled
     Bare,
-    /// `pseudo_alumina`: it looks like Alumina, but it is not a program.
+    /// `pseudo_alumina`: pseudocode with syntax highlighting; not compiled
     PseudoAlumina,
-    /// `not_alumina`: something else
+    /// `not_alumina`: anything other than Alumina code; not highlighted
     NotAlumina,
 }
 
@@ -122,12 +123,12 @@ impl CodeKind {
         self != CodeKind::NotAlumina
     }
 
-    /// Whether it is a program, which can be tried in the playground.
+    /// Whether the example has a link to the playground.
     fn is_program(self: CodeKind) -> bool {
         self != CodeKind::NotAlumina && self != CodeKind::PseudoAlumina
     }
 
-    /// Whether it is compiled with the tests.
+    /// Whether the example is included in the doctests.
     fn is_test(self: CodeKind) -> bool {
         switch self {
             CodeKind::Example, CodeKind::NoRun, CodeKind::Panics, CodeKind::Dubious, CodeKind::NasalDemons => true,
@@ -145,7 +146,7 @@ struct Document {
 }
 
 impl Document {
-    /// What the text begins with, for where there is only space for a line
+    /// Returns the text of the first block if it is a paragraph or a heading, for use in listings.
     fn summary(self: &Document) -> &[Inline] {
         if self.blocks.is_empty() {
             return &[];
@@ -218,7 +219,7 @@ mod tests {
         }
     }
 
-    /// Check what a text is parsed as, and how many errors and warnings there are.
+    /// Checks the parsed document and the number of errors and warnings.
     fn check_with(text: &[u8], expected: &[u8], problems: usize) {
         let arena = Arena::new();
         defer arena.free();
@@ -318,7 +319,7 @@ mod tests {
             "p[<a https://c>a <i>b</i></a> <a std::fmt>fmt</a> <a Vector>Vector</a> <a vec>vec</a> <a f>f</a>]");
         check("[a](b::c \"title\") ![d](/e.png)", "p[<a b::c>a</a> <img /e.png d>]");
         check("<https://a.b> [https://c]", "p[<a https://a.b>https://a.b</a> <a https://c>https://c</a>]");
-        // (Not links)
+        // None of these are links.
         check("[a-z] [0, 1] a[i] \\[b] [ [1]", "p[[a-z] [0, 1] a[i] [b] [ [1]]");
         check("a < b > c", "p[a < b > c]");
         check_with("[a]()", "p[<a >a</a>]", 1);

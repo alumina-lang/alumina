@@ -1,4 +1,4 @@
-//! Which pages there are, and what is on them
+//! Site structure: the set of pages and the items listed on them
 
 use alumina_doc::collect::Library;
 use alumina_doc::content::write_plain;
@@ -15,18 +15,19 @@ use std::cmp::sort_by;
 use std::collections::{HashSet, Vector};
 use std::string::{StringBuf, ends_with, starts_with};
 
-/// How long the text of an item is in the search results
+/// Maximum length of the summary of an item in bytes, excluding the ellipsis
 const MAX_SUMMARY_LEN: usize = 200;
 
 struct Options {
-    /// Where the documentation is published, for search engines
+    /// Base URL of the published website, used for canonical links
     base_url: Option<&[u8]>,
-    /// Where the source files are
+    /// Base URL for links to source files
     source_url: &[u8],
+    /// URL of the playground, used for links to run the examples
     playground_url: &[u8],
 }
 
-/// An item, and a path that it is found at: its own, or that of a reexport
+/// An item listed under a path, which is either its own path or that of a re-export
 struct Entry {
     path: &[&[u8]],
     item: &mut Item,
@@ -34,13 +35,13 @@ struct Entry {
 
 struct Page {
     entry: Entry,
-    /// That of what the item is in
+    /// Page of the parent item
     parent: Option<&Page>,
-    /// What is listed on it
+    /// Items listed on the page
     members: &[Entry],
 }
 
-/// A file to write, relative to where the output goes
+/// An output file, with its path relative to the output directory
 struct OutputFile {
     path: &[u8],
     contents: StringBuf,
@@ -62,7 +63,7 @@ impl Site {
             doctests: Doctests::new(),
         };
         site.add_page(Entry { path: &[], item: links.library.root }, Option::none());
-        // (The results of a search are in this order: what is further outside is first.)
+        // Search results are listed in this order. Parents sort before their members.
         site.pages[..].sort_by(|a: &&Page, b: &&Page| -> std::cmp::Ordering {
             a.entry.path.compare(&b.entry.path)
         });
@@ -88,8 +89,8 @@ impl Site {
         }
     }
 
-    /// What there is in an item, by its kind and then as in the source code. (Modules are by their
-    /// name: the order of files does not mean anything.)
+    /// Returns the members of an item, grouped by kind. Modules are sorted by name, because the order of
+    /// source files on the command line is not meaningful. Other items are in source order.
     fn members(self: &Site, entry: &Entry) -> &[Entry] {
         let item = entry.item;
         if !item.kind.has_members() {
@@ -130,15 +131,17 @@ impl Site {
 
     fn add_member(self: &Site, entry: &Entry, item: &mut Item, name: &[u8], members: &mut Vector<Entry>) {
         if item.is_public() {
-            // (So that these are the same: see `is_reexport`.)
+            // Reuse the path of the item unless this is a re-export.
             let is_own = entry.path == entry.item.path && name == item.name && item.parent.unwrap() == entry.item;
             members.push(Entry { path: if is_own { item.path } else { path_with(self.arena(), entry.path, name) }, item: item });
         }
     }
 
-    /// A `use` can be for others or only for the module itself, which is not written anywhere. The
-    /// former is what it is if the item is from a module inside of this one (which is not hidden), or
-    /// if this is the prelude.
+    /// Adds the items that a module re-exports.
+    ///
+    /// Alumina has no syntax that distinguishes re-exports from imports for internal use. An import is
+    /// considered a re-export if the item is declared in a nested module that is not hidden. In the
+    /// prelude, the item can be from any module that is not hidden.
     fn add_reexports(self: &Site, entry: &Entry, members: &mut Vector<Entry>) {
         let module = entry.item;
         let imports: Vector<NamedItem> = Vector::new();
@@ -176,7 +179,7 @@ impl Site {
         }
     }
 
-    /// Write all pages. (Errors are in the front end's diagnostics.)
+    /// Renders all pages. Errors are reported through the diagnostics of the frontend.
     fn write_pages(self: &mut Site) -> Vector<OutputFile> {
         let files: Vector<OutputFile> = Vector::new();
         for page in self.pages {
@@ -194,12 +197,12 @@ impl Site {
         files
     }
 
-    /// What the search on the pages looks through: `[path, text, url]` for each item
+    /// Generates the search index for the website: `[path, summary, url]` for each item.
     fn write_search_index(self: &mut Site) -> OutputFile {
         let out = StringBuf::new();
         out.extend_from_slice("const index = [\n");
         self.write_search_entry(&out, &self.pages[0].entry);
-        // (Of several variants, the first one)
+        // Variants of an item for different platforms share a path. Only the first one is included.
         let written: HashSet<&[u8]> = HashSet::new();
         defer written.free();
         for page in self.pages {
@@ -228,7 +231,8 @@ impl Site {
             JsonString { value: url[..] });
     }
 
-    /// The beginning of the documentation of an item, as plain text
+    /// Returns the first paragraph of an item's documentation as plain text, truncated to
+    /// [MAX_SUMMARY_LEN].
     fn summary(self: &mut Site, item: &mut Item) -> StringBuf {
         let (document, _) = self.links.document(item);
         let text = StringBuf::new();

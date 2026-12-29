@@ -1,9 +1,9 @@
-//! Finding the items in the source code
+//! Item collection
 //!
-//! The compiler's front end declares all that there is (see `CfgSet::everything`), so that names can
-//! be resolved as they are when compiling. This walks the same trees for what the compiler has no use
-//! for: the comments, the order in which things are, and all variants of what is different for other
-//! platforms.
+//! The compiler's frontend declares every item in the source code regardless of its `#[cfg(...)]`
+//! attributes (see `CfgSet::everything`), so that names can be resolved. This module walks the same
+//! syntax trees to collect information that the compiler does not keep: doc comments, the source order
+//! of items, and all platform-specific variants of an item.
 
 use alumina_doc::item::{ImplBlock, Item, ItemKind, path_with};
 use alumina_doc::text::TextBuilder;
@@ -20,19 +20,19 @@ macro kind_of($node) {
     NODE_KINDS[$node.symbol() as usize]
 }
 
-/// All items
+/// The collected items, with indexes for looking them up
 struct Library {
     root: &mut Item,
-    /// By their place in the source code (see `ScopeArena::span_key`)
+    /// Items by source location (see `ScopeArena::span_key`)
     by_span: HashMap<u64, &mut Item>,
-    /// Those with a scope of their own
+    /// Modules and types by the index of their scope
     by_scope: HashMap<u32, &mut Item>,
-    /// How many there are of a name in an item (by its address)
+    /// Number of members with a given name, keyed by the address of the parent item and the name
     names: HashMap<(usize, &[u8]), usize>,
 }
 
 impl Library {
-    /// The item that a name was resolved to.
+    /// Returns the item that a resolved name refers to.
     fn find(self: &Library, named: NamedItem) -> Option<&mut Item> {
         switch named.kind.tag {
             NamedItemTag::Module, NamedItemTag::BuiltinType => {
@@ -60,9 +60,10 @@ struct Attributes {
     is_obsolete: bool,
 }
 
-/// An `impl` block, and what the `{ ... }` with attributes that it is in depends on
+/// An `impl` block that is processed after all other items in the module
 struct PendingImpl {
     node: Node,
+    /// `#[cfg(...)]` conditions of the enclosing `{ ... }` blocks
     conditions: &[&[u8]],
 }
 
@@ -70,15 +71,15 @@ struct Collector {
     front: &mut Frontend,
     library: &mut Library,
     file_id: u32,
-    /// The `///` lines since the last item
+    /// Doc comment lines since the last item
     comment: TextBuilder,
-    /// The conditions of the `{ ... }` blocks around the item
+    /// `#[cfg(...)]` conditions of the enclosing `{ ... }` blocks
     block_conditions: &[&[u8]],
     impl_block: Option<&ImplBlock>,
     pending_impls: Vector<PendingImpl>,
 }
 
-/// Find all items, given the trees of the front end's files.
+/// Collects all items. `trees` must be in the same order as the source files of the frontend.
 fn collect(front: &mut Frontend, trees: &[Tree]) -> Library {
     let root = front.arena.alloc::<Item>(Item::new(ItemKind::Module, "", &[]));
     root.scope = front.root_scope;
@@ -117,7 +118,7 @@ impl Collector {
         }
         module.node = Option::some(node);
         module.span = self.span(node);
-        // (The first item, or a comment, can be what a file starts with.)
+        // The root node can start after the beginning of the file, but the module is the whole file.
         let source = self.front.sources[self.file_id as usize].contents;
         module.span.start = 0;
         module.span.end = source.len() as u32;
@@ -125,7 +126,7 @@ impl Collector {
         self.members(node, module);
     }
 
-    /// The module of a file, or a directory that it is in
+    /// Returns the module `name` in `parent`, creating it if it does not exist yet.
     fn module(self: &mut Collector, parent: &mut Item, name: &[u8]) -> &mut Item {
         parent.member(name).unwrap_or_else(|=self, =parent, =name| -> &mut Item {
             let module = self.front.arena.alloc::<Item>(
@@ -162,7 +163,7 @@ impl Collector {
             if meta.is_none() {
                 continue;
             }
-            // `(argument)`
+            // The text of the arguments includes the parentheses.
             let arguments = child_by!(meta.unwrap(), FieldKind::Arguments)
                 .map(|=self, arguments: Node| -> &[u8] {
                     let text = self.text(arguments);
@@ -177,7 +178,7 @@ impl Collector {
                     "no_index" => result.is_unlisted = true,
                     "builtin" => result.is_builtin = true,
                     _ => self.front.diag.emit(aluminac::diagnostics::CodeDiagnostic::generic_error(
-                        self.span(meta.unwrap()), "this has to be `docs(hide)`, `docs(no_index)` or `docs(builtin)`"
+                        self.span(meta.unwrap()), "expected `docs(hide)`, `docs(no_index)`, or `docs(builtin)`"
                     )),
                 },
                 _ => {}
@@ -186,7 +187,7 @@ impl Collector {
         result
     }
 
-    /// Set what the attributes say about an item (and free them).
+    /// Applies the attributes to an item and frees them.
     fn apply(self: &mut Collector, item: &mut Item, attributes: &mut Attributes) {
         item.is_hidden = attributes.is_hidden;
         item.is_unlisted = attributes.is_unlisted;
@@ -194,7 +195,8 @@ impl Collector {
         item.conditions = self.with_block(attributes);
     }
 
-    /// The conditions of an item and of the blocks that it is in
+    /// Returns the `#[cfg(...)]` conditions of an item, including those of the enclosing blocks. Frees the
+    /// attributes.
     fn with_block(self: &mut Collector, attributes: &mut Attributes) -> &[&[u8]] {
         defer attributes.conditions.free();
         if attributes.conditions.is_empty() {
@@ -206,7 +208,7 @@ impl Collector {
         self.front.arena.alloc_slice_copy::<&[u8]>(all[..])
     }
 
-    /// Add what is in a file, module or type.
+    /// Collects the items in a file, module, type, or `impl` block.
     fn members(self: &mut Collector, node: Node, parent: &mut Item) {
         let outer = std::mem::replace(&self.comment, TextBuilder::new(self.file_id));
         let outer_conditions = std::mem::replace(&self.block_conditions, &[]);
@@ -217,7 +219,7 @@ impl Collector {
         if !module_comment.is_empty() {
             parent.comment = module_comment.finish(&self.front.arena);
         }
-        // (An `impl` can be before the type.)
+        // An `impl` block can precede the declaration of its type, so these are processed last.
         for pending in self.pending_impls {
             self.methods(pending, parent);
         }
@@ -251,7 +253,8 @@ impl Collector {
                 _ => {
                     if child.is_named() {
                         self.item(child, parent);
-                        // (The comment of something that is not an item is not that of the next one.)
+                        // A doc comment only applies to the node that follows it, even if that node is not
+                        // an item.
                         self.comment.clear();
                     }
                 }
@@ -292,7 +295,7 @@ impl Collector {
             }
         };
 
-        // A mixin's name is that of the protocol, without the arguments for its generic parameters.
+        // A mixin is named after its protocol, without the generic arguments.
         let name = if kind == ItemKind::Mixin {
             let protocol = child_by!(node, FieldKind::Protocol).unwrap();
             self.text(child_by!(protocol, FieldKind::Type).unwrap_or(protocol))
@@ -313,8 +316,8 @@ impl Collector {
         parent.children.push(item);
         self.library.by_span.insert(ScopeArena::span_key(item.span), item);
 
-        // The comments of fields and variants are a part of them, and there can be others after the
-        // attributes.
+        // Doc comments of fields and enum variants are children of their node, and so are doc comments
+        // that follow the attributes of any item.
         let cursor = node.walk();
         defer cursor.free();
         for child in node.children(&cursor) {
@@ -335,7 +338,7 @@ impl Collector {
         let declared = self.front.scopes.get(parent.scope).items.get(&name);
         if declared.is_some() && ScopeArena::is_scope_bearing(declared.unwrap())
             && declared.unwrap().kind.tag != NamedItemTag::UseAlias && declared.unwrap().kind.scope_idx != 0 {
-            // (Those of all variants are in the scope of the first one.)
+            // All variants of an item share the scope of the first one.
             item.scope = declared.unwrap().kind.scope_idx;
             if item.variant == 0 {
                 self.library.by_scope.insert(item.scope, item);
@@ -344,7 +347,7 @@ impl Collector {
         self.members(node, item);
     }
 
-    /// Add the methods of a type (one of the members of `parent`).
+    /// Adds the methods in an `impl` block to its type, which is a member of `parent`.
     fn methods(self: &mut Collector, pending: PendingImpl, parent: &mut Item) {
         self.block_conditions = pending.conditions;
         let attributes = self.attributes(pending.node);
@@ -353,7 +356,7 @@ impl Collector {
         self.block_conditions = &[];
         let name = self.text(child_by!(pending.node, FieldKind::Name).unwrap());
 
-        // Of a type that is declared several times, the one for the same platform.
+        // If the type has several variants, prefer the one with the same `#[cfg(...)]` conditions.
         let found: Option<&mut Item> = Option::none();
         let is_exact = false;
         let count = 0;
@@ -368,7 +371,7 @@ impl Collector {
             }
         }
         if found.is_none() || is_hidden {
-            // (The front end reports the former.)
+            // The frontend reports `impl` blocks without a matching type.
             return;
         }
         self.impl_block = Option::some(self.front.arena.alloc::<ImplBlock>(ImplBlock {

@@ -91,7 +91,12 @@ If you have used `alumina-boot`:
 
 ### Tools
 
-- `alumina-doc` is new, and uses the compiler's front end: links in the documentation are resolved as names are in the code, and those that lead nowhere, unknown kinds of examples and examples without an end are errors, with their place and a hint. There are tables, nested lists, quotes and links around code; what depends on the platform says so; the values of enums and short constants are shown; and the pages are valid HTML that needs no script for the colors.
+- `alumina-doc` has been rewritten on top of the compiler's frontend:
+  - Links in doc comments are resolved with the compiler's name resolution. Unresolved links, unknown code block types, and unterminated code blocks are errors with a source location and, where possible, a hint.
+  - Doc comments support tables, nested lists, block quotes, and links with inline code.
+  - Platform-specific items show their `#[cfg(...)]` conditions. Declarations show the values of enum variants and short constants.
+  - Syntax highlighting no longer requires JavaScript, and the generated HTML is well-formed.
+  - Command line options replace the environment variables; see `alumina-doc --help`.
 - Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables (or an iterator that has one), or reads a variable that has no value yet.
 - An import that does not exist is an error in functions too, also if it is not used.
 - Errors and warnings are in the order of the source, and what only follows from an error before is left out more often.

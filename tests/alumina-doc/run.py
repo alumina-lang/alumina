@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""The tests of alumina-doc: run.py [--update] <alumina-doc>
+"""Golden tests for alumina-doc
 
-library.alu has something of everything. What the pages and the tests that are generated from it have
-to be is in expected/ (without the parts that are the same on all pages); errors.alu has all that can
-be wrong, and the messages are in expected/errors.txt. `--update` writes these files.
+Usage: python3 run.py [--update] <path to alumina-doc>
+
+Generates the documentation for library.alu and compares the pages and the doctests with expected/.
+Parts that are the same on every page are left out. Then runs alumina-doc on errors.alu, which must
+fail, and compares the reported errors with expected/errors.txt. `--update` overwrites the expected
+output with the actual output.
 """
 
 import difflib
@@ -19,7 +22,7 @@ VOID = {"br", "hr", "img", "input", "link", "meta"}
 
 
 def run(tool, name, output):
-    # (In this directory, so that the paths are the same everywhere.)
+    # Run in this directory, so that the paths in the output are the same on every machine.
     return subprocess.run(
         [tool, "--output", output, "--base-url", "https://example.com/", f"{name}={name}.alu"],
         cwd=HERE, capture_output=True, text=True, timeout=60,
@@ -32,7 +35,7 @@ def read(path):
 
 
 def check_nesting(name, page):
-    """Every element ends where it has to, and all IDs are different."""
+    """Check that all elements are closed in the correct order, and that all IDs are unique."""
     stack = []
     for end, tag in re.findall(r"<(/?)([a-z][a-z0-9]*)", page):
         if tag in VOID:
@@ -40,10 +43,10 @@ def check_nesting(name, page):
         if not end:
             stack.append(tag)
         elif not stack or stack.pop() != tag:
-            return [f"{name}: </{tag}> does not end anything"]
+            return [f"{name}: unexpected </{tag}>"]
     ids = re.findall(r' id="([^"]*)"', page)
-    return [f"{name}: <{tag}> has no end" for tag in stack] + [
-        f"{name}: there are several {i}" for i in sorted({i for i in ids if ids.count(i) > 1})
+    return [f"{name}: <{tag}> is not closed" for tag in stack] + [
+        f"{name}: duplicate ID {i}" for i in sorted({i for i in ids if ids.count(i) > 1})
     ]
 
 
@@ -86,7 +89,7 @@ def main():
         if done.returncode != 1:
             problems.append(f"errors.alu: exit code {done.returncode}")
         if os.listdir(output):
-            problems.append("errors.alu: there is output")
+            problems.append("errors.alu: output was written despite errors")
 
     if update:
         os.makedirs(EXPECTED, exist_ok=True)
@@ -99,7 +102,7 @@ def main():
         path = os.path.join(EXPECTED, name)
         expected = read(path) if os.path.exists(path) else ""
         diff = list(difflib.unified_diff(
-            expected.splitlines(), results.get(name, "").splitlines(), f"expected/{name}", "is", lineterm=""))
+            expected.splitlines(), results.get(name, "").splitlines(), f"expected/{name}", "actual", lineterm=""))
         if diff:
             problems.append("\n".join(diff))
 

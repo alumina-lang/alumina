@@ -1,4 +1,6 @@
-//! What there is to document: the items in the source code, as a tree
+//! Item tree
+//!
+//! Every documented declaration in the source code is represented by an [Item].
 
 use alumina_doc::markdown::Document;
 use alumina_doc::text::Text;
@@ -8,7 +10,7 @@ use std::collections::Vector;
 use std::string::StringBuf;
 use tree_sitter::Node;
 
-/// (On a page, there is a section for each of them, in this order.)
+/// Kinds of items. Pages have a section for each kind, in this order.
 enum ItemKind {
     Module,
     Field,
@@ -53,7 +55,7 @@ impl ItemKind {
         }
     }
 
-    /// Whether there is a page for it. The others are on that of what they are in.
+    /// Whether the item has its own page. Other items are documented on the page of their parent.
     fn has_page(self: ItemKind) -> bool {
         switch self {
             ItemKind::Module, ItemKind::BuiltinType, ItemKind::Protocol, ItemKind::Struct, ItemKind::Union,
@@ -66,12 +68,13 @@ impl ItemKind {
         self.has_page() && self != ItemKind::Macro
     }
 
-    /// Whether the page says how it is declared. (Builtin types are not really.)
+    /// Whether the declaration is shown. Builtin types only have a placeholder declaration.
     fn has_signature(self: ItemKind) -> bool {
         self != ItemKind::Module && self != ItemKind::BuiltinType
     }
 
-    /// Whether there is a link to its source code. (Not for what is only a line of something else.)
+    /// Whether there is a link to the source code. Fields, enum variants, and mixins are covered by the
+    /// link of their parent.
     fn has_source(self: ItemKind) -> bool {
         self != ItemKind::Field && self != ItemKind::Variant && self != ItemKind::Mixin
     }
@@ -81,45 +84,46 @@ impl ItemKind {
     }
 }
 
-/// The `impl` block that methods are in
+/// An `impl` block, which is shown as a header above its methods
 struct ImplBlock {
     node: Node,
     conditions: &[&[u8]],
-    /// Whether it is for all variants of a type which is declared several times (see
-    /// [Item::variant]).
+    /// Whether the methods apply to all variants of a type with several variants (see
+    /// [Item::variant])
     is_shared: bool,
 }
 
 struct Item {
     kind: ItemKind,
     name: &[u8],
-    /// Where it is declared, e.g. `std`, `option`, `Option`
+    /// Path of the declaration, e.g. `std`, `option`, `Option`
     path: &[&[u8]],
     parent: Option<&mut Item>,
     children: Vector<&mut Item>,
     impl_block: Option<&ImplBlock>,
 
     span: Span,
-    /// (Modules can be a directory without a file.)
+    /// Syntax node of the declaration. `none` for modules that are directories without a file.
     node: Option<Node>,
-    /// The scope of what is in it, or that it is in if it has none
+    /// Scope of the item's members, or the enclosing scope if the item has no members
     scope: u32,
 
-    /// What is in its `#[cfg(...)]` attributes
+    /// Predicates of the `#[cfg(...)]` attributes on the item and on the `{ ... }` blocks around it
     conditions: &[&[u8]],
-    /// How many there are of the same name before it, for other `#[cfg(...)]`s
+    /// Index among the members of the parent with the same name. These are usually variants of an item
+    /// for different platforms, with different `#[cfg(...)]` attributes.
     variant: usize,
-    /// `#[docs(hide)]`: it is not a part of the documentation.
+    /// `#[docs(hide)]`: excluded from the documentation
     is_hidden: bool,
-    /// `#[docs(no_index)]`: it has a page, but is not listed.
+    /// `#[docs(no_index)]`: documented, but excluded from listings and search
     is_unlisted: bool,
     is_obsolete: bool,
 
     comment: Text,
-    /// See `Links::document`
+    /// Parsed doc comment, cached by `Links::document`
     document: Option<&Document>,
-    /// The path that it is documented under: usually its own, but that of a reexport if there is no
-    /// page for the module that it is in. It is unset for what is not in the documentation.
+    /// Canonical path in the documentation: the item's own path, or the path of a re-export if its
+    /// module is not documented. `none` if the item is excluded from the documentation.
     home: Option<&[&[u8]]>,
 }
 
@@ -148,22 +152,24 @@ impl Item {
         }
     }
 
-    /// Whether it is meant for others: Alumina has no visibility, but there is a convention.
+    /// Whether the item is documented. Alumina has no visibility modifiers, but names of private items
+    /// start with an underscore by convention.
     fn is_public(self: &Item) -> bool {
         !self.is_hidden && !self.name.starts_with("_")
     }
 
-    /// Whether it, or something that it is in, is hidden.
+    /// Whether the item or any of its ancestors is hidden.
     fn is_in_hidden(self: &Item) -> bool {
         self.is_hidden || self.parent.is_some() && self.parent.unwrap().is_in_hidden()
     }
 
-    /// The first of its members with a name.
+    /// Returns the first member with the given name.
     fn member(self: &Item, name: &[u8]) -> Option<&mut Item> {
         self.children.iter().find(|=name, item: &mut Item| -> bool { item.name == name && item.kind != ItemKind::Mixin })
     }
 
-    /// All that has to hold for it to be there, also of what it is in
+    /// Returns all `#[cfg(...)]` conditions that apply to the item, including those of its ancestors and
+    /// its `impl` block.
     fn all_conditions(self: &Item) -> Vector<&[u8]> {
         let result: Vector<&[u8]> = Vector::new();
         let add = |&result, conditions: &[&[u8]]| {
@@ -185,7 +191,7 @@ impl Item {
     }
 }
 
-/// The path of something in a module (or type)
+/// Returns `path` with `name` appended.
 fn path_with(arena: &mut Arena, path: &[&[u8]], name: &[u8]) -> &[&[u8]] {
     let result = arena.alloc_slice::<&[u8]>(path.len() + 1);
     result[..path.len()].copy_from_slice(path);
@@ -193,7 +199,7 @@ fn path_with(arena: &mut Arena, path: &[&[u8]], name: &[u8]) -> &[&[u8]] {
     result
 }
 
-/// `a::b::c`, and `::` for the root module
+/// Formats a path as `a::b::c`, or as `::` for the root module.
 fn path_name(arena: &mut Arena, path: &[&[u8]]) -> &[u8] {
     if path.is_empty() {
         return "::";

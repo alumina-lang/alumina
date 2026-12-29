@@ -1,4 +1,4 @@
-//! The examples in the documentation, as tests
+//! Extraction of code examples into unit tests
 
 use alumina_doc::html::w;
 use alumina_doc::item::Item;
@@ -8,7 +8,7 @@ use aluminac::frontend::Frontend;
 use std::string::{StringBuf, lines};
 
 struct Doctests {
-    /// A source file, with a function for each of them
+    /// Source code with a test function for each example
     source: StringBuf,
     count: usize,
 }
@@ -24,17 +24,17 @@ impl Doctests {
         self.source.free();
     }
 
-    /// Add an example in the documentation of an item.
+    /// Adds an example from the documentation of an item as a test.
     ///
-    /// It is only a test where the item is there. What the compiler and a test that fails say about
-    /// it is about the place in the documentation.
+    /// The test has the same `#[cfg(...)]` conditions as the item. Its `#[location]` attribute makes
+    /// compile errors and test failures refer to the line in the doc comment.
     fn add(self: &mut Doctests, front: &Frontend, item: &Item, code: &Text, kind: CodeKind) {
         if code.is_empty() {
             return;
         }
         let file = &front.diag.files[code.file_id as usize];
         let (line, _) = file.line_col(code.offset(0));
-        // (The code is in the line after this one, in which there is all else.)
+        // The attributes and the function header are on a single line, and the code starts on the next.
         w!(&self.source, "#[test] #[location({}, {})]", file.path.debug(), line - 1);
         if !kind.is_run() {
             w!(&self.source, " #[test::ignore]");
@@ -43,7 +43,7 @@ impl Doctests {
         defer conditions.free();
         for condition in conditions {
             self.source.extend_from_slice(" #[cfg(");
-            // (On one line)
+            // A line break in the condition would shift the line numbers of the code.
             for c in condition {
                 self.source.push(if c == '\n' { ' ' } else { c });
             }
@@ -64,7 +64,7 @@ impl Doctests {
     }
 }
 
-/// Write code as it is in a function.
+/// Writes code with the indentation of a function body.
 fn write_indented(out: &mut StringBuf, code: &[u8]) {
     for line in code.lines() {
         if !line.is_empty() {

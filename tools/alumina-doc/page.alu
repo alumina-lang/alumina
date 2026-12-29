@@ -1,4 +1,4 @@
-//! Writing a page: that of a module, type, protocol or macro
+//! HTML rendering of the page of a module, type, protocol, or macro
 
 use alumina_doc::content::ContentWriter;
 use alumina_doc::doctest::Doctests;
@@ -11,7 +11,8 @@ use aluminac::diagnostics::CodeDiagnostic;
 use std::collections::{HashSet, Vector};
 use std::string::{StringBuf, contains};
 
-/// The condition of an item is shown if it is not longer than this.
+/// Maximum length of a `#[cfg(...)]` condition shown on a badge. Longer conditions are abbreviated, with
+/// the full text in a tooltip.
 const MAX_CONDITION_LEN: usize = 40;
 
 const FONTS: &[u8] = "https://fonts.googleapis.com/css2?family=Fira+Sans:wght@400;500&amp;family=Source+Code+Pro:wght@400;600&amp;family=Source+Serif+4:opsz,wght@8..60,400;8..60,700&amp;display=swap";
@@ -84,7 +85,7 @@ impl PageWriter {
         w!(self.out, "<link href=\"{}\" rel=\"stylesheet\">\n</head>\n", FONTS);
     }
 
-    /// The path of a page, each part of it a link
+    /// Writes the path of a page with a link for each segment.
     fn breadcrumbs(self: &mut PageWriter, page: &Page) {
         if page.parent.is_some() && page.parent.unwrap().parent.is_some() {
             self.breadcrumbs(page.parent.unwrap());
@@ -95,7 +96,8 @@ impl PageWriter {
         w!(self.out, "\">{}</a>", page.entry.path[page.entry.path.len() - 1]);
     }
 
-    /// What there is in the item, or next to it if it is only one of many
+    /// Writes the navigation sidebar, which lists the members of the item. If the item cannot have
+    /// members, the sidebar lists the members of its parent.
     fn sidebar(self: &mut PageWriter) {
         self.out.extend_from_slice("<nav>\n<a href=\"/\"><img width=\"100\" height=\"100\" class=\"logo\" src=\"/static/logo.svg\" alt=\"Alumina Docs\"></a>\n");
         let page = if self.page.entry.item.kind.has_members() { self.page } else { self.page.parent.unwrap() };
@@ -131,7 +133,8 @@ impl PageWriter {
         }
         self.content(entry.item, self.is_home(entry), true);
 
-        // The names of the methods, which are not mixed in if there already is one
+        // Names of the methods written so far. A mixin does not provide a method if the type already has
+        // one with the same name.
         let methods: HashSet<&[u8]> = HashSet::new();
         defer methods.free();
         let listed = self.page.members.iter().filter(|entry: Entry| -> bool { !entry.item.is_unlisted });
@@ -171,7 +174,7 @@ impl PageWriter {
         self.out.extend_from_slice("</div>\n");
     }
 
-    /// Whether this is the place for the documentation of an item, and not a reexport.
+    /// Whether the entry has the canonical path of its item, i.e. is not a re-export.
     fn is_home(self: &PageWriter, entry: &Entry) -> bool {
         entry.path == entry.item.home.unwrap()
     }
@@ -210,7 +213,8 @@ impl PageWriter {
         }
     }
 
-    /// Write the documentation of an item. If `is_home`, the examples in it are tests.
+    /// Writes the documentation of an item. Examples are only added to the doctests if `is_home` is set,
+    /// so that re-exported items are not tested twice.
     fn content(self: &mut PageWriter, item: &mut Item, is_home: bool, has_anchors: bool) {
         let (document, from) = self.links.document(item);
         let writer = self.content_writer(from);
@@ -232,7 +236,7 @@ impl PageWriter {
         }
     }
 
-    /// Write a line for an item with a page of its own.
+    /// Writes a table row for an item that has its own page.
     fn row(self: &mut PageWriter, entry: &Entry) {
         self.out.extend_from_slice("<div class=\"row\" id=\"");
         self.anchor(entry);
@@ -253,7 +257,7 @@ impl PageWriter {
         }
     }
 
-    /// Write the items without pages (methods with the `impl` that they are in).
+    /// Writes items that do not have their own page. Methods are grouped by `impl` block.
     fn items<It: std::iter::Iterator<It, Entry>>(self: &mut PageWriter, entries: &mut It, methods: &mut HashSet<&[u8]>) {
         let is_first = true;
         let impl_block: Option<&ImplBlock> = Option::none();
@@ -293,7 +297,7 @@ impl PageWriter {
         self.out.extend_from_slice("</div>\n</li>\n");
     }
 
-    /// Write a mixin, and the methods that it adds.
+    /// Writes a mixin and the methods that it provides.
     fn mixin(self: &mut PageWriter, item: &mut Item, methods: &mut HashSet<&[u8]>) {
         self.out.extend_from_slice("<li>\n<div class=\"signature\">\n");
         self.signature(item, "h4");
@@ -302,7 +306,7 @@ impl PageWriter {
         self.out.extend_from_slice("</div>\n");
         let protocol = self.links.protocol_of(item);
         if protocol.is_none() {
-            self.links.front.diag.emit(CodeDiagnostic::generic_error(item.span, "this is not a mixin of a protocol"));
+            self.links.front.diag.emit(CodeDiagnostic::generic_error(item.span, "mixin does not refer to a protocol"));
             return;
         }
         let is_first = true;
