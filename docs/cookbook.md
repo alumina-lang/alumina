@@ -356,15 +356,14 @@ defer a.free();
 let b: HashSet<i32> = HashSet::from_iter(&(3..=6));
 defer b.free();
 
-let either = a.clone();
+// These are iterators, which can be made into sets.
+let either: HashSet<i32> = HashSet::from_iter(&a.union(&b));
 defer either.free();
-either.extend(&b.iter());
 println!("{}", either.len()); // 6
 
-let both = a.clone();
-defer both.free();
-both.retain(|&b, x: &i32| -> bool { b.contains(x) });
-println!("{}", both.len()); // 2
+// (3 and 4 are in both, 1 and 2 only in `a`.)
+println!("{}", a.intersection(&b).sum()); // 7
+println!("{}", a.difference(&b).sum()); // 3
 ```
 
 # Types

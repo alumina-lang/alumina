@@ -278,7 +278,7 @@ fn foreign_method(m: &mut Mono, call: &Expr, ty: &IrTy, receiver: &[u8], slice: 
         "collect" => "to_vector",
         "to_uppercase" => "to_upper",
         "to_lowercase" => "to_lower",
-        "entry", "setdefault" => "get_or_insert",
+        "setdefault" => "get_or_insert",
         "max_by" => "max_by_key",
         "min_by" => "min_by_key",
         "fold" => "reduce",
@@ -613,13 +613,18 @@ fn type_arguments(m: &mut Mono, span: Span) -> &[u8] {
         // (`let v = Vector::new();`)
         let path = code[..end.unwrap()];
         let name = path[std::string::rfind(path, "::").map(|i: usize| -> usize { i + 2 }).unwrap_or(0)..];
+        // (Of several types with this name, the first one.)
+        let first: Option<(usize, usize)> = Option::none();
         for def in m.ctx.struct_defs.values() {
             // (Parameters with a default are left out.)
             let needed = def.generic_params.iter().filter(|p: GenericParam| -> bool { p.default_ty.is_none() }).count();
-            if def.name == name && needed > 0 && !path.contains("<") {
-                let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(needed));
-                return format!("say what it is of, with the type of the variable, e.g. `let x: {}<{}> = {};`", path, args, code).unwrap().as_slice();
+            if def.name == name && needed > 0 && !path.contains("<") && (first.is_none() || def.id._value < first.unwrap().0) {
+                first = Option::some((def.id._value, needed));
             }
+        }
+        if first.is_some() {
+            let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(first.unwrap().1));
+            return format!("say what it is of, with the type of the variable, e.g. `let x: {}<{}> = {};`", path, args, code).unwrap().as_slice();
         }
     }
     "its type arguments do not follow from its use: give them (`f::<T>()`), or the type of the variable (`let x: T = ...`)"

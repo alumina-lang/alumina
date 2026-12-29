@@ -3,13 +3,24 @@ use option::{Option, try};
 use cmp::Equatable;
 use iter::Iterator;
 
-const INITIAL_SIZE: usize = 32;
+// The table is a "Swiss table". Each bucket has a control byte, which says whether it is empty, was
+// deleted, or else has the highest 7 bits of the hash of its key. A search looks at groups of 8
+// control bytes at once, with integer operations, beginning with the bucket that the lowest bits of
+// the hash give, and only at the keys whose control bytes match. It ends at the first group with an
+// empty bucket: there is always one, since at most 7/8 of the buckets are used.
+//
+// Groups can begin at any bucket, so the first 8 control bytes are repeated after the last one.
+const EMPTY: u8 = 0b11111111;
+const DELETED: u8 = 0b10000000;
 
+const GROUP: usize = 8;
+const LOW_BITS: u64 = 0x0101010101010101;
+const HIGH_BITS: u64 = 0x8080808080808080;
 
 /// A map (dictionary) implemented as a hash table.
 ///
-/// The implementation is a simple linear probing hash table. Keys must satisfy the
-/// [Hashable] and [Equatable] protocols. There are no restriction on the value type.
+/// Keys must satisfy the [Hashable] and [Equatable] protocols. There are no restriction on the value
+/// type. The items are in no particular order.
 ///
 /// ## Example
 /// ```
@@ -28,38 +39,54 @@ const INITIAL_SIZE: usize = 32;
 /// assert!(map.get(&4) == Option::none());
 /// ```
 struct HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
-    _buckets: &mut [HashItem<(K, V)>],
-    _length: usize
+    _table: Table<K, V>
 }
 
 impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
-    use mem::slice;
-
     /// Creates an empty hash map
     ///
     /// Will not allocate until the first element is inserted.
     fn new() -> HashMap<K, V, H> {
-        HashMap::<K, V, H> {
-            _buckets: slice::empty(),
-            _length: 0,
-        }
+        with_size(0)
     }
 
     /// Creates an empty hash map that can store up to `capacity` items without
     /// reallocating.
     fn with_capacity(capacity: usize) -> HashMap<K, V, H> {
-        with_size(capacity * 4 / 3 + 1)
+        with_size(buckets_for(capacity))
     }
 
-    /// Creates a hashmap with a specific number of buckets.
+    /// Creates a hashmap with a specific number of buckets, or the next power of two (at least 8).
     ///
-    /// As [HashMap] uses amortized growth strategy, prefer to use [with_capacity] unless
-    /// you want to strictly control the size of the underlying array.
+    /// Not all of them can be used. As [HashMap] uses amortized growth strategy, prefer to use
+    /// [with_capacity] unless you want to strictly control the size of the underlying array.
     fn with_size(size: usize) -> HashMap<K, V, H> {
-        HashMap::<K, V, H> {
-            _buckets: slice::alloc_zeroed::<HashItem<(K, V)>>(size),
-            _length: 0,
+        let buckets = 0usize;
+        if size > 0 {
+            buckets = GROUP;
+            while buckets < size {
+                buckets = twice(buckets);
+            }
         }
+        HashMap::<K, V, H> { _table: Table::new(buckets) }
+    }
+
+    /// Returns the number of elements that the map can have without reallocating.
+    ///
+    /// This is so if none are removed. Places of removed elements are not always used again, so
+    /// that an insertion can move all to a new table of the same size.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let map: HashMap<i32, i32> = HashMap::with_capacity(100);
+    /// defer map.free();
+    ///
+    /// assert!(map.capacity() >= 100);
+    /// ```
+    fn capacity(self: &HashMap<K, V, H>) -> usize {
+        self._table.capacity()
     }
 
     /// Reserves space for at least `additional` more elements to be inserted without
@@ -86,21 +113,15 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// /// The first element is still at the same position.
     /// assert_eq!(ptr, map.get_ref(&1).unwrap());
     /// ```
-    fn reserve(self: &mut HashMap<K, V, H>, additional: usize) -> bool {
-        // We keep the load factor below 0.75.
-        let new_length = self._length + additional;
-        if new_length * 4 > self._buckets.len() * 3 {
-            self.rehash(cmp::max(self._buckets.len() * 2, new_length * 2));
-            return true;
+    fn reserve(self: &mut HashMap<K, V, H>, additional: usize) {
+        if additional > self._table._room {
+            self._make_room(additional);
         }
-        return false;
     }
 
-    /// Resizes the underlying array to exactly the given `new_capacity`.
+    /// Moves the elements to a new table that has space for `new_capacity` of them.
     ///
-    /// Note that this could lead to poor performance if the resulting load factor
-    /// is close to 1. Prefer to use [reserve] to grow the map and [shrink_to_fit] to
-    /// shrink it.
+    /// Prefer to use [reserve] to grow the map and [shrink_to_fit] to shrink it.
     ///
     /// Panics if the new capacity is lower than the current size.
     ///
@@ -117,27 +138,15 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     ///
     /// map.rehash(1); // panics
     /// ```
-    #[cold]
-    #[inline(never)]
     fn rehash(self: &mut HashMap<K, V, H>, new_capacity: usize) {
-        assert!(self._length <= new_capacity);
-
-        let new_map = with_size::<K, V, H>(new_capacity);
-        for item in self {
-            new_map._insert(item, false);
-        }
-
-        self.free();
-        self._buckets = new_map._buckets;
+        assert!(self.len() <= new_capacity);
+        self._resize(buckets_for(new_capacity));
     }
 
     /// Reduces the size of underlying storage to fit the contained elements if needed.
     ///
     /// Call this method after a lot of elements have been removed to shrink the
-    /// underlying storage. This can also improve map performance as it removes the
-    /// tombstones.
-    ///
-    /// This method keeps the load factor below 0.75 after shrinking.
+    /// underlying storage.
     ///
     /// ## Example
     /// ```
@@ -153,7 +162,10 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// map.shrink_to_fit(); // shrink the unused space
     /// ```
     fn shrink_to_fit(self: &mut HashMap<K, V, H>) {
-        self.rehash(self._length * 2);
+        let buckets = buckets_for(self.len());
+        if buckets < self._table.buckets() {
+            self._resize(buckets);
+        }
     }
 
     /// Inserts a value into the map under a given key.
@@ -161,11 +173,14 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// If there is a value under an equal key already, it is replaced and returned. The map keeps
     /// the key that it has; if keys have to be freed, `key` is not needed anymore then.
     fn insert(self: &mut HashMap<K, V, H>, key: K, value: V) -> Option<V> {
-        if self._buckets.len() == 0 {
-            self.rehash(INITIAL_SIZE);
+        let hash = hash_of::<K, H>(&key);
+        let slot = self._find_slot(hash, &key);
+        if slot.found {
+            Option::some(mem::replace(&self._table.item(slot.index).1, value))
+        } else {
+            self._insert_at(hash, slot.index, key, value);
+            Option::none()
         }
-
-        self._insert((key, value), true)
     }
 
     /// Returns a pointer to the value under a given key, after inserting `value` if there is none.
@@ -187,18 +202,48 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// assert_eq!(counts.get(&'o'), Option::some(1));
     /// ```
     fn get_or_insert(self: &mut HashMap<K, V, H>, key: K, value: V) -> &mut V {
-        let found = self.get_mut(&key);
-        if found.is_none() {
-            self.insert(key, value);
-            found = self.get_mut(&key);
+        self.entry(key).or_insert(value)
+    }
+
+    /// Returns a pointer to the value under a given key. If there is none, what `make` returns is
+    /// inserted first.
+    ///
+    /// The pointer is valid until the map is modified. `make` must not modify it.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::{HashMap, Vector};
+    ///
+    /// let by_length: HashMap<usize, Vector<&[u8]>> = HashMap::new();
+    /// defer by_length.free_all();
+    ///
+    /// for word in ["one", "two", "three"] {
+    ///     by_length.get_or_insert_with(word.len(), || -> Vector<&[u8]> { Vector::new() }).push(word);
+    /// }
+    ///
+    /// assert_eq!(by_length.get_ref(&3).unwrap().len(), 2);
+    /// ```
+    fn get_or_insert_with<F: Fn() -> V>(self: &mut HashMap<K, V, H>, key: K, make: F) -> &mut V {
+        self.entry(key).or_insert_with(make)
+    }
+
+    /// Looks for a key, and returns its place in the map: that of its value, or where it can be
+    /// inserted. This way, a key is only searched for once.
+    ///
+    /// See [HashMapEntry].
+    fn entry(self: &mut HashMap<K, V, H>, key: K) -> HashMapEntry<K, V, H> {
+        let hash = hash_of::<K, H>(&key);
+        HashMapEntry::<K, V, H> {
+            _map: self,
+            _hash: hash,
+            _slot: self._find_slot(hash, &key),
+            _key: key
         }
-        found.unwrap()
     }
 
     /// Retrieves the value by given key.
     fn get(self: &HashMap<K, V, H>, key: &K) -> Option<V> {
-        let comparer = |=key, c: &K| -> bool { c.equals(key) };
-        Option::some(self._get_slot(hash_of::<K, H>(key), comparer)?.item.1)
+        Option::some(self._find(key)?.1)
     }
 
     /// Returns `true` if the map contains an entry with the given key.
@@ -216,20 +261,17 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// assert!(!map.contains(&2));
     /// ```
     fn contains(self: &HashMap<K, V, H>, key: &K) -> bool {
-        let comparer = |=key, c: &K| -> bool { c.equals(key) };
-        self._get_slot(hash_of::<K, H>(key), comparer).is_some()
+        self._find(key).is_some()
     }
 
     /// Retreives a pointer to the value by given key.
     fn get_ref(self: &HashMap<K, V, H>, key: &K) -> Option<&V> {
-        let comparer = |=key, c: &K| -> bool { c.equals(key) };
-        Option::some(&self._get_slot(hash_of::<K, H>(key), comparer)?.item.1 as &V)
+        Option::some(&self._find(key)?.1 as &V)
     }
 
     /// Retreives a mutable pointer to the value by given key.
     fn get_mut(self: &mut HashMap<K, V, H>, key: &K) -> Option<&mut V> {
-        let comparer = |=key, c: &K| -> bool { c.equals(key) };
-        Option::some(&self._get_slot(hash_of::<K, H>(key), comparer)?.item.1)
+        Option::some(&self._find(key)?.1)
     }
 
     /// Removes the element from the map.
@@ -238,14 +280,9 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// returned. Otherwise, `Option::none()` is returned.
     fn remove(self: &mut HashMap<K, V, H>, key: &K) -> Option<V> {
         let comparer = |=key, c: &K| -> bool { c.equals(key) };
-        let item = self._get_slot(hash_of::<K, H>(key), comparer)?;
-        self._length -= 1;
-        item.state = State::Deleted;
-
-        // We leave the tombstones in the map and do not clean them up, which will lead to sub-optimal
-        // performance when a lot of items are deleted. Call shrink_to_fit() to get rid of them.
-
-        Option::some(item.item.1)
+        let index = self._table.find(hash_of::<K, H>(key), comparer)?;
+        self._table.erase(index);
+        Option::some(self._table.item(index).1)
     }
 
     /// Returns the number of elements in the map.
@@ -261,13 +298,13 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// ```
     #[inline]
     fn len(self: &HashMap<K, V, H>) -> usize {
-        self._length
+        self._table._length
     }
 
     /// Returns `true` if the map is empty, `false` otherwise.
     #[inline]
     fn is_empty(self: &HashMap<K, V, H>) -> bool {
-        self._length == 0
+        self.len() == 0
     }
 
     /// Removes all elements from the array.
@@ -275,34 +312,25 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// This does not shrink the underlying array after clearing. If this is desired, call
     /// [shrink_to_fit] afterwards.
     fn clear(self: &mut HashMap<K, V, H>) {
-        for i in (0usize..self._buckets.len()) {
-            self._buckets[i].state = State::Vacant;
-        }
-        self._length = 0;
+        self._table.clear();
     }
 
-    /// @ iter::Iterable::iter
+    /// Returns an iterator over the keys and values, in no particular order.
+    ///
+    /// Nothing may be inserted into the map while it is iterated over, and of the elements, only the
+    /// one that the iterator returned last may be removed. See [retain] and [drain] too.
     fn iter(self: &HashMap<K, V, H>) -> HashMapIterator<K, V> {
-        HashMapIterator::<K, V> {
-            inner: self._buckets.iter_ref(),
-            remaining: self._length
-        }
+        HashMapIterator::<K, V> { inner: self._table.items() }
     }
 
     /// @ iter::IterableRef::iter_ref
     fn iter_ref(self: &HashMap<K, V, H>) -> HashMapRefIterator<K, V> {
-        HashMapRefIterator::<K, V> {
-            inner: self._buckets.iter_ref(),
-            remaining: self._length
-        }
+        HashMapRefIterator::<K, V> { inner: self._table.items() }
     }
 
     /// @ iter::IterableMut::iter_mut
     fn iter_mut(self: &mut HashMap<K, V, H>) -> HashMapMutIterator<K, V> {
-        HashMapMutIterator::<K, V> {
-            inner: self._buckets.iter_mut(),
-            remaining: self._length
-        }
+        HashMapMutIterator::<K, V> { inner: self._table.items() }
     }
 
     /// An iterator over the keys, in the order of [iter].
@@ -340,75 +368,36 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
         HashMapValues { inner: self.iter_ref() }
     }
 
-    fn _insert(self: &mut HashMap<K, V, H>, item: (K, V), grow: bool) -> Option<V> {
-        let initial_index = (hash_of::<K, H>(&item.0) as usize) % self._buckets.len();
-        let index = initial_index;
-        let first_tombstone = Option::none::<usize>();
-
-        loop {
-            switch self._buckets[index].state {
-                State::Vacant => {
-                    if grow && self.reserve(1) {
-                        return self._insert(item, false);
-                    }
-
-                    index = first_tombstone.unwrap_or(index);
-                    self._length += 1;
-                    self._buckets[index].state = State::Occupied;
-                    self._buckets[index].item = item;
-                    return Option::none();
-                }
-                State::Occupied => {
-                    if self._buckets[index].item.0 == item.0 {
-                        return Option::some(std::mem::replace(&self._buckets[index].item.1, item.1));
-                    }
-                }
-                State::Deleted => {
-                    if first_tombstone.is_none() {
-                        first_tombstone = Option::some(index);
-                    }
-                }
-            }
-            index = (index + 1) % self._buckets.len();
-            if index == initial_index {
-                assert!(grow);
-
-                // We wrapped around because of deleted items. If there are enough
-                // of them, we don't need to grow the hashmap, but we need to get
-                // rid of the tombstones by rehashing.
-                if !self.reserve(1) {
-                    self.rehash(self._buckets.len());
-                }
-                return self._insert(item, false);
-            }
-        }
-    }
-
-    fn _get_slot<Eq: Fn(&K) -> bool>(self: &HashMap<K, V, H>, hash: u64, equals: Eq) -> Option<&mut HashItem<(K, V)>> {
-        if self._length == 0 {
-            return Option::none();
-        }
-
-        let initial_index = (hash as usize) % self._buckets.len();
-        let index = initial_index;
-
-        loop {
-            switch self._buckets[index].state {
-                State::Vacant => {
-                    return Option::none();
-                }
-                State::Occupied => {
-                    if equals(&self._buckets[index].item.0) {
-                        return Option::some(&self._buckets[index]);
-                    }
-                }
-            }
-            index = (index + 1) % self._buckets.len();
-            if index == initial_index {
-                // We can wrap around if all the buckets are Occupied or Deleted
-                return Option::none();
-            }
-        }
+    /// Returns an iterator that removes the elements from the map and returns them, in no particular
+    /// order.
+    ///
+    /// Each element is removed when the iterator returns it, so if the iterator is not used up, the
+    /// other ones stay in the map. The map must not be modified by other means in the meantime.
+    ///
+    /// The map keeps its storage, call [shrink_to_fit] afterwards if this is not desired.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::string::StringBuf;
+    ///
+    /// let map: HashMap<StringBuf, i32> = HashMap::new();
+    /// defer map.free_all();
+    ///
+    /// map.insert(StringBuf::from_slice("one"), 1);
+    /// map.insert(StringBuf::from_slice("two"), 2);
+    ///
+    /// let sum = 0;
+    /// for (name, value) in map.drain() {
+    ///     sum += value;
+    ///     name.free();
+    /// }
+    ///
+    /// assert_eq!(sum, 3);
+    /// assert!(map.is_empty());
+    /// ```
+    fn drain(self: &mut HashMap<K, V, H>) -> HashMapDrain<K, V> {
+        HashMapDrain::<K, V> { _table: &self._table, _items: self._table.items() }
     }
 
     /// Removes the elements not mathing the given predicate.
@@ -438,21 +427,25 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// assert_eq!(map.get(&4), Option::some(4));
     /// ```
     fn retain<F: Fn(&K, &V) -> bool>(self: &mut HashMap<K, V, H>, func: F) {
-        let deleted = 0usize;
-        for i in (0usize..self._buckets.len()) {
-            if self._buckets[i].state == State::Occupied {
-                if !func(&self._buckets[i].item.0, &self._buckets[i].item.1) {
-                    self._buckets[i].state = State::Deleted;
-                    deleted += 1;
-                }
+        let items = self._table.items();
+        loop {
+            let index = items.next_index();
+            if index.is_none() {
+                break;
+            }
+            let item = self._table.item(index.unwrap());
+            if !func(&item.0, &item.1) {
+                self._table.erase(index.unwrap());
             }
         }
-        self._length -= deleted;
+        if self.is_empty() {
+            self.clear();
+        }
     }
 
     /// @ std::mem::Freeable::free
     fn free(self: &mut HashMap<K, V, H>) {
-        self._buckets.free();
+        self._table.free();
     }
 
     /// Helper for collections that own heap-allocated objects. This is used to
@@ -495,18 +488,78 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// @ std::mem::Movable::move
     fn move(self: &mut HashMap<K, V, H>) -> HashMap<K, V, H> {
         let ret = *self;
-        self._buckets = mem::slice::empty();
-        self._length = 0;
+        *self = HashMap::new();
         ret
     }
 
     /// @ mem::Clonable::clone
     fn clone(self: &HashMap<K, V, H>) -> HashMap<K, V, H> {
-        let ret = HashMap::with_capacity::<K, V, H>(self._length);
-        for item in self {
-            ret.insert(item.0, item.1);
-        }
+        let ret = HashMap::with_capacity::<K, V, H>(self.len());
+        self._copy_to(&ret);
         ret
+    }
+
+    #[inline]
+    fn _find(self: &HashMap<K, V, H>, key: &K) -> Option<&mut (K, V)> {
+        let comparer = |=key, c: &K| -> bool { c.equals(key) };
+        let index = self._table.find(hash_of::<K, H>(key), comparer)?;
+        Option::some(self._table.item(index))
+    }
+
+    #[inline]
+    fn _find_slot(self: &HashMap<K, V, H>, hash: u64, key: &K) -> Slot {
+        self._table.find_slot(hash, |=key, c: &K| -> bool { c.equals(key) })
+    }
+
+    /// Inserts a key that the map does not have, where [_find_slot] said. Returns its bucket.
+    #[inline]
+    fn _insert_at(self: &mut HashMap<K, V, H>, hash: u64, index: usize, key: K, value: V) -> usize {
+        // (The bucket of a deleted item can be used even if there is no room for more.)
+        if self._table._room == 0 && !self._table.is_deleted(index) {
+            self._make_room(1);
+            index = self._table.free_slot(hash);
+        }
+        self._table.occupy(index, hash);
+        self._table.put(index, (key, value));
+        index
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn _make_room(self: &mut HashMap<K, V, H>, additional: usize) {
+        if additional > usize::max_value() - self.len() {
+            capacity_overflow();
+        }
+        let length = self.len() + additional;
+        let capacity = self._table.capacity();
+        self._resize(if length <= capacity - capacity / 4 {
+            // Much of what fills the table are deleted items, which the new one does not have.
+            self._table.buckets()
+        } else {
+            buckets_for(cmp::max(length, capacity + 1))
+        });
+    }
+
+    fn _resize(self: &mut HashMap<K, V, H>, buckets: usize) {
+        let new = HashMap::<K, V, H> { _table: Table::new(buckets) };
+        self._copy_to(&new);
+        self.free();
+        *self = new;
+    }
+
+    /// Copies the items to a map that has none of them, and room for all.
+    fn _copy_to(self: &HashMap<K, V, H>, other: &mut HashMap<K, V, H>) {
+        let items = self._table.items();
+        loop {
+            let item = items.next();
+            if item.is_none() {
+                break;
+            }
+            let hash = hash_of::<K, H>(&item.unwrap().0);
+            let index = other._table.free_slot(hash);
+            other._table.occupy(index, hash);
+            other._table.put(index, *item.unwrap());
+        }
     }
 }
 
@@ -558,8 +611,7 @@ impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: H
     /// assert_eq!(map.get_borrowed("one"), Option::some(1));
     /// ```
     fn get_borrowed(self: &HashMap<K, V, H>, key: B) -> Option<V> {
-        let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
-        Option::some(self._get_slot(hash_of::<B, H>(&key), comparer)?.item.1)
+        Option::some(self._table.item(self._find_borrowed(&key)?).1)
     }
 
     /// Returns `true` if there is a value under a key, given a borrowing of it.
@@ -578,19 +630,17 @@ impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: H
     /// assert!(!map.contains_borrowed("two"));
     /// ```
     fn contains_borrowed(self: &HashMap<K, V, H>, key: B) -> bool {
-        self.get_borrowed_ref(key).is_some()
+        self._find_borrowed(&key).is_some()
     }
 
     /// Retreives a pointer to the value by given borrowing of a key.
     fn get_borrowed_ref(self: &HashMap<K, V, H>, key: B) -> Option<&V> {
-        let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
-        Option::some(&self._get_slot(hash_of::<B, H>(&key), comparer)?.item.1 as &V)
+        Option::some(&self._table.item(self._find_borrowed(&key)?).1 as &V)
     }
 
     /// Retreives a mutable pointer to the value by given key.
     fn get_borrowed_mut(self: &mut HashMap<K, V, H>, key: B) -> Option<&mut V> {
-        let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
-        Option::some(&self._get_slot(hash_of::<B, H>(&key), comparer)?.item.1)
+        Option::some(&self._table.item(self._find_borrowed(&key)?).1)
     }
 
     /// Removes the element from the map by given borrowing of a key.
@@ -598,15 +648,14 @@ impl HashMap<B: Hashable<B, H> + Equatable<B>, K: mem::Borrowable<K, B>, V, H: H
     /// If the element with the given key was present in the map, the corresponding value is
     /// returned along with the key. Otherwise, `Option::none()` is returned.
     fn remove_borrowed(self: &mut HashMap<K, V, H>, key: B) -> Option<(K, V)> {
-        let comparer = |=key, c: &K| -> bool { c.borrow().equals(&key) };
-        let item = self._get_slot(hash_of::<B, H>(&key), comparer)?;
-        self._length -= 1;
-        item.state = State::Deleted;
+        let index = self._find_borrowed(&key)?;
+        self._table.erase(index);
+        Option::some(*self._table.item(index))
+    }
 
-        // We leave the tombstones in the map and do not clean them up, which will lead to sub-optimal
-        // performance when a lot of items are deleted. Call shrink_to_fit() to get rid of them.
-
-        Option::some((item.item.0, item.item.1))
+    #[inline]
+    fn _find_borrowed(self: &HashMap<K, V, H>, key: &B) -> Option<usize> {
+        self._table.find(hash_of::<B, H>(key), |=key, c: &K| -> bool { c.borrow().equals(key) })
     }
 }
 
@@ -640,64 +689,571 @@ impl HashMap<
     fn extend(self: &mut HashMap<K, V, H>, iter: &mut I) {
         self.reserve(iter.size_hint().unwrap_or(0));
 
-        if self._buckets.len() == 0 {
-            self.rehash(INITIAL_SIZE);
-        }
-
-        for item in iter {
-            self._insert(item, true);
+        for (key, value) in iter {
+            self.insert(key, value);
         }
     }
 }
 
-
-enum State {
-    Vacant = 0u8,
-    Occupied = 1,
-    Deleted = 2,
+/// The place of a key in a [HashMap], see [HashMap::entry].
+///
+/// The entry is valid until the map is modified by other means.
+///
+/// ## Example
+/// ```
+/// use std::collections::HashMap;
+/// use std::string::StringBuf;
+///
+/// let stock: HashMap<StringBuf, i32> = HashMap::new();
+/// defer stock.free_all();
+///
+/// for name in ["apple", "pear", "apple"] {
+///     let key = StringBuf::from_slice(name);
+///     let entry = stock.entry(key);
+///     if entry.is_occupied() {
+///         // The map has an equal key already, and keeps it.
+///         *entry.get_mut().unwrap() += 1;
+///         key.free();
+///     } else {
+///         entry.insert(1);
+///     }
+/// }
+///
+/// assert_eq!(stock.get_borrowed("apple"), Option::some(2));
+/// assert_eq!(stock.get_borrowed("pear"), Option::some(1));
+/// ```
+struct HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
+    _map: &mut HashMap<K, V, H>,
+    _hash: u64,
+    _slot: Slot,
+    _key: K
 }
 
-struct HashItem<T> {
-    state: State,
-    item: T
+impl HashMapEntry<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
+    /// Returns `true` if the map has the key.
+    #[inline]
+    fn is_occupied(self: &HashMapEntry<K, V, H>) -> bool {
+        self._slot.found
+    }
+
+    /// The key: that of the map, or the one that was looked for if the map does not have it.
+    fn key(self: &HashMapEntry<K, V, H>) -> &K {
+        if self._slot.found {
+            &self._map._table.item(self._slot.index).0
+        } else {
+            &self._key
+        }
+    }
+
+    /// Returns the value, if the map has the key.
+    fn get(self: &HashMapEntry<K, V, H>) -> Option<V> {
+        if self._slot.found {
+            Option::some(self._map._table.item(self._slot.index).1)
+        } else {
+            Option::none()
+        }
+    }
+
+    /// Returns a pointer to the value, if the map has the key.
+    ///
+    /// The pointer is valid until the map is modified.
+    fn get_mut(self: &mut HashMapEntry<K, V, H>) -> Option<&mut V> {
+        if self._slot.found {
+            Option::some(&self._map._table.item(self._slot.index).1)
+        } else {
+            Option::none()
+        }
+    }
+
+    /// Sets the value. The one that the map had before under this key is returned.
+    fn insert(self: &mut HashMapEntry<K, V, H>, value: V) -> Option<V> {
+        if self._slot.found {
+            return Option::some(mem::replace(&self._map._table.item(self._slot.index).1, value));
+        }
+        self._insert(value);
+        Option::none()
+    }
+
+    /// Returns a pointer to the value, after inserting `value` if there is none.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let map: HashMap<i32, i32> = HashMap::new();
+    /// defer map.free();
+    ///
+    /// *map.entry(1).or_insert(10) += 1;
+    /// *map.entry(1).or_insert(10) += 1;
+    ///
+    /// assert_eq!(map.get(&1), Option::some(12));
+    /// ```
+    fn or_insert(self: &mut HashMapEntry<K, V, H>, value: V) -> &mut V {
+        if !self._slot.found {
+            self._insert(value);
+        }
+        &self._map._table.item(self._slot.index).1
+    }
+
+    /// Returns a pointer to the value. If there is none, what `make` returns is inserted first.
+    fn or_insert_with<F: Fn() -> V>(self: &mut HashMapEntry<K, V, H>, make: F) -> &mut V {
+        if !self._slot.found {
+            self._insert(make());
+        }
+        &self._map._table.item(self._slot.index).1
+    }
+
+    /// Removes the element from the map and returns it, if the map has the key.
+    ///
+    /// ## Example
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let map: HashMap<i32, i32> = HashMap::new();
+    /// defer map.free();
+    /// map.insert(1, 2);
+    ///
+    /// let entry = map.entry(1);
+    /// assert_eq!(entry.remove(), Option::some((1, 2)));
+    /// assert_eq!(entry.remove(), Option::none());
+    /// assert!(map.is_empty());
+    /// ```
+    fn remove(self: &mut HashMapEntry<K, V, H>) -> Option<(K, V)> {
+        if !self._slot.found {
+            return Option::none();
+        }
+        let item = *self._map._table.item(self._slot.index);
+        self._map._table.erase(self._slot.index);
+        // (This does not look at the key, which may have been freed.)
+        self._slot = Slot { index: self._map._table.free_slot(self._hash), found: false };
+        Option::some(item)
+    }
+
+    #[inline]
+    fn _insert(self: &mut HashMapEntry<K, V, H>, value: V) {
+        self._slot = Slot {
+            index: self._map._insert_at(self._hash, self._slot.index, self._key, value),
+            found: true
+        };
+    }
+}
+
+/// How many buckets a table needs for `length` items, with at most 7/8 of them used.
+fn buckets_for(length: usize) -> usize {
+    if length == 0 {
+        return 0;
+    }
+    let buckets = GROUP;
+    while buckets - buckets / 8 < length {
+        buckets = twice(buckets);
+    }
+    buckets
+}
+
+fn twice(buckets: usize) -> usize {
+    if buckets > usize::max_value() / 2 {
+        capacity_overflow();
+    }
+    buckets * 2
+}
+
+#[cold]
+#[inline(never)]
+fn capacity_overflow() -> ! {
+    panic!("the map is too large")
+}
+
+/// 8 control bytes, the first of which are the lowest bits.
+#[inline]
+fn load_group(ctrl: &u8, index: usize) -> u64 {
+    if runtime::in_const_context() {
+        // (Without a loop, as the number of steps is limited.)
+        let c = ctrl + index;
+        let bytes = [*c, *(c + 1), *(c + 2), *(c + 3), *(c + 4), *(c + 5), *(c + 6), *(c + 7)];
+        intrinsics::transmute::<[u8; GROUP], u64>(bytes).to_le()
+    } else {
+        mem::read_unaligned((ctrl + index) as &u64).to_le()
+    }
+}
+
+/// The highest bit of each control byte that is `EMPTY`.
+#[inline]
+fn match_empty(group: u64) -> u64 {
+    group & (group << 1) & HIGH_BITS
+}
+
+/// The number of the byte that has the lowest bit. There has to be one.
+#[inline]
+fn first_match(bits: u64) -> usize {
+    if runtime::in_const_context() {
+        let index = 0usize;
+        if bits & 0xffffffff == 0 { index += 4; bits >>= 32; }
+        if bits & 0xffff == 0 { index += 2; bits >>= 16; }
+        if bits & 0xff == 0 { index += 1; }
+        return index;
+    }
+    (bits.trailing_zeros() / 8) as usize
+}
+
+/// Where a key is, or where it can be inserted.
+struct Slot {
+    index: usize,
+    found: bool,
+}
+
+/// The table of a [HashMap], which knows nothing about how keys are hashed and compared.
+struct Table<K, V> {
+    /// The control bytes.
+    _ctrl: &mut u8,
+    _items: &mut (K, V),
+    /// The number of buckets (a power of two) less one, or 0 if there are none.
+    _mask: usize,
+    _length: usize,
+    /// How many empty buckets can still be used (deleted ones count as used).
+    _room: usize
+}
+
+impl Table<K, V> {
+    use mem::{slice, size_of};
+
+    fn new(buckets: usize) -> Table<K, V> {
+        let table = Table::<K, V> {
+            _ctrl: mem::dangling(),
+            _items: mem::dangling(),
+            _mask: 0,
+            _length: 0,
+            _room: 0,
+        };
+        if buckets == 0 {
+            return table;
+        }
+
+        table._mask = buckets - 1;
+        when typing::is_zero_sized::<(K, V)>() {
+            table._ctrl = slice::alloc::<u8>(buckets + GROUP).as_ptr();
+        } else if runtime::in_const_context() {
+            // Constants cannot have different things in one allocation.
+            table._ctrl = slice::alloc::<u8>(buckets + GROUP).as_ptr();
+            table._items = slice::alloc::<(K, V)>(buckets).as_ptr();
+        } else {
+            // One allocation, with the control bytes after the items.
+            let for_ctrl = (buckets - 1 + GROUP) / size_of::<(K, V)>() + 1;
+            if buckets + for_ctrl > usize::max_value() / size_of::<(K, V)>() {
+                capacity_overflow();
+            }
+            table._items = slice::alloc::<(K, V)>(buckets + for_ctrl).as_ptr();
+            if table._items == null {
+                panic!("out of memory");
+            }
+            table._ctrl = (table._items + buckets) as &mut u8;
+        }
+        table.clear();
+        table
+    }
+
+    fn free(self: &mut Table<K, V>) {
+        if self._mask == 0 {
+            return;
+        }
+        let ctrl = slice::from_raw(self._ctrl, self.buckets() + GROUP);
+        let items = slice::from_raw(self._items, self.buckets());
+        when typing::is_zero_sized::<(K, V)>() {
+            ctrl.free();
+        } else {
+            if runtime::in_const_context() {
+                ctrl.free();
+            }
+            items.free();
+        }
+    }
+
+    #[inline]
+    fn buckets(self: &Table<K, V>) -> usize {
+        if self._mask == 0 { 0usize } else { self._mask + 1 }
+    }
+
+    #[inline]
+    fn capacity(self: &Table<K, V>) -> usize {
+        let buckets = self.buckets();
+        buckets - buckets / 8
+    }
+
+    fn clear(self: &mut Table<K, V>) {
+        if self._mask > 0 {
+            slice::from_raw(self._ctrl, self.buckets() + GROUP).fill(EMPTY);
+        }
+        self._length = 0;
+        self._room = self.capacity();
+    }
+
+    #[inline]
+    #[allow(zst_pointer_offset)]
+    fn item(self: &Table<K, V>, index: usize) -> &mut (K, V) {
+        self._items + index
+    }
+
+    #[inline]
+    fn put(self: &mut Table<K, V>, index: usize, item: (K, V)) {
+        when !typing::is_zero_sized::<(K, V)>() {
+            *self.item(index) = item;
+        }
+    }
+
+    #[inline]
+    fn key(self: &Table<K, V>, index: usize) -> &K {
+        when typing::is_zero_sized::<(K, V)>() {
+            // (`alumina-boot` has no fields for these.)
+            mem::dangling()
+        } else {
+            &self.item(index).0
+        }
+    }
+
+    fn items(self: &Table<K, V>) -> TableIterator<K, V> {
+        let last = if self._length == 0 { 0usize } else { self.buckets() - GROUP };
+        TableIterator::<K, V> {
+            _ctrl: self._ctrl,
+            _items: self._items,
+            _remaining: self._length,
+            _last: last,
+            _front: 0,
+            _front_bits: if self._length == 0 { 0u64 } else { ~load_group(self._ctrl, 0) & HIGH_BITS },
+            _back: last,
+            _back_bits: if self._length == 0 { 0u64 } else { ~load_group(self._ctrl, last) & HIGH_BITS },
+        }
+    }
+
+    /// The bucket of a key.
+    #[inline]
+    fn find<Eq: Fn(&K) -> bool>(self: &Table<K, V>, hash: u64, equals: Eq) -> Option<usize> {
+        if self._length == 0 {
+            return Option::none();
+        }
+
+        let tag = (hash >> 57) * LOW_BITS;
+        let index = hash as usize & self._mask;
+        let step = 0usize;
+        loop {
+            let group = load_group(self._ctrl, index);
+            // The bytes that are equal to that of the key become 0, and the highest bit is set for
+            // these. This is wrong at times for a byte after one that matches, but then the keys
+            // are not equal.
+            let different = group ^ tag;
+            let bits = (different - LOW_BITS) & ~different & HIGH_BITS;
+            while bits != 0 {
+                let found = (index + first_match(bits)) & self._mask;
+                if likely!(equals(self.key(found))) {
+                    return Option::some(found);
+                }
+                bits &= bits - 1;
+            }
+            if likely!(match_empty(group) != 0) {
+                return Option::none();
+            }
+            // (These steps visit every group of a table whose size is a power of two.)
+            step += GROUP;
+            index = (index + step) & self._mask;
+        }
+    }
+
+    /// The bucket of a key, or one where it can be inserted (which is the first one of a deleted
+    /// item, if there is any).
+    #[inline]
+    fn find_slot<Eq: Fn(&K) -> bool>(self: &Table<K, V>, hash: u64, equals: Eq) -> Slot {
+        let slot = Slot { index: 0, found: false };
+        if self._mask == 0 {
+            return slot;
+        }
+
+        let tag = (hash >> 57) * LOW_BITS;
+        let index = hash as usize & self._mask;
+        let step = 0usize;
+        let has_slot = false;
+        loop {
+            let group = load_group(self._ctrl, index);
+            let different = group ^ tag;
+            let bits = (different - LOW_BITS) & ~different & HIGH_BITS;
+            while bits != 0 {
+                let found = (index + first_match(bits)) & self._mask;
+                if likely!(equals(self.key(found))) {
+                    return Slot { index: found, found: true };
+                }
+                bits &= bits - 1;
+            }
+            let free = group & HIGH_BITS;
+            if !has_slot && free != 0 {
+                slot.index = (index + first_match(free)) & self._mask;
+                has_slot = true;
+            }
+            if likely!(match_empty(group) != 0) {
+                return slot;
+            }
+            step += GROUP;
+            index = (index + step) & self._mask;
+        }
+    }
+
+    /// Where a key can be inserted that is not in the table.
+    #[inline]
+    fn free_slot(self: &Table<K, V>, hash: u64) -> usize {
+        let index = hash as usize & self._mask;
+        let step = 0usize;
+        loop {
+            let free = load_group(self._ctrl, index) & HIGH_BITS;
+            if likely!(free != 0) {
+                return (index + first_match(free)) & self._mask;
+            }
+            step += GROUP;
+            index = (index + step) & self._mask;
+        }
+    }
+
+    #[inline]
+    fn is_deleted(self: &Table<K, V>, index: usize) -> bool {
+        self._mask > 0 && *(self._ctrl + index) == DELETED
+    }
+
+    #[inline]
+    fn set_ctrl(self: &mut Table<K, V>, index: usize, value: u8) {
+        *(self._ctrl + index) = value;
+        // The repeated one, or the same again.
+        *(self._ctrl + ((index - GROUP) & self._mask) + GROUP) = value;
+    }
+
+    /// Marks a free bucket as used by an item, which the caller puts there.
+    #[inline]
+    fn occupy(self: &mut Table<K, V>, index: usize, hash: u64) {
+        // (The lowest bit is what differs between `EMPTY` and `DELETED`.)
+        self._room -= (*(self._ctrl + index) & 1) as usize;
+        self.set_ctrl(index, (hash >> 57) as u8);
+        self._length += 1;
+    }
+
+    /// Marks a bucket as free. The item is still there afterwards.
+    fn erase(self: &mut Table<K, V>, index: usize) {
+        // A search that came by this bucket had to go on only if all of a group with it was used.
+        // If there is no such group, the bucket can be as if it never was.
+        let before = match_empty(load_group(self._ctrl, (index - GROUP) & self._mask));
+        let after = match_empty(load_group(self._ctrl, index));
+        if (before.leading_zeros() / 8 + after.trailing_zeros() / 8) as usize >= GROUP {
+            self.set_ctrl(index, DELETED);
+        } else {
+            self.set_ctrl(index, EMPTY);
+            self._room += 1;
+        }
+        self._length -= 1;
+    }
+}
+
+/// Iterator over the items in a table.
+struct TableIterator<K, V> {
+    _ctrl: &u8,
+    _items: &mut (K, V),
+    _remaining: usize,
+    _last: usize,
+    // From either end: a group, and the highest bits of the control bytes for the items in it that
+    // are still to come. They do not have to know of each other, as the items are counted.
+    _front: usize,
+    _front_bits: u64,
+    _back: usize,
+    _back_bits: u64,
+}
+
+impl TableIterator<K, V> {
+    #[inline]
+    fn next_index(self: &mut TableIterator<K, V>) -> Option<usize> {
+        if self._remaining == 0 {
+            return Option::none();
+        }
+        while self._front_bits == 0 {
+            // (Only if something was removed from the table.)
+            if self._front == self._last {
+                return Option::none();
+            }
+            self._front += GROUP;
+            self._front_bits = ~load_group(self._ctrl, self._front) & HIGH_BITS;
+        }
+        let index = self._front + first_match(self._front_bits);
+        self._front_bits &= self._front_bits - 1;
+        self._remaining -= 1;
+        Option::some(index)
+    }
+
+    #[inline]
+    #[allow(zst_pointer_offset)]
+    fn next(self: &mut TableIterator<K, V>) -> Option<&mut (K, V)> {
+        Option::some(self._items + self.next_index()?)
+    }
+
+    #[inline]
+    #[allow(zst_pointer_offset)]
+    fn next_back(self: &mut TableIterator<K, V>) -> Option<&mut (K, V)> {
+        if self._remaining == 0 {
+            return Option::none();
+        }
+        while self._back_bits == 0 {
+            if self._back == 0 {
+                return Option::none();
+            }
+            self._back -= GROUP;
+            self._back_bits = ~load_group(self._ctrl, self._back) & HIGH_BITS;
+        }
+        let in_group = GROUP - 1 - (self._back_bits.leading_zeros() / 8) as usize;
+        self._back_bits &= ~(0x80u64 << (in_group * 8));
+        self._remaining -= 1;
+        Option::some(self._items + self._back + in_group)
+    }
+}
+
+/// Iterator that removes the items of a [HashMap], see [HashMap::drain].
+struct HashMapDrain<K, V> {
+    _table: &mut Table<K, V>,
+    _items: TableIterator<K, V>,
+}
+
+impl HashMapDrain<K, V> {
+    /// @ iter::Iterator::next
+    fn next(self: &mut HashMapDrain<K, V>) -> Option<(K, V)> {
+        let index = self._items.next_index()?;
+        let item = *self._table.item(index);
+        self._table.erase(index);
+        if self._table._length == 0 {
+            // (Which also forgets the deleted items.)
+            self._table.clear();
+        }
+        Option::some(item)
+    }
+
+    /// @ iter::Iterator::size_hint
+    fn size_hint(self: &HashMapDrain<K, V>) -> Option<usize> {
+        Option::some(self._items._remaining)
+    }
+
+    mixin iter::Iterator<HashMapDrain<K, V>, (K, V)>;
+    mixin iter::IteratorExt<HashMapDrain<K, V>, (K, V)>;
 }
 
 /// Iterator over the keys and values of a [HashMap] by reference, see [HashMap::iter_ref].
 struct HashMapRefIterator<K, V> {
-    inner: mem::SliceRefIterator<&HashItem<(K, V)>>,
-    remaining: usize
+    inner: TableIterator<K, V>
 }
 
 impl HashMapRefIterator<K, V> {
     /// @ iter::Iterator::next
     fn next(self: &mut HashMapRefIterator<K, V>) -> Option<(&K, &V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some((&entry.item.0, &entry.item.1));
-            }
-        }
-        Option::none()
+        let item = self.inner.next()?;
+        Option::some((&item.0 as &K, &item.1 as &V))
     }
 
     /// @ iter::DoubleEndedIterator::next_back
     fn next_back(self: &mut HashMapRefIterator<K, V>) -> Option<(&K, &V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next_back()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some((&entry.item.0, &entry.item.1));
-            }
-        }
-        Option::none()
+        let item = self.inner.next_back()?;
+        Option::some((&item.0 as &K, &item.1 as &V))
     }
 
     /// @ iter::Iterator::size_hint
     fn size_hint(self: &HashMapRefIterator<K, V>) -> Option<usize> {
-        Option::some(self.remaining)
+        Option::some(self.inner._remaining)
     }
 
     mixin iter::Iterator<HashMapRefIterator<K, V>, (&K, &V)>;
@@ -708,40 +1264,25 @@ impl HashMapRefIterator<K, V> {
 
 /// Iterator over the keys and mutable values of a [HashMap].
 struct HashMapMutIterator<K, V> {
-    inner: mem::SliceRefIterator<&mut HashItem<(K, V)>>,
-    remaining: usize
+    inner: TableIterator<K, V>
 }
 
 impl HashMapMutIterator<K, V> {
     /// @ iter::Iterator::next
     fn next(self: &mut HashMapMutIterator<K, V>) -> Option<(&K, &mut V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some((&entry.item.0 as &K, &entry.item.1));
-            }
-        }
-        Option::none()
+        let item = self.inner.next()?;
+        Option::some((&item.0 as &K, &item.1))
     }
 
     /// @ iter::DoubleEndedIterator::next_back
     fn next_back(self: &mut HashMapMutIterator<K, V>) -> Option<(&K, &mut V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next_back()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some((&entry.item.0 as &K, &entry.item.1));
-            }
-        }
-        Option::none()
+        let item = self.inner.next_back()?;
+        Option::some((&item.0 as &K, &item.1))
     }
 
     /// @ iter::Iterator::size_hint
     fn size_hint(self: &HashMapMutIterator<K, V>) -> Option<usize> {
-        Option::some(self.remaining)
+        Option::some(self.inner._remaining)
     }
 
     mixin iter::Iterator<HashMapMutIterator<K, V>, (&K, &mut V)>;
@@ -752,40 +1293,23 @@ impl HashMapMutIterator<K, V> {
 
 /// Iterator over the keys and values of a [HashMap], see [HashMap::iter].
 struct HashMapIterator<K, V> {
-    inner: mem::SliceRefIterator<&HashItem<(K, V)>>,
-    remaining: usize,
+    inner: TableIterator<K, V>
 }
 
 impl HashMapIterator<K, V> {
     /// @ iter::Iterator::next
     fn next(self: &mut HashMapIterator<K, V>) -> Option<(K, V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some(entry.item);
-            }
-        }
-        Option::none()
+        Option::some(*self.inner.next()?)
     }
 
     /// @ iter::DoubleEndedIterator::next_back
     fn next_back(self: &mut HashMapIterator<K, V>) -> Option<(K, V)> {
-        use option::try;
-        loop {
-            let entry = self.inner.next_back()?;
-            if entry.state == State::Occupied {
-                self.remaining -= 1;
-                return Option::some(entry.item);
-            }
-        }
-        Option::none()
+        Option::some(*self.inner.next_back()?)
     }
 
     /// @ iter::Iterator::size_hint
     fn size_hint(self: &HashMapIterator<K, V>) -> Option<usize> {
-        Option::some(self.remaining)
+        Option::some(self.inner._remaining)
     }
 
     mixin iter::Iterator<HashMapIterator<K, V>, (K, V)>;
@@ -1123,13 +1647,13 @@ mod tests {
 
         map.reserve(100);
 
-        let ptr = &map._buckets[0];
+        let ptr = map._table._items;
         for i in 0..100 {
             map.insert(i, i);
         }
 
         // Did not reallocate
-        assert_eq!(&map._buckets[0], ptr);
+        assert_eq!(map._table._items, ptr);
     }
 
     fn check_insert_after_shrink(length: i32, replaced: i32) {
@@ -1168,12 +1692,12 @@ mod tests {
         defer map.free();
 
         map.shrink_to_fit();
-        assert_eq!(map._buckets.len(), 0);
+        assert_eq!(map._table.buckets(), 0);
 
         map.extend(&(0..1000).map(|i: i32| -> (i32, i32) { (i, -i) }));
         map.retain(|k: &i32, _v: &i32| -> bool { *k < 10 });
         map.shrink_to_fit();
-        assert!(map._buckets.len() <= 32);
+        assert!(map._table.buckets() <= 32);
         assert_eq!(map.len(), 10);
         for i in 0..1000 {
             assert_eq!(map.get(&i), if i < 10 { Option::some(-i) } else { Option::none() });
@@ -1182,7 +1706,7 @@ mod tests {
         // The table of an empty map is freed.
         map.clear();
         map.shrink_to_fit();
-        assert_eq!(map._buckets.len(), 0);
+        assert_eq!(map._table.buckets(), 0);
         map.insert(1, 2);
         assert_eq!(map.get(&1), Option::some(2));
     }
@@ -1281,5 +1805,368 @@ mod tests {
         map.insert(Key { plain: Plain::B, n: 1 }, 5);
         assert_eq!(map.get(&Key { plain: Plain::B, n: 1 }).unwrap(), 5);
         assert!(!map.contains(&Key { plain: Plain::A, n: 1 }));
+    }
+
+    /// The hash is the same for all keys.
+    struct SameHasher {}
+
+    impl SameHasher {
+        fn new() -> SameHasher { SameHasher {} }
+        fn write(self: &mut SameHasher, _val: &[u8]) {}
+        fn finish(self: &mut SameHasher) -> u64 { 42 }
+    }
+
+    fn check_table<K, V>(table: &Table<K, V>) {
+        let full = 0usize;
+        let deleted = 0usize;
+        for i in 0usize..table.buckets() {
+            let ctrl = *(table._ctrl + i);
+            full += (ctrl & 0x80 == 0) as usize;
+            deleted += (ctrl == DELETED) as usize;
+            assert!(ctrl & 0x80 == 0 || ctrl == DELETED || ctrl == EMPTY);
+            if i < GROUP {
+                assert_eq!(*(table._ctrl + table.buckets() + i), ctrl);
+            }
+        }
+        assert_eq!(table._length, full);
+        assert_eq!(table._room, table.capacity() - full - deleted);
+    }
+
+    // Random operations, compared with an array of the values by key.
+    fn check_operations<H: Hasher<H>>(seed: u64, keys: usize, operations: usize) {
+        use random::Pcg32;
+
+        let rng = Pcg32::from_u64(seed);
+        let map: HashMap<i32, usize, H> = HashMap::new();
+        defer map.free();
+        let model: Vector<Option<usize>> = Vector::new();
+        defer model.free();
+        for _ in 0usize..keys {
+            model.push(Option::none());
+        }
+
+        for i in 0usize..operations {
+            let k = rng.next(0usize..keys);
+            let key = k as i32;
+            let before = model[k];
+            switch rng.next(0..12) {
+                0, 1, 2 => {
+                    assert_eq!(map.insert(key, i), before);
+                    model[k] = Option::some(i);
+                }
+                3, 4, 5 => {
+                    assert_eq!(map.remove(&key), before);
+                    model[k] = Option::none();
+                }
+                6 => {
+                    assert_eq!(*map.get_or_insert(key, i), before.unwrap_or(i));
+                    model[k] = Option::some(before.unwrap_or(i));
+                }
+                7 => {
+                    let entry = map.entry(key);
+                    assert_eq!(entry.is_occupied(), before.is_some());
+                    assert_eq!(*entry.key(), key);
+                    assert_eq!(entry.get(), before);
+                    assert_eq!(entry.remove().map(|item: (i32, usize)| -> usize { item.1 }), before);
+                    assert_eq!(entry.insert(i), Option::none());
+                    assert_eq!(entry.insert(i + 1), Option::some(i));
+                    model[k] = Option::some(i + 1);
+                }
+                8 => {
+                    if rng.next(0..50) == 0 {
+                        map.shrink_to_fit();
+                    } else if rng.next(0..50) == 0 {
+                        map.reserve(rng.next(0usize..100));
+                    }
+                }
+                9 => {
+                    if rng.next(0..200) == 0 {
+                        map.retain(|k: &i32, _v: &usize| -> bool { *k % 3 == 0 });
+                        for j in 0usize..keys {
+                            if j % 3 != 0 {
+                                model[j] = Option::none();
+                            }
+                        }
+                    }
+                }
+                _ => assert_eq!(map.get(&key), before)
+            }
+
+            if i % 64 == 0 {
+                check_table(&map._table);
+                let length = 0usize;
+                for j in 0usize..keys {
+                    assert_eq!(map.get(&(j as i32)), model[j]);
+                    length += model[j].is_some() as usize;
+                }
+                assert_eq!(map.len(), length);
+                let forwards = 0usize;
+                for (key, value) in map {
+                    assert_eq!(model[key as usize], Option::some(value));
+                    forwards += 1;
+                }
+                let backwards = 0usize;
+                for (key, value) in map.iter_ref().rev() {
+                    assert_eq!(model[*key as usize], Option::some(*value));
+                    backwards += 1;
+                }
+                assert!(forwards == length && backwards == length);
+            }
+        }
+    }
+
+    #[test]
+    fn test_random_operations() {
+        for seed in 0u64..10 {
+            check_operations::<DefaultHash>(seed, 1 + seed as usize * 13, 3000);
+        }
+        check_operations::<DefaultHash>(1, 1000, 10000);
+        check_operations::<DummyHasher>(2, 100, 3000);
+        check_operations::<SameHasher>(3, 60, 3000);
+    }
+
+    #[test]
+    fn test_constant_size() {
+        // Removing and inserting over and over neither makes the table larger nor fills it with
+        // deleted items.
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..1000 {
+            map.insert(i, i);
+        }
+        let buckets = map._table.buckets();
+        for i in 1000..100000 {
+            assert_eq!(map.remove(&(i - 1000)), Option::some(i - 1000));
+            map.insert(i, i);
+        }
+        check_table(&map._table);
+        assert_eq!(map.len(), 1000);
+        assert_eq!(map._table.buckets(), buckets);
+    }
+
+    #[test]
+    fn test_iter_both_ends() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..100 {
+            map.insert(i, i);
+        }
+        let iter = map.iter();
+        let sum = 0;
+        let count = 0;
+        loop {
+            let front = iter.next();
+            if front.is_none() {
+                break;
+            }
+            sum += front.unwrap().1;
+            count += 1;
+            let back = iter.next_back();
+            if back.is_none() {
+                break;
+            }
+            sum += back.unwrap().1;
+            count += 1;
+        }
+        assert_eq!(count, 100);
+        assert_eq!(sum, 4950);
+        assert!(iter.next().is_none() && iter.next_back().is_none());
+    }
+
+    #[test]
+    fn test_remove_while_iterating() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..100 {
+            map.insert(i, i);
+        }
+        for (key, _value) in map.iter_ref() {
+            if *key % 2 == 0 {
+                map.remove(key);
+            }
+        }
+        assert_eq!(map.len(), 50);
+        assert_eq!(map.keys().sum(), 2500);
+    }
+
+    #[test]
+    fn test_drain() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        assert!(map.drain().next().is_none());
+        for i in 0..100 {
+            map.insert(i, -i);
+        }
+
+        // What was not taken stays.
+        let taken = map.drain().take(30);
+        assert_eq!(taken.map(|item: (i32, i32)| -> i32 { item.0 + item.1 }).sum(), 0);
+        assert_eq!(map.len(), 70);
+        check_table(&map._table);
+
+        let drain = map.drain();
+        assert_eq!(drain.size_hint(), Option::some(70usize));
+        assert_eq!(drain.count(), 70);
+        assert!(map.is_empty());
+        check_table(&map._table);
+        assert_eq!(map._table._room, map.capacity());
+        map.insert(1, 2);
+        assert_eq!(map.get(&1), Option::some(2));
+    }
+
+    #[test]
+    fn test_get_or_insert_with() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        let calls = 0;
+        for i in 0..10 {
+            *map.get_or_insert_with(i % 3, |&calls| -> i32 { calls += 1; 100 }) += 1;
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(map.get(&0), Option::some(104));
+        assert_eq!(map.get(&2), Option::some(103));
+    }
+
+    #[test]
+    fn test_capacity() {
+        for n in 0usize..100 {
+            let map: HashMap<usize, ()> = HashMap::with_capacity(n);
+            let capacity = map.capacity();
+            assert!(capacity >= n);
+            for i in 0usize..capacity {
+                map.insert(i, ());
+            }
+            assert_eq!(map.capacity(), capacity);
+            map.insert(capacity, ());
+            assert!(map.capacity() > capacity);
+            map.free();
+        }
+    }
+
+    #[test]
+    fn test_sizes_of_items() {
+        // The control bytes come after the items, whatever these are.
+        #[align(64)]
+        struct Large { bytes: [u8; 100] }
+
+        let units: HashMap<(), ()> = HashMap::new();
+        defer units.free();
+        assert!(units.insert((), ()).is_none());
+        assert!(units.insert((), ()).is_some());
+        assert_eq!(units.iter().count(), 1);
+        assert!(units.remove(&()).is_some());
+        assert!(units.is_empty());
+
+        let bytes: HashMap<u8, ()> = HashMap::new();
+        defer bytes.free();
+        let large: HashMap<u8, Large> = HashMap::new();
+        defer large.free();
+        for i in 0u8..=255 {
+            bytes.insert(i, ());
+            large.get_or_insert(i, mem::zeroed()).bytes[99] = i;
+        }
+        for i in 0u8..=255 {
+            assert!(bytes.contains(&i));
+            let value = large.get_ref(&i).unwrap();
+            assert_eq!(value.bytes[99], i);
+            assert_eq!(value as usize % 64, 0);
+        }
+    }
+
+    const SQUARES: HashMap<u32, u32> = {
+        let map: HashMap<u32, u32> = HashMap::new();
+        for i in 0u32..50 {
+            map.insert(i, 0);
+            map.insert(i, i * i);
+        }
+        for i in 0u32..50 {
+            if i % 5 == 0 {
+                map.remove(&i);
+            }
+        }
+        runtime::const_bake!(map)
+    };
+
+    const NAMES: HashMap<&[u8], usize> = {
+        let map: HashMap<&[u8], usize> = HashMap::with_capacity(4);
+        for (i, name) in ["", "one", "two", "a name with more than sixteen bytes"].iter().enumerate() {
+            map.insert(name, i);
+        }
+        map.shrink_to_fit();
+        runtime::const_bake!(map)
+    };
+
+    #[test]
+    fn test_const_bake() {
+        check_table(&SQUARES._table);
+        assert_eq!(SQUARES.len(), 40);
+        for i in 0u32..100 {
+            let expected = if i < 50 && i % 5 != 0 { Option::some(i * i) } else { Option::none() };
+            assert_eq!(SQUARES.get(&i), expected);
+        }
+        assert_eq!(SQUARES.values().sum(), 33300);
+
+        assert_eq!(NAMES.get(&""), Option::some(0usize));
+        assert_eq!(NAMES.get(&"two"), Option::some(2usize));
+        assert_eq!(NAMES.get(&"a name with more than sixteen bytes"), Option::some(3usize));
+        assert_eq!(NAMES.get(&"three"), Option::none());
+
+        // A copy can be changed.
+        let copy = SQUARES.clone();
+        defer copy.free();
+        copy.insert(100, 1);
+        assert_eq!(copy.len(), 41);
+        assert_eq!(copy.get(&7), Option::some(49u32));
+    }
+
+    #[test]
+    fn test_zero_sized_constant() {
+        use runtime::const_bake;
+
+        const SET: collections::HashSet<()> = {
+            let set: collections::HashSet<()> = collections::HashSet::new();
+            set.insert(());
+            set.const_bake!()
+        };
+        assert_eq!(SET.len(), 1);
+        assert!(SET.contains(&()));
+    }
+
+    #[test]
+    fn test_too_large() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        map.insert(1, 1);
+        test::assert_panics!(map.reserve(usize::max_value()));
+        test::assert_panics!(map.reserve(usize::max_value() / 2));
+        test::assert_panics!(HashMap::with_capacity::<i32, i32>(usize::max_value()));
+        test::assert_panics!(HashMap::with_size::<i32, i32>(usize::max_value()));
+        // (The number of buckets can be represented, that of bytes cannot.)
+        test::assert_panics!(HashMap::with_capacity::<u64, u64>(usize::max_value() / 16));
+        assert_eq!(map.get(&1), Option::some(1));
+    }
+
+    #[test]
+    fn test_entry_remove_with_freed_key() {
+        use string::StringBuf;
+
+        // Many, as only keys with the same tag are compared.
+        let map: HashMap<StringBuf, i32> = HashMap::new();
+        defer map.free_all();
+        for i in 0..1000 {
+            map.insert(fmt::format!("key {}", i).unwrap(), i);
+        }
+        for i in 0..500 {
+            let key = fmt::format!("key {}", i).unwrap();
+            let entry = map.entry(key);
+            assert!(entry.is_occupied());
+            key[..].fill('?');
+            key.free();
+            let (removed, value) = entry.remove().unwrap();
+            assert_eq!(value, i);
+            removed.free();
+            assert!(!entry.is_occupied());
+        }
+        assert_eq!(map.len(), 500);
     }
 }

@@ -35,6 +35,10 @@ protocol Hasher<Self> {
     /// Write a byte slice into a hasher.
     fn write(self: &mut Self, val: &[u8]);
     /// Finalize the hashing and return the hash value.
+    ///
+    /// [collections::HashMap] uses the lowest bits of it to choose where to look for a key, and the
+    /// highest 7 bits to tell apart the keys that it finds there, so all of these should depend on
+    /// all of the input.
     fn finish(self: &mut Self) -> u64;
 }
 
@@ -139,6 +143,7 @@ protocol DefaultHashable<Self, H: Hasher<H>> {
 }
 
 /// Calculate the hash of a value passed by pointer.
+#[inline]
 fn hash_of<T: Hashable<T, H>, H: Hasher<H> = DefaultHash>(val: &T) -> u64 {
     let hasher = H::new();
     val.hash(&hasher);
@@ -146,7 +151,10 @@ fn hash_of<T: Hashable<T, H>, H: Hasher<H> = DefaultHash>(val: &T) -> u64 {
 }
 
 /// The default hashing algorithm used for hash-based collections if none is specified.
-type DefaultHash = xxhash::Xxh64;
+///
+/// It is fast for integers and short strings. The hashes are the same each time a program runs, but
+/// can be different in other versions of the standard library.
+type DefaultHash = fold::FoldHash;
 
 #[cfg(all(test, test_std))]
 #[docs(hide)]
