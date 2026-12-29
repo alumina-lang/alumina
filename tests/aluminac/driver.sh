@@ -394,14 +394,17 @@ fn main(args: &[&[u8]]) {
         "index" => inner::get(1u8, 7),
         "null" => value(null),
         "deep" => deep(0),
-        "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join().unwrap(),
+        "thread_malloc" => std::thread::spawn(|| -> i32 { corrupt() }).join(),
         "thread_coroutine" => {
-            let result = std::thread::spawn(|| -> i32 { let c = panics(); let _ = c.next(); let _ = c.next(); 1 }).join();
+            use std::panicking::{PanicInfo, catch_panic};
+            let result = std::thread::spawn(|| -> Result<i32, PanicInfo> {
+                catch_panic(|| -> i32 { let c = panics(); let _ = c.next(); let _ = c.next(); 1 })
+            }).join();
             println!("panicked: {}", result.is_err());
             result.unwrap()
         }
-        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join().unwrap(),
-        "thread" => std::thread::spawn(|| -> i32 { value(null) }).join().unwrap(),
+        "thread_deep" => std::thread::spawn(|| -> i32 { deep(0) }).join(),
+        "thread" => std::thread::spawn(|| -> i32 { value(null) }).join(),
         "sent" => libc::kill(libc::getpid(), libc::SIGSEGV),
         _ => 0
     });
@@ -431,6 +434,48 @@ cat > overflow_in_test.alu <<'ALU'
 ALU
 "$ALUMINAC" --debug --test overflow_in_test.alu -o overflow_in_test
 check stack_overflow_test 1 "stack overflow: " ./overflow_in_test
+
+# While the panic hook runs, neither the hook nor another thread can end the program without the message.
+cat > hook.alu <<'ALU'
+use std::panicking::{PanicInfo, set_hook};
+use std::sync::{Atomic, Ordering};
+use std::thread::{sleep, spawn};
+use std::time::Duration;
+
+static IN_HOOK: Atomic<bool>;
+fn wait_for_hook() { while !IN_HOOK.load(Ordering::Acquire) { sleep(Duration::from_millis(1)); } }
+fn value(p: &i32) -> i32 { *p }
+fn slow(_info: &PanicInfo) {
+    IN_HOOK.store(true, Ordering::Release);
+    sleep(Duration::from_millis(300));
+    eprintln!("hook is over");
+}
+fn main(args: &[&[u8]]) {
+    set_hook(slow);
+    switch args[1] {
+        "return" => {
+            spawn(|| { panic!("the reason"); }).detach();
+            wait_for_hook();
+        }
+        "crash" => {
+            for _ in 0..2 {
+                spawn(|| { wait_for_hook(); println!("{}", value(null)); }).detach();
+            }
+            panic!("the reason");
+        }
+        "crash_in_hook" => {
+            set_hook(|_info: &PanicInfo| { println!("{}", value(null)); });
+            panic!("the reason");
+        }
+        _ => {}
+    }
+}
+ALU
+"$ALUMINAC" --debug --cfg threading hook.alu -o hook
+hook() { ./hook "$1" 2>&1 | tr '\n' ' '; return "${PIPESTATUS[0]}"; }
+check hook_main_returns 134 "hook is over panic at hook.alu:18:24: the reason" hook return
+check hook_threads_crash 134 "hook is over panic at hook.alu:25:13: the reason" hook crash
+check hook_crashes 139 ": the reason invalid memory access: a null pointer was used" hook crash_in_hook
 
 # An object file next to the program is left alone.
 echo 'int answer(void) { return 42; }' > answer.c
@@ -507,6 +552,17 @@ fn main() {}
 ALU
 "$ALUMINAC" --no-sysroot --emit-llvm addresses.alu -o addresses.ll
 check static_addresses 1 "" grep "global_ctors\|zeroinitializer" addresses.ll
+
+# A compiler fence is not an instruction.
+cat > fences.alu <<'ALU'
+use std::sync::{Ordering, compiler_fence, fence};
+#[export] fn for_compiler() { compiler_fence(Ordering::SeqCst); }
+#[export] fn for_all() { fence(Ordering::SeqCst); }
+fn main() {}
+ALU
+"$ALUMINAC" -O2 --emit-llvm fences.alu -o fences.ll
+check compiler_fence 0 '  fence syncscope("singlethread") seq_cst' grep "fence syncscope" fences.ll
+check fence 0 '  fence seq_cst' grep "fence seq_cst" fences.ll
 
 check packed_compound 1 "" grep -q "i128.*, align 16$" packed.ll
 

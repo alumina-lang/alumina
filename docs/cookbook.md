@@ -740,10 +740,10 @@ use std::thread::spawn;
 let numbers = [1, 2, 3, 4];
 let first = spawn(|&numbers| -> i32 { numbers[0] + numbers[1] });
 let second = spawn(|&numbers| -> i32 { numbers[2] + numbers[3] });
-println!("{}", first.join().unwrap() + second.join().unwrap()); // 10
+println!("{}", first.join() + second.join()); // 10
 ```
 
-`join` waits for the thread, and has what its function returned, or an error if it panicked. The variables that a thread uses have to be there until then.
+`join` waits for the thread, and has what its function returned. The variables that a thread uses have to be there until then. A panic in a thread ends the whole program, as one in `main` does.
 
 ## Change something from several threads
 
@@ -770,7 +770,7 @@ for i in 0..4 {
     }));
 }
 for thread in threads.iter_mut() {
-    thread.join().unwrap();
+    thread.join();
 }
 println!("{} {}", done.load(Ordering::Relaxed), results.len()); // 4 4
 ```
@@ -790,7 +790,7 @@ let sender = spawn(|&channel| {
     }
     channel.close();
 });
-defer sender.join().unwrap();
+defer sender.join();
 
 for value in channel {
     println!("{}", value); // 1

@@ -45,6 +45,9 @@ mod atomic_internal {
         #[inline(always)] fn raw_fence(o: libc::c_int) {
             intrinsics::codegen_func::<void>("__atomic_thread_fence", o)
         }
+        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
+            intrinsics::codegen_func::<void>("__atomic_signal_fence", o)
+        }
     }
 
     #[cfg(not(boot))]
@@ -69,6 +72,9 @@ mod atomic_internal {
         #[inline(always)] fn raw_fetch_xor<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_xor::<T>(p, v, o) }
         #[inline(always)] fn raw_fence(o: libc::c_int) {
             intrinsics::atomic_fence(o)
+        }
+        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
+            intrinsics::atomic_compiler_fence(o)
         }
     }
 }
@@ -402,10 +408,12 @@ fn fence(ordering: Ordering) {
 ///
 /// This prevents the compiler from reordering memory accesses according to the
 /// memory access ordering, but does not prevent hardware reordering.
+///
+/// It is enough between a thread and a signal handler that runs in it. Between threads, use [fence].
 #[inline(ir)]
 fn compiler_fence(ordering: Ordering) {
     if !runtime::in_const_context() {
-        atomic_internal::raw_fence(ordering as libc::c_int)
+        atomic_internal::raw_compiler_fence(ordering as libc::c_int)
     }
 }
 
@@ -415,13 +423,16 @@ fn compiler_fence(ordering: Ordering) {
 /// or allow other hyperthreads to run.
 ///
 /// ## Example
-/// ```no_run
+/// ```
 /// use std::sync::{Atomic, Ordering, spin_loop};
 ///
-/// let flag = Atomic::new(false);
-/// while !flag.exchange(true, Ordering::Acquire) {
+/// // A lock that nobody holds
+/// let is_locked = Atomic::new(false);
+/// while is_locked.exchange(true, Ordering::Acquire) {
 ///     spin_loop();
 /// }
+/// // ...
+/// is_locked.store(false, Ordering::Release);
 /// ```
 #[inline(ir)]
 fn spin_loop() {
@@ -487,8 +498,8 @@ fn with_lock<L: Lockable<L>, T, F: Fn() -> T>(lock: &mut L, f: F) -> T {
 /// let t1 = spawn(|=sync_print| { sync_print("hello world 1") });
 /// let t2 = spawn(|=sync_print| { sync_print("hello world 2") });
 ///
-/// t1.join().unwrap();
-/// t2.join().unwrap();
+/// t1.join();
+/// t2.join();
 /// ```
 struct Mutex {
     inner: libc::pthread_mutex_t
@@ -607,7 +618,12 @@ impl RwLock {
 ///
 /// This is a standard pthread condition variable.
 struct CondVar {
-    inner: libc::pthread_cond_t
+    inner: libc::pthread_cond_t,
+
+    // The clock for timeouts can only be set at run time, which the first thread that waits does. (On macOS
+    // there is a function that takes a duration instead.)
+    #[cfg(not(target_os = "macos"))]
+    _is_initialized: Atomic<bool>
 }
 
 impl CondVar {
@@ -617,8 +633,51 @@ impl CondVar {
     fn new() -> CondVar {
         thread::internal::ensure_threading!();
 
-        CondVar {
-            inner: libc::PTHREAD_COND_INITIALIZER
+        #[cfg(target_os = "macos")]
+        {
+            CondVar { inner: libc::PTHREAD_COND_INITIALIZER }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            CondVar { inner: libc::PTHREAD_COND_INITIALIZER, _is_initialized: Atomic::new(false) }
+        }
+    }
+
+    /// Whether any thread has waited yet: if not, there is none to notify.
+    ///
+    /// (If a thread waits for something that another one changed with the mutex locked, before notifying it,
+    /// then either the former has initialized this with the mutex locked before that, or it sees the change.)
+    #[inline]
+    fn _is_used(self: &CondVar) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self._is_initialized.load(Ordering::Acquire)
+        }
+    }
+
+    /// To be called before waiting. (All that wait at a time have the same mutex locked, so only one does
+    /// this.)
+    #[inline]
+    fn _initialize(self: &mut CondVar) {
+        #[cfg(not(target_os = "macos"))]
+        if !self._is_initialized.load(Ordering::Acquire) {
+            let attr: libc::pthread_condattr_t;
+            let ret = libc::pthread_condattr_init(&attr);
+            if ret == 0 {
+                ret = libc::pthread_condattr_setclock(&attr, libc::CLOCK_MONOTONIC);
+            }
+            if ret == 0 {
+                ret = libc::pthread_cond_init(&self.inner, &attr);
+            }
+            if ret != 0 {
+                panic!("pthread_cond_init failed: {}", Error::from_errno_custom(ret));
+            }
+            libc::pthread_condattr_destroy(&attr);
+            self._is_initialized.store(true, Ordering::Release);
         }
     }
 
@@ -626,6 +685,7 @@ impl CondVar {
     ///
     /// May return spuriously.
     fn wait(self: &mut CondVar, mutex: &mut Mutex) {
+        self._initialize();
         let ret = libc::pthread_cond_wait(&self.inner, &mutex.inner);
         if ret != 0 {
             panic!("pthread_cond_wait failed: {}", Error::from_errno_custom(ret));
@@ -637,26 +697,36 @@ impl CondVar {
     /// Returns `true` if the condition variable was signaled, `false` otherwise. However, since the
     /// condition variable can wake up spuriously, it is not guaranteed that the condition is actually
     /// satisfied.
+    ///
+    /// Setting the system's clock does not change how long this waits.
     fn wait_timeout(self: &mut CondVar, mutex: &mut Mutex, timeout: time::Duration) -> bool {
         if timeout.is_negative() {
             return false;
         }
 
-        // We use the wall time here, not the monotonic time that's used for time::Instant
-        let cur_time: libc::timeval;
-        assert!(libc::gettimeofday(&cur_time, null) == 0);
+        self._initialize();
 
         let timespec = libc::timespec {
-            tv_sec: util::cast(cur_time.tv_sec) + util::cast(timeout.secs),
-            tv_nsec: util::cast(cur_time.tv_usec) * 1000 + util::cast(timeout.nanos)
+            // (68 years, so that nothing overflows.)
+            tv_sec: util::cast(cmp::min(timeout.secs, i32::max_value() as i64)),
+            tv_nsec: util::cast(timeout.nanos)
         };
 
-        if timespec.tv_nsec >= util::cast(time::NANOS_PER_SEC) {
-            timespec.tv_sec += 1;
-            timespec.tv_nsec -= util::cast(time::NANOS_PER_SEC);
-        }
+        #[cfg(target_os = "macos")]
+        let ret = libc::pthread_cond_timedwait_relative_np(&self.inner, &mutex.inner, &timespec);
+        #[cfg(not(target_os = "macos"))]
+        let ret = {
+            let now: libc::timespec;
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &now);
+            timespec.tv_sec += now.tv_sec;
+            timespec.tv_nsec += now.tv_nsec;
+            if timespec.tv_nsec >= util::cast(time::NANOS_PER_SEC) {
+                timespec.tv_sec += 1;
+                timespec.tv_nsec -= util::cast(time::NANOS_PER_SEC);
+            }
+            libc::pthread_cond_timedwait(&self.inner, &mutex.inner, &timespec)
+        };
 
-        let ret = libc::pthread_cond_timedwait(&self.inner, &mutex.inner, &timespec);
         switch ret {
             0 => true,
             libc::ETIMEDOUT => false,
@@ -666,6 +736,9 @@ impl CondVar {
 
     /// Signals a condition variable, waking up one waiting thread.
     fn notify_one(self: &mut CondVar) {
+        if !self._is_used() {
+            return;
+        }
         let ret = libc::pthread_cond_signal(&self.inner);
         if ret != 0 {
             panic!("pthread_cond_signal failed: {}", Error::from_errno_custom(ret));
@@ -674,6 +747,9 @@ impl CondVar {
 
     /// Signals a condition variable, waking up all waiting threads.
     fn notify_all(self: &mut CondVar) {
+        if !self._is_used() {
+            return;
+        }
         let ret = libc::pthread_cond_broadcast(&self.inner);
         if ret != 0 {
             panic!("pthread_cond_broadcast failed: {}", Error::from_errno_custom(ret));
@@ -719,7 +795,7 @@ impl Once {
     /// even if another thread is the one doing it.
     ///
     /// The closure must not call `call_once` on the same object. It must not panic
-    /// either: if the panic is caught (e.g. by [std::thread::spawn]), later calls on
+    /// either: if the panic is caught (with [std::panicking::catch_panic]), later calls on
     /// the same object never return.
     fn call_once<F: Fn()>(self: &mut Once, f: F) {
         if self.is_completed() {
@@ -762,8 +838,8 @@ impl Once {
 /// let t1 = spawn(|=sync_print| { sync_print("hello world 1") });
 /// let t2 = spawn(|=sync_print| { sync_print("hello world 2") });
 ///
-/// t1.join().unwrap();
-/// t2.join().unwrap();
+/// t1.join();
+/// t2.join();
 /// ```
 struct Spinlock {
     inner: Atomic<bool>
@@ -843,7 +919,7 @@ impl Spinlock {
 /// ev.wait();
 /// assert_eq!(text, "Hello, world!");
 ///
-/// t.join().unwrap();
+/// t.join();
 /// ```
 struct Event {
     state: Atomic<usize>
@@ -962,7 +1038,7 @@ impl Event {
 /// let value = one_shot.recv();
 /// assert_eq!(value, 42);
 ///
-/// t.join().unwrap();
+/// t.join();
 /// ```
 struct Oneshot<T> {
     _event: Event,
@@ -1153,7 +1229,7 @@ mod tests {
         a.lock();
         thread::spawn(|&a| {
             assert_eq!(a.try_lock(), false);
-        }).join().unwrap();
+        }).join();
         a.unlock();
         assert_eq!(a.try_lock(), true);
         a.unlock();
@@ -1168,14 +1244,14 @@ mod tests {
             assert_eq!(a.try_write_lock(), false);
             assert_eq!(a.try_read_lock(), true);
             a.unlock();
-        }).join().unwrap();
+        }).join();
         a.unlock();
 
         a.write_lock();
         thread::spawn(|&a| {
             assert_eq!(a.try_read_lock(), false);
             assert_eq!(a.try_write_lock(), false);
-        }).join().unwrap();
+        }).join();
         a.unlock();
     }
 
@@ -1217,8 +1293,40 @@ mod tests {
 
         assert_eq!(mutex.try_lock(), false);
 
-        t.join().unwrap();
+        t.join();
         assert_eq!(counter, 1);
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_condvar_timeout() {
+        use time::Instant;
+
+        // (It can be in a constant.)
+        static CONDVAR: CondVar = CondVar::new();
+        let mutex = Mutex::new();
+        // Nobody waits.
+        CONDVAR.notify_one();
+        CONDVAR.notify_all();
+
+        mutex.lock();
+        let start = Instant::now();
+        while CONDVAR.wait_timeout(&mutex, Duration::from_millis(30)) {}
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert!(!CONDVAR.wait_timeout(&mutex, Duration::from_secs(-1)));
+
+        let is_done = false;
+        let t = thread::spawn(|&mutex, &is_done| {
+            mutex.lock();
+            is_done = true;
+            mutex.unlock();
+            CONDVAR.notify_one();
+        });
+        while !is_done {
+            assert!(CONDVAR.wait_timeout(&mutex, Duration::from_secs(i64::max_value())));
+        }
+        mutex.unlock();
+        t.join();
     }
 
     #[cfg(threading)]
@@ -1252,7 +1360,7 @@ mod tests {
         assert_eq!(ev1.is_set(), false);
         assert_eq!(ev2.is_set(), true);
 
-        t1.join().unwrap();
+        t1.join();
     }
 
     #[cfg(threading)]
@@ -1304,8 +1412,8 @@ mod tests {
         }
 
         chan.send(42);
-        assert_eq!(t1.join().unwrap(), 43);
-        assert_eq!(t2.join().unwrap(), 44);
+        assert_eq!(t1.join(), 43);
+        assert_eq!(t2.join(), 44);
     }
 
     #[cfg(threading)]
@@ -1330,7 +1438,7 @@ mod tests {
         }
         for t in threads {
             // Nobody returns before it is done.
-            assert_eq!(t.join().unwrap(), 1);
+            assert_eq!(t.join(), 1);
         }
         assert!(once.is_completed());
         assert_eq!(calls, 1);

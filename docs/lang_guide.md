@@ -788,7 +788,7 @@ fn main() {
         FOO = 2;
     });
 
-    t.join().unwrap();
+    t.join();
     println!("{}", FOO); // 0
 }
 ```
