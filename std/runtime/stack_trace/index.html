@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>std::runtime::stack_trace - Alumina Docs</title>
-<meta name="description" content="Backtraces with the names of functions, and messages for invalid memory accesses">
+<meta name="description" content="Stack traces with function names, and error messages for invalid memory accesses">
 <link rel="canonical" href="https://docs.alumina-lang.net/std/runtime/stack_trace/">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/static/styles.css">
@@ -72,17 +72,19 @@
 <main id="main-content">
 <div class="main-title"><h1>Module <a class="breadcrumbs" href="/std/">std</a>::<a class="breadcrumbs" href="/std/runtime/">runtime</a>::<a class="breadcrumbs" href="/std/runtime/stack_trace/">stack_trace</a></h1>
 </div>
-<p>Backtraces with the names of functions, and messages for invalid memory accesses</p>
-<p>This is for debug builds (without <code class="language-alumina">--cfg no_backtrace</code>), and does not need any other library,
-nor debug information: the names are those in the symbol table of the program. The stack is
-walked by the frame pointers, which <code class="language-alumina">aluminac --debug</code> keeps. If there are none, as in C code
-that is compiled without, the backtrace only gets shorter. (With <code class="language-alumina">--cfg libbacktrace</code>, those of
-panics have files and lines.)</p>
+<p>Stack traces with function names, and error messages for invalid memory accesses</p>
+<p>This module is used in debug builds, unless they are compiled with <code class="language-alumina">--cfg no_backtrace</code>. It does not
+require any libraries or debug information, as function names are read from the symbol table of the
+program. The stack is unwound using frame pointers, which <code class="language-alumina">aluminac --debug</code> preserves. The stack
+trace can be incomplete if it contains functions compiled without frame pointers, such as those in C
+libraries.</p>
+<p>With <code class="language-alumina">--cfg libbacktrace</code>, the <code class="language-alumina">libbacktrace</code> library is used for panics instead, which also provides
+file names and line numbers.</p>
 <h2 id="Struct">Structs</h2>
 <div class="item-short-table">
 <div class="row" id="item.Frame">
 <div class="cell-name"><a href="/std/runtime/stack_trace/Frame.html">Frame</a></div>
-<div class="cell-doc">What every function starts with: a link to that of its caller, and the address to return to.</div>
+<div class="cell-doc">Frame record, with a pointer to the frame record of the caller, and the return address</div>
 </div>
 <div class="row" id="item.StackBounds">
 <div class="cell-name"><a href="/std/runtime/stack_trace/StackBounds.html">StackBounds</a></div>
@@ -91,7 +93,7 @@ panics have files and lines.)</p>
 <div class="row" id="item.Symbols">
 <div class="cell-name"><span class="badge">#[cfg(not(target_os = &quot;macos&quot;))]</span>
 <a href="/std/runtime/stack_trace/Symbols.html">Symbols</a></div>
-<div class="cell-doc">The symbols of the program, from its file.</div>
+<div class="cell-doc">Symbol table of the program, read from the executable file</div>
 </div>
 <div class="row" id="item.Symbols.1">
 <div class="cell-name"><span class="badge">#[cfg(target_os = &quot;macos&quot;)]</span>
@@ -104,37 +106,36 @@ panics have files and lines.)</p>
 <li>
 <div class="signature" id="item.dynamic_symbol">
 <h4><span class="keyword">fn</span> <span class="identifier-function">dynamic_symbol</span>(address: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>) -&gt; <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;&amp;[<a href="/std/builtins/u8.html"><span class="identifier-type">u8</span></a>]&gt;</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L188-L195">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L194-L201">source</a></div>
 </div>
 <div class="item-doc">
-<p>The name of a function according to the dynamic linker. (On macOS it knows all of them, on Linux
-those of shared libraries.)</p>
+<p>Returns the name of the function that contains <code class="language-alumina">address</code>, as determined by the dynamic linker. This
+finds all functions on macOS, but only those in shared libraries on Linux.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.write_name">
 <h4><span class="keyword">fn</span> <span class="identifier-function">write_name</span>&lt;F&gt;(f: &amp;<span class="keyword">mut</span> F, name: &amp;[<a href="/std/builtins/u8.html"><span class="identifier-type">u8</span></a>]) -&gt; <a href="/std/fmt/#item.Result"><span class="identifier-type">Result</span></a><span class="protocol-bound">F: <a href="/std/fmt/Formatter.html"><span class="identifier-type">Formatter</span></a>&lt;F&gt;</span>
 </h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L198-L235">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L204-L241">source</a></div>
 </div>
 <div class="item-doc">
-<p>Writes the path of a function (<code class="language-alumina"><span class="token namespace">std</span>::<span class="token namespace">fmt</span>::write</code>) that has the symbol <code class="language-alumina">name</code>.</p>
+<p>Writes the path of the function with the mangled name <code class="language-alumina">name</code>, e.g. <code class="language-alumina"><span class="token namespace">std</span>::<span class="token namespace">fmt</span>::write</code>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.print">
 <h4><span class="keyword">fn</span> <span class="identifier-function">print</span>(formatter: &amp;<span class="keyword">mut</span> <a href="/std/panicking/internal/PanicFormatter.html"><span class="identifier-type">PanicFormatter</span></a>, address: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>, frame: &amp;<a href="/std/runtime/stack_trace/Frame.html"><span class="identifier-type">Frame</span></a>) -&gt; <a href="/std/fmt/#item.Result"><span class="identifier-type">Result</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L239-L295">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L244-L300">source</a></div>
 </div>
 <div class="item-doc">
-<p>Prints the function that <code class="language-alumina">address</code> is in and those that called it, from the innermost one.
-<code class="language-alumina">frame</code> is where that function's frame is.</p>
+<p>Prints the stack trace, starting with the function that contains <code class="language-alumina">address</code>, whose frame is <code class="language-alumina">frame</code>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.print_line">
 <h4><span class="keyword">fn</span> <span class="identifier-function">print_line</span>(formatter: &amp;<span class="keyword">mut</span> <a href="/std/panicking/internal/PanicFormatter.html"><span class="identifier-type">PanicFormatter</span></a>, name: <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;&amp;[<a href="/std/builtins/u8.html"><span class="identifier-type">u8</span></a>]&gt;, times: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>) -&gt; <a href="/std/result/Result.html"><span class="identifier-type">Result</span></a>&lt;<a href="/std/builtins/bool.html"><span class="identifier-type">bool</span></a>, <a href="/std/fmt/Error.html"><span class="identifier-type">Error</span></a>&gt;</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L297-L314">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L302-L319">source</a></div>
 </div>
 <div class="item-doc">
 </div>
@@ -142,43 +143,45 @@ those of shared libraries.)</p>
 <li>
 <div class="signature" id="item.current_frame">
 <h4><span class="keyword">fn</span> <span class="identifier-function">current_frame</span>() -&gt; &amp;<a href="/std/runtime/stack_trace/Frame.html"><span class="identifier-type">Frame</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L317-L327">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L322-L332">source</a></div>
 </div>
 <div class="item-doc">
-<p>Where the frame of the function that calls this is.</p>
+<p>Returns the frame of the calling function.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.print_current">
 <h4><span class="keyword">fn</span> <span class="identifier-function">print_current</span>(formatter: &amp;<span class="keyword">mut</span> <a href="/std/panicking/internal/PanicFormatter.html"><span class="identifier-type">PanicFormatter</span></a>) -&gt; <a href="/std/fmt/#item.Result"><span class="identifier-type">Result</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L330-L341">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L335-L346">source</a></div>
 </div>
 <div class="item-doc">
-<p>Prints the functions that called the one that this is called from.</p>
+<p>Prints the stack trace of the calling function, starting with its caller.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.registers">
 <h4><span class="keyword">fn</span> <span class="identifier-function">registers</span>(context: &amp;<a href="/std/builtins/void.html"><span class="identifier-type">void</span></a>) -&gt; (<a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>, &amp;<a href="/std/runtime/stack_trace/Frame.html"><span class="identifier-type">Frame</span></a>, <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>)</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L344-L376">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L350-L382">source</a></div>
 </div>
 <div class="item-doc">
-<p>The address of the instruction, the frame, and the stack pointer, when a signal arrived.</p>
+<p>Returns the instruction address, the frame, and the stack pointer at the time when a signal was
+received.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.on_invalid_access">
 <h4><span class="keyword">fn</span> <span class="identifier-function">on_invalid_access</span>(signal: <a href="/libc/bindings/#item.c_int"><span class="identifier-type">c_int</span></a>, info: &amp;<a href="/libc/bindings/siginfo_t.html"><span class="identifier-type">siginfo_t</span></a>, context: &amp;<a href="/std/builtins/void.html"><span class="identifier-type">void</span></a>)</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L379-L414">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L386-L421">source</a></div>
 </div>
 <div class="item-doc">
-<p>Says why the program ends, and ends it by the same signal, which has its default effect by then.</p>
+<p>Signal handler that reports an invalid memory access and terminates the process with the default
+action of the signal.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.print_invalid_access">
 <h4><span class="keyword">fn</span> <span class="identifier-function">print_invalid_access</span>(formatter: &amp;<span class="keyword">mut</span> <a href="/std/panicking/internal/PanicFormatter.html"><span class="identifier-type">PanicFormatter</span></a>, info: &amp;<a href="/libc/bindings/siginfo_t.html"><span class="identifier-type">siginfo_t</span></a>, context: &amp;<a href="/std/builtins/void.html"><span class="identifier-type">void</span></a>) -&gt; <a href="/std/fmt/#item.Result"><span class="identifier-type">Result</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L416-L444">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L423-L451">source</a></div>
 </div>
 <div class="item-doc">
 </div>
@@ -186,53 +189,55 @@ those of shared libraries.)</p>
 <li>
 <div class="signature" id="item.init">
 <h4><span class="keyword">fn</span> <span class="identifier-function">init</span>()</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L447-L452">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L454-L459">source</a></div>
 </div>
 <div class="item-doc">
-<p>To be called at the start of the program.</p>
+<p>Must be called when the program starts.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.init_thread">
 <h4><span class="keyword">fn</span> <span class="identifier-function">init_thread</span>() -&gt; &amp;<span class="keyword">mut</span> <a href="/std/builtins/void.html"><span class="identifier-type">void</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L456-L463">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L463-L470">source</a></div>
 </div>
 <div class="item-doc">
-<p>To be called at the start of each other thread. Returns where its signals are handled, for
-<a class="path-link" href="/std/runtime/stack_trace/#item.end_thread">end_thread</a>.</p>
+<p>Must be called when any thread other than the main thread starts. Returns the alternate signal stack
+of the thread, which must be passed to <a class="path-link" href="/std/runtime/stack_trace/#item.end_thread">end_thread</a>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.init_forked">
 <h4><span class="keyword">fn</span> <span class="identifier-function">init_forked</span>()</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L466-L468">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L474-L476">source</a></div>
 </div>
 <div class="item-doc">
-<p>To be called in a new process, after <code class="language-alumina">fork</code>: not all systems keep the signal stack.</p>
+<p>Must be called in the child process after <code class="language-alumina">fork</code>, because some systems do not preserve the alternate
+signal stack.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.end_thread">
 <h4><span class="keyword">fn</span> <span class="identifier-function">end_thread</span>(signal_stack: &amp;<span class="keyword">mut</span> <a href="/std/builtins/void.html"><span class="identifier-type">void</span></a>)</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L471-L479">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L479-L487">source</a></div>
 </div>
 <div class="item-doc">
-<p>To be called at the end of a thread that <a class="path-link" href="/std/runtime/stack_trace/#item.init_thread">init_thread</a> was called in.</p>
+<p>Must be called before a thread finishes, if <a class="path-link" href="/std/runtime/stack_trace/#item.init_thread">init_thread</a> was called when it started.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.handle_signals_on">
 <h4><span class="keyword">fn</span> <span class="identifier-function">handle_signals_on</span>(stack: &amp;<span class="keyword">mut</span> <a href="/std/builtins/void.html"><span class="identifier-type">void</span></a>) -&gt; <a href="/std/builtins/bool.html"><span class="identifier-type">bool</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L482-L485">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L491-L494">source</a></div>
 </div>
 <div class="item-doc">
-<p>Handle the signals of this thread on another stack (of the size of <code class="language-alumina">SIGNAL_STACK</code>).</p>
+<p>Sets the alternate signal stack of the current thread. The size of <code class="language-alumina">stack</code> must be the size of
+<code class="language-alumina">SIGNAL_STACK</code>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.install_handler">
 <h4><span class="keyword">fn</span> <span class="identifier-function">install_handler</span>()</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L487-L507">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L496-L516">source</a></div>
 </div>
 <div class="item-doc">
 </div>
@@ -243,17 +248,17 @@ those of shared libraries.)</p>
 <li>
 <div class="signature" id="item.MAX_LINES">
 <h4><span class="keyword">const</span> <span class="identifier-constant">MAX_LINES</span>: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a> = <span class="token number">24</span></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L14-L14">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L17-L17">source</a></div>
 </div>
 <div class="item-doc">
-<p>How many lines of a backtrace are printed.</p>
+<p>Maximum number of lines in a stack trace</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.SHT_SYMTAB">
 <h4><span class="badge">#[cfg(not(target_os = &quot;macos&quot;))]</span>
 <span class="keyword">const</span> <span class="identifier-constant">SHT_SYMTAB</span>: <a href="/std/builtins/u32.html"><span class="identifier-type">u32</span></a> = <span class="token number">2</span></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L99-L99">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L105-L105">source</a></div>
 </div>
 <div class="item-doc">
 </div>
@@ -262,7 +267,7 @@ those of shared libraries.)</p>
 <div class="signature" id="item.STT_FUNC">
 <h4><span class="badge">#[cfg(not(target_os = &quot;macos&quot;))]</span>
 <span class="keyword">const</span> <span class="identifier-constant">STT_FUNC</span>: <a href="/std/builtins/u8.html"><span class="identifier-type">u8</span></a> = <span class="token number">2</span></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L100-L100">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L106-L106">source</a></div>
 </div>
 <div class="item-doc">
 </div>
@@ -273,28 +278,29 @@ those of shared libraries.)</p>
 <li>
 <div class="signature" id="item.MAIN_STACK_END">
 <h4><span class="keyword">static</span> <span class="identifier-constant">MAIN_STACK_END</span>: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L17-L17">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L21-L21">source</a></div>
 </div>
 <div class="item-doc">
-<p>The end of the stack of the main thread. (Its size is what <code class="language-alumina">ulimit -s</code> says.)</p>
+<p>Address of the end of the stack of the main thread. The size of the stack is determined by
+<code class="language-alumina">ulimit -s</code>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.THREAD_STACK">
 <h4><span class="keyword">static</span> <span class="identifier-constant">THREAD_STACK</span>: <a href="/std/runtime/stack_trace/StackBounds.html"><span class="identifier-type">StackBounds</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L20-L20">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L24-L24">source</a></div>
 </div>
 <div class="item-doc">
-<p>The stack of this thread, if it is one that was started with <code class="language-alumina"><span class="token namespace">std</span>::thread</code>.</p>
+<p>Stack of the current thread, if it was started with <code class="language-alumina"><span class="token namespace">std</span>::thread</code></p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.SIGNAL_STACK">
 <h4><span class="keyword">static</span> <span class="identifier-constant">SIGNAL_STACK</span>: [<a href="/std/builtins/u8.html"><span class="identifier-type">u8</span></a>; <span class="token number">65536</span>]</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L23-L23">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/runtime/stack_trace.alu#L27-L27">source</a></div>
 </div>
 <div class="item-doc">
-<p>Where signals are handled, as there is no place on a stack that overflowed.</p>
+<p>Alternate signal stack of the main thread, which allows signals to be handled after a stack overflow</p>
 </div>
 </li>
 </ul>

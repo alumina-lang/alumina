@@ -54,7 +54,7 @@
 <div class="item-short-table">
 <div class="row" id="item.PanicInfo">
 <div class="cell-name"><a href="/std/panicking/PanicInfo.html">PanicInfo</a></div>
-<div class="cell-doc">Where a panic occurred and what it said.</div>
+<div class="cell-doc">Location and message of a panic</div>
 </div>
 </div>
 <h2 id="Function">Functions</h2>
@@ -62,28 +62,33 @@
 <li>
 <div class="signature" id="item.set_hook">
 <h4><span class="keyword">fn</span> <span class="identifier-function">set_hook</span>(hook: <span class="keyword">fn</span>(&amp;<a href="/std/panicking/PanicInfo.html"><span class="identifier-type">PanicInfo</span></a>)) -&gt; <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;<span class="keyword">fn</span>(&amp;<a href="/std/panicking/PanicInfo.html"><span class="identifier-type">PanicInfo</span></a>)&gt;</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L117-L119">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L120-L122">source</a></div>
 </div>
 <div class="item-doc">
-<p>Sets a function that is called when the program is about to end because of a panic, in any thread.</p>
-<p>It can write a crash log, for example. The message of the panic is printed after it returns, and then
-the process ends. (If the hook ends it, with <a class="path-link" href="/std/process/#item.exit">exit</a>, the message is not printed.)
-Returns the hook that was set before, if any.</p>
-<p>The hook is called in the thread that panicked, while the others are still running. Nothing was cleaned
-up: a <a class="path-link" href="/std/sync/Mutex.html">Mutex</a> that the thread has locked, for example, is still locked, and waiting for it
-takes forever. If several threads panic, only the first one calls the hook and prints its message. If the
-hook panics too, both messages are printed.</p>
-<p>If another thread panics, uses an invalid address or returns from <code class="language-alumina">main</code> meanwhile, it waits for the hook,
-but not forever, as the hook may be waiting for that thread: after ten seconds, the message is printed
-and the process ends.</p>
-<p>It is not called for panics that are caught with <a class="path-link" href="/std/panicking/#item.catch_panic">catch_panic</a>, nor when the process ends in another
-way, e.g. because of an invalid memory access or a stack overflow.</p>
+<p>Sets the panic hook, a function that is called when a thread panics, before the process is terminated.
+Returns the previous hook, if any.</p>
+<p>The hook can be used to write a crash log, for example. After the hook returns, the panic message is
+printed and the process is aborted. If the hook itself terminates the process, e.g. with
+<a class="path-link" href="/std/process/#item.exit">exit</a>, the message is not printed.</p>
+<p>The hook is not called for panics that are caught with <a class="path-link" href="/std/panicking/#item.catch_panic">catch_panic</a>, or if the process is terminated
+for another reason, such as an invalid memory access or a stack overflow.</p>
+<ul class="markdown">
+<li><b>Locks:</b> the hook is called in the thread that panicked, without unwinding the stack. Any
+<a class="path-link" href="/std/sync/Mutex.html">Mutex</a> that is locked by the thread remains locked, and locking it in the hook is a
+deadlock.</li>
+<li><b>Other threads</b> continue to run while the hook is running. If multiple threads panic, the hook is
+only called for the first panic, and only the message of the first panic is printed.</li>
+<li><b>Nested panics:</b> if the hook panics, both messages are printed.</li>
+<li><b>Timeout:</b> if another thread panics or returns from <code class="language-alumina">main</code> while the hook is running, it waits for
+the hook to finish. In debug builds, the same applies to invalid memory accesses. As the hook may in
+turn be waiting for that thread, the message is printed and the process is aborted after 10 seconds.</li>
+</ul>
 <h3>Example</h3>
 <pre class="with-playground-link"><code class="language-alumina"><span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">fs</span>::{<span class="token class-name">File</span>, <span class="token class-name">Path</span>};
 <span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">panicking</span>::{<span class="token class-name">PanicInfo</span>, set_hook, take_hook};
 
 <span class="token keyword">fn</span> <span class="token function">write_crash_log</span>(info: &amp;<span class="token class-name">PanicInfo</span>) {
-    <span class="token comment">// (Errors are ignored: there is not much to do about them now.)</span>
+    <span class="token comment">// Errors are ignored, as the process is about to be terminated.</span>
     <span class="token keyword">let</span> _ = <span class="token class-name">File</span>::<span class="token function">create</span>(<span class="token class-name">Path</span>::<span class="token function">new</span>(<span class="token string">&quot;crash.log&quot;</span>))
         .<span class="token function">map</span>(|=info, file: <span class="token class-name">File</span>| {
             <span class="token keyword">let</span> _ = <span class="token namespace">std</span>::<span class="token namespace">fmt</span>::<span class="token macro">writeln</span>!(&amp;file, <span class="token string">&quot;{}&quot;</span>, info);
@@ -93,23 +98,23 @@ way, e.g. because of an invalid memory access or a stack overflow.</p>
 <span class="token macro">assert</span>!(<span class="token function">set_hook</span>(write_crash_log).<span class="token function">is_none</span>());
 <span class="token comment">// ...</span>
 <span class="token macro">assert</span>!(<span class="token function">take_hook</span>().<span class="token function">is_some</span>());
-</code><a class="playground-link" target="_blank" href="https://play.alumina-lang.net/?q=fn%20main%28%29%20%7b%0a%20%20%20%20use%20std%3a%3afs%3a%3a%7bFile%2c%20Path%7d%3b%0a%20%20%20%20use%20std%3a%3apanicking%3a%3a%7bPanicInfo%2c%20set_hook%2c%20take_hook%7d%3b%0a%0a%20%20%20%20fn%20write_crash_log%28info%3a%20%26PanicInfo%29%20%7b%0a%20%20%20%20%20%20%20%20%2f%2f%20%28Errors%20are%20ignored%3a%20there%20is%20not%20much%20to%20do%20about%20them%20now.%29%0a%20%20%20%20%20%20%20%20let%20_%20%3d%20File%3a%3acreate%28Path%3a%3anew%28%22crash.log%22%29%29%0a%20%20%20%20%20%20%20%20%20%20%20%20.map%28%7c%3dinfo%2c%20file%3a%20File%7c%20%7b%0a%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20let%20_%20%3d%20std%3a%3afmt%3a%3awriteln%21%28%26file%2c%20%22%7b%7d%22%2c%20info%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20%7d%29%3b%0a%20%20%20%20%7d%0a%0a%20%20%20%20assert%21%28set_hook%28write_crash_log%29.is_none%28%29%29%3b%0a%20%20%20%20%2f%2f%20...%0a%20%20%20%20assert%21%28take_hook%28%29.is_some%28%29%29%3b%0a%7d%0a">Run this example</a></pre>
+</code><a class="playground-link" target="_blank" href="https://play.alumina-lang.net/?q=fn%20main%28%29%20%7b%0a%20%20%20%20use%20std%3a%3afs%3a%3a%7bFile%2c%20Path%7d%3b%0a%20%20%20%20use%20std%3a%3apanicking%3a%3a%7bPanicInfo%2c%20set_hook%2c%20take_hook%7d%3b%0a%0a%20%20%20%20fn%20write_crash_log%28info%3a%20%26PanicInfo%29%20%7b%0a%20%20%20%20%20%20%20%20%2f%2f%20Errors%20are%20ignored%2c%20as%20the%20process%20is%20about%20to%20be%20terminated.%0a%20%20%20%20%20%20%20%20let%20_%20%3d%20File%3a%3acreate%28Path%3a%3anew%28%22crash.log%22%29%29%0a%20%20%20%20%20%20%20%20%20%20%20%20.map%28%7c%3dinfo%2c%20file%3a%20File%7c%20%7b%0a%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20let%20_%20%3d%20std%3a%3afmt%3a%3awriteln%21%28%26file%2c%20%22%7b%7d%22%2c%20info%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20%7d%29%3b%0a%20%20%20%20%7d%0a%0a%20%20%20%20assert%21%28set_hook%28write_crash_log%29.is_none%28%29%29%3b%0a%20%20%20%20%2f%2f%20...%0a%20%20%20%20assert%21%28take_hook%28%29.is_some%28%29%29%3b%0a%7d%0a">Run this example</a></pre>
 </div>
 </li>
 <li>
 <div class="signature" id="item.take_hook">
 <h4><span class="keyword">fn</span> <span class="identifier-function">take_hook</span>() -&gt; <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;<span class="keyword">fn</span>(&amp;<a href="/std/panicking/PanicInfo.html"><span class="identifier-type">PanicInfo</span></a>)&gt;</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L122-L124">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L125-L127">source</a></div>
 </div>
 <div class="item-doc">
-<p>Removes the function that was set with <a class="path-link" href="/std/panicking/#item.set_hook">set_hook</a>, and returns it.</p>
+<p>Removes the panic hook and returns it, if it was set with <a class="path-link" href="/std/panicking/#item.set_hook">set_hook</a>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.catch_panic">
 <h4><span class="keyword">fn</span> <span class="identifier-function">catch_panic</span>&lt;T, F&gt;(f: F) -&gt; <a href="/std/result/Result.html"><span class="identifier-type">Result</span></a>&lt;T, <a href="/std/panicking/PanicInfo.html"><span class="identifier-type">PanicInfo</span></a>&gt;<span class="protocol-bound">F: <span class="keyword">Fn</span>() -&gt; T</span>
 </h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L181-L206">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/panicking.alu#L184-L209">source</a></div>
 </div>
 <div class="item-doc">
 <p>Catch a panic and return it as a result.</p>
@@ -117,8 +122,8 @@ way, e.g. because of an invalid memory access or a stack overflow.</p>
 completes successfully, or <code class="language-alumina"><span class="token class-name">Result</span>::err</code> if the closure panics.</p>
 <p>This is primarily meant to support unit tests that need to verify that a certain function
 panics under certain conditions.</p>
-<p><code class="language-alumina">catch_panic</code> only affects the panics occurring on the calling thread. Nothing is printed for those
-that it catches.</p>
+<p><code class="language-alumina">catch_panic</code> only affects the panics occurring on the calling thread. No message is printed for
+panics that are caught.</p>
 <h3>Example</h3>
 <pre class="with-playground-link"><code class="language-alumina"><span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">panicking</span>::catch_panic;
 
@@ -128,8 +133,8 @@ that it catches.</p>
 
 <span class="token macro">assert_eq</span>!(result.<span class="token function">unwrap_err</span>().<span class="token function">message</span>(), <span class="token string">&quot;test panic&quot;</span>);
 </code><a class="playground-link" target="_blank" href="https://play.alumina-lang.net/?q=fn%20main%28%29%20%7b%0a%20%20%20%20use%20std%3a%3apanicking%3a%3acatch_panic%3b%0a%0a%20%20%20%20let%20result%20%3d%20catch_panic%28%7c%7c%20%7b%0a%20%20%20%20%20%20%20%20panic%21%28%22test%20panic%22%29%3b%0a%20%20%20%20%7d%29%3b%0a%0a%20%20%20%20assert_eq%21%28result.unwrap_err%28%29.message%28%29%2c%20%22test%20panic%22%29%3b%0a%7d%0a">Run this example</a></pre>
-<p>A panic in a thread ends the whole process. To have it when the thread is joined instead, catch it
-in the thread:</p>
+<p>A panic in a thread terminates the entire process. To handle the panic when the thread is joined
+instead, catch it in the thread:</p>
 <pre class="with-playground-link"><code class="language-alumina"><span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">panicking</span>::{<span class="token class-name">PanicInfo</span>, catch_panic};
 <span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">thread</span>::spawn;
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>std::sync::futex - Alumina Docs</title>
-<meta name="description" content="Sleeping until something in memory changes, which the other primitives are made of.">
+<meta name="description" content="Futex operations, used to implement the blocking synchronization primitives">
 <link rel="canonical" href="https://docs.alumina-lang.net/std/sync/futex/">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/static/styles.css">
@@ -48,13 +48,16 @@
 <main id="main-content">
 <div class="main-title"><h1>Module <a class="breadcrumbs" href="/std/">std</a>::<a class="breadcrumbs" href="/std/sync/">sync</a>::<a class="breadcrumbs" href="/std/sync/futex/">futex</a></h1>
 </div>
-<p>Sleeping until something in memory changes, which the other primitives are made of.</p>
-<p>A thread that waits for a word gives the value that it has seen, and only sleeps if that is still
-there: whoever changes the word and wakes the others afterwards cannot be missed.</p>
-<p>The memory is not accessed when others are woken, so it may be gone by then (e.g. if one of them has
-noticed the change without sleeping). If something else is in its place, that is woken for no reason,
-so whoever waits has to look at the word again.</p>
-<p>This is <code class="language-alumina">futex</code> on Linux, and <code class="language-alumina">os_sync_wait_on_address</code> on macOS, which has it since version 14.4.</p>
+<p>Futex operations, used to implement the blocking synchronization primitives</p>
+<p><a class="path-link" href="/std/sync/futex/#item.wait">wait</a> takes the value that the calling thread has last observed and only blocks if the word still has
+that value. If another thread changes the word first and then calls <a class="path-link" href="/std/sync/futex/#item.wake_one">wake_one</a> or <a class="path-link" href="/std/sync/futex/#item.wake_all">wake_all</a>, the
+wakeup cannot be lost.</p>
+<p><a class="path-link" href="/std/sync/futex/#item.wake_one">wake_one</a> and <a class="path-link" href="/std/sync/futex/#item.wake_all">wake_all</a> only use the address of the word and do not access the memory, so they can
+be called after the word has been deallocated. If the memory has been reused for another futex,
+threads that wait on it can wake up spuriously. The caller of <a class="path-link" href="/std/sync/futex/#item.wait">wait</a> must therefore always check the
+word again.</p>
+<p>This is implemented with <code class="language-alumina">futex</code> on Linux and <code class="language-alumina">os_sync_wait_on_address</code> on macOS, which requires macOS
+14.4 or later.</p>
 <h2 id="Module">Modules</h2>
 <div class="item-short-table">
 <div class="row" id="item.system">
@@ -70,7 +73,8 @@ so whoever waits has to look at the word again.</p>
 <div class="row" id="item.system.2">
 <div class="cell-name"><span class="badge" title="#[cfg(not(any(target_os = &quot;linux&quot;, target_os = &quot;android&quot;, target_os = &quot;macos&quot;)))]">#[cfg(...)]</span>
 <a href="/std/sync/futex/system.2/">system</a></div>
-<div class="cell-doc">Elsewhere (WebAssembly, which has no threads), whoever waits looks at the word every millisecond.</div>
+<div class="cell-doc">Fallback for platforms without futexes (WebAssembly, which has no threads). <code class="language-alumina">wait</code> sleeps for at most
+1 millisecond, so that the caller polls the word.</div>
 </div>
 </div>
 <h2 id="Function">Functions</h2>
@@ -78,38 +82,40 @@ so whoever waits has to look at the word again.</p>
 <li>
 <div class="signature" id="item.deadline">
 <h4><span class="keyword">fn</span> <span class="identifier-function">deadline</span>(timeout: <a href="/std/time/Duration.html"><span class="identifier-type">Duration</span></a>) -&gt; <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;<a href="/std/time/Instant.html"><span class="identifier-type">Instant</span></a>&gt;</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L17-L24">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L21-L28">source</a></div>
 </div>
 <div class="item-doc">
-<p>When a timeout that starts now is over, for <a class="path-link" href="/std/sync/futex/#item.wait">wait</a>.</p>
+<p>Returns the deadline for a timeout that starts now, for use with <a class="path-link" href="/std/sync/futex/#item.wait">wait</a>. Negative timeouts are treated
+as zero.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.wait">
 <h4><span class="keyword">fn</span> <span class="identifier-function">wait</span>(word: &amp;<a href="/std/sync/Atomic.html"><span class="identifier-type">Atomic</span></a>&lt;<a href="/std/builtins/i32.html"><span class="identifier-type">i32</span></a>&gt;, expected: <a href="/std/builtins/i32.html"><span class="identifier-type">i32</span></a>, deadline: <a href="/std/option/Option.html"><span class="identifier-type">Option</span></a>&lt;<a href="/std/time/Instant.html"><span class="identifier-type">Instant</span></a>&gt;) -&gt; <a href="/std/builtins/bool.html"><span class="identifier-type">bool</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L29-L39">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L34-L44">source</a></div>
 </div>
 <div class="item-doc">
-<p>Sleeps if <code class="language-alumina">word</code> is <code class="language-alumina">expected</code>, until another thread calls <a class="path-link" href="/std/sync/futex/#item.wake_one">wake_one</a> or <a class="path-link" href="/std/sync/futex/#item.wake_all">wake_all</a>.</p>
-<p>It can also return for no reason. Returns <code class="language-alumina"><span class="token boolean">false</span></code> if it is because of the deadline.</p>
+<p>Blocks the current thread if <code class="language-alumina">word</code> is equal to <code class="language-alumina">expected</code>, until another thread calls <a class="path-link" href="/std/sync/futex/#item.wake_one">wake_one</a> or
+<a class="path-link" href="/std/sync/futex/#item.wake_all">wake_all</a>.</p>
+<p>Returns <code class="language-alumina"><span class="token boolean">false</span></code> if the deadline has passed, and <code class="language-alumina"><span class="token boolean">true</span></code> otherwise. May return spuriously.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.wake_one">
 <h4><span class="keyword">fn</span> <span class="identifier-function">wake_one</span>(word: &amp;<a href="/std/sync/Atomic.html"><span class="identifier-type">Atomic</span></a>&lt;<a href="/std/builtins/i32.html"><span class="identifier-type">i32</span></a>&gt;)</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L42-L44">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L47-L49">source</a></div>
 </div>
 <div class="item-doc">
-<p>Wakes one of the threads that <a class="path-link" href="/std/sync/futex/#item.wait">wait</a> for <code class="language-alumina">word</code>, if there are any.</p>
+<p>Wakes up one thread that is blocked in <a class="path-link" href="/std/sync/futex/#item.wait">wait</a> on <code class="language-alumina">word</code>, if there is any.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.wake_all">
 <h4><span class="keyword">fn</span> <span class="identifier-function">wake_all</span>(word: &amp;<a href="/std/sync/Atomic.html"><span class="identifier-type">Atomic</span></a>&lt;<a href="/std/builtins/i32.html"><span class="identifier-type">i32</span></a>&gt;)</h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L47-L49">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/futex.alu#L52-L54">source</a></div>
 </div>
 <div class="item-doc">
-<p>Wakes all threads that <a class="path-link" href="/std/sync/futex/#item.wait">wait</a> for <code class="language-alumina">word</code>.</p>
+<p>Wakes up all threads that are blocked in <a class="path-link" href="/std/sync/futex/#item.wait">wait</a> on <code class="language-alumina">word</code>.</p>
 </div>
 </li>
 </ul>

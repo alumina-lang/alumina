@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>std::sync::Barrier - Alumina Docs</title>
-<meta name="description" content="A point that a number of threads have to reach before any of them goes on.">
+<meta name="description" content="A barrier, which blocks threads until a given number of them have reached the same point.">
 <link rel="canonical" href="https://docs.alumina-lang.net/std/sync/counting/Barrier.html">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/static/styles.css">
@@ -43,11 +43,11 @@
 </div>
 <div class="signature" data-nosnippet>
 <h3><span class="keyword">struct</span> <span class="identifier-type">Barrier</span> { ... }</h3>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L257-L261">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L268-L272">source</a></div>
 </div>
-<p>A point that a number of threads have to reach before any of them goes on.</p>
-<p>Afterwards, it can be used again, for the next time that they meet. It has to be there until all of
-them have returned from <a class="path-link" href="/std/sync/counting/Barrier.html#item.wait">wait</a>.</p>
+<p>A barrier, which blocks threads until a given number of them have reached the same point.</p>
+<p>A barrier can be reused after all threads have been released. It must remain valid until all threads
+have returned from <a class="path-link" href="/std/sync/counting/Barrier.html#item.wait">wait</a>.</p>
 <h3 id="example">Example</h3>
 <pre class="with-playground-link"><code class="language-alumina"><span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">sync</span>::{<span class="token class-name">Atomic</span>, <span class="token class-name">Barrier</span>, <span class="token class-name">Ordering</span>};
 <span class="token keyword">use</span> <span class="token namespace">std</span>::<span class="token namespace">thread</span>::{<span class="token class-name">JoinHandle</span>, spawn};
@@ -60,7 +60,7 @@ them have returned from <a class="path-link" href="/std/sync/counting/Barrier.ht
     threads[i] = <span class="token function">spawn</span>(|&amp;barrier, &amp;ready| {
         ready.<span class="token function">fetch_add</span>(<span class="token number">1</span>, <span class="token class-name">Ordering</span>::<span class="token class-name">Relaxed</span>);
         barrier.<span class="token function">wait</span>();
-        <span class="token comment">// All of them are</span>
+        <span class="token comment">// All threads have incremented the counter</span>
         <span class="token macro">assert_eq</span>!(ready.<span class="token function">load</span>(<span class="token class-name">Ordering</span>::<span class="token class-name">Relaxed</span>), <span class="token number">3</span>);
     });
 }
@@ -68,27 +68,28 @@ them have returned from <a class="path-link" href="/std/sync/counting/Barrier.ht
 <span class="token control-keyword">for</span> thread <span class="token control-keyword">in</span> threads {
     thread.<span class="token function">join</span>();
 }
-</code><a class="playground-link" target="_blank" href="https://play.alumina-lang.net/?q=fn%20main%28%29%20%7b%0a%20%20%20%20use%20std%3a%3async%3a%3a%7bAtomic%2c%20Barrier%2c%20Ordering%7d%3b%0a%20%20%20%20use%20std%3a%3athread%3a%3a%7bJoinHandle%2c%20spawn%7d%3b%0a%0a%20%20%20%20let%20barrier%20%3d%20Barrier%3a%3anew%283%29%3b%0a%20%20%20%20let%20ready%3a%20Atomic%3ci32%3e%20%3d%20Atomic%3a%3anew%280%29%3b%0a%0a%20%20%20%20let%20threads%3a%20%5bJoinHandle%3c%28%29%3e%3b%203%5d%3b%0a%20%20%20%20for%20i%20in%200usize..3%20%7b%0a%20%20%20%20%20%20%20%20threads%5bi%5d%20%3d%20spawn%28%7c%26barrier%2c%20%26ready%7c%20%7b%0a%20%20%20%20%20%20%20%20%20%20%20%20ready.fetch_add%281%2c%20Ordering%3a%3aRelaxed%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20barrier.wait%28%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20%2f%2f%20All%20of%20them%20are%0a%20%20%20%20%20%20%20%20%20%20%20%20assert_eq%21%28ready.load%28Ordering%3a%3aRelaxed%29%2c%203%29%3b%0a%20%20%20%20%20%20%20%20%7d%29%3b%0a%20%20%20%20%7d%0a%0a%20%20%20%20for%20thread%20in%20threads%20%7b%0a%20%20%20%20%20%20%20%20thread.join%28%29%3b%0a%20%20%20%20%7d%0a%7d%0a">Run this example</a></pre>
+</code><a class="playground-link" target="_blank" href="https://play.alumina-lang.net/?q=fn%20main%28%29%20%7b%0a%20%20%20%20use%20std%3a%3async%3a%3a%7bAtomic%2c%20Barrier%2c%20Ordering%7d%3b%0a%20%20%20%20use%20std%3a%3athread%3a%3a%7bJoinHandle%2c%20spawn%7d%3b%0a%0a%20%20%20%20let%20barrier%20%3d%20Barrier%3a%3anew%283%29%3b%0a%20%20%20%20let%20ready%3a%20Atomic%3ci32%3e%20%3d%20Atomic%3a%3anew%280%29%3b%0a%0a%20%20%20%20let%20threads%3a%20%5bJoinHandle%3c%28%29%3e%3b%203%5d%3b%0a%20%20%20%20for%20i%20in%200usize..3%20%7b%0a%20%20%20%20%20%20%20%20threads%5bi%5d%20%3d%20spawn%28%7c%26barrier%2c%20%26ready%7c%20%7b%0a%20%20%20%20%20%20%20%20%20%20%20%20ready.fetch_add%281%2c%20Ordering%3a%3aRelaxed%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20barrier.wait%28%29%3b%0a%20%20%20%20%20%20%20%20%20%20%20%20%2f%2f%20All%20threads%20have%20incremented%20the%20counter%0a%20%20%20%20%20%20%20%20%20%20%20%20assert_eq%21%28ready.load%28Ordering%3a%3aRelaxed%29%2c%203%29%3b%0a%20%20%20%20%20%20%20%20%7d%29%3b%0a%20%20%20%20%7d%0a%0a%20%20%20%20for%20thread%20in%20threads%20%7b%0a%20%20%20%20%20%20%20%20thread.join%28%29%3b%0a%20%20%20%20%7d%0a%7d%0a">Run this example</a></pre>
 <h2 id="Method">Methods</h2>
 <div class="signature impl-header"><h3><span class="keyword">impl</span> <span class="identifier-type">Barrier</span> { ... }</h3></div>
 <ul>
 <li>
 <div class="signature" id="item.new">
 <h4><span class="keyword">fn</span> <span class="identifier-function">new</span>(count: <a href="/std/builtins/usize.html"><span class="identifier-type">usize</span></a>) -&gt; <a href="/std/sync/counting/Barrier.html"><span class="identifier-type">Barrier</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L267-L276">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L280-L289">source</a></div>
 </div>
 <div class="item-doc">
-<p>Creates a barrier for <code class="language-alumina">count</code> threads, at least 1.</p>
+<p>Creates a barrier for <code class="language-alumina">count</code> threads.</p>
+<p>Panics if <code class="language-alumina">count</code> is 0 or greater than <code class="language-alumina"><span class="token keyword">i32</span>::<span class="token function">max_value</span>()</code>.</p>
 </div>
 </li>
 <li>
 <div class="signature" id="item.wait">
 <h4><span class="keyword">fn</span> <span class="identifier-function">wait</span>(self: &amp;<span class="keyword">mut</span> <a href="/std/sync/counting/Barrier.html"><span class="identifier-type">Barrier</span></a>) -&gt; <a href="/std/builtins/bool.html"><span class="identifier-type">bool</span></a></h4>
-<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L281-L307">source</a></div>
+<div class="source-link"><a href="https://github.com/alumina-lang/alumina/blob/master/sysroot/std/sync/counting.alu#L294-L320">source</a></div>
 </div>
 <div class="item-doc">
-<p>Waits until as many threads as the barrier is for have called this.</p>
-<p>Returns <code class="language-alumina"><span class="token boolean">true</span></code> in one of them (the last one), and <code class="language-alumina"><span class="token boolean">false</span></code> in the others.</p>
+<p>Blocks the current thread until <code class="language-alumina">count</code> threads have called this method.</p>
+<p>Returns <code class="language-alumina"><span class="token boolean">true</span></code> in exactly one of the threads, the last one to arrive, and <code class="language-alumina"><span class="token boolean">false</span></code> in the others.</p>
 </div>
 </li>
 </ul>
