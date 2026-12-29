@@ -45,6 +45,9 @@ mod atomic_internal {
         #[inline(always)] fn raw_fence(o: libc::c_int) {
             intrinsics::codegen_func::<void>("__atomic_thread_fence", o)
         }
+        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
+            intrinsics::codegen_func::<void>("__atomic_signal_fence", o)
+        }
     }
 
     #[cfg(not(boot))]
@@ -69,6 +72,9 @@ mod atomic_internal {
         #[inline(always)] fn raw_fetch_xor<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_xor::<T>(p, v, o) }
         #[inline(always)] fn raw_fence(o: libc::c_int) {
             intrinsics::atomic_fence(o)
+        }
+        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
+            intrinsics::atomic_compiler_fence(o)
         }
     }
 }
@@ -402,10 +408,12 @@ fn fence(ordering: Ordering) {
 ///
 /// This prevents the compiler from reordering memory accesses according to the
 /// memory access ordering, but does not prevent hardware reordering.
+///
+/// It is enough between a thread and a signal handler that runs in it. Between threads, use [fence].
 #[inline(ir)]
 fn compiler_fence(ordering: Ordering) {
     if !runtime::in_const_context() {
-        atomic_internal::raw_fence(ordering as libc::c_int)
+        atomic_internal::raw_compiler_fence(ordering as libc::c_int)
     }
 }
 
@@ -415,13 +423,16 @@ fn compiler_fence(ordering: Ordering) {
 /// or allow other hyperthreads to run.
 ///
 /// ## Example
-/// ```no_run
+/// ```
 /// use std::sync::{Atomic, Ordering, spin_loop};
 ///
-/// let flag = Atomic::new(false);
-/// while !flag.exchange(true, Ordering::Acquire) {
+/// // A lock that nobody holds
+/// let is_locked = Atomic::new(false);
+/// while is_locked.exchange(true, Ordering::Acquire) {
 ///     spin_loop();
 /// }
+/// // ...
+/// is_locked.store(false, Ordering::Release);
 /// ```
 #[inline(ir)]
 fn spin_loop() {
@@ -487,8 +498,8 @@ fn with_lock<L: Lockable<L>, T, F: Fn() -> T>(lock: &mut L, f: F) -> T {
 /// let t1 = spawn(|=sync_print| { sync_print("hello world 1") });
 /// let t2 = spawn(|=sync_print| { sync_print("hello world 2") });
 ///
-/// t1.join().unwrap();
-/// t2.join().unwrap();
+/// t1.join();
+/// t2.join();
 /// ```
 struct Mutex {
     inner: libc::pthread_mutex_t
@@ -607,7 +618,12 @@ impl RwLock {
 ///
 /// This is a standard pthread condition variable.
 struct CondVar {
-    inner: libc::pthread_cond_t
+    inner: libc::pthread_cond_t,
+
+    // The clock for timeouts can only be set at run time, which the first thread that waits does. (On macOS
+    // there is a function that takes a duration instead.)
+    #[cfg(not(target_os = "macos"))]
+    _is_initialized: Atomic<bool>
 }
 
 impl CondVar {
@@ -617,8 +633,51 @@ impl CondVar {
     fn new() -> CondVar {
         thread::internal::ensure_threading!();
 
-        CondVar {
-            inner: libc::PTHREAD_COND_INITIALIZER
+        #[cfg(target_os = "macos")]
+        {
+            CondVar { inner: libc::PTHREAD_COND_INITIALIZER }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            CondVar { inner: libc::PTHREAD_COND_INITIALIZER, _is_initialized: Atomic::new(false) }
+        }
+    }
+
+    /// Whether any thread has waited yet: if not, there is none to notify.
+    ///
+    /// (If a thread waits for something that another one changed with the mutex locked, before notifying it,
+    /// then either the former has initialized this with the mutex locked before that, or it sees the change.)
+    #[inline]
+    fn _is_used(self: &CondVar) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self._is_initialized.load(Ordering::Acquire)
+        }
+    }
+
+    /// To be called before waiting. (All that wait at a time have the same mutex locked, so only one does
+    /// this.)
+    #[inline]
+    fn _initialize(self: &mut CondVar) {
+        #[cfg(not(target_os = "macos"))]
+        if !self._is_initialized.load(Ordering::Acquire) {
+            let attr: libc::pthread_condattr_t;
+            let ret = libc::pthread_condattr_init(&attr);
+            if ret == 0 {
+                ret = libc::pthread_condattr_setclock(&attr, libc::CLOCK_MONOTONIC);
+            }
+            if ret == 0 {
+                ret = libc::pthread_cond_init(&self.inner, &attr);
+            }
+            if ret != 0 {
+                panic!("pthread_cond_init failed: {}", Error::from_errno_custom(ret));
+            }
+            libc::pthread_condattr_destroy(&attr);
+            self._is_initialized.store(true, Ordering::Release);
         }
     }
 
@@ -626,6 +685,7 @@ impl CondVar {
     ///
     /// May return spuriously.
     fn wait(self: &mut CondVar, mutex: &mut Mutex) {
+        self._initialize();
         let ret = libc::pthread_cond_wait(&self.inner, &mutex.inner);
         if ret != 0 {
             panic!("pthread_cond_wait failed: {}", Error::from_errno_custom(ret));
@@ -637,26 +697,36 @@ impl CondVar {
     /// Returns `true` if the condition variable was signaled, `false` otherwise. However, since the
     /// condition variable can wake up spuriously, it is not guaranteed that the condition is actually
     /// satisfied.
+    ///
+    /// Setting the system's clock does not change how long this waits.
     fn wait_timeout(self: &mut CondVar, mutex: &mut Mutex, timeout: time::Duration) -> bool {
         if timeout.is_negative() {
             return false;
         }
 
-        // We use the wall time here, not the monotonic time that's used for time::Instant
-        let cur_time: libc::timeval;
-        assert!(libc::gettimeofday(&cur_time, null) == 0);
+        self._initialize();
 
         let timespec = libc::timespec {
-            tv_sec: util::cast(cur_time.tv_sec) + util::cast(timeout.secs),
-            tv_nsec: util::cast(cur_time.tv_usec) * 1000 + util::cast(timeout.nanos)
+            // (68 years, so that nothing overflows.)
+            tv_sec: util::cast(cmp::min(timeout.secs, i32::max_value() as i64)),
+            tv_nsec: util::cast(timeout.nanos)
         };
 
-        if timespec.tv_nsec >= util::cast(time::NANOS_PER_SEC) {
-            timespec.tv_sec += 1;
-            timespec.tv_nsec -= util::cast(time::NANOS_PER_SEC);
-        }
+        #[cfg(target_os = "macos")]
+        let ret = libc::pthread_cond_timedwait_relative_np(&self.inner, &mutex.inner, &timespec);
+        #[cfg(not(target_os = "macos"))]
+        let ret = {
+            let now: libc::timespec;
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &now);
+            timespec.tv_sec += now.tv_sec;
+            timespec.tv_nsec += now.tv_nsec;
+            if timespec.tv_nsec >= util::cast(time::NANOS_PER_SEC) {
+                timespec.tv_sec += 1;
+                timespec.tv_nsec -= util::cast(time::NANOS_PER_SEC);
+            }
+            libc::pthread_cond_timedwait(&self.inner, &mutex.inner, &timespec)
+        };
 
-        let ret = libc::pthread_cond_timedwait(&self.inner, &mutex.inner, &timespec);
         switch ret {
             0 => true,
             libc::ETIMEDOUT => false,
@@ -666,6 +736,9 @@ impl CondVar {
 
     /// Signals a condition variable, waking up one waiting thread.
     fn notify_one(self: &mut CondVar) {
+        if !self._is_used() {
+            return;
+        }
         let ret = libc::pthread_cond_signal(&self.inner);
         if ret != 0 {
             panic!("pthread_cond_signal failed: {}", Error::from_errno_custom(ret));
@@ -674,6 +747,9 @@ impl CondVar {
 
     /// Signals a condition variable, waking up all waiting threads.
     fn notify_all(self: &mut CondVar) {
+        if !self._is_used() {
+            return;
+        }
         let ret = libc::pthread_cond_broadcast(&self.inner);
         if ret != 0 {
             panic!("pthread_cond_broadcast failed: {}", Error::from_errno_custom(ret));
@@ -702,16 +778,17 @@ impl CondVar {
 /// assert!(once.is_completed());
 /// ```
 struct Once {
-    _done: Atomic<bool>,
-    _mutex: Mutex,
+    // (0, i.e. `INCOMPLETE`, is also what a static without a value has.)
+    _state: Atomic<i32>
 }
 
 impl Once {
+    use internal::{INCOMPLETE, RUNNING, RUNNING_WITH_WAITERS, COMPLETE};
+
     /// Creates a new `Once`, for which nothing has been done yet.
     fn new() -> Once {
         Once {
-            _done: Atomic::new(false),
-            _mutex: Mutex::new(),
+            _state: Atomic::new(INCOMPLETE)
         }
     }
 
@@ -719,25 +796,61 @@ impl Once {
     /// even if another thread is the one doing it.
     ///
     /// The closure must not call `call_once` on the same object. It must not panic
-    /// either: if the panic is caught (e.g. by [std::thread::spawn]), later calls on
-    /// the same object never return.
+    /// either: if the panic is caught (with [std::panicking::catch_panic]), later calls on
+    /// the same object never return. In programs without threads, they panic in both cases.
+    #[inline]
     fn call_once<F: Fn()>(self: &mut Once, f: F) {
-        if self.is_completed() {
-            return;
-        }
-
-        self._mutex.lock();
-        defer self._mutex.unlock();
-
-        if !self._done.load(Ordering::Relaxed) {
+        if !self.is_completed() && self._begin() {
             f();
-            self._done.store(true, Ordering::Release);
+            self._complete();
         }
     }
 
     /// Returns `true` if the closure has been called and has returned.
+    #[inline]
     fn is_completed(self: &Once) -> bool {
-        self._done.load(Ordering::Acquire)
+        self._state.load(Ordering::Acquire) == COMPLETE
+    }
+
+    /// Whether this thread is the one to do it. If not, it is done when this returns.
+    #[inline(never)]
+    fn _begin(self: &mut Once) -> bool {
+        let state = self._state.load(Ordering::Acquire);
+        loop {
+            if state == COMPLETE {
+                return false;
+            }
+
+            let next = if state == INCOMPLETE { RUNNING } else { RUNNING_WITH_WAITERS };
+            if state != next {
+                let ret = self._state.compare_exchange(state, next, Ordering::Acquire, Ordering::Acquire);
+                if ret.is_err() {
+                    state = ret.unwrap_err();
+                    continue;
+                }
+                if next == RUNNING {
+                    return true;
+                }
+            }
+
+            #[cfg(not(threading))]
+            {
+                // (This thread is the one that is doing it, and would wait for itself.)
+                panic!("`call_once` was called by its own closure, or after the closure has panicked");
+            }
+            #[cfg(threading)]
+            {
+                futex::wait(&self._state, RUNNING_WITH_WAITERS, Option::none());
+                state = self._state.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn _complete(self: &mut Once) {
+        if self._state.exchange(COMPLETE, Ordering::Release) == RUNNING_WITH_WAITERS {
+            futex::wake_all(&self._state);
+        }
     }
 }
 
@@ -762,8 +875,8 @@ impl Once {
 /// let t1 = spawn(|=sync_print| { sync_print("hello world 1") });
 /// let t2 = spawn(|=sync_print| { sync_print("hello world 2") });
 ///
-/// t1.join().unwrap();
-/// t2.join().unwrap();
+/// t1.join();
+/// t2.join();
 /// ```
 struct Spinlock {
     inner: Atomic<bool>
@@ -843,48 +956,54 @@ impl Spinlock {
 /// ev.wait();
 /// assert_eq!(text, "Hello, world!");
 ///
-/// t.join().unwrap();
+/// t.join();
 /// ```
 struct Event {
-    state: Atomic<usize>
+    // Whether it is set, whether there may be threads that sleep, and how many times it has been set. With
+    // the last one, a thread knows that it has been even if it was reset before the thread woke up.
+    _state: Atomic<i32>
 }
 
 impl Event {
-    use internal::{EventWaiter, EVENT_SET, EVENT_RESET};
+    use internal::{EVENT_SET, EVENT_HAS_WAITERS, EVENT_COUNT_ONE};
 
     /// Create a new event in an unset state
     fn new() -> Event {
         Event {
-            state: Atomic::new(EVENT_RESET)
+            _state: Atomic::new(0)
         }
     }
 
     /// Create a new event in a set state
     fn new_set() -> Event {
         Event {
-            state: Atomic::new(EVENT_SET)
+            _state: Atomic::new(EVENT_SET)
         }
     }
 
     /// Signals the event, waking up all threads that are waiting on it.
+    ///
+    /// They return from [wait] even if the event is reset right afterwards.
     fn set(self: &mut Event) {
-        let state = self.state.exchange(EVENT_SET, Ordering::AcqRel);
-        switch state {
-            EVENT_SET, EVENT_RESET => {}
-            _ => {
-                // Wake up some threads
-                let waiter = state as &mut EventWaiter;
-                while waiter != null {
-                    /// As soon as we set the `signaled` flag, the region of
-                    /// memory that waiter points to may be invalidated. So we need
-                    /// to store it first.
-                    let next = waiter.next;
-                    let thread = waiter.thread;
-                    waiter.signaled.store(true, Ordering::Release);
-                    thread.unpark();
-                    waiter = next;
-                }
+        let state = self._state.load(Ordering::Relaxed);
+        loop {
+            // (Also if it is set already, so that who waits for it sees what happened before this call.)
+            let next = if state & EVENT_SET != 0 {
+                state
+            } else {
+                // (After a billion times, the count starts from 0 again.)
+                ((state & ~EVENT_HAS_WAITERS) as u32 + EVENT_COUNT_ONE as u32) as i32 | EVENT_SET
+            };
+            let ret = self._state.compare_exchange_weak(state, next, Ordering::Release, Ordering::Relaxed);
+            if ret.is_ok() {
+                break;
             }
+            state = ret.unwrap_err();
+        }
+
+        // From here on, the event may be gone, if a thread that waited for it has freed it.
+        if state & EVENT_HAS_WAITERS != 0 {
+            futex::wake_all(&self._state);
         }
     }
 
@@ -892,54 +1011,38 @@ impl Event {
     ///
     /// If event is not in set state, this is a no-op.
     fn reset(self: &mut Event) {
-        let _ = self.state.compare_exchange(
-            EVENT_SET,
-            EVENT_RESET,
-            Ordering::Release,
-            Ordering::Relaxed
-        );
+        // (Acquire: who resets it and then looks whether there is something to do has to see what happened
+        // before it was set, as another call of `set` before this one does not wake it.)
+        self._state.fetch_and(~EVENT_SET, Ordering::AcqRel);
     }
 
     /// Checks if the event is signalled.
     fn is_set(self: &Event) -> bool {
-        self.state.load(Ordering::Acquire) == EVENT_SET
+        self._state.load(Ordering::Acquire) & EVENT_SET != 0
     }
 
     /// Waits for the event to be signalled.
     fn wait(self: &mut Event) {
-        let state = self.state.load(Ordering::Acquire);
-        loop {
-            if state == EVENT_SET {
-                return;
+        thread::internal::ensure_threading!();
+
+        let state = self._state.load(Ordering::Acquire);
+        let count = state & ~(EVENT_SET | EVENT_HAS_WAITERS);
+
+        while state & EVENT_SET == 0 && state & ~EVENT_HAS_WAITERS == count {
+            if state & EVENT_HAS_WAITERS == 0 {
+                let ret = self._state.compare_exchange_weak(
+                    state,
+                    state | EVENT_HAS_WAITERS,
+                    Ordering::Acquire,
+                    Ordering::Acquire
+                );
+                if ret.is_err() {
+                    state = ret.unwrap_err();
+                    continue;
+                }
             }
-
-            // This is a clever idea I stole from Rust's Once, a linked-list of nodes
-            // on the stack. Since the threads are sleeping, the address will
-            // remain valid.
-            let waiter = EventWaiter {
-                thread: thread::Thread::current(),
-                signaled: Atomic::new(false),
-                next: state as &mut EventWaiter
-            };
-
-            let maybe_replaced = self.state.compare_exchange_weak(
-                state,
-                &waiter as usize,
-                Ordering::Release,
-                Ordering::Relaxed
-            );
-
-            if maybe_replaced.is_err() {
-                // Someone beat us to the punch
-                state = maybe_replaced.unwrap_err();
-                continue;
-            }
-
-            while !waiter.signaled.load(Ordering::Acquire) {
-                thread::Thread::park();
-            }
-
-            return;
+            futex::wait(&self._state, count | EVENT_HAS_WAITERS, Option::none());
+            state = self._state.load(Ordering::Acquire);
         }
     }
 }
@@ -962,7 +1065,7 @@ impl Event {
 /// let value = one_shot.recv();
 /// assert_eq!(value, 42);
 ///
-/// t.join().unwrap();
+/// t.join();
 /// ```
 struct Oneshot<T> {
     _event: Event,
@@ -1021,15 +1124,14 @@ impl Oneshot<T> {
 
 #[docs(no_index)]
 mod internal {
-    const EVENT_RESET: usize = 0x0;
-    const EVENT_SET: usize = 0x1;
+    const INCOMPLETE: i32 = 0;
+    const RUNNING: i32 = 1;
+    const RUNNING_WITH_WAITERS: i32 = 2;
+    const COMPLETE: i32 = 3;
 
-    #[align(4)]
-    struct EventWaiter {
-        thread: thread::Thread,
-        signaled: Atomic<bool>,
-        next: &mut EventWaiter,
-    }
+    const EVENT_SET: i32 = 1;
+    const EVENT_HAS_WAITERS: i32 = 2;
+    const EVENT_COUNT_ONE: i32 = 4;
 
     // Used only in the const context, extracted as a function so the main atomic operation
     // can be IR-inlined
@@ -1153,7 +1255,7 @@ mod tests {
         a.lock();
         thread::spawn(|&a| {
             assert_eq!(a.try_lock(), false);
-        }).join().unwrap();
+        }).join();
         a.unlock();
         assert_eq!(a.try_lock(), true);
         a.unlock();
@@ -1168,14 +1270,14 @@ mod tests {
             assert_eq!(a.try_write_lock(), false);
             assert_eq!(a.try_read_lock(), true);
             a.unlock();
-        }).join().unwrap();
+        }).join();
         a.unlock();
 
         a.write_lock();
         thread::spawn(|&a| {
             assert_eq!(a.try_read_lock(), false);
             assert_eq!(a.try_write_lock(), false);
-        }).join().unwrap();
+        }).join();
         a.unlock();
     }
 
@@ -1217,8 +1319,40 @@ mod tests {
 
         assert_eq!(mutex.try_lock(), false);
 
-        t.join().unwrap();
+        t.join();
         assert_eq!(counter, 1);
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_condvar_timeout() {
+        use time::Instant;
+
+        // (It can be in a constant.)
+        static CONDVAR: CondVar = CondVar::new();
+        let mutex = Mutex::new();
+        // Nobody waits.
+        CONDVAR.notify_one();
+        CONDVAR.notify_all();
+
+        mutex.lock();
+        let start = Instant::now();
+        while CONDVAR.wait_timeout(&mutex, Duration::from_millis(30)) {}
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert!(!CONDVAR.wait_timeout(&mutex, Duration::from_secs(-1)));
+
+        let is_done = false;
+        let t = thread::spawn(|&mutex, &is_done| {
+            mutex.lock();
+            is_done = true;
+            mutex.unlock();
+            CONDVAR.notify_one();
+        });
+        while !is_done {
+            assert!(CONDVAR.wait_timeout(&mutex, Duration::from_secs(i64::max_value())));
+        }
+        mutex.unlock();
+        t.join();
     }
 
     #[cfg(threading)]
@@ -1252,7 +1386,127 @@ mod tests {
         assert_eq!(ev1.is_set(), false);
         assert_eq!(ev2.is_set(), true);
 
-        t1.join().unwrap();
+        t1.join();
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_event_set_and_reset() {
+        use thread::{JoinHandle, spawn};
+
+        // All that wait are released, also if the event is not set anymore when they wake up.
+        let ev = Event::new();
+        let released_at_once = 0;
+        for _ in 0..20 {
+            let waiting = Atomic::new(3);
+            let threads: [JoinHandle<()>; 3];
+            for i in 0usize..threads.len() {
+                threads[i] = spawn(|&ev, &waiting| {
+                    ev.wait();
+                    waiting.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+
+            // (On a busy system, they may not wait yet, and need another time.)
+            let times = 0;
+            while waiting.load(Ordering::Relaxed) != 0 {
+                thread::sleep(Duration::from_millis(5));
+                ev.set();
+                ev.reset();
+                thread::sleep(Duration::from_millis(5));
+                times += 1;
+            }
+            for t in threads {
+                t.join();
+            }
+            if times == 1 {
+                released_at_once += 1;
+            }
+            assert!(!ev.is_set());
+        }
+        assert!(released_at_once > 0);
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_event_gone_after_wait() {
+        // `set` may still be running when `wait` returns, and the thread that called it when the one that
+        // waited is gone, with the event.
+        for i in 0..5000 {
+            let ev = mem::alloc::<Event>();
+            *ev = Event::new();
+            thread::Builder::new().spawn_detached(|=ev| { ev.set(); }).unwrap();
+            if i % 2 == 0 { thread::yield_thread(); }
+            ev.wait();
+            mem::slice::from_raw(ev as &mut u8, mem::size_of::<Event>()).fill(0xff);
+            mem::free(ev);
+        }
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_event_count_overflow() {
+        for count in [i32::max_value() & ~3, -4] {
+            let ev = Event::new();
+            ev._state.store(count, Ordering::Relaxed);
+            assert!(!ev.is_set());
+
+            let t = thread::spawn(|&ev| { ev.wait(); });
+            thread::sleep(Duration::from_millis(2));
+            ev.set();
+            t.join();
+            assert!(ev.is_set());
+        }
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_event_foreign_thread() {
+        // A thread that Alumina did not create can wait, too.
+        let evs = [Event::new(), Event::new()];
+        let id: libc::pthread_t;
+        libc::pthread_create(
+            &id,
+            null,
+            |arg: &mut void| -> &mut void {
+                let evs = arg as &mut [Event; 2];
+                evs[0].wait();
+                evs[1].set();
+                null
+            },
+            &evs as &mut void
+        );
+        thread::sleep(Duration::from_millis(5));
+        evs[0].set();
+        evs[1].wait();
+        libc::pthread_join(id, null);
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_event_turns() {
+        // What was written before `set` is there after `wait`.
+        const ROUNDS: i32 = 20000;
+
+        let evs = [Event::new(), Event::new()];
+        let value = 0;
+        let t = thread::spawn(|&evs, &value| {
+            for i in 0..ROUNDS {
+                evs[0].wait();
+                evs[0].reset();
+                assert_eq!(value, 2 * i + 1);
+                value += 1;
+                evs[1].set();
+            }
+        });
+        for i in 0..ROUNDS {
+            assert_eq!(value, 2 * i);
+            value += 1;
+            evs[0].set();
+            evs[1].wait();
+            evs[1].reset();
+        }
+        t.join();
     }
 
     #[cfg(threading)]
@@ -1304,8 +1558,8 @@ mod tests {
         }
 
         chan.send(42);
-        assert_eq!(t1.join().unwrap(), 43);
-        assert_eq!(t2.join().unwrap(), 44);
+        assert_eq!(t1.join(), 43);
+        assert_eq!(t2.join(), 44);
     }
 
     #[cfg(threading)]
@@ -1330,10 +1584,34 @@ mod tests {
         }
         for t in threads {
             // Nobody returns before it is done.
-            assert_eq!(t.join().unwrap(), 1);
+            assert_eq!(t.join(), 1);
         }
         assert!(once.is_completed());
         assert_eq!(calls, 1);
+    }
+
+    #[cfg(threading)]
+    #[test]
+    fn test_once_many() {
+        use thread::{JoinHandle, spawn};
+
+        // (All of them run into each other at each one.)
+        const COUNT: usize = 5000;
+        static ONCES: [Once; COUNT];
+        static VALUES: [i32; COUNT];
+
+        let threads: [JoinHandle<()>; 4];
+        for i in 0usize..threads.len() {
+            threads[i] = spawn(|| {
+                for i in 0usize..COUNT {
+                    ONCES[i].call_once(|=i| { VALUES[i] += 1; });
+                    assert_eq!(VALUES[i], 1);
+                }
+            });
+        }
+        for t in threads {
+            t.join();
+        }
     }
 
     #[test]

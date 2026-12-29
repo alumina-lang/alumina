@@ -5,72 +5,6 @@
 use io::Error;
 use sync::{Atomic, Ordering};
 
-/// What went wrong with a thread, see [JoinError].
-enum JoinErrorKind {
-    /// Error occured while performing a thread operation. This can happen e.g. if the thread
-    /// was terminated by a signal or if the resource limit for threads was reached.
-    Os,
-    /// The thread panicked in Alumina code.
-    Panic
-}
-
-impl JoinErrorKind {
-    /// @ cmp::Equatable::equals
-    fn equals(self: &JoinErrorKind, other: &JoinErrorKind) -> bool {
-        *self as i32 == *other as i32
-    }
-
-    mixin cmp::Equatable<JoinErrorKind>;
-}
-
-union _JoinErrorT {
-    os: std::io::Error,
-    panic: std::panicking::PanicInfo
-}
-
-/// An error returned from [JoinHandle::join].
-///
-/// It can represent either a panic or an OS error.
-struct JoinError {
-    kind: JoinErrorKind,
-    inner: _JoinErrorT
-}
-
-impl JoinError {
-    use fmt::{Formatter, Result, write};
-
-    fn from_os(os: std::io::Error) -> JoinError {
-        JoinError {
-            kind: JoinErrorKind::Os,
-            inner: _JoinErrorT {
-                os: os
-            }
-        }
-    }
-
-    fn from_panic(panic: std::panicking::PanicInfo) -> JoinError {
-        JoinError {
-            kind: JoinErrorKind::Panic,
-            inner: _JoinErrorT {
-                panic: panic
-            }
-        }
-    }
-
-    /// @ fmt::Formattable::fmt
-    fn fmt<F: Formatter<F>>(self: &JoinError, f: &mut F) -> Result {
-        switch self.kind {
-            JoinErrorKind::Os => self.inner.os.fmt(f),
-            JoinErrorKind::Panic => write!(f, "child thread panicked at {}:{}:{}",
-                self.inner.panic.file,
-                self.inner.panic.line,
-                self.inner.panic.column
-            ),
-            _ => unreachable!()
-        }
-    }
-}
-
 /// A handle that allows to wait for the thread to finish.
 ///
 /// Each `JoinHandle` must be either joined or detached before it goes out of scope.
@@ -82,70 +16,48 @@ struct JoinHandle<T> {
 impl JoinHandle<T> {
     /// Returns the [Thread] object associated with this join handle.
     fn thread(self: &JoinHandle<T>) -> Thread {
+        assert!(self._handle != null);
         Thread { inner: self._handle.thread_info }
     }
 
-    /// Waits for the associated thread to finish.
+    /// Waits for the associated thread to finish, and returns what its function returned.
     ///
-    /// Returns the return value of the thread function if the thread ran to completion.
-    /// It it panicked or was killed, it returns an error variant of `JoinError`.
+    /// Panics if the thread ended without returning from its function, by calling `pthread_exit`.
     ///
     /// Joining a thread that has already been joined or detached is undefined behavior.
-    fn join(self: &mut JoinHandle<T>) -> Result<T, JoinError> {
+    fn join(self: &mut JoinHandle<T>) -> T {
         assert!(self._handle != null);
-        let handle = &self._handle;
+        let handle = self._handle;
+        self._handle = null;
 
-        let ret = libc::pthread_join(handle.thread_info.id, null);
+        let ret = libc::pthread_join(handle.thread_info.id(), null);
         if ret != 0 {
-            return Result::err(JoinError::from_os(Error::from_errno_custom(ret)));
+            panic!("pthread_join failed: {}", Error::from_errno_custom(ret));
         }
+        defer handle.free();
 
-        defer {
-            handle.free();
-            self._handle = null;
-        };
-
-        if handle.ret.is_ok() {
-            Result::ok(handle.ret.unwrap())
-        } else {
-            Result::err(if handle.panicked {
-                JoinError::from_panic(handle.ret.unwrap_err())
-            } else {
-                /// This can happen if someone manually calls pthread_exit()
-                JoinError::from_os(Error::custom("thread returned without a value"))
-            })
+        if !handle.has_returned {
+            panic!("the thread ended without returning a value");
         }
+        handle.ret
     }
 
     /// Detaches the thread, letting it run in background.
     ///
     /// After the thread finishes, the resources associated with it will be freed automatically.
-    /// If a detached thread panics, the process will terminate.
     ///
     /// Detaching a thread that has already been joined or detached is undefined behavior.
     fn detach(self: &mut JoinHandle<T>) {
         assert!(self._handle != null);
-        let handle = &self._handle;
-        let thread_id = handle.thread_info.id;
+        let handle = self._handle;
+        self._handle = null;
 
-        if handle.pop() {
-            defer handle.free();
-            if handle.panicked {
-                panic!("thread panicked at {}:{}:{}",
-                    handle.ret.unwrap_err().file,
-                    handle.ret.unwrap_err().line,
-                    handle.ret.unwrap_err().column
-                );
-            } else {
-                // Thread already successfully finished, clean up.
-                return;
-            }
-        }
-
-        let ret = libc::pthread_detach(thread_id);
+        // (The system keeps a finished thread too, until it is joined or detached.)
+        let ret = libc::pthread_detach(handle.thread_info.id());
         if ret != 0 {
             panic!("pthread_detach failed: {}", Error::from_errno_custom(ret));
         }
+        handle.release();
     }
 }
 
@@ -153,26 +65,15 @@ impl JoinHandle<T> {
 ///
 /// Use this struct to customize the way a thread is spawned.
 struct Builder {
-    _stack_size: Option<usize>,
-    _catch_panic: bool
+    _stack_size: Option<usize>
 }
 
 impl Builder {
     /// Create a new default [Builder] instance.
     fn new() -> Builder {
         Builder {
-            _stack_size: Option::none(),
-            _catch_panic: true,
+            _stack_size: Option::none()
         }
-    }
-
-    /// Whether panics should be caught by the thread.
-    ///
-    /// This is relevant only for threads that are created in joinable state. When a detached thread
-    /// panics, the process will terminate.
-    fn catch_panic(self: &mut Builder, catch_panic: bool) -> &mut Builder {
-        self._catch_panic = catch_panic;
-        self
     }
 
     /// Sets the size of the stack for the new thread.
@@ -185,76 +86,54 @@ impl Builder {
 
     /// Spawn a thread in joinable state.
     fn spawn<T, F: Fn() -> T>(self: &Builder, func: F) -> Result<JoinHandle<T>, Error> {
-        internal::ensure_threading!();
-
-        use internal::pthread_try;
-
-        let attr: libc::pthread_attr_t;
-        pthread_try!(libc::pthread_attr_init(&attr));
-        pthread_try!(libc::pthread_attr_setdetachstate(&attr, libc::PTHREAD_CREATE_JOINABLE));
-        if self._stack_size.is_some() {
-            let ret = libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t);
-            if ret != 0 {
-                libc::pthread_attr_destroy(&attr);
-                return Result::err(Error::from_errno_custom(ret));
-            }
+        // (For the handle and for the thread.)
+        let handle: &mut internal::ThreadHandle<T> = internal::ThreadHandle::create(func, 2);
+        let ret = self._create(handle, internal::_run_thread::<T, F>, libc::PTHREAD_CREATE_JOINABLE);
+        if ret.is_err() {
+            handle.free();
+            return Result::err(ret.unwrap_err());
         }
 
-        let handle = mem::alloc::<internal::ThreadHandleFunc<F, T>>();
-        handle.inner = internal::ThreadHandle::new(false, self._catch_panic);
-        handle.callback = func;
-
-        let ret = libc::pthread_create(
-            &handle.inner.thread_info.id,
-            &attr,
-            internal::_run_thread::<T, F>,
-            handle as &mut void
-        );
-        libc::pthread_attr_destroy(&attr);
-        if ret != 0 {
-            mem::free(handle);
-            return Result::err(Error::from_errno_custom(ret));
-        }
-
-        Result::ok(JoinHandle {
-           _handle: handle as &mut internal::ThreadHandle<T>,
-        })
+        // The thread does it too, but may not have got there yet.
+        handle.thread_info.set_id(ret.unwrap());
+        Result::ok(JoinHandle { _handle: handle })
     }
 
     /// Spawn a thread in detached state.
     fn spawn_detached<F: Fn()>(self: &Builder, func: F) -> Result<(), Error> {
+        let handle: &mut internal::ThreadHandle<()> = internal::ThreadHandle::create(func, 1);
+        let ret = self._create(handle, internal::_run_thread::<(), F>, libc::PTHREAD_CREATE_DETACHED);
+        if ret.is_err() {
+            handle.free();
+            return Result::err(ret.unwrap_err());
+        }
+
+        // From here on, `handle` may be gone.
+        Result::ok(())
+    }
+
+    fn _create<T>(
+        self: &Builder,
+        handle: &mut internal::ThreadHandle<T>,
+        run: fn(&mut void) -> &mut void,
+        detach_state: libc::c_int
+    ) -> Result<libc::pthread_t, Error> {
         internal::ensure_threading!();
 
         use internal::pthread_try;
 
         let attr: libc::pthread_attr_t;
         pthread_try!(libc::pthread_attr_init(&attr));
-        pthread_try!(libc::pthread_attr_setdetachstate(&attr, libc::PTHREAD_CREATE_DETACHED));
+        defer libc::pthread_attr_destroy(&attr);
+
+        pthread_try!(libc::pthread_attr_setdetachstate(&attr, detach_state));
         if self._stack_size.is_some() {
-            let ret = libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t);
-            if ret != 0 {
-                libc::pthread_attr_destroy(&attr);
-                return Result::err(Error::from_errno_custom(ret));
-            }
+            pthread_try!(libc::pthread_attr_setstacksize(&attr, self._stack_size.unwrap() as libc::size_t));
         }
 
-        let handle = mem::alloc::<internal::ThreadHandleFunc<F, ()>>();
-        handle.inner = internal::ThreadHandle::new(true, self._catch_panic);
-        handle.callback = func;
-
-        let ret = libc::pthread_create(
-            &handle.inner.thread_info.id,
-            &attr,
-            internal::_run_thread::<(), F>,
-            handle as &mut void
-        );
-        libc::pthread_attr_destroy(&attr);
-        if ret != 0 {
-            mem::free(handle);
-            return Result::err(Error::from_errno_custom(ret));
-        }
-
-        Result::ok(())
+        let id: libc::pthread_t;
+        pthread_try!(libc::pthread_create(&id, &attr, run, handle as &mut void));
+        Result::ok(id)
     }
 }
 
@@ -279,20 +158,20 @@ impl Builder {
 /// });
 ///
 /// println!("Calculating length of {}", text);
-/// println!("Length is {}", t.join().unwrap());
+/// println!("Length is {}", t.join());
 /// ```
 ///
 /// ## Panic handling
 ///
-/// If the child thread panics, the process is not terminated automatically. Instead, the
-/// [JoinHandle::join] function will return a [JoinError] with the panic information.
-///
-/// If a thread is [detached](JoinHandle::detach), a panic in the thread will terminate the process.
+/// A panic in any thread ends the process, like one in the main thread. To get it from [JoinHandle::join]
+/// instead, use [std::panicking::catch_panic] in the thread.
 fn spawn<T, F: Fn() -> T>(func: F) -> JoinHandle<T> {
     Builder::new().spawn(func).unwrap()
 }
 
 /// A structure representing an Alumina thread.
+///
+/// It must not be used anymore after the thread was joined or, if it is detached, has ended.
 struct Thread {
     inner: &mut internal::ThreadInfo
 }
@@ -321,7 +200,7 @@ impl Thread {
 
     /// Returns the native thread id of a thread.
     fn id(self: &Thread) -> libc::pthread_t {
-        self.inner.id
+        self.inner.id()
     }
 
     /// Suspends the current thread until another thread calls [Thread::unpark].
@@ -354,7 +233,7 @@ impl Thread {
     /// flag.store(true, Ordering::SeqCst);
     /// parked.thread().unpark();
     ///
-    /// parked.join().unwrap();
+    /// parked.join();
     /// ```
     fn park() {
         current().inner.parker.park();
@@ -466,7 +345,9 @@ mod internal {
     }
 
     struct ThreadInfo {
-        id: libc::pthread_t,
+        // (Set by the thread that creates it and by itself, whichever is the first.)
+        // (An integer or a pointer, depending on the system.)
+        _id: Atomic<usize>,
         parker: parker::Parker
     }
 
@@ -479,6 +360,14 @@ mod internal {
 
         fn init(self: &mut ThreadInfo) {
             self.parker = parker::Parker::new();
+        }
+
+        fn id(self: &ThreadInfo) -> libc::pthread_t {
+            util::cast(self._id.load(Ordering::Relaxed))
+        }
+
+        fn set_id(self: &mut ThreadInfo, id: libc::pthread_t) {
+            self._id.store(util::cast(id), Ordering::Relaxed);
         }
 
         fn free(self: &mut ThreadInfo) {
@@ -496,7 +385,7 @@ mod internal {
         assert!(THREAD_INFO == null);
 
         MAIN_THREAD_INFO.init();
-        MAIN_THREAD_INFO.id = libc::pthread_self();
+        MAIN_THREAD_INFO.set_id(libc::pthread_self());
         THREAD_INFO = &MAIN_THREAD_INFO;
     }
 
@@ -504,32 +393,29 @@ mod internal {
     struct ThreadHandle<T> {
         ref_count: Atomic<usize>,
         thread_info: &mut ThreadInfo,
-        catch_panic: bool,
-        panicked: bool,
-        ret: Result<T, std::panicking::PanicInfo>,
+        has_returned: bool,
+        ret: T
     }
 
     impl ThreadHandle<T> {
-        fn new(detached: bool, catch_panic: bool) -> ThreadHandle<T> {
-            ThreadHandle {
-                ref_count: Atomic::new(if detached {
-                    1usize
-                } else {
-                    2usize
-                }),
-                panicked: false,
-                catch_panic: catch_panic,
-                thread_info: ThreadInfo::create(),
-                ret: Result::err(mem::zeroed())
+        fn create<F: Fn() -> T>(func: F, ref_count: usize) -> &mut ThreadHandle<T> {
+            let handle = mem::alloc::<ThreadHandleFunc<F, T>>();
+            handle.callback = func;
+            handle.inner.ref_count = Atomic::new(ref_count);
+            handle.inner.thread_info = ThreadInfo::create();
+            handle.inner.has_returned = false;
+            &handle.inner
+        }
+
+        /// Frees it if nobody else uses it.
+        fn release(self: &mut ThreadHandle<T>) {
+            if self.ref_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.free();
             }
         }
 
-        fn pop(self: &mut ThreadHandle<T>) -> bool {
-            self.ref_count.fetch_sub(1, Ordering::SeqCst) == 1
-        }
-
         fn free(self: &mut ThreadHandle<T>) {
-            mem::free(self.thread_info);
+            self.thread_info.free();
             mem::free(self);
         }
     }
@@ -548,41 +434,22 @@ mod internal {
     /// Wrapper over the user-provided thread function
     ///
     /// This is the function that gets passed to `pthread_create` and it is responsible
-    /// for setting up the panic handler and storing the return value of the thread.
+    /// for setting up the thread and storing the return value of its function.
+    #[allow(dead_code)] // (If the function never returns.)
     fn _run_thread<T, F: Fn() -> T>(arg: &mut void) -> &mut void {
-        use panicking::internal::{set_panic_hook, jmp_buf, setjmp, longjmp};
-
         let handle_func = arg as &mut ThreadHandleFunc<F, T>;
         let handle = &handle_func.inner;
 
+        handle.thread_info.set_id(libc::pthread_self());
         THREAD_INFO = handle.thread_info;
         #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
         let signal_stack = runtime::stack_trace::init_thread();
 
-        // (`pthread_exit` would unwind the stack, which may be that of a coroutine.)
-        let end: jmp_buf;
-        if handle.catch_panic {
-            set_panic_hook.invoke(|=handle, &end, info: &panicking::PanicInfo| {
-                // (What the message has in it may be gone when the thread is joined.)
-                let _ = panicking::internal::print_panic_message(info, true);
-                handle.panicked = true;
-                handle.ret = Result::err(*info);
+        handle.ret = handle_func.callback();
+        handle.has_returned = true;
 
-                if handle.pop() {
-                    // We have been detached, we need to propagate the panic
-                    handle.free();
-                } else {
-                    longjmp(&end, 1);
-                }
-            }.as_callback());
-        }
-
-        if setjmp(&end) == 0 {
-            handle.ret = Result::ok(handle_func.callback());
-            if handle.pop() {
-                handle.free();
-            }
-        }
+        THREAD_INFO = null;
+        handle.release();
 
         #[cfg(all(debug, not(no_backtrace), any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
         runtime::stack_trace::end_thread(signal_stack);
@@ -595,13 +462,29 @@ mod internal {
 #[cfg(all(threading, test, test_std, not(target_os = "wasi")))]
 #[docs(hide)]
 mod tests {
+    use panicking::{PanicInfo, catch_panic, set_hook};
+    use process::{Forked, Stdio};
+    use string::{contains, split, starts_with};
     use test::assert_terminates;
     use time::Duration;
+
+    /// What the block prints to standard error, in a process of its own, which has to end with it.
+    macro output_of($inner) {
+        let child = Forked::new().stderr(Stdio::Piped).spawn().unwrap();
+        if child.is_none() {
+            $inner;
+            std::process::exit(0);
+        }
+        let output = child.unwrap().wait_with_output().unwrap();
+        assert!(!output.status.success());
+        output.stdout.free();
+        output.stderr
+    }
 
     #[test]
     fn test_spawn() {
         let t = spawn(|| -> i32 { 42 });
-        assert_eq!(t.join().unwrap(), 42);
+        assert_eq!(t.join(), 42);
     }
 
     #[test]
@@ -627,7 +510,7 @@ mod tests {
             .stack_size(64 * 1024 * 1024)
             .spawn(|| -> usize { depth(2048) })
             .unwrap();
-        assert_eq!(t.join().unwrap(), 2048);
+        assert_eq!(t.join(), 2048);
     }
 
     #[test]
@@ -642,33 +525,123 @@ mod tests {
     }
 
     #[test]
-    fn test_spawn_no_catch_panic() {
-        assert_terminates!({
-            let _ = Builder::new()
-                .catch_panic(false)
-                .spawn(|| { panic!("hello") })
-                .unwrap()
-                .join();
-        });
+    fn test_spawn_detached_many() {
+        // (Threads that end before `spawn_detached` returns.)
+        let count = Atomic::new(0);
+        for _ in 0..2000 {
+            Builder::new()
+                .spawn_detached(|&count| {
+                    assert_eq!(Thread::current().id() as usize, libc::pthread_self() as usize);
+                    count.fetch_add(1, Ordering::Release);
+                })
+                .unwrap();
+        }
+        while count.load(Ordering::Acquire) != 2000 {
+            yield_thread();
+        }
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
-    fn test_spawn_manual_exit() {
-        let t = spawn(|| -> i32 {
-            // call just SYS_exit without SYS_exit_group
+    fn test_spawn_no_value() {
+        let count = Atomic::new(0);
+        spawn(|&count| { count.fetch_add(1, Ordering::Relaxed); }).join();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+
+        spawn(|| -> ! { loop { yield_thread(); } }).detach();
+    }
+
+    #[test]
+    fn test_manual_exit() {
+        let t = spawn(|| -> i32 { exit_thread() });
+        let info = catch_panic(|&t| -> i32 { t.join() }).unwrap_err();
+        assert_eq!(info.message(), "the thread ended without returning a value");
+    }
+
+    fn exit_thread() -> ! {
+        #[cfg(target_env = "gnu")]
+        {
+            // (`pthread_exit` unwinds the stack there. This is not `SYS_exit_group`, which ends the process.)
             libc::syscall(libc::SYS_exit, 0 as libc::c_int);
             unreachable!()
-        });
-
-        assert_eq!(t.join().unwrap_err().kind, JoinErrorKind::Os);
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
+            libc::pthread_exit(null)
+        }
     }
 
     #[test]
     fn test_panic() {
-        let t = spawn(|| -> i32 { panic!("panic") });
+        assert_terminates!({
+            spawn(|| -> i32 { panic!("panic") }).join();
+        });
+    }
 
-        assert_eq!(t.join().unwrap_err().kind, JoinErrorKind::Panic);
+    #[test]
+    fn test_catch_panic() {
+        let t = spawn(|| -> Result<i32, PanicInfo> {
+            catch_panic(|| -> i32 {
+                let value = 42;
+                panic!("panic {}", value)
+            })
+        });
+
+        let info = t.join().unwrap_err();
+        assert_eq!(info.message(), "panic 42");
+        assert_eq!(spawn(|| -> Result<i32, PanicInfo> { catch_panic(|| -> i32 { 1 }) }).join().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_panic_printed_once() {
+        // (All of the threads panic, and one of them says so.)
+        let output = output_of!({
+            for i in 0..20 {
+                spawn(|=i| { panic!("thread {}!", i); }).detach();
+            }
+            sleep(Duration::from_secs(10));
+        });
+        defer output.free();
+
+        assert_eq!(output[..].split("panic at ").count(), 2);
+        assert_eq!(output[..].split("!").count(), 2);
+    }
+
+    #[test]
+    fn test_hook() {
+        static CALLS: Atomic<i32>;
+
+        let output = output_of!({
+            set_hook(|info: &PanicInfo| {
+                eprintln!("hook {}: {}", CALLS.fetch_add(1, Ordering::Relaxed), info.message());
+                // The others wait, and this one is not over.
+                sleep(Duration::from_millis(50));
+            });
+            for _ in 0..5 {
+                spawn(|| { panic!("oh no"); }).detach();
+            }
+            sleep(Duration::from_secs(10));
+        });
+        defer output.free();
+
+        assert!(output[..].starts_with("hook 0: oh no\npanic at "));
+        assert_eq!(output[..].split("oh no").count(), 3);
+    }
+
+    #[test]
+    fn test_hook_waits_for_panicked_thread() {
+        let output = output_of!({
+            panicking::internal::PATIENCE = 100;
+            set_hook(|_info: &PanicInfo| {
+                // It has a panic of its own, and waits for the hook.
+                spawn(|| { panic!("second"); }).join();
+            });
+            spawn(|| { panic!("first"); }).join();
+        });
+        defer output.free();
+
+        assert!(output[..].starts_with("panic at "));
+        assert!(output[..].contains(": first\n"));
+        assert_eq!(output[..].split("panic at ").count(), 2);
     }
 
     #[test]
@@ -691,17 +664,41 @@ mod tests {
         });
 
         Thread::park();
-        loop {
-            // Spin a few cycles until the thread sets the return value
-            sync::fence(Ordering::SeqCst);
-            if t._handle.ret.is_ok() {
-                break;
-            } else {
-                yield_thread();
-            }
+        // Until the thread does not need it anymore
+        while t._handle.ref_count.load(Ordering::SeqCst) != 1 {
+            yield_thread();
         }
 
         t.detach();
+    }
+
+    #[test]
+    fn test_detach_frees() {
+        fn detach_finished(times: usize) {
+            for _ in 0usize..times {
+                let t = spawn(|| {});
+                while t._handle.ref_count.load(Ordering::SeqCst) != 1 {
+                    yield_thread();
+                }
+                t.detach();
+            }
+        }
+
+        // The most memory that the process has used so far, in bytes
+        fn peak_memory() -> usize {
+            let usage: libc::rusage;
+            libc::getrusage(libc::RUSAGE_SELF, &usage);
+            #[cfg(target_os = "macos")]
+            let unit = 1usize;
+            #[cfg(not(target_os = "macos"))]
+            let unit = 1024usize;
+            usage.ru_maxrss as usize * unit
+        }
+
+        detach_finished(100);
+        let before = peak_memory();
+        detach_finished(3000);
+        assert!(peak_memory() - before < 16 * 1024 * 1024);
     }
 
     #[test]
@@ -711,8 +708,9 @@ mod tests {
                 Thread::park();
                 panic!("panic")
             });
+            let thread = t.thread();
             t.detach();
-            t.thread().unpark();
+            thread.unpark();
 
             // We will only sleep if the detached process does not in fact terminate
             // the process when it panics.
@@ -747,8 +745,9 @@ mod tests {
                 panic!("panic")
             });
             Thread::park();
+            let thread = t.thread();
             t.detach();
-            t.thread().unpark();
+            thread.unpark();
 
             // We will only sleep if the detached process does not in fact terminate
             // the process when it panics.
@@ -763,7 +762,7 @@ mod tests {
         });
 
         let t1 = f.thread().id();
-        let t2 = f.join().unwrap();
+        let t2 = f.join();
 
         assert_eq!(t1, t2);
     }
