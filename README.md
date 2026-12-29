@@ -114,7 +114,7 @@ Alumina has two compilers:
 - [`aluminac`](./src/aluminac), the compiler, is written in Alumina itself and compiles to native code with LLVM 22, with source-level debug information. It compiles itself (the bootstrap is checked to reach a fixpoint) and everything in this repository: the standard library, its tests and documentation examples, the tools and the examples.
 - [`alumina-boot`](./src/alumina-boot), the original compiler, is written in Rust and compiles to C11 with GCC extensions (Clang works too). It bootstraps `aluminac`, and its C output runs on more platforms than `aluminac` targets.
 
-`aluminac` targets Linux (x86_64 and aarch64), macOS (arm64) and [WebAssembly](#webassembly). The standard library works on Unixes; with `alumina-boot` it has also been used on riscv64 Linux and Android.
+`aluminac` targets Linux (x86_64 and aarch64), macOS (arm64) and [WebAssembly](#webassembly). On macOS, programs need version 14.4 or newer. The standard library works on Unixes; with `alumina-boot` it has also been used on riscv64 Linux and Android.
 
 Finished:
 
