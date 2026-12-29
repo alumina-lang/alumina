@@ -418,6 +418,7 @@ enum IrTag {
     ConstAlloc = 53i32,   // const_alloc::<T>(len) -> &mut T: an allocation of the constant evaluator (items = [len]); unreachable at run time
     ConstFree = 54i32,    // const_free(ptr) (items = [ptr]); unreachable at run time
     ConstBake = 55i32,    // const_bake(value): the value, with the allocations it reaches kept as constants (items = [value]); unreachable at run time
+    Volatile = 56i32,     // volatile(ptr) (lhs): the same pointer; loads and stores of the places it is dereferenced to are volatile (see `is_volatile_place`)
 }
 
 // Call target tags
@@ -572,7 +573,7 @@ impl IrExpr {
         else if self.tag == IrTag::Index { self._data.idx.lhs }
         else if self.tag == IrTag::Cast || self.tag == IrTag::Transmute { self._data.cast.lhs }
         else if self.tag == IrTag::If || self.tag == IrTag::While { self._data.if_data.lhs }
-        else { self._data.single.lhs }  // Ref, Deref, Defer, Loop
+        else { self._data.single.lhs }  // Ref, Deref, Volatile, Defer, Loop
     }
 
     fn rhs(self: &IrExpr) -> &IrExpr {
@@ -636,7 +637,7 @@ impl IrExpr {
                 _ => Option::none(),
             },
             IrTag::Unary, IrTag::FieldAccess, IrTag::Cast, IrTag::Transmute, IrTag::Ref, IrTag::Deref,
-            IrTag::Defer, IrTag::Loop, IrTag::StackAlloc => {
+            IrTag::Volatile, IrTag::Defer, IrTag::Loop, IrTag::StackAlloc => {
                 let inner = self.lhs();
                 if index == 0 && inner as &void != null { Option::some(inner) } else { Option::none() }
             }
@@ -684,8 +685,10 @@ impl IrExpr {
             IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
             IrTag::Local, IrTag::Param, IrTag::FnRef, IrTag::GlobalRef, IrTag::Void, IrTag::Zeroed,
             IrTag::Undef => true,
-            IrTag::Binary, IrTag::Index, IrTag::Unary, IrTag::FieldAccess, IrTag::Cast, IrTag::Ref,
-            IrTag::Deref, IrTag::TupleLit, IrTag::ArrayLit, IrTag::StructLit, IrTag::Block, IrTag::If =>
+            IrTag::Index, IrTag::FieldAccess, IrTag::Deref =>
+                !self.is_volatile_place() && self.children().all(IrExpr::is_pure),
+            IrTag::Binary, IrTag::Unary, IrTag::Cast, IrTag::Ref, IrTag::Volatile, IrTag::TupleLit,
+            IrTag::ArrayLit, IrTag::StructLit, IrTag::Block, IrTag::If =>
                 self.children().all(IrExpr::is_pure),
             _ => false,
         }
@@ -715,18 +718,19 @@ impl IrExpr {
             IrTag::Zeroed => true,
             IrTag::Call => self.call_target().tag == CallKind::Direct && self.children().all(IrExpr::may_be_constant),
             IrTag::Binary, IrTag::Index, IrTag::Unary, IrTag::Cast, IrTag::Transmute, IrTag::FieldAccess,
-            IrTag::Ref, IrTag::TupleLit, IrTag::ArrayLit, IrTag::StructLit, IrTag::Block =>
+            IrTag::Ref, IrTag::Volatile, IrTag::TupleLit, IrTag::ArrayLit, IrTag::StructLit, IrTag::Block =>
                 self.children().all(IrExpr::may_be_constant),
             _ => false,
         }
     }
 
-    /// Whether it may depend on `in_const_context()` (a call may).
-    fn mentions_const_context(self: &IrExpr) -> bool {
+    /// Whether its value may be different at compile time and at run time: it
+    /// may depend on `in_const_context()` or on volatile memory (a call may).
+    fn may_differ_at_run_time(self: &IrExpr) -> bool {
         switch self.tag {
-            IrTag::InConstContext, IrTag::Call => true,
-            IrTag::Binary, IrTag::Unary, IrTag::Cast, IrTag::Block, IrTag::If =>
-                self.children().any(IrExpr::mentions_const_context),
+            IrTag::InConstContext, IrTag::Call, IrTag::Volatile => true,
+            IrTag::Binary, IrTag::Unary, IrTag::Cast, IrTag::Block, IrTag::If, IrTag::Deref, IrTag::FieldAccess, IrTag::Index =>
+                self.children().any(IrExpr::may_differ_at_run_time),
             _ => false,
         }
     }
@@ -736,6 +740,20 @@ impl IrExpr {
         switch self.tag {
             IrTag::Local, IrTag::Param, IrTag::GlobalRef, IrTag::Deref, IrTag::Index => true,
             IrTag::FieldAccess => self.lhs().is_place(),
+            _ => false,
+        }
+    }
+
+    /// Whether it is a place that a volatile pointer is dereferenced to, or a
+    /// part of one, so that it must be loaded and stored exactly as written.
+    fn is_volatile_place(self: &IrExpr) -> bool {
+        switch self.tag {
+            IrTag::Deref, IrTag::FieldAccess, IrTag::Index => {
+                // What a pointer in volatile memory points to is not volatile.
+                let base = self.lhs();
+                base.tag == IrTag::Volatile
+                    || base.ty.tag != IrTyTag::Pointer && base.ty.tag != IrTyTag::Slice && base.is_volatile_place()
+            }
             _ => false,
         }
     }
@@ -838,6 +856,7 @@ impl IrExpr {
                 }
                 if place.tag == IrTag::GlobalRef && !place._data.global_ref.is_thread_local { Option::some(offset) } else { Option::none() }
             }
+            IrTag::Volatile => self.lhs().linked_address_offset(),
             IrTag::Cast => {
                 let has_room = self.ty.tag == IrTyTag::Pointer || self.ty.tag == IrTyTag::FnPointer
                     || self.ty.tag == IrTyTag::Builtin && self.ty.builtin().is_integer() && self.ty.builtin().bit_width() as usize == ast::pointer_width();
@@ -883,7 +902,7 @@ impl IrExpr {
             IrTag::IntLit, IrTag::FloatLit, IrTag::BoolLit, IrTag::StringLit, IrTag::NullLit,
             IrTag::Void, IrTag::Zeroed, IrTag::Undef, IrTag::FnRef => true,
             IrTag::Ref => self.lhs().tag == IrTag::GlobalRef && !self.lhs()._data.global_ref.is_thread_local,
-            IrTag::Cast, IrTag::Unary, IrTag::Binary, IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit =>
+            IrTag::Volatile, IrTag::Cast, IrTag::Unary, IrTag::Binary, IrTag::StructLit, IrTag::TupleLit, IrTag::ArrayLit =>
                 self.children().all(IrExpr::is_plain_constant),
             _ => false,
         }
@@ -1291,8 +1310,32 @@ fn check_expr_evaluated_once(e: &IrExpr, seen: &mut HashSet<usize>, diag: &mut d
         }
         return;
     }
+    if e.tag == IrTag::Assign {
+        check_place_evaluated_once(e.lhs(), seen, diag);
+        check_expr_evaluated_once(e.rhs(), seen, diag);
+        return;
+    }
     for child in e.children() {
         check_expr_evaluated_once(child, seen, diag);
+    }
+}
+
+/// As `check_expr_evaluated_once`, for a place that is assigned to: only the
+/// pointers and indices in it are evaluated. The place itself is not read, so
+/// it can also be in the value, as in a compound assignment to volatile memory.
+fn check_place_evaluated_once(place: &IrExpr, seen: &mut HashSet<usize>, diag: &mut diagnostics::DiagnosticContext) {
+    if !place.is_volatile_place() {
+        check_expr_evaluated_once(place, seen, diag);
+        return;
+    }
+    let base = place.lhs();
+    if base.tag == IrTag::Volatile {
+        check_expr_evaluated_once(base, seen, diag);
+    } else {
+        check_place_evaluated_once(base, seen, diag);
+    }
+    if place.tag == IrTag::Index {
+        check_expr_evaluated_once(place.rhs(), seen, diag);
     }
 }
 

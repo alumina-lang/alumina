@@ -585,6 +585,57 @@ ALU
 check compiler_fence 0 '  fence syncscope("singlethread") seq_cst' grep "fence syncscope" fences.ll
 check fence 0 '  fence seq_cst' grep "fence seq_cst" fences.ll
 
+# Volatile loads and stores are neither removed nor split, and a static whose
+# initializer has one is initialized at startup.
+cat > volatile.alu <<'ALU'
+use std::intrinsics::volatile;
+use std::mem::{read_volatile, write_volatile};
+
+struct Big { values: [i64; 8] }
+union Register { word: u32, bytes: [u8; 4] }
+struct Device { status: i32, data: [i16; 4] }
+
+static AT_STARTUP: i32 = value();
+fn value() -> i32 { let x = 1; read_volatile(&x) }
+
+#[export] fn load_scalar(p: &i32) { p.read_volatile(); p.read_volatile(); }
+#[export] fn store_scalar(p: &mut i32) { p.write_volatile(1); p.write_volatile(1); }
+#[export] fn load_union(p: &Register) -> u32 { p.read_volatile().word }
+#[export] fn store_union(p: &mut Register) { p.write_volatile(Register { word: 1 }); }
+#[export] fn load_big(p: &Big) -> Big { p.read_volatile() }
+#[export] fn store_big(p: &mut Big, value: &Big) { p.write_volatile(*value); }
+#[export] fn load_unit(p: &mut ()) { p.read_volatile(); p.write_volatile(()); }
+#[export] fn add_to_scalar(p: &mut i32) { *volatile(p) += 1; }
+#[export] fn load_field(p: &Device) -> i32 { (*volatile(p)).status }
+#[export] fn store_element(p: &mut Device, i: usize) { (*volatile(p)).data[i] = 1; }
+#[export] fn branch() -> i32 { if value() == 1 { 10 } else { 20 } }
+fn main() { println!("{}", AT_STARTUP); }
+ALU
+# volatile_accesses <file> <function>: the volatile accesses in it, on one line
+volatile_accesses() {
+    echo "[$(sed -n "/^define .*@$2(/,/^}/p" "$1" | grep -oE "(load|store) volatile [a-z0-9]+|llvm\.memcpy.*i64 64, i1 true" \
+        | sed "s/llvm.*/memcpy/" | tr '\n' ';')]"
+}
+for options in -O0 -O2; do
+    "$ALUMINAC" $options --emit-llvm volatile.alu -o volatile.ll
+    while IFS=: read -r function expected; do
+        check "volatile_$function$options" 0 "[$expected]" volatile_accesses volatile.ll "$function"
+    done <<'EXPECTED'
+load_scalar:load volatile i32;load volatile i32;
+store_scalar:store volatile i32;store volatile i32;
+load_union:load volatile i32;
+store_union:store volatile i32;
+load_big:memcpy;
+store_big:memcpy;
+load_unit:
+add_to_scalar:load volatile i32;store volatile i32;
+load_field:load volatile i32;
+store_element:store volatile i16;
+EXPECTED
+    check "volatile_static$options" 0 "llvm.global_ctors" grep "llvm.global_ctors" volatile.ll
+done
+check volatile_branch 0 "[load volatile i32;]" volatile_accesses volatile.ll branch
+
 # On macOS, programs are for 14.4 or newer.
 if [ "$(uname)" = Darwin ]; then
     deployment_target() { MACOSX_DEPLOYMENT_TARGET=$1 "$ALUMINAC" hello.alu -o for_version "${@:2}" && vtool -show-build for_version; }

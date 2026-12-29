@@ -679,7 +679,11 @@ impl FnCodegen {
             let rhs_val = self.gen_expr(expr.rhs());
             let lhs_ptr = self.gen_lvalue(expr.lhs());
             if LLVMGetTypeKind(LLVMTypeOf(rhs_val)) != LLVMTypeKind::Void {
-                self.safe_store_aligned(rhs_val, lhs_ptr, packed_alignment(expr.lhs()));
+                if expr.lhs().is_volatile_place() {
+                    self.store_volatile(rhs_val, lhs_ptr, packed_alignment(expr.lhs()));
+                } else {
+                    self.safe_store_aligned(rhs_val, lhs_ptr, packed_alignment(expr.lhs()));
+                }
             }
             LLVMGetUndef(self.ctx.void_type)
         }
@@ -699,8 +703,9 @@ impl FnCodegen {
             if self.is_void_type(result_ty) {
                 return LLVMGetUndef(self.ctx.void_type);
             }
-            LLVMBuildLoad2(self.ctx.builder, result_ty, ptr_val, self.temp_cname())
+            self.load_place(expr, result_ty, ptr_val)
         }
+        IrTag::Volatile => self.gen_expr(expr.lhs()),
         IrTag::Cast => {
             self.gen_cast(expr.lhs(), expr.ir_ty(), expr.ty)
         }
@@ -920,7 +925,7 @@ impl FnCodegen {
         if lhs_ir_ty.tag == IrTyTag::Struct && lhs_ir_ty.struct_ref().is_union {
             let field_ptr_ty = LLVMPointerType(result_ty, 0);
             let field_ptr = LLVMBuildBitCast(self.ctx.builder, obj_ptr, field_ptr_ty, self.temp_cname());
-            return self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()));
+            return self.load_place(expr, result_ty, field_ptr);
         }
 
         let num_fields = LLVMCountStructElementTypes(obj_ty);
@@ -933,7 +938,7 @@ impl FnCodegen {
             self.ctx.builder, obj_ty, obj_ptr, member,
             self.temp_cname()
         );
-        self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, result_ty, field_ptr, self.temp_cname()))
+        self.load_place(expr, result_ty, field_ptr)
     }
 
     /// An element of an array, or of what a pointer or a slice points to.
@@ -962,7 +967,7 @@ impl FnCodegen {
                     self.ctx.builder, arr_ty, base_val,
                     &indices[0], 2, self.temp_cname()
                 );
-                self.aligned_as(expr, LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname()))
+                self.load_place(expr, elem_ty, elem_ptr)
             }
             IrTyTag::Pointer => {
                 // Bitcast i8* to elem_ty* for correct GEP
@@ -977,7 +982,7 @@ impl FnCodegen {
                     self.ctx.builder, elem_ty, typed_ptr,
                     &indices[0], 1, self.temp_cname()
                 );
-                LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
+                self.load_place(expr, elem_ty, elem_ptr)
             }
             IrTyTag::Slice => {
                 // Slice indexing: extract data pointer, then GEP
@@ -993,7 +998,7 @@ impl FnCodegen {
                     self.ctx.builder, elem_ty, typed_ptr,
                     &indices[0], 1, self.temp_cname()
                 );
-                LLVMBuildLoad2(self.ctx.builder, elem_ty, elem_ptr, self.temp_cname())
+                self.load_place(expr, elem_ty, elem_ptr)
             }
             _ => LLVMGetUndef(elem_ty),
         }
@@ -2504,10 +2509,7 @@ impl FnCodegen {
     /// LLVM would load and store each of its fields.
     fn store_aligned(self: &mut FnCodegen, value: LLVMValueRef, ptr: LLVMValueRef, max_align: Option<u32>) {
         let ty = LLVMTypeOf(value);
-        let align = LLVMABIAlignmentOfType(self.ctx.target_data, ty);
-        if max_align.is_some() && max_align.unwrap() < align {
-            align = max_align.unwrap();
-        }
+        let align = self.alignment_within(ty, max_align);
         let kind = LLVMGetTypeKind(ty);
         if (kind == LLVMTypeKind::Struct || kind == LLVMTypeKind::Array) && LLVMIsUndef(value) != 0 {
             // (Such as what is in `Option::none()`.)
@@ -2554,16 +2556,75 @@ impl FnCodegen {
         false
     }
 
-    /// Give a load from `place` the alignment that the place has,
-    /// if it is less than that of its type: in a packed struct.
-    fn aligned_as(self: &mut FnCodegen, place: &IrExpr, inst: LLVMValueRef) -> LLVMValueRef {
-        let align = packed_alignment(place);
-        if align.is_some() && LLVMGetAlignment(inst) > align.unwrap() {
-            LLVMSetAlignment(inst, align.unwrap());
-        }
-        inst
+    /// The alignment of `ty`, or `max_align` if that is less.
+    fn alignment_within(self: &FnCodegen, ty: LLVMTypeRef, max_align: Option<u32>) -> u32 {
+        let align = LLVMABIAlignmentOfType(self.ctx.target_data, ty);
+        if max_align.is_some() { std::cmp::min(align, max_align.unwrap()) } else { align }
     }
 
+    /// Load the value of `place` (of LLVM type `ty`), which is at `ptr`.
+    fn load_place(self: &mut FnCodegen, place: &IrExpr, ty: LLVMTypeRef, ptr: LLVMValueRef) -> LLVMValueRef {
+        let align = self.alignment_within(ty, packed_alignment(place));
+        let is_volatile = place.is_volatile_place();
+        let access_ty = if is_volatile { self.volatile_access_type(ty, align) } else { ty };
+        if access_ty as usize == 0 {
+            let copy = self.entry_alloca(ty, ty);
+            self.copy_volatile(copy, LLVMABIAlignmentOfType(self.ctx.target_data, ty), ptr, align, ty);
+            return LLVMBuildLoad2(self.ctx.builder, ty, copy, self.temp_cname());
+        }
+        let inst = LLVMBuildLoad2(self.ctx.builder, access_ty, ptr, self.temp_cname());
+        LLVMSetAlignment(inst, align);
+        if is_volatile {
+            LLVMSetVolatile(inst, 1);
+        }
+        if access_ty == ty { inst } else { self.reinterpret(inst, access_ty, ty) }
+    }
+
+    /// Store `value` in volatile memory, which is aligned to at most `max_align`.
+    fn store_volatile(self: &mut FnCodegen, value: LLVMValueRef, ptr: LLVMValueRef, max_align: Option<u32>) {
+        let ty = LLVMTypeOf(value);
+        let align = self.alignment_within(ty, max_align);
+        let access_ty = self.volatile_access_type(ty, align);
+        if access_ty as usize == 0 {
+            let copy = self.entry_alloca(ty, ty);
+            self.store(value, copy);
+            self.copy_volatile(ptr, align, copy, LLVMABIAlignmentOfType(self.ctx.target_data, ty), ty);
+            return;
+        }
+        if access_ty != ty {
+            value = self.reinterpret(value, ty, access_ty);
+        }
+        let inst = LLVMBuildStore(self.ctx.builder, value, ptr);
+        LLVMSetAlignment(inst, align);
+        LLVMSetVolatile(inst, 1);
+    }
+
+    /// The type that a value of type `ty` in volatile memory is loaded and
+    /// stored as, or null if it is to be copied with `memcpy`. LLVM would access
+    /// each member of a struct or an array on its own, and each byte of a union,
+    /// so one that fits in a register is accessed as an integer.
+    fn volatile_access_type(self: &FnCodegen, ty: LLVMTypeRef, align: u32) -> LLVMTypeRef {
+        let kind = LLVMGetTypeKind(ty);
+        if kind != LLVMTypeKind::Struct && kind != LLVMTypeKind::Array {
+            return ty;
+        }
+        let size = LLVMABISizeOfType(self.ctx.target_data, ty);
+        let is_register = switch size { 1, 2, 4 => true, 8 => self.ctx.pointer_size == 8, _ => false };
+        if is_register && align as u64 >= size { LLVMIntTypeInContext(self.ctx.context, size as u32 * 8) } else { null }
+    }
+
+    /// Copy a value of type `ty` from or to volatile memory.
+    fn copy_volatile(self: &mut FnCodegen, target: LLVMValueRef, target_align: u32,
+                     source: LLVMValueRef, source_align: u32, ty: LLVMTypeRef) {
+        let size = LLVMABISizeOfType(self.ctx.target_data, ty);
+        if size == 0 {
+            return;
+        }
+        let copy = LLVMBuildMemCpy(self.ctx.builder, target, target_align, source, source_align,
+            LLVMConstInt(self.ctx.isize_type, size, 0i32));
+        // `LLVMSetVolatile` does not support calls. The flag is the last argument.
+        LLVMSetOperand(copy, 3, LLVMConstInt(self.ctx.i1_type, 1u64, 0i32));
+    }
     fn free(self: &mut FnCodegen) {
         self.locals.free();
         self.copied_loads.free();

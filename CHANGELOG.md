@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Compiler
+
+- `std::mem::read_volatile` and `write_volatile` are compiled to volatile loads and stores. Previously, `aluminac` compiled them to ordinary ones, which could be removed, merged, or evaluated at compile time.
+
 ## 0.2.0
 
 ### Migrating from 0.1.0
