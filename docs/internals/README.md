@@ -54,6 +54,7 @@ Errors can have hints. Hints for unresolved names and syntax errors are in [`sug
 | `make test-unit` | unit tests of the compiler | in the source files |
 | `make test-docs`, `make test-guide` | examples in the library documentation and in `docs` | `sysroot`, `libraries`, `docs` |
 | `make test-wasi` | standard library and language tests on WebAssembly (requires Node.js and the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), whose path is set with `WASI_SDK`) | in the source files, `tests/lang` |
+| `make test-alumina-doc` | unit and golden tests of `alumina-doc` | `tools/alumina-doc`, `tests/alumina-doc` |
 | `make test-debuginfo` | debug information, tested with lldb | `tests/debuginfo` |
 | `make bootstrap` | checks that the compiler reproduces itself | |
 | `make cross-check` | runs the feature tests with `alumina-boot` | |

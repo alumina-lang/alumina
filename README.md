@@ -345,7 +345,7 @@ Issues, pull requests, and feature requests are most welcome. See [CONTRIBUTING.
 - [`src/aluminac`](./src/aluminac): the compiler; [`src/alumina-boot`](./src/alumina-boot): the bootstrap compiler
 - [`sysroot`](./sysroot): the standard library (`std`) and libc bindings
 - [`libraries`](./libraries): libraries used by the compiler and tools (Tree-sitter bindings, JSON)
-- [`tools`](./tools): the documentation generator (`alumina-doc`), lldb formatters, editor highlighting and development scripts
+- [`tools`](./tools): the documentation generator ([`alumina-doc`](./tools/alumina-doc)), lldb formatters, editor highlighting and development scripts
 - [`common`](./common): the Tree-sitter grammar
 - [`tests`](./tests), [`examples`](./examples), [`docs`](./docs)
 

@@ -224,7 +224,8 @@ boot misreads the language (record such cases here).
 - **alumina-doc is built by aluminac** (`make docs`; no minicoro). Its
   output is byte-identical to the alumina-boot build's (all 1095 files,
   debug and -O3). Getting there fixed root paths (`use ::x`), universal
-  macro calls in macro bodies and a `defer` that returns.
+  macro calls in macro bodies and a `defer` that returns. alumina-doc has
+  since been rewritten on top of aluminac's frontend.
 
 ### alumina-boot bugs found (aluminac deliberately differs)
 

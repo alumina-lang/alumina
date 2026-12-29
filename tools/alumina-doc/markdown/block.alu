@@ -1,0 +1,497 @@
+//! Block structure: paragraphs, headings, lists, code blocks, block quotes, and tables
+
+use alumina_doc::markdown::{Alignment, Block, BlockKind, CodeKind, CODE_KINDS};
+use alumina_doc::markdown::inline::{Inline, InlineParser};
+use alumina_doc::text::{Text, TextBuilder};
+use aluminac::diagnostics::{CodeDiagnostic, DiagnosticContext};
+use aluminac::suggest::BestMatch;
+use aluminac_common::arena::Arena;
+use std::collections::Vector;
+use std::fmt::format;
+use std::string::{contains, is_digit, is_whitespace, parse_integer, starts_with, trim, trim_end};
+
+/// The range of a line in the text, without the line break. In lists and block quotes, it also excludes
+/// the indentation or the `>`.
+struct Line {
+    start: usize,
+    end: usize,
+}
+
+/// A list marker, e.g. `-` or `1.`
+struct Marker {
+    /// `-`, `*`, or `+` for bullet lists, `.` or `)` for ordered lists
+    kind: u8,
+    number: usize,
+    /// Offset of the item's text in the line, and the minimum indentation of its other lines
+    indent: usize,
+}
+
+impl Marker {
+    fn is_ordered(self: &Marker) -> bool {
+        self.kind == '.' || self.kind == ')'
+    }
+}
+
+struct BlockParser {
+    text: &Text,
+    arena: &mut Arena,
+    diag: &mut DiagnosticContext,
+}
+
+impl BlockParser {
+    fn new(text: &Text, arena: &mut Arena, diag: &mut DiagnosticContext) -> BlockParser {
+        BlockParser { text: text, arena: arena, diag: diag }
+    }
+
+    fn parse(self: &mut BlockParser) -> &[Block] {
+        let lines: Vector<Line> = Vector::new();
+        defer lines.free();
+        let start = 0usize;
+        for (i, c) in self.text.bytes.iter().enumerate() {
+            if c == '\n' {
+                lines.push(Line { start: start, end: i });
+                start = i + 1;
+            }
+        }
+        if start < self.text.bytes.len() {
+            lines.push(Line { start: start, end: self.text.bytes.len() });
+        }
+        self.blocks(lines[..])
+    }
+
+    fn line(self: &BlockParser, line: Line) -> &[u8] {
+        self.text.bytes[line.start..line.end]
+    }
+
+    fn is_blank(self: &BlockParser, line: Line) -> bool {
+        self.line(line).trim().is_empty()
+    }
+
+    fn blocks(self: &mut BlockParser, lines: &[Line]) -> &[Block] {
+        let blocks: Vector<Block> = Vector::new();
+        defer blocks.free();
+        while !lines.is_empty() {
+            if self.is_blank(lines[0]) {
+                lines = lines[1..];
+                continue;
+            }
+            let (block, count) = self.block(lines);
+            blocks.push(block);
+            lines = lines[count..];
+        }
+        self.arena.alloc_slice_copy::<Block>(blocks[..])
+    }
+
+    /// Parses the block that starts on the first line. Returns the block and its number of lines.
+    fn block(self: &mut BlockParser, lines: &[Line]) -> (Block, usize) {
+        let first = self.line(lines[0]);
+        if fence_len(first) > 0 {
+            return self.code(lines);
+        }
+        if heading_level(first).is_some() {
+            return (self.heading(lines[0]), 1);
+        }
+        if is_rule(first) {
+            return (Block::new(BlockKind::Rule), 1);
+        }
+        if first[indent_of(first)] == '>' {
+            return self.quote(lines);
+        }
+        if marker_of(first).is_some() {
+            return self.list(lines);
+        }
+        if lines.len() > 1 && first.contains("|") {
+            let columns = self.alignments(lines[1]);
+            defer columns.free();
+            let cells = self.cells(lines[0]);
+            defer cells.free();
+            if !columns.is_empty() && columns.len() == cells.len() {
+                return self.table(lines, columns[..]);
+            }
+        }
+        self.paragraph(lines)
+    }
+
+    /// Whether a line ends the preceding paragraph.
+    fn interrupts_paragraph(self: &BlockParser, line: Line) -> bool {
+        let text = self.line(line);
+        if self.is_blank(line) || fence_len(text) > 0 || heading_level(text).is_some() || is_rule(text)
+            || text[indent_of(text)] == '>' {
+            return true;
+        }
+        // As in CommonMark, an ordered list can only interrupt a paragraph if it starts with 1. Any other
+        // number at the start of a line is more likely a part of the sentence.
+        let marker = marker_of(text);
+        marker.is_some() && (!marker.unwrap().is_ordered() || marker.unwrap().number == 1)
+    }
+
+    fn paragraph(self: &mut BlockParser, lines: &[Line]) -> (Block, usize) {
+        let count = 1usize;
+        while count < lines.len() && !self.interrupts_paragraph(lines[count]) {
+            count += 1;
+        }
+        let block = Block::new(BlockKind::Paragraph);
+        block.inlines = self.inlines(lines[..count]);
+        (block, count)
+    }
+
+    fn heading(self: &mut BlockParser, line: Line) -> Block {
+        let text = self.line(line);
+        let block = Block::new(BlockKind::Heading);
+        block.level = heading_level(text).unwrap();
+        let start = indent_of(text) + if block.level == 0 { 2usize } else { block.level };
+        // Exclude the optional closing sequence, e.g. `## Title ##`.
+        let end = text.len();
+        let without_closing = text.trim_end().len();
+        while without_closing > start && text[without_closing - 1] == '#' {
+            without_closing -= 1;
+        }
+        if without_closing > start && text[without_closing - 1] == ' ' {
+            end = without_closing;
+        }
+        block.inlines = self.inlines(&[Line { start: line.start + start, end: line.start + end }]);
+        block
+    }
+
+    fn code(self: &mut BlockParser, lines: &[Line]) -> (Block, usize) {
+        let first = self.line(lines[0]);
+        let indent = indent_of(first);
+        let fence = fence_len(first);
+        let block = Block::new(BlockKind::Code);
+
+        let info = first[indent + fence..].trim();
+        let kind = CodeKind::from_name(info);
+        if kind.is_some() {
+            block.code_kind = kind.unwrap();
+        } else {
+            block.code_kind = CodeKind::NotAlumina;
+            self.unknown_code_kind(info, lines[0]);
+        }
+
+        let code = TextBuilder::new(self.text.file_id);
+        defer code.free();
+        let count = 1usize;
+        let is_closed = false;
+        while count < lines.len() && !is_closed {
+            let line = lines[count];
+            let text = self.line(line);
+            count += 1;
+            let closing = fence_len(text);
+            if closing >= fence && text[indent_of(text)] == first[indent] && indent_of(text) + closing == text.trim_end().len() {
+                is_closed = true;
+            } else {
+                // Remove the indentation of the opening fence.
+                code.add_part(self.text, line.start + std::cmp::min(indent_of(text), indent), line.end);
+                code.bytes.push('\n');
+            }
+        }
+        if !is_closed {
+            self.error(lines[0].start + indent, lines[0].end, "unterminated code block");
+            self.diag.hint("end it with a line that only contains ```");
+        }
+        block.code = code.finish(self.arena);
+        (block, count)
+    }
+
+    fn unknown_code_kind(self: &mut BlockParser, info: &[u8], line: Line) {
+        let message = format!("unknown code block type `{}`", info).unwrap();
+        defer message.free();
+        self.error(line.start + indent_of(self.line(line)), line.end, message[..]);
+
+        let best = BestMatch::new(info);
+        for (name, _) in CODE_KINDS {
+            best.consider(name);
+        }
+        let hint = if best.best.is_some() {
+            format!("did you mean `{}`?", best.best.unwrap()).unwrap()
+        } else {
+            format!("use `not_alumina` for code in other languages").unwrap()
+        };
+        defer hint.free();
+        self.diag.hint(self.arena.alloc_slice_copy::<u8>(hint[..]));
+    }
+
+    fn quote(self: &mut BlockParser, lines: &[Line]) -> (Block, usize) {
+        let inner: Vector<Line> = Vector::new();
+        defer inner.free();
+        let count = 0usize;
+        while count < lines.len() {
+            let text = self.line(lines[count]);
+            let start = indent_of(text);
+            if start < text.len() && text[start] == '>' {
+                start += 1;
+                if start < text.len() && text[start] == ' ' {
+                    start += 1;
+                }
+                inner.push(Line { start: lines[count].start + start, end: lines[count].end });
+            } else if !self.is_blank(inner[inner.len() - 1]) && !self.interrupts_paragraph(lines[count]) {
+                inner.push(lines[count]);
+            } else {
+                break;
+            }
+            count += 1;
+        }
+        let block = Block::new(BlockKind::Quote);
+        block.children = self.blocks(inner[..]);
+        (block, count)
+    }
+
+    fn list(self: &mut BlockParser, lines: &[Line]) -> (Block, usize) {
+        let first = marker_of(self.line(lines[0])).unwrap();
+        let block = Block::new(BlockKind::List);
+        block.is_ordered = first.is_ordered();
+        block.level = first.number;
+
+        let items: Vector<Block> = Vector::new();
+        defer items.free();
+        let count = 0usize;
+        while count < lines.len() {
+            // Blank lines are only a part of the list if another item follows.
+            let next = count;
+            while next < lines.len() && self.is_blank(lines[next]) {
+                next += 1;
+            }
+            if next == lines.len() || is_rule(self.line(lines[next])) {
+                break;
+            }
+            let marker = marker_of(self.line(lines[next]));
+            if marker.is_none() || marker.unwrap().kind != first.kind {
+                break;
+            }
+            block.is_loose = block.is_loose || next > count;
+            let (item, item_lines, is_loose) = self.item(lines[next..], marker.unwrap().indent);
+            block.is_loose = block.is_loose || is_loose;
+            items.push(item);
+            count = next + item_lines;
+        }
+        block.children = self.arena.alloc_slice_copy::<Block>(items[..]);
+        (block, count)
+    }
+
+    /// Parses a list item. Returns the item, its number of lines, and whether there are blank lines
+    /// between its blocks.
+    fn item(self: &mut BlockParser, lines: &[Line], indent: usize) -> (Block, usize, bool) {
+        let inner: Vector<Line> = Vector::new();
+        defer inner.free();
+        inner.push(Line { start: std::cmp::min(lines[0].start + indent, lines[0].end), end: lines[0].end });
+        let count = 1usize;
+        let end = 1usize;
+        while count < lines.len() {
+            let line = lines[count];
+            let text = self.line(line);
+            if self.is_blank(line) {
+                inner.push(Line { start: line.end, end: line.end });
+            } else if indent_of(text) >= indent {
+                inner.push(Line { start: line.start + indent, end: line.end });
+                end = count + 1;
+            } else if end == count && marker_of(text).is_none() && !self.interrupts_paragraph(line) {
+                // Lazy continuation: other lines of a paragraph do not have to be indented.
+                inner.push(line);
+                end = count + 1;
+            } else {
+                break;
+            }
+            count += 1;
+        }
+        inner.truncate(end);
+
+        let block = Block::new(BlockKind::Item);
+        block.children = self.blocks(inner[..]);
+        let is_loose = block.children.len() > 1 && inner.iter().any(|&self, line: Line| -> bool { self.is_blank(line) })
+            && block.children[1].kind != BlockKind::Code;
+        (block, end, is_loose)
+    }
+
+    /// Splits a table row (`| a | b |` or `a | b`) into cells.
+    fn cells(self: &BlockParser, line: Line) -> Vector<Line> {
+        let cells: Vector<Line> = Vector::new();
+        let text = self.line(line);
+        let start = indent_of(text);
+        let end = text.trim_end().len();
+        if start < end && text[start] == '|' {
+            start += 1;
+        }
+        let is_code = false;
+        let i = start;
+        while i < end {
+            if text[i] == '\\' {
+                i += 1;
+            } else if text[i] == '`' {
+                is_code = !is_code;
+            } else if text[i] == '|' && !is_code {
+                cells.push(Line { start: line.start + start, end: line.start + i });
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < end {
+            cells.push(Line { start: line.start + start, end: line.start + end });
+        }
+        cells
+    }
+
+    /// Parses the delimiter row of a table (`|---|:-:|`). Returns the alignment of each column, or an
+    /// empty vector if the line is not a delimiter row.
+    fn alignments(self: &BlockParser, line: Line) -> Vector<Alignment> {
+        let result: Vector<Alignment> = Vector::new();
+        if !self.line(line).contains("-") {
+            return result;
+        }
+        let cells = self.cells(line);
+        defer cells.free();
+        for cell in cells {
+            let text = self.line(cell).trim();
+            let is_left = text.starts_with(":");
+            let is_right = text.len() > 1 && text[text.len() - 1] == ':';
+            let dashes = text[is_left as usize..text.len() - is_right as usize];
+            if dashes.is_empty() || !dashes.iter().all(|c: u8| -> bool { c == '-' }) {
+                result.clear();
+                return result;
+            }
+            result.push(if is_left && is_right {
+                Alignment::Center
+            } else if is_right {
+                Alignment::Right
+            } else if is_left {
+                Alignment::Left
+            } else {
+                Alignment::None
+            });
+        }
+        result
+    }
+
+    fn table(self: &mut BlockParser, lines: &[Line], columns: &[Alignment]) -> (Block, usize) {
+        let rows: Vector<Block> = Vector::new();
+        defer rows.free();
+        let count = 0usize;
+        while count < lines.len() && (count < 2 || !self.interrupts_paragraph(lines[count])) {
+            if count != 1 {
+                rows.push(self.row(lines[count], columns));
+            }
+            count += 1;
+        }
+        let block = Block::new(BlockKind::Table);
+        block.children = self.arena.alloc_slice_copy::<Block>(rows[..]);
+        (block, count)
+    }
+
+    fn row(self: &mut BlockParser, line: Line, columns: &[Alignment]) -> Block {
+        let cells = self.cells(line);
+        defer cells.free();
+        if cells.len() > columns.len() {
+            self.error(cells[columns.len()].start, cells[cells.len() - 1].end, "table row has more cells than the header");
+            self.diag.hint("escape `|` in text as `\\|`");
+        }
+        let row = Block::new(BlockKind::Row);
+        let children = self.arena.alloc_slice::<Block>(columns.len());
+        for (i, alignment) in columns.iter().enumerate() {
+            children[i] = Block::new(BlockKind::Cell);
+            children[i].alignment = alignment;
+            if i < cells.len() {
+                children[i].inlines = self.inlines(cells[i..i + 1]);
+            }
+        }
+        row.children = children;
+        row
+    }
+
+    fn inlines(self: &mut BlockParser, lines: &[Line]) -> &[Inline] {
+        let text = TextBuilder::new(self.text.file_id);
+        defer text.free();
+        for (i, line) in lines.iter().enumerate() {
+            let bytes = self.line(line);
+            let start = indent_of(bytes);
+            // Keep trailing spaces except on the last line, because two of them are a hard line break.
+            let end = if i + 1 < lines.len() { bytes.len() } else { bytes.trim_end().len() };
+            if start < end {
+                text.add_part(self.text, line.start + start, line.start + end);
+            }
+            if i + 1 < lines.len() {
+                text.bytes.push('\n');
+            }
+        }
+        let parser = InlineParser::new(self.arena.alloc::<Text>(text.finish(self.arena)), self.arena, self.diag);
+        parser.parse()
+    }
+
+    fn error(self: &mut BlockParser, start: usize, end: usize, message: &[u8]) {
+        self.diag.emit(CodeDiagnostic::generic_error(self.text.span(start, end),
+            self.arena.alloc_slice_copy::<u8>(message)));
+    }
+}
+
+/// Returns the number of leading whitespace characters in a line.
+fn indent_of(line: &[u8]) -> usize {
+    line.iter().find_index(|c: u8| -> bool { !c.is_whitespace() }).unwrap_or(line.len())
+}
+
+/// Returns how many times the first character is repeated at the start of `text`.
+fn run_len(text: &[u8]) -> usize {
+    text.iter().find_index(|=text, c: u8| -> bool { c != text[0] }).unwrap_or(text.len())
+}
+
+/// Returns the length of the code fence (```` ``` ```` or `~~~`) at the start of a line, or 0 if there
+/// is none.
+fn fence_len(line: &[u8]) -> usize {
+    let text = line[indent_of(line)..];
+    if !text.starts_with("```") && !text.starts_with("~~~") {
+        return 0;
+    }
+    let len = run_len(text);
+    // If there are more backticks on the line, this is inline code and not a fence.
+    if text[0] == '`' && text[len..].contains("`") { 0 } else { len }
+}
+
+/// Returns the level of a heading (0 for `#! Title`), or `none` if the line is not a heading.
+fn heading_level(line: &[u8]) -> Option<usize> {
+    let text = line[indent_of(line)..];
+    if text.starts_with("#! ") {
+        return Option::some(0usize);
+    }
+    if !text.starts_with("#") {
+        return Option::none();
+    }
+    let level = run_len(text);
+    if level > 6 || level < text.len() && text[level] != ' ' {
+        return Option::none();
+    }
+    Option::some(level)
+}
+
+/// Whether a line is a thematic break, e.g. `---` or `* * *`.
+fn is_rule(line: &[u8]) -> bool {
+    let text = line.trim();
+    if text.is_empty() || text[0] != '-' && text[0] != '*' && text[0] != '_' {
+        return false;
+    }
+    let count = text.iter().filter(|=text, c: u8| -> bool { c == text[0] }).count();
+    count >= 3 && text.iter().all(|=text, c: u8| -> bool { c == text[0] || c == ' ' })
+}
+
+/// Returns the list marker at the start of a line, if there is one.
+fn marker_of(line: &[u8]) -> Option<Marker> {
+    let start = indent_of(line);
+    let end = start;
+    let marker = Marker { kind: 0, number: 0, indent: 0 };
+    while end < line.len() && end < start + 9 && line[end].is_digit() {
+        end += 1;
+    }
+    if end == line.len() {
+        return Option::none();
+    }
+    marker.kind = line[end];
+    let is_marker = if end > start {
+        marker.number = parse_integer::<usize>(line[start..end], 10).unwrap();
+        marker.kind == '.' || marker.kind == ')'
+    } else {
+        marker.kind == '-' || marker.kind == '*' || marker.kind == '+'
+    };
+    end += 1;
+    if !is_marker || end < line.len() && line[end] != ' ' {
+        return Option::none();
+    }
+    let spaces = indent_of(line[end..]);
+    marker.indent = end + if end + spaces == line.len() { 1usize } else { spaces };
+    Option::some(marker)
+}

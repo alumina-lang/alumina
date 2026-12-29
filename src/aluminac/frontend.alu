@@ -72,23 +72,51 @@ impl Frontend {
     /// Parse the files added since the last time. Returns false if there are syntax errors, after
     /// which nothing else can be done.
     fn parse(self: &mut Frontend) -> bool {
+        let first_scope = self.scopes.scopes.len();
+        let trees: Vector<Tree> = Vector::new();
+        defer trees.free_all();
+        let contexts: Vector<ParseContext> = Vector::new();
+        defer contexts.free_all();
+
+        // Two passes: first register all names across all files (pass 1), then parse all function
+        // bodies (pass 2). This ensures cross-module references resolve correctly regardless of
+        // file processing order.
+        if !self.declare(&trees, &contexts) {
+            return false;
+        }
+
+        // Collect macro definitions from all files, and share them across all
+        for ctx in contexts.as_slice_mut().iter_mut() {
+            aluminac::parser::collect_macros(ctx);
+        }
+        self.macros.share(contexts.as_slice_mut());
+
+        // The methods impls mix in (paths in any file may name them)
+        for ctx in contexts.as_slice_mut().iter_mut() {
+            aluminac::parser::register_mixins(ctx);
+        }
+
+        // Pass 2 (all names are now registered)
+        for ctx in contexts.as_slice_mut().iter_mut() {
+            self.items.extend_from_slice(aluminac::parser::parse_file_pass2(ctx));
+        }
+
+        self.scopes.check_use_aliases(first_scope, &self.diag);
+        self.check_mixins();
+        self.scopes.check_unused_items(first_scope, &self.diag);
+        true
+    }
+
+    /// Run pass 1 on the files added since the last time. It declares the names of all items, so that
+    /// paths can be resolved, but does not parse signatures or bodies. Adds the syntax tree and the
+    /// parse context of each file to `trees` and `contexts`. Returns false if there are syntax errors.
+    fn declare(self: &mut Frontend, trees: &mut Vector<Tree>, contexts: &mut Vector<ParseContext>) -> bool {
         let first = self.parsed;
         self.parsed = self.sources.len();
-        let first_scope = self.scopes.scopes.len();
         self.scopes.has_all_modules = false;
 
         let parser = aluminac_common::common::parser();
         defer parser.free();
-        let trees: Vector<Tree> = Vector::new();
-        defer {
-            for tree in trees.iter_mut() { tree.free(); }
-            trees.free();
-        };
-        let contexts: Vector<ParseContext> = Vector::new();
-        defer {
-            for ctx in contexts.iter_mut() { ctx.free(); }
-            contexts.free();
-        };
 
         // Create all module scopes first so use imports can resolve across files
         let file_scopes: Vector<u32> = Vector::new();
@@ -97,9 +125,6 @@ impl Frontend {
             file_scopes.push(self.resolve_or_create_module_scope(self.root_scope, entry.module_path));
         }
 
-        // Two passes: first register all names across all files (pass 1), then parse all function
-        // bodies (pass 2). This ensures cross-module references resolve correctly regardless of
-        // file processing order.
         let has_syntax_errors = false;
         for (i, entry) in self.sources[first..].iter().enumerate() {
             let file_id = (first + i) as u32;
@@ -138,26 +163,6 @@ impl Frontend {
 
         // Link #[lang(builtin_X)] struct scopes to root BuiltinType entries
         aluminac::parser::link_builtin_lang_items(contexts.as_slice(), &self.scopes, self.root_scope);
-
-        // Collect macro definitions from all files, and share them across all
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            aluminac::parser::collect_macros(ctx);
-        }
-        self.macros.share(contexts.as_slice_mut());
-
-        // The methods impls mix in (paths in any file may name them)
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            aluminac::parser::register_mixins(ctx);
-        }
-
-        // Pass 2 (all names are now registered)
-        for ctx in contexts.as_slice_mut().iter_mut() {
-            self.items.extend_from_slice(aluminac::parser::parse_file_pass2(ctx));
-        }
-
-        self.scopes.check_use_aliases(first_scope, &self.diag);
-        self.check_mixins();
-        self.scopes.check_unused_items(first_scope, &self.diag);
         true
     }
 

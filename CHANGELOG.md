@@ -151,6 +151,12 @@ The first release of `aluminac`, the self-hosted Alumina compiler. `aluminac` ge
 
 ### Tools
 
+- `alumina-doc` has been rewritten on top of the compiler's frontend:
+  - Links in doc comments are resolved with the compiler's name resolution. Unresolved links, unknown code block types, and unterminated code blocks are errors with a source location and, where possible, a hint.
+  - Doc comments support tables, nested lists, block quotes, and links with inline code.
+  - Platform-specific items show their `#[cfg(...)]` conditions. Declarations show the values of enum variants and short constants.
+  - Syntax highlighting no longer requires JavaScript, and the generated HTML is well-formed.
+  - Command line options replace the environment variables; see `alumina-doc --help`.
 - The compiler accepts directories: with `aluminac src -o program`, `src/net/http.alu` is the module `net::http`.
 - `aluminac --run hello.alu` compiles and runs a program.
 - `aluminac --check` reports errors and warnings without generating code, and also checks unused functions. `--diagnostics json` outputs them in a machine-readable format.

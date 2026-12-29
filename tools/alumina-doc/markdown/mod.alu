@@ -1,0 +1,327 @@
+//! Markdown parser for doc comments
+//!
+//! Supports a subset of [CommonMark](https://commonmark.org) and GitHub-style tables, with the following
+//! differences:
+//!
+//! - `[path::to::item]` is a link to an item. The target of `[text](path::to::item)` can be an item, too.
+//! - `#! Title` is a level 0 heading, for pages that have their own title.
+//! - The info string of a fenced code block specifies the kind of example (see [CodeKind]).
+//! - HTML, link reference definitions, setext headings, and indented code blocks are not supported and
+//!   are treated as text.
+//!
+//! [parse] returns a [Document], which is a tree of [Block]s. The text of a block is a flat list of
+//! [Inline]s, with separate start and end markers for emphasis and links.
+
+use alumina_doc::text::Text;
+use alumina_doc::markdown::block::BlockParser;
+use alumina_doc::markdown::inline::Inline;
+use aluminac::diagnostics::DiagnosticContext;
+use aluminac_common::arena::Arena;
+
+enum BlockKind {
+    Paragraph,
+    /// A heading of the given `level`, which is 0 for `#! Title`
+    Heading,
+    Code,
+    Quote,
+    /// `children` are the items. If `is_ordered` is set, `level` is the number of the first item.
+    List,
+    Item,
+    /// `children` are the rows, starting with the header row.
+    Table,
+    Row,
+    /// A table cell with the given `alignment`
+    Cell,
+    Rule,
+}
+
+enum Alignment {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+struct Block {
+    kind: BlockKind,
+    level: usize,
+    is_ordered: bool,
+    /// Whether the items of a list, or the blocks in one of them, are separated by blank lines.
+    /// Paragraphs in loose lists are wrapped in `<p>`.
+    is_loose: bool,
+    alignment: Alignment,
+    children: &[Block],
+    inlines: &[Inline],
+    code: Text,
+    code_kind: CodeKind,
+}
+
+impl Block {
+    fn new(kind: BlockKind) -> Block {
+        Block {
+            kind: kind,
+            level: 0,
+            is_ordered: false,
+            is_loose: false,
+            alignment: Alignment::None,
+            children: &[],
+            inlines: &[],
+            code: Text::empty(),
+            code_kind: CodeKind::Example,
+        }
+    }
+}
+
+/// The kind of a code example, which is specified by the info string of the code block
+enum CodeKind {
+    /// No info string: a test that must succeed
+    Example,
+    /// `no_run`: compiled, but not run
+    NoRun,
+    /// `panics`: a test that must panic
+    Panics,
+    /// `dubious`: a test that must succeed, but demonstrates error-prone code
+    Dubious,
+    /// `nasaldemons`: undefined behavior; compiled, but not run
+    NasalDemons,
+    /// `compile_fail`: code that does not compile; not tested
+    CompileFail,
+    /// `no_test`: not compiled
+    NoTest,
+    /// `bare`: a complete program with a `main` function; not compiled
+    Bare,
+    /// `pseudo_alumina`: pseudocode with syntax highlighting; not compiled
+    PseudoAlumina,
+    /// `not_alumina`: anything other than Alumina code; not highlighted
+    NotAlumina,
+}
+
+const CODE_KINDS: [(&[u8], CodeKind); 10] = [
+    ("", CodeKind::Example),
+    ("no_run", CodeKind::NoRun),
+    ("panics", CodeKind::Panics),
+    ("dubious", CodeKind::Dubious),
+    ("nasaldemons", CodeKind::NasalDemons),
+    ("compile_fail", CodeKind::CompileFail),
+    ("no_test", CodeKind::NoTest),
+    ("bare", CodeKind::Bare),
+    ("pseudo_alumina", CodeKind::PseudoAlumina),
+    ("not_alumina", CodeKind::NotAlumina),
+];
+
+impl CodeKind {
+    fn from_name(name: &[u8]) -> Option<CodeKind> {
+        for (known, kind) in CODE_KINDS {
+            if known == name {
+                return Option::some(kind);
+            }
+        }
+        Option::none()
+    }
+
+    fn is_highlighted(self: CodeKind) -> bool {
+        self != CodeKind::NotAlumina
+    }
+
+    /// Whether the example has a link to the playground.
+    fn is_program(self: CodeKind) -> bool {
+        self != CodeKind::NotAlumina && self != CodeKind::PseudoAlumina
+    }
+
+    /// Whether the example is included in the doctests.
+    fn is_test(self: CodeKind) -> bool {
+        switch self {
+            CodeKind::Example, CodeKind::NoRun, CodeKind::Panics, CodeKind::Dubious, CodeKind::NasalDemons => true,
+            _ => false,
+        }
+    }
+
+    fn is_run(self: CodeKind) -> bool {
+        self != CodeKind::NoRun && self != CodeKind::NasalDemons
+    }
+}
+
+struct Document {
+    blocks: &[Block],
+}
+
+impl Document {
+    /// Returns the text of the first block if it is a paragraph or a heading, for use in listings.
+    fn summary(self: &Document) -> &[Inline] {
+        if self.blocks.is_empty() {
+            return &[];
+        }
+        switch self.blocks[0].kind {
+            BlockKind::Paragraph, BlockKind::Heading => self.blocks[0].inlines,
+            _ => &[],
+        }
+    }
+}
+
+fn parse(text: &Text, arena: &mut Arena, diag: &mut DiagnosticContext) -> Document {
+    let parser = BlockParser::new(text, arena, diag);
+    Document { blocks: parser.parse() }
+}
+
+#[cfg(test)]
+mod tests {
+    use alumina_doc::text::TextBuilder;
+    use alumina_doc::markdown::inline::InlineKind;
+    use aluminac::diagnostics::{CodeDiagnostic, DiagLevel, LintAction};
+    use std::fmt::write;
+    use std::string::{StringBuf, trim};
+
+    fn write_inlines(out: &mut StringBuf, inlines: &[Inline]) {
+        for inline in inlines.iter_ref() {
+            switch inline.kind {
+                InlineKind::Text => out.extend_from_slice(inline.text),
+                InlineKind::Code => write!(out, "<code {}>", inline.text).unwrap(),
+                InlineKind::Space => out.push(' '),
+                InlineKind::LineBreak => out.extend_from_slice("<br>"),
+                InlineKind::EmphasisStart => out.extend_from_slice("<i>"),
+                InlineKind::EmphasisEnd => out.extend_from_slice("</i>"),
+                InlineKind::StrongStart => out.extend_from_slice("<b>"),
+                InlineKind::StrongEnd => out.extend_from_slice("</b>"),
+                InlineKind::LinkStart => write!(out, "<a {}>", inline.link.target).unwrap(),
+                InlineKind::LinkEnd => out.extend_from_slice("</a>"),
+                InlineKind::Image => write!(out, "<img {} {}>", inline.link.target, inline.text).unwrap(),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn write_blocks(out: &mut StringBuf, blocks: &[Block]) {
+        for (i, block) in blocks.iter_ref().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            switch block.kind {
+                BlockKind::Paragraph => out.extend_from_slice("p"),
+                BlockKind::Heading => write!(out, "h{}", block.level).unwrap(),
+                BlockKind::Code => out.extend_from_slice("code"),
+                BlockKind::Quote => out.extend_from_slice("quote"),
+                BlockKind::List => {
+                    if block.is_ordered { write!(out, "ol{}", block.level).unwrap(); } else { out.extend_from_slice("ul"); }
+                    if block.is_loose { out.extend_from_slice("-loose"); }
+                }
+                BlockKind::Item => out.extend_from_slice("li"),
+                BlockKind::Table => out.extend_from_slice("table"),
+                BlockKind::Row => out.extend_from_slice("tr"),
+                BlockKind::Cell => out.extend_from_slice("td"),
+                BlockKind::Rule => out.extend_from_slice("hr"),
+                _ => unreachable!(),
+            }
+            out.push('[');
+            write_inlines(out, block.inlines);
+            write_blocks(out, block.children);
+            out.extend_from_slice(block.code.bytes);
+            out.push(']');
+        }
+    }
+
+    /// Checks the parsed document and the number of errors and warnings.
+    fn check_with(text: &[u8], expected: &[u8], problems: usize) {
+        let arena = Arena::new();
+        defer arena.free();
+        let diag = DiagnosticContext::new(LintAction::Warn, false);
+        defer diag.free();
+        diag.add_file("test.alu", false, text, &arena);
+        let builder = TextBuilder::new(0);
+        defer builder.free();
+        builder.add(text, 0);
+        let source = builder.finish(&arena);
+        let document = parse(&source, &arena, &diag);
+        let out = StringBuf::new();
+        defer out.free();
+        write_blocks(&out, document.blocks);
+        assert_eq!(out[..], expected);
+        let count = diag.errors.iter()
+            .filter(|problem: CodeDiagnostic| -> bool { problem.level == DiagLevel::Error || problem.level == DiagLevel::Warning })
+            .count();
+        assert_eq!(count, problems);
+    }
+
+    fn check(text: &[u8], expected: &[u8]) {
+        check_with(text, expected, 0);
+    }
+
+    #[test]
+    fn test_paragraphs() {
+        check("", "");
+        check("\n \n", "");
+        check("a\nb\n\nc", "p[a b] p[c]");
+        check("a  \nb\\\nc", "p[a<br>b<br>c]");
+        check("a\n# b\nc", "p[a] h1[b] p[c]");
+        check("a\n10. b", "p[a 10. b]");
+    }
+
+    #[test]
+    fn test_headings() {
+        check("#! Title\n# a\n### b ##\n#c\n####### d", "h0[Title] h1[a] h3[b] p[#c ####### d]");
+    }
+
+    #[test]
+    fn test_code() {
+        check("```\nlet a = 1;\n\n  b\n```\nc", "code[let a = 1;\n\n  b\n] p[c]");
+        check("````\n```\n````", "code[```\n]");
+        check("  ```no_run\n    a\n  b\n  ```", "code[  a\nb\n]");
+        check("``` a ```", "p[<code a>]");
+        check_with("a\n```\nb", "p[a] code[b\n]", 1);
+        check_with("```no_rum\nb\n```", "code[b\n]", 1);
+    }
+
+    #[test]
+    fn test_lists() {
+        check("- a\n- b\n  c\nd\n\ne", "ul[li[p[a]] li[p[b c d]]] p[e]");
+        check("- a\n  - b\n    - c\n- d", "ul[li[p[a] ul[li[p[b] ul[li[p[c]]]]]] li[p[d]]]");
+        check("3. a\n4. b", "ol3[li[p[a]] li[p[b]]]");
+        check("- a\n\n- b", "ul-loose[li[p[a]] li[p[b]]]");
+        check("- a\n\n  b\n\nc", "ul-loose[li[p[a] p[b]]] p[c]");
+        check("- a\n  ```\n  b\n  ```", "ul[li[p[a] code[b\n]]]");
+        check("-a\n- - -", "p[-a] hr[]");
+        check("- a\n* b", "ul[li[p[a]]] ul[li[p[b]]]");
+    }
+
+    #[test]
+    fn test_quotes() {
+        check("> a\n> b\nc\n\nd", "quote[p[a b c]] p[d]");
+        check("> - a\n>\n> > b", "quote[ul[li[p[a]]] quote[p[b]]]");
+    }
+
+    #[test]
+    fn test_tables() {
+        check("| a | b |\n|---|:-:|\n| `c|d` | \\| |\ne\n\nf",
+            "table[tr[td[a] td[b]] tr[td[<code c|d>] td[|]] tr[td[e] td[]]] p[f]");
+        check("a | b\nc", "p[a | b c]");
+        check_with("a | b\n--|--\nc | d | e", "table[tr[td[a] td[b]] tr[td[c] td[d]]]", 1);
+    }
+
+    #[test]
+    fn test_emphasis() {
+        check("*a* **b** ***c*** _d_ __e__", "p[<i>a</i> <b>b</b> <i><b>c</b></i> <i>d</i> <b>e</b>]");
+        check("snake_case_name a * b * c 2*3*4", "p[snake_case_name a * b * c 2<i>3</i>4]");
+        check("**a *b* c**", "p[<b>a <i>b</i> c</b>]");
+        check("*a **b*", "p[*a *<i>b</i>]");
+        check("**a", "p[**a]");
+        check("*a [b*](c) d*", "p[<i>a <a c>b*</a> d</i>]");
+    }
+
+    #[test]
+    fn test_code_spans() {
+        check("`a` `` b`c `` `*d*`", "p[<code a> <code b`c> <code *d*>]");
+        check("`a\nb`", "p[<code a b>]");
+        check_with("a ` b", "p[a ` b]", 1);
+    }
+
+    #[test]
+    fn test_links() {
+        check("[a *b*](https://c) [std::fmt] [`Vector`] [vec!] [f()]",
+            "p[<a https://c>a <i>b</i></a> <a std::fmt>fmt</a> <a Vector>Vector</a> <a vec>vec</a> <a f>f</a>]");
+        check("[a](b::c \"title\") ![d](/e.png)", "p[<a b::c>a</a> <img /e.png d>]");
+        check("<https://a.b> [https://c]", "p[<a https://a.b>https://a.b</a> <a https://c>https://c</a>]");
+        // None of these are links.
+        check("[a-z] [0, 1] a[i] \\[b] [ [1]", "p[[a-z] [0, 1] a[i] [b] [ [1]]");
+        check("a < b > c", "p[a < b > c]");
+        check_with("[a]()", "p[<a >a</a>]", 1);
+    }
+}
