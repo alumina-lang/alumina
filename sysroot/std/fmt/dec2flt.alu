@@ -31,6 +31,8 @@ const F32_INFO: FloatInfo = FloatInfo { mantbits: 23, expbits: 8, bias: -127 };
 const MAX_DIGITS: usize = 800;
 // Largest power-of-two shift applied in one step (keeps intermediate carries in u64).
 const MAX_SHIFT: i32 = 60;
+// How many digits longer a number can be after such a shift (2^60 has 19).
+const MAX_SHIFT_DIGITS: usize = 19;
 // Per-`dp` power-of-two step sizes; index by min(|dp|, 8), else use 27.
 const POWTAB: [u32; 9] = [1, 3, 6, 9, 13, 16, 19, 23, 26];
 
@@ -66,6 +68,8 @@ impl Decimal {
 
         let saw_dot = false;
         let saw_digits = false;
+        // Digits before the decimal point that there is no room for.
+        let dropped = 0;
         while i < s.len() {
             let c = s[i];
             if c == '.' {
@@ -73,7 +77,7 @@ impl Decimal {
                     return false;
                 }
                 saw_dot = true;
-                self.dp = self.nd as i32;
+                self.dp = self.nd as i32 + dropped;
                 i += 1;
                 continue;
             }
@@ -88,8 +92,13 @@ impl Decimal {
                 if self.nd < MAX_DIGITS {
                     self.d[self.nd] = c;
                     self.nd += 1;
-                } else if c != '0' {
-                    self.truncated = true;
+                } else {
+                    if c != '0' {
+                        self.truncated = true;
+                    }
+                    if !saw_dot {
+                        dropped += 1;
+                    }
                 }
                 i += 1;
                 continue;
@@ -100,7 +109,7 @@ impl Decimal {
             return false;
         }
         if !saw_dot {
-            self.dp = self.nd as i32;
+            self.dp = self.nd as i32 + dropped;
         }
 
         // Optional decimal exponent.
@@ -196,48 +205,35 @@ impl Decimal {
 
     /// Multiply the value by `2^k` (`0 < k <= MAX_SHIFT`).
     fn left_shift(self: &mut Decimal, k: u32) {
-        // Produce output digits right-to-left into a scratch buffer.
-        let scratch: [u8; MAX_DIGITS];
-        let w: usize = MAX_DIGITS; // exclusive write index, filled downward
+        // Produce output digits right-to-left into a scratch buffer, which has room for all of
+        // them: only then is it known which are the first `MAX_DIGITS`.
+        let scratch: [u8; MAX_DIGITS + MAX_SHIFT_DIGITS];
+        let w: usize = scratch.len(); // exclusive write index, filled downward
         let n: u64 = 0;
-        let trunc = false;
 
         let r = self.nd;
-        while r > 0 {
-            r -= 1;
-            n = n + (((self.d[r] - '0') as u64) << k);
-            let quo = n / 10;
-            let rem = n - quo * 10;
-            if w > 0 {
-                w -= 1;
-                scratch[w] = (rem as u8) + '0';
-            } else if rem != 0 {
-                trunc = true;
+        while r > 0 || n > 0 {
+            if r > 0 {
+                r -= 1;
+                n = n + (((self.d[r] - '0') as u64) << k);
             }
-            n = quo;
-        }
-        while n > 0 {
             let quo = n / 10;
-            let rem = n - quo * 10;
-            if w > 0 {
-                w -= 1;
-                scratch[w] = (rem as u8) + '0';
-            } else if rem != 0 {
-                trunc = true;
-            }
+            w -= 1;
+            scratch[w] = ((n - quo * 10) as u8) + '0';
             n = quo;
         }
 
-        let new_nd = MAX_DIGITS - w;
+        let new_nd = scratch.len() - w;
         self.dp += (new_nd as i32) - (self.nd as i32);
-        if trunc {
-            self.truncated = true;
-        }
-        let len = if new_nd > MAX_DIGITS { MAX_DIGITS } else { new_nd };
-        for i in 0usize..len {
+        self.nd = cmp::min(new_nd, MAX_DIGITS);
+        for i in 0usize..self.nd {
             self.d[i] = scratch[w + i];
         }
-        self.nd = len;
+        for i in self.nd..new_nd {
+            if scratch[w + i] != '0' {
+                self.truncated = true;
+            }
+        }
         self.trim();
     }
 
@@ -430,6 +426,32 @@ mod tests {
         check_bits!("3.1415926535897932384626433", 3.141592653589793f64);
         check_bits!("2.7182818284590452353602874713527", 2.718281828459045f64);
         check_bits!("0.1000000000000000055511151231257827021181", 0.1f64);
+    }
+
+    /// Checks the bits of `start`, `times` times `digits` and `end`.
+    fn check_long(start: &[u8], digits: &[u8], times: usize, end: &[u8], expected: u64) {
+        let s = string::StringBuf::from_slice(start);
+        defer s.free();
+        for _ in 0usize..times {
+            s.extend_from_slice(digits);
+        }
+        s.extend_from_slice(end);
+        assert_eq!(parse_f64(s[..]).unwrap().to_bits(), expected);
+    }
+
+    #[test]
+    fn parse_more_digits_than_kept() {
+        // (The digits that there is no room for are the last ones, not the first.)
+        check_long("0.", "1234567890", 79, "", 0x3fbf9add3746f65f);
+        check_long("0.", "1234567890", 100, "", 0x3fbf9add3746f65f);
+        check_long("1.", "7", 68, "e308", 0x7fefa53f26f8811c);
+        // They count for where the decimal point is,
+        check_long("", "9876543210", 100, "e-990", 0x42026580b757e6b7);
+        check_long("", "9876543210", 100, "e-1300", 0x01a52a64e6880156);
+        check_long("", "9876543210", 100, ".5e-990", 0x42026580b757e6b7);
+        // and for what is almost exactly between two numbers.
+        check_long("1.00000000000000011102230246251565404236316680908203125", "0", 900, "", 0x3ff0000000000000);
+        check_long("1.00000000000000011102230246251565404236316680908203125", "0", 900, "1", 0x3ff0000000000001);
     }
 
     #[test]
