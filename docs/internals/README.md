@@ -6,13 +6,35 @@ This document is an overview of the architecture of `aluminac` for contributors.
 
 [`alumina-boot`](../../src/alumina-boot) is the original compiler, written in Rust, and generates C. [`aluminac`](../../src/aluminac) is the self-hosted compiler and generates native code with LLVM 22. Releases contain only `aluminac`. The two compilers share the Tree-sitter grammar ([`common/grammar.js`](../../common/grammar.js)) and the standard library ([`sysroot`](../../sysroot)).
 
-`alumina-boot` is required to bootstrap `aluminac`. This has the following consequences:
+By default, `aluminac` is bootstrapped with `alumina-boot`. This has the following consequences:
 
-- The source code of `aluminac`, and the parts of the standard library that it uses, must compile with `alumina-boot`. `make` verifies this, as every build starts with `alumina-boot`.
+- The source code of `aluminac`, and the parts of the standard library that it uses, must compile with `alumina-boot`. `make` verifies this, unless `STAGE0` is set.
 - `alumina-boot` is the reference implementation of the language. Unintentional differences in behavior are bugs in `aluminac`. `aluminac` may accept programs that `alumina-boot` rejects, e.g. because it infers more types, if the meaning of the program is unambiguous.
 - Code that is specific to `alumina-boot` is marked with `#[cfg(boot)]`. It is mostly limited to primitives that differ between C and LLVM.
 
 The build has three stages: `alumina-boot` compiles `aluminac` to stage 1 through C, stage 1 compiles stage 2 (`build/debug/aluminac`), and stage 2 compiles stage 3. Stage 3 is only built by `make bootstrap`, which verifies that stages 2 and 3 have identical LLVM IR.
+
+### Bootstrapping without alumina-boot
+
+An existing `aluminac` can compile stage 1 instead of `alumina-boot`. In this case, Rust is not required:
+
+```bash
+make stage0
+make STAGE0=build/stage0/bin/aluminac
+```
+
+`make stage0` installs the release specified by `STAGE0_VERSION` in the [Makefile](../../Makefile). CI verifies that this release can compile the current source code, so that `alumina-boot` can be removed in the future. Until then, the source code must compile with both.
+
+To bootstrap `aluminac` on a platform without a release, compile it to an object file on another platform. LLVM for the new platform is only required for linking:
+
+```bash
+# On an existing platform
+make stage0-object TARGET=aarch64-unknown-linux-gnu
+
+# On the new platform, after copying build/stage0/aluminac-aarch64-unknown-linux-gnu.o
+make build/stage0/linked STAGE0_OBJECT=aluminac-aarch64-unknown-linux-gnu.o
+make STAGE0=build/stage0/linked
+```
 
 ## From source to program
 
@@ -26,7 +48,7 @@ All source files of a program are compiled together with the standard library. `
 
 [`analysis.alu`](../../src/aluminac/analysis.alu) implements editor features: go to definition, type information, and code completion. It runs the first two steps, which record their results in a [`Trace`](../../src/aluminac/trace.alu). The compiler itself does not use this module.
 
-Target-specific properties are defined in [`target.alu`](../../src/aluminac/target.alu).
+Target-specific properties are defined in [`target.alu`](../../src/aluminac/target.alu). [`toolchain.alu`](../../src/aluminac/toolchain.alu) selects the C compiler that links programs for the target.
 
 The following invariants apply throughout the compiler:
 
@@ -56,6 +78,7 @@ Errors can have hints. Hints for unresolved names and syntax errors are in [`sug
 | `make test-wasi` | standard library and language tests on WebAssembly (requires Node.js and the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), whose path is set with `WASI_SDK`) | in the source files, `tests/lang` |
 | `make test-alumina-doc` | unit and golden tests of `alumina-doc` | `tools/alumina-doc`, `tests/alumina-doc` |
 | `make test-debuginfo` | debug information, tested with lldb | `tests/debuginfo` |
+| `make test-cross TARGET=<triple>` | standard library and language tests, compiled for another Linux platform (set `RUNNER` to an emulator if the host cannot run them) | in the source files, `tests/lang` |
 | `make bootstrap` | checks that the compiler reproduces itself | |
 | `make cross-check` | runs the feature tests with `alumina-boot` | |
 

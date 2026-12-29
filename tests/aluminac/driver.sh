@@ -636,6 +636,35 @@ EXPECTED
 done
 check volatile_branch 0 "[load volatile i32;]" volatile_accesses volatile.ll branch
 
+# Static initializers are in the section that all linkers support.
+cat > constructors.alu <<'ALU'
+static PROCESS: i32 = libc::getpid();
+fn main() { println!("{}", PROCESS); }
+ALU
+for arch in x86_64 aarch64; do
+    for options in -O0 -O2; do
+        "$ALUMINAC" $options constructors.alu --target $arch-linux-gnu -S -o constructors.s
+        check "init_array_$arch$options" 0 ".init_array.101" grep "\.section.*\.init_array" constructors.s
+        check "no_ctors_$arch$options" 1 "" grep "\.ctors" constructors.s
+    done
+done
+
+# Linking for other platforms: the C compiler is one that supports them, and
+# is given the target the way it expects.
+mkdir cross no_tools
+echo 'fn main() {}' > hello_c.alu
+for tool in zig x86_64-linux-gnu-gcc; do
+    printf '#!/bin/sh\necho "$(basename "$0") $*"\n' > cross/$tool
+    chmod +x cross/$tool
+done
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) ;;
+    *) check cross_gcc 0 "x86_64-linux-gnu-gcc -o linked linked.aluminac.o -lm" env -u CC PATH="$PWD/cross:$PATH" "$ALUMINAC" hello.alu --target x86_64-linux-gnu -o linked ;;
+esac
+check cross_zig 0 "zig cc --target=wasm32-wasi -o linked" env -u CC PATH="$PWD/cross:$PATH" "$ALUMINAC" hello.alu --target wasm32-wasip1 -o linked
+check cross_cc_zig 0 "zig cc --target=x86_64-freebsd -o linked" env CC="$PWD/cross/zig cc" "$ALUMINAC" hello_c.alu --no-sysroot --target x86_64-unknown-freebsd -o linked
+check cross_no_compiler 1 "To link programs for \`wasm32-unknown-wasip1\`, install Zig" env -u CC PATH="$PWD/no_tools" "$ALUMINAC" hello.alu --target wasm32-wasip1 -o linked
+
 # On macOS, programs are for 14.4 or newer.
 if [ "$(uname)" = Darwin ]; then
     deployment_target() { MACOSX_DEPLOYMENT_TARGET=$1 "$ALUMINAC" hello.alu -o for_version "${@:2}" && vtool -show-build for_version; }

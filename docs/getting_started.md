@@ -45,6 +45,8 @@ aluminac --run hello.alu
 aluminac --run hello.alu -- one two
 ```
 
+To compile programs for another platform, e.g. for Linux on macOS, see [Cross-compilation](../README.md#cross-compilation).
+
 ## Differences from Rust
 
 The syntax is similar to Rust, but the semantics are closer to C:

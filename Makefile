@@ -8,6 +8,10 @@
 # and `make bootstrap` checks the fixpoint (stage 3, built by stage 2, emits
 # the same LLVM IR). Everything else is compiled with aluminac.
 #
+# With STAGE0=<path to aluminac>, stage 1 is compiled by an existing aluminac,
+# e.g. a release, instead of alumina-boot. For a platform without a release, use
+# `make stage0-object` (see "Bootstrapping without alumina-boot" below).
+#
 # Common targets:
 #   make                 build aluminac (./aluminac)
 #   make test            aluminac's test suites (see `test` below)
@@ -166,6 +170,13 @@ ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
 
+ifdef STAGE0
+
+$(STAGE1): $(ALUMINAC_DEPS) | check-llvm
+	$(STAGE0) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
+
+else
+
 $(STAGE1).c: $(BOOT) $(ALUMINAC_DEPS) | check-llvm
 	@mkdir -p $(@D)
 	$(BOOT) --sysroot $(SYSROOT) --debug --cfg threading --cfg boot --output $@ $(ALUMINAC_MODULES)
@@ -177,6 +188,8 @@ INIT_LOCALS = $(shell $(CC) -ftrivial-auto-var-init=pattern -E -xc /dev/null >/d
 
 $(STAGE1): $(STAGE1).c $(PARSER)
 	$(CC) -g -w $(INIT_LOCALS) -o $@ $(STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
+
+endif
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
@@ -202,6 +215,35 @@ $(BUILD_DIR)/bootstrap/stage3.ll: $(STAGE3) $(ALUMINAC_DEPS)
 bootstrap: $(BUILD_DIR)/bootstrap/stage2.ll $(BUILD_DIR)/bootstrap/stage3.ll
 	@cmp -s $^ && echo "Bootstrap successful: stage 2 and stage 3 emit the same IR." \
 		|| (echo "Bootstrap failed: stage 2 and stage 3 emit different IR." && exit 1)
+
+## ------------------ Bootstrapping without alumina-boot --------------------
+
+# The release that must be able to compile aluminac. CI checks this. Increase it
+# to use a language feature or an intrinsic in aluminac or the standard library
+# that this release does not have.
+STAGE0_VERSION = 0.2.0
+
+.PHONY: stage0 stage0-object
+# Installs the release into build/stage0: `make STAGE0=build/stage0/bin/aluminac`.
+stage0:
+	ALUMINA_VERSION=$(STAGE0_VERSION) ALUMINA_HOME=$(BUILD_ROOT)/stage0 ALUMINA_BIN=$(BUILD_ROOT)/stage0/bin ./install.sh
+
+# To bootstrap aluminac on a new platform, compile it to an object file on another
+# one, with `make stage0-object TARGET=<triple>`. This requires neither LLVM nor a
+# C compiler for the new platform. Then copy the file, link it on the new platform
+# with `make $(BUILD_ROOT)/stage0/linked STAGE0_OBJECT=<file>`, and build aluminac
+# with `make STAGE0=$(BUILD_ROOT)/stage0/linked`.
+stage0-object: $(ALUMINAC)
+	$(if $(TARGET),,$(error TARGET is not set, e.g. `make stage0-object TARGET=aarch64-unknown-linux-gnu`))
+	@mkdir -p $(BUILD_ROOT)/stage0
+	$(ALUMINAC) --target $(TARGET) -O2 --cfg threading --sysroot $(SYSROOT) \
+		-c -o $(BUILD_ROOT)/stage0/aluminac-$(TARGET).o $(ALUMINAC_MODULES)
+
+ifdef STAGE0_OBJECT
+$(BUILD_ROOT)/stage0/linked: $(STAGE0_OBJECT) $(PARSER) | check-llvm
+	@mkdir -p $(@D)
+	$(CC) -o $@ $(STAGE0_OBJECT) $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
+endif
 
 ## ------------------------------- Node kinds -------------------------------
 
@@ -325,6 +367,19 @@ $(TESTS_DIR)/lang.wasm: $(ALUMINAC) $(SYSROOT_FILES) $(LANG_TEST_FILES)
 test-wasi: $(TESTS_DIR)/std.wasm $(TESTS_DIR)/lang.wasm
 	node tests/wasi.mjs $(TESTS_DIR)/std.wasm $(TEST_FILTER)
 	node tests/wasi.mjs $(TESTS_DIR)/lang.wasm $(TEST_FILTER)
+
+# The tests of the standard library and the language, compiled for another Linux
+# platform. RUNNER is the command that runs programs for it, e.g. `qemu-aarch64`,
+# if the host cannot run them directly.
+.PHONY: test-cross
+test-cross: $(ALUMINAC)
+	$(if $(TARGET),,$(error TARGET is not set, e.g. `make test-cross TARGET=x86_64-unknown-linux-musl`))
+	@mkdir -p $(TESTS_DIR)
+	$(ALUMINAC_CMD) --target $(TARGET) $(CORO_FLAGS) --test --cfg test_std -o $(TESTS_DIR)/std-$(TARGET)
+	$(ALUMINAC_CMD) --target $(TARGET) $(CORO_FLAGS) --test -o $(TESTS_DIR)/lang-$(TARGET) \
+		$(call alumina_modules,$(LANG_TEST_FILES),tests/,)
+	$(RUNNER) $(TESTS_DIR)/std-$(TARGET) $(TEST_FLAGS)
+	$(RUNNER) $(TESTS_DIR)/lang-$(TARGET) $(TEST_FLAGS)
 
 test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-alumina-doc test-guide check-sysroot
 

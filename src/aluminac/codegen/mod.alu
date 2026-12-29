@@ -11,6 +11,7 @@ use aluminac_common::arena::Arena;
 use diagnostics::DiagnosticContext;
 use std::collections::HashMap;
 use std::option::Option;
+use std::string::StringBuf;
 use std::ffi::CString;
 use aluminac::target::{Target, Arch};
 
@@ -1342,7 +1343,47 @@ impl CodegenCtx {
         ptr
     }
 
+    /// Converts `llvm.global_ctors` to entries of `.init_array` if object files have the ELF format.
+    ///
+    /// By default, LLVM uses the obsolete section `.ctors` instead, and its C API has no option for
+    /// this. GNU ld and mold support both, but LLD ignores `.ctors`, so that static initializers would
+    /// not run. This must happen after optimization, as LLVM evaluates some of the constructors.
+    fn lower_static_constructors(self: &mut CodegenCtx) {
+        if !self.target.os.has_elf() {
+            return;
+        }
+        let constructors = LLVMGetNamedGlobal(self.module, &"llvm.global_ctors\0"[0] as &libc::c_char);
+        if constructors as usize == 0 {
+            return;
+        }
+
+        let entries = LLVMGetInitializer(constructors);
+        for i in 0..LLVMGetNumOperands(entries) {
+            let entry = LLVMGetOperand(entries, i as u32);
+            self.add_init_array_entry(LLVMGetOperand(entry, 1), LLVMConstIntGetZExtValue(LLVMGetOperand(entry, 0)));
+        }
+        LLVMDeleteGlobal(constructors);
+    }
+
+    /// Adds a function to the section of the constructors with the given priority. The linker sorts
+    /// these sections by priority, followed by the one without a priority, which is for 65535.
+    fn add_init_array_entry(self: &mut CodegenCtx, function: LLVMValueRef, priority: u64) {
+        let section = if priority == 65535 {
+            StringBuf::from_slice(".init_array")
+        } else {
+            std::fmt::format!(".init_array.{}", priority).unwrap()
+        };
+        defer section.free();
+
+        let global = LLVMAddGlobal(self.module, LLVMTypeOf(function), &"static_constructor\0"[0] as &libc::c_char);
+        LLVMSetInitializer(global, function);
+        LLVMSetLinkage(global, LLVMLinkage::Internal);
+        LLVMSetAlignment(global, (self.target.pointer_width() / 8) as u32);
+        LLVMSetSection(global, &self.null_terminate(section.as_slice())[0] as &libc::c_char);
+    }
+
     fn emit_to_object(self: &mut CodegenCtx, filename: &[u8]) -> bool {
+        self.lower_static_constructors();
         let fname = self.null_terminate(filename);
         let error: &mut libc::c_char = null;
         let result = LLVMTargetMachineEmitToFile(
@@ -1365,6 +1406,7 @@ impl CodegenCtx {
     }
 
     fn emit_to_assembly(self: &mut CodegenCtx, filename: &[u8]) -> bool {
+        self.lower_static_constructors();
         let fname = self.null_terminate(filename);
         let error: &mut libc::c_char = null;
         let result = LLVMTargetMachineEmitToFile(

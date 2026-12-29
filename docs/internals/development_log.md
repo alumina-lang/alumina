@@ -524,11 +524,9 @@ instances.
   signature does not determine (e.g. a method `<T>` shadowing the impl's
   `T`): alumina-boot says "does not match" (type hint would be needed),
   aluminac lets it match.
-- Cross-compilation: `--target` exists, but ABI lowering only knows
-  x86_64 SysV / AAPCS64 (Apple arm64 variadics differ), there is no
-  per-target sysroot/linker story, and only x86_64/aarch64 parse. The
-  x86_64 aggregate classification has not been run on an x86_64 host
-  yet (the c_abi test will, on Linux CI).
+- Cross-compilation works between all supported platforms, with Zig or a
+  GCC cross-compiler as the linker (`toolchain.alu`). The C libraries are
+  not included with `aluminac`.
 
 ## Remaining `#[cfg(boot)]` gated tests (the cleanup queue)
 

@@ -1,0 +1,185 @@
+//! The C compiler that links programs, and compiles the C code of the standard library.
+//!
+//! C compilers differ in how the target is selected: Clang has `--target`, `zig cc` has too, but
+//! spells targets in its own way, and each build of GCC only supports a single target.
+
+use std::fmt::{Formatter, Result as FmtResult, write, format};
+use std::string::{StringBuf, contains, split, starts_with};
+use aluminac::target::{Env, Os, Target};
+
+enum Dialect {
+    Clang,
+    Gcc,
+    Zig,
+}
+
+impl Dialect {
+    /// Determines the dialect from the name of the program, e.g. `/usr/bin/aarch64-linux-gnu-gcc-14`.
+    /// Unknown compilers, including `cc`, are treated as Clang.
+    fn of(command: &[u8]) -> Dialect {
+        let program = command.split(" ").next().unwrap_or("").split("/").last().unwrap_or("");
+        if program == "zig" || program.starts_with("zig-") {
+            Dialect::Zig
+        } else if program.contains("gcc") {
+            Dialect::Gcc
+        } else {
+            Dialect::Clang
+        }
+    }
+}
+
+struct CCompiler {
+    /// The command, which can include arguments.
+    command: StringBuf,
+    dialect: Dialect,
+    /// The target to select, or none if it is the only or the default target of the compiler.
+    target: Option<StringBuf>,
+    /// Whether no suitable compiler was found, so that linking is likely to fail.
+    is_fallback: bool,
+}
+
+impl CCompiler {
+    /// Selects the C compiler for a target: `$CC` if it is set, or else `cc` for the host. For other
+    /// targets, a GCC cross-compiler or Zig is used if one is installed.
+    fn for_target(target: &Target) -> CCompiler {
+        let configured = std::process::env().get("CC").filter(|cc: &[u8]| -> bool { !cc.is_empty() });
+        if configured.is_some() {
+            return CCompiler::new(StringBuf::from_slice(configured.unwrap()), target);
+        }
+
+        // Apple's compiler supports all of Apple's targets.
+        #[cfg(target_os = "macos")]
+        let is_native = target.is_host || target.os.is_apple();
+        #[cfg(not(target_os = "macos"))]
+        let is_native = target.is_host;
+        if is_native {
+            return CCompiler::new(StringBuf::from_slice("cc"), target);
+        }
+
+        if target.os == Os::Linux && target.env != Env::None {
+            for vendor in ["", "unknown-"] {
+                let gcc = format!("{}-{}linux-{}-gcc", target.arch.name(), vendor, target.env.name()).unwrap();
+                if is_installed(gcc.as_slice()) {
+                    return CCompiler::new(gcc, target);
+                }
+                gcc.free();
+            }
+        }
+        if is_installed("zig") {
+            return CCompiler::new(StringBuf::from_slice("zig cc"), target);
+        }
+
+        let compiler = CCompiler::new(StringBuf::from_slice("cc"), target);
+        compiler.is_fallback = true;
+        compiler
+    }
+
+    fn new(command: StringBuf, target: &Target) -> CCompiler {
+        let dialect = Dialect::of(command.as_slice());
+        // On macOS, the target is also specified for the host. Otherwise, the deployment target would
+        // be the version of the SDK, and the linker warns about object files for newer versions.
+        let is_default = target.is_host && !target.os.is_apple();
+        CCompiler {
+            command: command,
+            dialect: dialect,
+            target: if is_default || dialect == Dialect::Gcc {
+                Option::none()
+            } else if dialect == Dialect::Zig {
+                Option::some(zig_target(target))
+            } else {
+                Option::some(StringBuf::from_slice(target.triple.as_slice()))
+            },
+            is_fallback: false,
+        }
+    }
+
+    /// Writes the command and the option that selects the target.
+    fn fmt<F: Formatter<F>>(self: &CCompiler, f: &mut F) -> FmtResult {
+        write!(f, "{}", self.command)?;
+        if self.target.is_some() {
+            write!(f, " --target={}", self.target.unwrap())?;
+        }
+        FmtResult::ok(())
+    }
+
+    fn free(self: &mut CCompiler) {
+        self.command.free();
+        if self.target.is_some() {
+            self.target.unwrap().free();
+        }
+    }
+}
+
+/// Returns the name of a target in Zig, which has no vendors, e.g. `x86_64-linux-gnu.2.28` or
+/// `aarch64-macos.14.4`.
+fn zig_target(target: &Target) -> StringBuf {
+    let components = target.triple.as_slice().split("-");
+    let _ = components.next(); // architecture
+    let _ = components.next(); // vendor
+    let os = components.next().unwrap_or("");
+    let env = components.next();
+
+    if target.os == Os::Wasi {
+        return format!("{}-wasi", target.arch.name()).unwrap();
+    }
+    if target.os.is_apple() {
+        return format!("{}-macos.{}", target.arch.name(), os["macosx".len()..]).unwrap();
+    }
+
+    let os = if target.os == Os::Android { "linux" } else { target.os.name() };
+    let result = format!("{}-{}", target.arch.name(), os).unwrap();
+    if env.is_some() {
+        write!(&result, "-{}", env.unwrap()).unwrap();
+    }
+    result
+}
+
+/// Whether a program with this name is in `$PATH`.
+fn is_installed(program: &[u8]) -> bool {
+    std::process::env().get("PATH").unwrap_or("").split(":").any(|=program, directory: &[u8]| -> bool {
+        !directory.is_empty() && is_executable(directory, program)
+    })
+}
+
+fn is_executable(directory: &[u8], program: &[u8]) -> bool {
+    let path = format!("{}/{}\0", directory, program).unwrap();
+    defer path.free();
+    libc::access(path.as_slice().as_ptr() as &libc::c_char, libc::X_OK) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_dialect() {
+        assert!(Dialect::of("cc") == Dialect::Clang);
+        assert!(Dialect::of("/opt/wasi-sdk/bin/clang") == Dialect::Clang);
+        assert!(Dialect::of("clang -fuse-ld=lld") == Dialect::Clang);
+        assert!(Dialect::of("zig cc") == Dialect::Zig);
+        assert!(Dialect::of("/usr/bin/aarch64-linux-gnu-gcc-14 -static") == Dialect::Gcc);
+        assert!(Dialect::of("/opt/gcc/bin/clang") == Dialect::Clang);
+    }
+
+    #[test]
+    fn test_selected_target() {
+        let cases = [
+            ("x86_64-unknown-linux-gnu", "clang", "clang --target=x86_64-unknown-linux-gnu"),
+            ("x86_64-linux-gnu", "clang", "clang --target=x86_64-unknown-linux-gnu"),
+            ("x86_64-unknown-linux-gnu", "zig cc", "zig cc --target=x86_64-linux-gnu"),
+            ("aarch64-linux-gnu.2.28", "zig cc", "zig cc --target=aarch64-linux-gnu.2.28"),
+            ("aarch64-linux-android", "zig cc", "zig cc --target=aarch64-linux-android"),
+            ("arm64-apple-macosx15.0", "zig cc", "zig cc --target=aarch64-macos.15.0"),
+            ("wasm32-wasip1", "zig cc", "zig cc --target=wasm32-wasi"),
+            ("x86_64-linux-musl", "x86_64-linux-musl-gcc", "x86_64-linux-musl-gcc"),
+        ];
+        for (triple, command, expected) in cases {
+            let target = Target::parse(triple).unwrap();
+            defer target.free();
+            target.is_host = false;
+            let compiler = CCompiler::new(StringBuf::from_slice(command), &target);
+            defer compiler.free();
+            let actual = format!("{}", compiler).unwrap();
+            defer actual.free();
+            assert_eq!(actual.as_slice(), expected);
+        }
+    }
+}
