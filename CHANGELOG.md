@@ -4,6 +4,7 @@
 
 ### Compiler
 
+- `std::mem::read_volatile` and `write_volatile` are compiled to volatile loads and stores. Previously, `aluminac` compiled them to ordinary ones, which could be removed, merged, or evaluated at compile time.
 - Programs for other platforms can be linked without configuration if [Zig](https://ziglang.org) or a GCC cross-compiler is installed. See [Cross-compilation](./README.md#cross-compilation). Previously, only Clang was supported.
 - Fixed static initializers not running in Linux programs that are linked with LLD, e.g. with `CC="clang -fuse-ld=lld"`.
 - `--run` and `--target-cpu native` can be combined with a `--target` that is equivalent to the host.

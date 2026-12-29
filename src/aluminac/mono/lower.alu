@@ -476,7 +476,7 @@ impl Mono {
 
     /// `place`, for use more than once: what it consists of is evaluated into
     /// temporaries by `stmts`. (It is not just a pointer to the place, which
-    /// would not tell that it is in a packed struct.)
+    /// would not tell that it is in a packed struct or volatile.)
     fn evaluated_once(self: &mut Mono, place: &IrExpr, stmts: &mut Vector<&IrExpr>) -> &IrExpr {
         if place.tag == IrTag::Local || place.tag == IrTag::Param || place.tag == IrTag::GlobalRef {
             return place;
@@ -487,7 +487,7 @@ impl Mono {
             result._data.field.lhs = if base.ty.tag == IrTyTag::Pointer {
                 let (bind, ptr) = self.temporary("_base", base);
                 stmts.push(bind);
-                ptr
+                if place.is_volatile_place() { self.mk_volatile(ptr) } else { ptr }
             } else {
                 self.evaluated_once(base, stmts)
             };
@@ -505,7 +505,7 @@ impl Mono {
         }
         let (bind, ptr) = self.temporary("_place", self.mk_ref(place, false));
         stmts.push(bind);
-        self.mk_deref(ptr, place.ty)
+        self.mk_deref(if place.is_volatile_place() { self.mk_volatile(ptr) } else { ptr }, place.ty)
     }
 
     fn mk_let_uninit(self: &mut Mono, id: Id, ty: &IrTy) -> &IrExpr {
@@ -551,6 +551,12 @@ impl Mono {
     fn mk_deref(self: &mut Mono, ptr: &IrExpr, ty: &IrTy) -> &IrExpr {
         let e = IrExpr::void_expr(ty);
         e.tag = IrTag::Deref;
+        e._data.single.lhs = ptr;
+        self.alloc(e)
+    }
+
+    fn mk_volatile(self: &mut Mono, ptr: &IrExpr) -> &IrExpr {
+        let e = IrExpr::of(IrTag::Volatile, ptr.ty);
         e._data.single.lhs = ptr;
         self.alloc(e)
     }

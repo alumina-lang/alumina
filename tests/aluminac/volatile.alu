@@ -1,0 +1,66 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// EXPECTED_EXIT: 0
+//
+// Volatile loads and stores have the same result as ordinary ones, for values
+// of any size and in constants.
+
+use std::mem::{read_volatile, write_volatile};
+use std::intrinsics::volatile;
+
+struct Small { a: i32, b: u8 }
+struct Big { values: [i64; 100], last: u8 }
+union Register { word: u32, bytes: [u8; 4] }
+struct Device { status: i32, data: [i16; 4], registers: [Register; 2], next: &mut Device }
+
+#[packed(1)]
+struct Packed { a: u8, b: i64, c: Small }
+
+const AT_COMPILE_TIME: i32 = through_volatile(5);
+
+fn through_volatile(value: i32) -> i32 {
+    let x = 0;
+    write_volatile(&x, value);
+    *volatile(&x) += 1;
+    read_volatile(&x)
+}
+
+fn second<T>(_first: T, second: i32) -> i32 { second }
+
+fn main() -> i32 {
+    if AT_COMPILE_TIME != 6 || through_volatile(5) != 6 { return 1; }
+
+    let small = Small { a: 1, b: 2 };
+    small.write_volatile(Small { a: 3, b: 4 });
+    if small.read_volatile().a != 3 || small.read_volatile().b != 4 { return 2; }
+
+    let big: Big = std::mem::zeroed();
+    big.values[99] = 7;
+    big.last = 8;
+    let copy: Big = std::mem::zeroed();
+    copy.write_volatile(big.read_volatile());
+    big.write_volatile(std::mem::zeroed());
+    if copy.values[99] != 7 || copy.last != 8 || big.values[99] != 0 || big.last != 0 { return 3; }
+
+    let slice: &[u8] = "hello";
+    if slice.read_volatile() != "hello" { return 4; }
+
+    let device: Device = std::mem::zeroed();
+    device.next = &device;
+    let evaluated = 0;
+    let index = |&evaluated| -> usize { evaluated += 1; 2 };
+    (*volatile(&device)).data[index()] = 5;
+    (*volatile(&device)).data[index()] += 6;
+    (*volatile(&device)).status -= 1;
+    (*volatile(&device)).registers[1].word = 9;
+    (*(*volatile(&device)).next).registers[1].word += 1;
+    if evaluated != 2 || device.data[2] != 11 || device.status != -1 || device.registers[1].word != 10 { return 5; }
+
+    let packed: Packed = std::mem::zeroed();
+    (*volatile(&packed)).b = 12;
+    (*volatile(&packed)).c = Small { a: 13, b: 14 };
+    let part = (*volatile(&packed)).c;
+    if packed.a != 0 || (*volatile(&packed)).b != 12 || part.a != 13 || part.b != 14 { return 6; }
+
+    if second(small.read_volatile(), 15) != 15 || small.a != 3 { return 7; }
+    0
+}
