@@ -41,11 +41,7 @@ impl Deque<T> {
      /// Create a deque that can hold up to `capacity` elements without reallocating.
     fn with_capacity(capacity: usize) -> Deque<T> {
         Deque::<T> {
-            _data: if capacity != 0 {
-                mem::slice::alloc::<T>(_cap_to_size(capacity))
-            } else {
-                mem::slice::empty()
-            },
+            _data: mem::slice::alloc::<T>(_cap_to_size(capacity)),
             _tail: 0,
             _head: 0,
         }
@@ -77,15 +73,17 @@ impl Deque<T> {
     /// Shrink the size of the underlying buffer to the minimum size
     /// needed to hold the current elements.
     fn shrink_to_fit(self: &mut Deque<T>) {
-        if self._data.len() > self.len() + 1 {
-            self._resize(_cap_to_size(self.len()));
+        let new_size = _cap_to_size(self.len());
+        if new_size < self._data.len() {
+            self._resize(new_size);
         }
     }
 
     #[cold]
     #[inline(never)]
     fn _resize(self: &mut Deque<T>, new_size: usize) {
-        debug_assert!(new_size > self.len());
+        // (There is always a free slot, except that nothing is allocated for no elements.)
+        debug_assert!(new_size > self.len() || self.is_empty());
 
         let len = self.len();
         let new_data = mem::slice::alloc::<T>(new_size);
@@ -372,9 +370,7 @@ impl Deque<T> {
 
     /// @ mem::Freeable::free
     fn free(self: &mut Deque<T>) {
-        if !self._data.is_empty() {
-            self._data.free();
-        }
+        self._data.free();
     }
 
     /// Helper for collections that own heap-allocated objects. This is used to
@@ -941,6 +937,44 @@ mod tests {
         defer cloned.free();
 
         assert_deque_eq!(cloned, &[4, 3, 1, 2]);
+    }
+
+    #[test]
+    fn test_nothing_to_allocate() {
+        let deque: Deque<i32> = Deque::from_iter(&(0..0));
+        defer deque.free();
+        assert_eq!(deque.capacity(), 0);
+
+        deque.reserve(0);
+        deque.shrink_to_fit();
+        deque.extend_front(&(0..0));
+        assert_eq!(deque.capacity(), 0);
+    }
+
+    #[test]
+    fn test_shrink_to_fit() {
+        let deque: Deque<i32> = Deque::new();
+        defer deque.free();
+
+        for i in 0..100 {
+            deque.push(i);
+        }
+        while deque.len() > 3 {
+            deque.pop_front();
+        }
+        deque.shrink_to_fit();
+        assert_eq!(deque.capacity(), 3);
+        assert_deque_eq!(deque, &[97, 98, 99]);
+
+        while !deque.is_empty() {
+            deque.pop_front();
+        }
+        deque.shrink_to_fit();
+        assert_eq!(deque.capacity(), 0);
+        assert!(deque.is_empty());
+
+        deque.push(1);
+        assert_deque_eq!(deque, &[1]);
     }
 
     #[test]

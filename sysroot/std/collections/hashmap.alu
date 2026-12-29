@@ -57,11 +57,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// you want to strictly control the size of the underlying array.
     fn with_size(size: usize) -> HashMap<K, V, H> {
         HashMap::<K, V, H> {
-            _buckets: if size != 0 {
-                slice::alloc_zeroed::<HashItem<(K, V)>>(size)
-            } else {
-                slice::empty()
-            },
+            _buckets: slice::alloc_zeroed::<HashItem<(K, V)>>(size),
             _length: 0,
         }
     }
@@ -157,11 +153,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
     /// map.shrink_to_fit(); // shrink the unused space
     /// ```
     fn shrink_to_fit(self: &mut HashMap<K, V, H>) {
-        if self._length == 0 {
-            self.move();
-        } else if self._length * 2 > INITIAL_SIZE {
-            self.rehash(self._length * 2);
-        }
+        self.rehash(self._length * 2);
     }
 
     /// Inserts a value into the map under a given key.
@@ -381,10 +373,12 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
             if index == initial_index {
                 assert!(grow);
 
-                // We wrapped around because of deleted items, we don't
-                // need to grow the hashmap, but we need to get rid of the
-                // tombstones by rehashing.
-                self.rehash(self._buckets.len());
+                // We wrapped around because of deleted items. If there are enough
+                // of them, we don't need to grow the hashmap, but we need to get
+                // rid of the tombstones by rehashing.
+                if !self.reserve(1) {
+                    self.rehash(self._buckets.len());
+                }
                 return self._insert(item, false);
             }
         }
@@ -458,9 +452,7 @@ impl HashMap<K: Hashable<K, H> + Equatable<K>, V, H: Hasher<H> = DefaultHash> {
 
     /// @ std::mem::Freeable::free
     fn free(self: &mut HashMap<K, V, H>) {
-        if self._buckets.len() > 0 {
-            self._buckets.free();
-        }
+        self._buckets.free();
     }
 
     /// Helper for collections that own heap-allocated objects. This is used to
@@ -1138,6 +1130,61 @@ mod tests {
 
         // Did not reallocate
         assert_eq!(&map._buckets[0], ptr);
+    }
+
+    fn check_insert_after_shrink(length: i32, replaced: i32) {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+        for i in 0..length {
+            map.insert(i, i);
+        }
+        map.shrink_to_fit();
+        for i in 0..replaced {
+            map.remove(&i);
+            map.insert(i + length, i);
+        }
+        for i in 100..110 {
+            map.insert(i, i);
+        }
+        assert_eq!(map.len(), length as usize + 10);
+        for i in 100..110 {
+            assert_eq!(map.get(&i), Option::some(i));
+        }
+    }
+
+    #[test]
+    fn test_insert_after_shrink() {
+        // A table that was made as small as possible fills up with deleted entries.
+        for length in 1..6 {
+            for replaced in 0..20 {
+                check_insert_after_shrink(length, replaced);
+            }
+        }
+    }
+
+    #[test]
+    fn test_hashmap_shrink_to_fit() {
+        let map: HashMap<i32, i32> = HashMap::new();
+        defer map.free();
+
+        map.shrink_to_fit();
+        assert_eq!(map._buckets.len(), 0);
+
+        map.extend(&(0..1000).map(|i: i32| -> (i32, i32) { (i, -i) }));
+        map.retain(|k: &i32, _v: &i32| -> bool { *k < 10 });
+        map.shrink_to_fit();
+        assert!(map._buckets.len() <= 32);
+        assert_eq!(map.len(), 10);
+        for i in 0..1000 {
+            assert_eq!(map.get(&i), if i < 10 { Option::some(-i) } else { Option::none() });
+        }
+
+        // The table of an empty map is freed.
+        map.clear();
+        map.shrink_to_fit();
+        assert_eq!(map._buckets.len(), 0);
+        map.insert(1, 2);
+        assert_eq!(map.get(&1), Option::some(2));
     }
 
     #[test]

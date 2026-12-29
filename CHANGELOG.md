@@ -67,6 +67,8 @@ If you have used `alumina-boot`:
 - `Vector` and `Deque` can be compared with `==` and `<`, and be keys of a `HashMap`.
 - `TcpListener::bind` can use an address again right after a program that did has ended; `File::set_len`, `Socket::bind` and `Socket::listen`; integers are parsed with a `+` too, and a sign alone is an error; characters of several bytes are right when a string is read from its end.
 - Inserting past the end of a `Vector` panics in debug mode.
+- `shrink_to_fit` works for collections that are empty: `Vector` could end the program, `HashMap` leaked its memory, and `Deque` panicked in debug mode, as did making one from an iterator without any elements. It also shrinks a `HashMap` with only a few elements.
+- `slice::free` does nothing for empty slices, and `slice::alloc(0)`, `alloc_zeroed(0)` and `realloc(0)` return `slice::empty()` instead of allocating. (Freeing an empty part of an allocated slice does not free anything, either.)
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
 - Panics with an empty string in their message print all of it: `panic!("[{}]", "")` panicked again after the `[`.
 - Formatting an empty string into a buffer that is exactly full is not a panic in debug mode: `format_in!(&buf, "hello{}", "")` with 5 bytes.
