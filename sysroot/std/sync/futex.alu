@@ -118,7 +118,10 @@ mod system {
     }
 
     fn wake(word: &Atomic<i32>, all: bool) {
-        // (It is an error if nobody waits.)
+        // (It is an error if nobody waits. A signal handler can do this, so nobody else must see it.)
+        let errno = *libc::errno_location();
+        defer { *libc::errno_location() = errno; };
+
         let address = &word._inner as &mut libc::c_void;
         if all {
             libc::os_sync_wake_by_address_all(address, SIZE, libc::OS_SYNC_WAKE_BY_ADDRESS_NONE);
@@ -157,8 +160,10 @@ mod tests {
     #[test]
     fn test_wake_nobody() {
         let word = Atomic::new(0);
+        *libc::errno_location() = libc::EACCES;
         wake_one(&word);
         wake_all(&word);
+        assert_eq!(*libc::errno_location(), libc::EACCES);
     }
 
     #[test]

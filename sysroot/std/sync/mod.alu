@@ -867,7 +867,7 @@ impl Once {
     ///
     /// The closure must not call `call_once` on the same object. It must not panic
     /// either: if the panic is caught (with [std::panicking::catch_panic]), later calls on
-    /// the same object never return.
+    /// the same object never return. In programs without threads, they panic in both cases.
     #[inline]
     fn call_once<F: Fn()>(self: &mut Once, f: F) {
         if !self.is_completed() && self._begin() {
@@ -906,7 +906,7 @@ impl Once {
             #[cfg(not(threading))]
             {
                 // (This thread is the one that is doing it, and would wait for itself.)
-                panic!("`call_once` was called by its own closure");
+                panic!("`call_once` was called by its own closure, or after the closure has panicked");
             }
             #[cfg(threading)]
             {
@@ -1081,7 +1081,9 @@ impl Event {
     ///
     /// If event is not in set state, this is a no-op.
     fn reset(self: &mut Event) {
-        self._state.fetch_and(~EVENT_SET, Ordering::Release);
+        // (Acquire: who resets it and then looks whether there is something to do has to see what happened
+        // before it was set, as another call of `set` before this one does not wake it.)
+        self._state.fetch_and(~EVENT_SET, Ordering::AcqRel);
     }
 
     /// Checks if the event is signalled.
