@@ -444,7 +444,7 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
         return Result::ok(proto_args);
     }
     if candidate.params.len() != method.params.len() {
-        return Result::err(std::fmt::format!(" has {} parameters instead of {}",
+        return Result::err(std::fmt::format!(" has {} parameters, expected {}",
             candidate.params.len(), method.params.len()).unwrap().as_slice());
     }
     // (Tentatively: resolving types, e.g. `typeof(...)`, lowers code, which
@@ -511,20 +511,20 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
     }
     for i in 0usize..n {
         if !found[i] {
-            return Result::err(" would need a type hint");
+            return Result::err(" requires a type hint");
         }
         self.type_map.insert(params[i].id._value, inferred[i]);
     }
     for (i, param) in candidate.params.iter().enumerate() {
         let ty = self.resolve_type(param.ty);
         if !ty.same_as(expected[i]) {
-            return Result::err(std::fmt::format!(" takes `{}` as `{}` instead of `{}`",
+            return Result::err(std::fmt::format!(" has a parameter `{1}` of type `{0}`, expected `{2}`",
                 self.type_name(ty), param.name, self.type_name(expected[i])).unwrap().as_slice());
         }
     }
     let ret = self.resolve_type(candidate.return_type);
     if !ret.same_as(expected_ret) {
-        return Result::err(std::fmt::format!(" returns `{}` instead of `{}`",
+        return Result::err(std::fmt::format!(" returns `{}`, expected `{}`",
             self.type_name(ret), self.type_name(expected_ret)).unwrap().as_slice());
     }
     Result::ok(inferred as &[&IrTy])
@@ -1270,7 +1270,7 @@ fn report_unsatisfied_bound(self: &mut Mono, ty: &IrTy, bound: &Ty, negated: boo
     }
     let message = std::fmt::format!("type `{}` {} `{}`{}", self.ir_type_name(ty),
         if negated { "matches" } else { "does not match" }, self.ir_type_name(bound_ir),
-        if negated { ", which it must not" } else { "" });
+        if negated { ", which it should not" } else { "" });
     self.emit_unmet_bound(span, message.unwrap().as_slice(), if negated { Option::none() } else { hints::bound(self, ty, span) });
 }
 
@@ -1294,7 +1294,7 @@ fn emit_unmet_bound(self: &mut Mono, span: Span, message: &[u8], hint: Option<&[
         notes.push(diagnostics::CodeDiagnostic::hint(hint.unwrap()));
     }
     if place != span {
-        notes.push(diagnostics::CodeDiagnostic::generic_note(span, "required here in the standard library"));
+        notes.push(diagnostics::CodeDiagnostic::generic_note(span, "required by this code in the standard library"));
     }
     self.emit_diag_with_notes(diagnostics::CodeDiagnostic::generic_error(place, message), notes.as_slice());
 }

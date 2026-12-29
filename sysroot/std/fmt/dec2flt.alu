@@ -1,30 +1,32 @@
-//! Correctly-rounded decimal string to binary floating point conversion.
+//! Correctly rounded conversion of decimal strings to binary floating-point numbers
 //!
-//! This is the high-level parser behind [std::string::parse_float] (and hence
-//! [f64::parse] / [f32::parse]). It handles decimal strings of arbitrary length and is
-//! round-to-nearest, ties-to-even correct for every input.
+//! This module implements [std::string::parse_float], and therefore [f64::parse] and [f32::parse]. It
+//! handles decimal strings of arbitrary length. The result is always rounded to the nearest representable
+//! number, with ties to even.
 //!
-//! Almost all numbers are converted with the algorithm of Eisel and Lemire ("Number Parsing at a
-//! Gigabyte per Second", <https://arxiv.org/abs/2101.11408>), as in Go and Rust: one or two
-//! multiplications of the first 19 digits with a power of five from a table ([pow5]).
+//! Most numbers are converted with the Eisel-Lemire algorithm ("Number Parsing at a Gigabyte per Second",
+//! <https://arxiv.org/abs/2101.11408>), which is also used by Go and Rust. It performs one or two
+//! multiplications of the first 19 significant digits with a power of five from a lookup table ([pow5]).
 //!
-//! It does not always know the answer, in particular if there are more than 19 digits and the
-//! others matter. Then it is the "simple decimal conversion": the decimal is held as an exact
-//! big-decimal of digits and repeatedly multiplied/divided by two to extract the binary mantissa
-//! and exponent. This is slow (microseconds), but simple enough to be right.
+//! If the result of the algorithm is inconclusive, which mostly occurs for numbers with more than 19
+//! significant digits, the "simple decimal conversion" is used instead. The number is stored as an array
+//! of decimal digits, and repeatedly multiplied or divided by a power of two to extract the binary
+//! mantissa and exponent. This is much slower (microseconds), but handles all inputs.
 
 use std::option::{Option, try};
 
-/// What the conversion has to know about a format.
+/// Parameters of a floating-point format
 struct FloatInfo {
     mantbits: u32,
     expbits: u32,
-    /// (Go's `floatInfo` convention: `bias = -(2^(expbits-1) - 1)`)
+    /// Exponent bias, using the convention of Go's `floatInfo`: `bias = -(2^(expbits-1) - 1)`
     bias: i32,
-    /// Numbers of up to 19 digits times a smaller or a larger power of ten are 0 or infinity.
+    /// Range of decimal exponents. A 19-digit mantissa multiplied by a smaller power of ten is rounded to
+    /// 0, and by a larger one to infinity.
     min_power: i32,
     max_power: i32,
-    /// The powers of ten with which a number of up to 19 digits can be exactly between two others.
+    /// Range of decimal exponents for which a 19-digit mantissa can be exactly halfway between two
+    /// representable numbers
     min_halfway_power: i32,
     max_halfway_power: i32,
 }
@@ -40,25 +42,25 @@ const F32_INFO: FloatInfo = FloatInfo {
     min_halfway_power: -17, max_halfway_power: 10,
 };
 
-/// A number at the beginning of a string.
+/// A decimal number parsed from the start of a string
 struct Number {
     negative: bool,
-    /// The first 19 digits (without leading zeros), as an integer.
+    /// The first 19 significant digits, as an integer
     mantissa: u64,
-    /// The power of ten to multiply `mantissa` with.
+    /// Decimal exponent of `mantissa`
     exponent: i64,
-    /// Whether any of the digits after those is not 0.
+    /// Whether any of the digits that are not included in `mantissa` is non-zero
     has_more: bool,
-    /// The digits, with the decimal point if there is one.
+    /// All digits, including the decimal point if there is one
     digits: &[u8],
-    /// The number after the `e`, or 0.
+    /// Explicit exponent after the `e`, or 0
     written_exponent: i64,
-    /// How much of the string it is.
+    /// Length of the number in the string, in bytes
     len: usize,
 }
 
 impl Number {
-    /// The longest number that `s` begins with, if there is one.
+    /// Parses the longest number at the start of `s`, if there is one.
     fn scan(s: &[u8]) -> Option<Number> {
         let i = 0usize;
         let negative = false;
@@ -137,7 +139,7 @@ impl Number {
         })
     }
 
-    /// The bits of the nearest number of a format.
+    /// Returns the bit pattern of the nearest number in the given format.
     fn to_bits(self: &Number, info: &FloatInfo) -> u64 {
         let exponent = limit_exponent(self.exponent);
         let bits = convert(self.mantissa, exponent, info);
@@ -160,13 +162,14 @@ impl Number {
     }
 }
 
-/// With a larger or a smaller exponent, the number is infinity or 0 just the same.
+/// Clamps the exponent to a range that fits into an `i32`. Numbers with an exponent outside of this range
+/// are rounded to 0 or infinity regardless.
 fn limit_exponent(exponent: i64) -> i32 {
     cmp::max(-10000i64, cmp::min(exponent, 10000i64)) as i32
 }
 
-/// The bits of the number nearest to `mantissa * 10^exponent`, or none in the rare cases where the
-/// product with an approximate power of five does not say which one it is.
+/// Returns the bit pattern of the number nearest to `mantissa * 10^exponent`. Returns `none` in rare
+/// cases where the approximate power of five is not precise enough to determine it.
 fn convert(mantissa: u64, exponent: i32, info: &FloatInfo) -> Option<u64> {
     let infinity = ((1u64 << info.expbits) - 1) << info.mantbits;
     if mantissa == 0 || exponent < info.min_power {
@@ -243,8 +246,8 @@ const MAX_SHIFT_DIGITS: usize = 19;
 // Per-`dp` power-of-two step sizes; index by min(|dp|, 8), else use 27.
 const POWTAB: [u32; 9] = [1, 3, 6, 9, 13, 16, 19, 23, 26];
 
-/// An exact decimal value: the first `nd` digits of `d`, with the decimal point
-/// `dp` digits from the left, i.e. those digits (as an integer) times `10^(dp - nd)`.
+/// A decimal number with up to `MAX_DIGITS` digits. The value is the first `nd` digits of `d`, as an
+/// integer, multiplied by `10^(dp - nd)`, so the decimal point is after the first `dp` digits.
 struct Decimal {
     d: [u8; MAX_DIGITS],
     nd: usize,
@@ -253,7 +256,7 @@ struct Decimal {
 }
 
 impl Decimal {
-    /// Set it to the digits, among which there can be a decimal point, times `10^exponent`.
+    /// Sets the value to `digits`, which can contain a decimal point, multiplied by `10^exponent`.
     fn set(self: &mut Decimal, digits: &[u8], exponent: i64) {
         self.nd = 0;
         self.truncated = false;
@@ -284,7 +287,7 @@ impl Decimal {
         self.trim();
     }
 
-    /// Drop trailing zero digits.
+    /// Removes trailing zeros.
     fn trim(self: &mut Decimal) {
         while self.nd > 0 && self.d[self.nd - 1] == '0' {
             self.nd -= 1;
@@ -294,7 +297,7 @@ impl Decimal {
         }
     }
 
-    /// Divide the value by `2^k` (`0 < k <= MAX_SHIFT`).
+    /// Divides the value by `2^k` (`0 < k <= MAX_SHIFT`).
     fn right_shift(self: &mut Decimal, k: u32) {
         let r: usize = 0; // read index
         let w: usize = 0; // write index
@@ -343,7 +346,7 @@ impl Decimal {
         self.trim();
     }
 
-    /// Multiply the value by `2^k` (`0 < k <= MAX_SHIFT`).
+    /// Multiplies the value by `2^k` (`0 < k <= MAX_SHIFT`).
     fn left_shift(self: &mut Decimal, k: u32) {
         // Produce output digits right-to-left into a scratch buffer, which has room for all of
         // them: only then is it known which are the first `MAX_DIGITS`.
@@ -377,7 +380,8 @@ impl Decimal {
         self.trim();
     }
 
-    /// Multiply by `2^k` (`k > 0`) or divide by `2^(-k)` (`k < 0`), in `MAX_SHIFT` chunks.
+    /// Multiplies the value by `2^k` if `k > 0`, or divides it by `2^(-k)` if `k < 0`, in steps of at
+    /// most `MAX_SHIFT`.
     fn shift(self: &mut Decimal, k: i32) {
         if self.nd == 0 {
             return;
@@ -399,7 +403,7 @@ impl Decimal {
         }
     }
 
-    /// Should the integer part (first `nd` digits) round up given the rest?
+    /// Returns `true` if the first `nd` digits have to be rounded up, based on the remaining digits.
     fn should_round_up(self: &Decimal, nd: i32) -> bool {
         if nd < 0 || nd >= self.nd as i32 {
             return false;
@@ -415,7 +419,7 @@ impl Decimal {
         self.d[ndi] >= '5'
     }
 
-    /// Read the integer part (first `dp` digits) as a u64, rounded.
+    /// Returns the value rounded to the nearest integer.
     fn rounded_integer(self: &Decimal) -> u64 {
         if self.dp > 20 {
             return 0xFFFFFFFFFFFFFFFFu64;
@@ -437,7 +441,7 @@ impl Decimal {
         n
     }
 
-    /// Convert to the IEEE-754 bit pattern for the given format, without a sign.
+    /// Converts the value to the IEEE 754 bit pattern in the given format, without the sign.
     fn float_bits(self: &mut Decimal, info: &FloatInfo) -> u64 {
         let exp: i32 = 0;
         let mant: u64 = 0;
@@ -509,14 +513,16 @@ impl Decimal {
     }
 }
 
-/// The correctly-rounded `f64` for the decimal number that a string begins with, and the rest of
-/// the string. Returns `none` if there is none (callers handle `inf`/`nan` separately).
+/// Parses an `f64` at the start of the string, correctly rounded. Returns the number and the remainder of
+/// the string.
+///
+/// Returns `none` if the string does not start with a number. `inf` and `nan` are handled by the callers.
 fn parse_f64(s: &[u8]) -> Option<(f64, &[u8])> {
     let number = Number::scan(s)?;
     Option::some((f64::from_bits(number.to_bits(&F64_INFO)), s[number.len..]))
 }
 
-/// The same for `f32`.
+/// Parses an `f32` at the start of the string. See [parse_f64].
 fn parse_f32(s: &[u8]) -> Option<(f32, &[u8])> {
     let number = Number::scan(s)?;
     Option::some((f32::from_bits(number.to_bits(&F32_INFO) as u32), s[number.len..]))

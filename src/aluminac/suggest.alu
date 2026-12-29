@@ -93,7 +93,7 @@ fn longer_name_hint(scopes: &ScopeArena, module: u32, segments: &[&[u8]], failin
             found = Option::some(name);
         }
     }
-    found.map(|name: &[u8]| -> &[u8] { format!("it is `{}`", name).unwrap().as_slice() })
+    found.map(|name: &[u8]| -> &[u8] { format!("did you mean `{}`?", name).unwrap().as_slice() })
 }
 
 /// A hint for a path that does not resolve in a scope.
@@ -106,7 +106,7 @@ fn path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], wanted: Wa
     if name.is_empty() || name[0] < 'a' || name[0] > 'z' || scopes.resolve_scoped(scope_idx, name).is_some() {
         return Option::none();
     }
-    Option::some(format!("if `{0}` is a module of the program, give its file to aluminac too: `aluminac main.alu {0}.alu`", name)
+    Option::some(format!("if `{0}` is a module of this program, pass its source file to the compiler: `aluminac main.alu {0}.alu`", name)
         .unwrap().as_slice())
 }
 
@@ -179,25 +179,25 @@ fn known_path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], want
             _ => "",
         };
         if !other.is_empty() && scopes.resolve_in_module(module.unwrap(), &[other]).is_some() {
-            return Option::some(format!("it is `{}::{}`", std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
+            return Option::some(format!("did you mean `{}::{}`?", std::string::join("::", &segments[..last].iter()), other).unwrap().as_slice());
         }
     }
 
     if module.is_some() && name == "self" && failing == last {
         let path = std::string::join("::", &segments[..last].iter());
-        return Option::some(format!("import the module on its own: `use {};`", path).unwrap().as_slice());
+        return Option::some(format!("to import the module itself, write `use {};`", path).unwrap().as_slice());
     }
     if module.is_some() && failing == last && last > 0 && segments[last - 1] == "string" && name == "parse" {
-        return Option::some("a number is parsed with the function of its type, e.g. `i32::parse(s)`");
+        return Option::some("to parse a number, call `parse` on its type, e.g. `i32::parse(s)`");
     }
     if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fmt" && name == "pad" {
-        return Option::some("there are `std::fmt::pad_with` and `std::fmt::pad_end`, e.g. `x.pad_with(8, ' ')`, and `zero_pad` for numbers");
+        return Option::some("use `std::fmt::pad_with` or `std::fmt::pad_end`, e.g. `x.pad_with(8, ' ')`, or `std::fmt::zero_pad` for numbers");
     }
     if module.is_some() && failing == last && last > 0 && segments[last - 1] == "fs" && name == "write" {
-        return Option::some("it is `std::fs::File::write_string(path, contents)`");
+        return Option::some("use `std::fs::File::write_string(path, contents)`");
     }
     if module.is_some() && name == "env" && segments[last] == "args" {
-        return Option::some("the arguments of the program are those of `fn main(args: &[&[u8]])`");
+        return Option::some("command line arguments are passed to `main`: `fn main(args: &[&[u8]])`");
     }
 
     if failing == last && container.is_some() && container.unwrap().kind.tag == NamedItemTag::Enum {
@@ -228,7 +228,7 @@ fn known_path_hint(scopes: &ScopeArena, scope_idx: u32, segments: &[&[u8]], want
         }
     }
     if module.is_none() && name == "super" {
-        return Option::some("there is no `super`: what is in the modules around this one can be used as it is");
+        return Option::some("Alumina has no `super`; items of the enclosing modules can be used without a prefix");
     }
     let similar = best.best?;
     if failing < last && module.is_some() {
@@ -271,10 +271,10 @@ fn members_hint(scopes: &ScopeArena, scope_idx: u32, path: &[u8], name: &[u8]) -
         return Option::none();
     }
     std::cmp::sort_by_key(members.as_slice_mut(), |item: &NamedItem| -> u32 { item.span.start });
-    let hint = StringBuf::from_slice("its members are ");
+    let hint = StringBuf::from_slice("available variants: ");
     let shown = std::cmp::min(members.len(), 8);
     for (i, item) in members[..shown].iter().enumerate() {
-        let separator = if i == 0 { "" } else if i + 1 == members.len() { " and " } else { ", " };
+        let separator = if i == 0 { "" } else { ", " };
         write!(&hint, "{}`{}`", separator, item.name).unwrap();
     }
     if shown < members.len() {
@@ -328,13 +328,12 @@ fn import_hint<F: Fn(NamedItem) -> bool>(
         return Option::some(if import {
             format!("add `use {};`", paths[0]).unwrap().as_slice()
         } else {
-            format!("there is a `{}`", paths[0]).unwrap().as_slice()
+            format!("did you mean `{}`?", paths[0]).unwrap().as_slice()
         });
     }
-    let hint = StringBuf::from_slice(if import { "add a `use` of " } else { "there are " });
-    let conjunction = if import { " or " } else { " and " };
+    let hint = StringBuf::from_slice(if import { "import one of these items: " } else { "items with this name: " });
     for (i, path) in paths.iter().enumerate() {
-        let separator = if i == 0 { "" } else if i + 1 < paths.len() { ", " } else { conjunction };
+        let separator = if i == 0 { "" } else { ", " };
         write!(&hint, "{}`{}`", separator, path).unwrap();
     }
     Option::some(hint.as_slice())
@@ -461,18 +460,18 @@ fn item_path(scopes: &ScopeArena, module: u32, item: NamedItem) -> Option<&[u8]>
 /// For the names of other languages' types.
 fn foreign_type_hint(name: &[u8]) -> Option<&[u8]> {
     let hint = switch name {
-        "unsafe" => "there are no `unsafe` blocks: any code can use pointers",
-        "str" => "a string is a slice of bytes: `&[u8]`",
-        "String", "string" => "a string is a slice of bytes, `&[u8]`; `std::string::StringBuf` is one that can grow",
-        "Vec" => "add `use std::collections::Vector;` and use `Vector`",
-        "int" => "an `int` is an `i32`",
-        "long" => "a `long` is an `i64`",
-        "float" => "a `float` is an `f32`",
-        "double" => "a `double` is an `f64`",
-        "char", "byte" => "a byte is a `u8`",
-        "void" => "that is `()`, or `&void` for an untyped pointer",
-        "Box", "unique_ptr" => "a value on the heap is a pointer: `let p = std::mem::alloc::<T>(); *p = ...;`, and `std::mem::free(p)`",
-        "_" => "types have no `_`: give all type arguments, or none if they follow from the use",
+        "unsafe" => "Alumina has no `unsafe` blocks; raw pointers can be dereferenced anywhere",
+        "str" => "strings are byte slices: `&[u8]`",
+        "String", "string" => "strings are byte slices, `&[u8]`; for a growable string, use `std::string::StringBuf`",
+        "Vec" => "the equivalent type is `Vector`; add `use std::collections::Vector;`",
+        "int" => "the equivalent type is `i32`",
+        "long" => "the equivalent type is `i64`",
+        "float" => "the equivalent type is `f32`",
+        "double" => "the equivalent type is `f64`",
+        "char", "byte" => "the byte type is `u8`",
+        "void" => "the unit type is `()`; for an untyped pointer, use `&void`",
+        "Box", "unique_ptr" => "allocate memory with `let p = std::mem::alloc::<T>(); *p = ...;` and free it with `std::mem::free(p)`",
+        "_" => "`_` is not a type; specify all type arguments, or omit all of them if they can be inferred",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -496,13 +495,13 @@ fn foreign_constant_hint(ty: &[u8], name: &[u8]) -> Option<&[u8]> {
     if !std::string::contains(" u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 ", format!(" {} ", ty).unwrap().as_slice()) {
         return Option::none();
     }
-    Option::some(format!("it is `{}::{}()`", ty, function).unwrap().as_slice())
+    Option::some(format!("use `{}::{}()`", ty, function).unwrap().as_slice())
 }
 
 /// For what other languages (Rust) call the functions of a type (or module).
 fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]) -> Option<&[u8]> {
     if (name == "from" || name == "from_str") && scopes.get(scope).items.contains(&"from_slice") {
-        return Option::some(format!("it is `{}::from_slice(...)`", ty).unwrap().as_slice());
+        return Option::some(format!("use `{}::from_slice(...)`", ty).unwrap().as_slice());
     }
     if name == "errno" {
         return foreign_value_hint(name);
@@ -513,14 +512,14 @@ fn foreign_function_hint(scopes: &ScopeArena, scope: u32, ty: &[u8], name: &[u8]
 /// For what other languages call values.
 fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
     let hint = switch name {
-        "Some" => "it is `Option::some`",
-        "None" => "it is `Option::none()`",
-        "Ok" => "it is `Result::ok`",
-        "Err" => "it is `Result::err`",
-        "NULL", "nullptr", "nil" => "it is `null`",
-        "move" => "anonymous functions say what they use: `|=x| { ... }` a copy of `x`, `|&x| { ... }` the variable itself",
-        "errno" => "the error of a C function is `std::io::Error::from_errno()`, its number is `*libc::errno_location()`",
-        "print", "printf" => "print with the macro `println!`, e.g. `println!(\"{}\", x)`",
+        "Some" => "use `Option::some`",
+        "None" => "use `Option::none()`",
+        "Ok" => "use `Result::ok`",
+        "Err" => "use `Result::err`",
+        "NULL", "nullptr", "nil" => "use `null`",
+        "move" => "captures are listed explicitly: `|=x| { ... }` captures `x` by value, `|&x| { ... }` by reference",
+        "errno" => "use `std::io::Error::from_errno()`, or `*libc::errno_location()` for the error number",
+        "print", "printf" => "use the `println!` macro, e.g. `println!(\"{}\", x)`",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -529,8 +528,8 @@ fn foreign_value_hint(name: &[u8]) -> Option<&[u8]> {
 /// For what other languages (Rust) have macros for.
 fn foreign_macro_hint(name: &[u8]) -> Option<&[u8]> {
     let hint = switch name {
-        "vec" => "there is `Vector::from_slice(&[1, 2, 3])`",
-        "matches" => "there is no pattern matching: compare values, or use e.g. `x.is_some()`",
+        "vec" => "use `Vector::from_slice(&[1, 2, 3])`",
+        "matches" => "Alumina has no pattern matching; compare the values, or use a method such as `x.is_some()`",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -777,149 +776,149 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
         && (SyntaxErrorPlace::is_word(char_before) || std::string::contains(")]\"'", source[place.before().unwrap()..place.before().unwrap() + 1]))
         && !is_unfinished(before) {
         return Option::some(if in_type {
-            "there may be a `,` missing at the end of the line before"
+            "missing `,` at the end of the previous line?"
         } else if place.is_in_list() {
-            "there may be a `,` or an operator missing at the end of the line before"
+            "missing `,` or operator at the end of the previous line?"
         } else {
-            "there may be a `;` missing at the end of the line before"
+            "missing `;` at the end of the previous line?"
         });
     }
 
     if word == "let" {
         return Option::some(if before == "if" || before == "while" {
-            "there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`"
+            "Alumina has no `if let`; check `x.is_some()`, then call `x.unwrap()`"
         } else {
-            "outside functions, declare a `const X: T = ...;` or `static x: T = ...;`"
+            "`let` is only allowed in functions; at the top level, declare a `const X: T = ...;` or `static x: T = ...;`"
         });
     }
     if before == "let" {
         let keyword = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end }.word_before();
         if keyword == "if" || keyword == "while" {
-            return Option::some("there is no `if let`: check e.g. `x.is_some()`, then use `x.unwrap()`");
+            return Option::some("Alumina has no `if let`; check `x.is_some()`, then call `x.unwrap()`");
         }
     }
     if word == "where" || std::string::contains(text, " where ") {
-        return Option::some("bounds are given with the type parameters: `fn f<T: Protocol<T>>(...)`");
+        return Option::some("specify the bounds in the generic parameter list: `fn f<T: Protocol<T>>(...)`");
     }
     if text.starts_with("const fn ") || before == "const" && word == "fn" {
-        return Option::some("any function can be used at compile time, there is no `const fn`");
+        return Option::some("Alumina has no `const fn`; any function can be evaluated at compile time");
     }
     if text.starts_with("->") && !place.word_at(start + 2).is_empty() && place.statement_word() != "fn" && (SyntaxErrorPlace::is_word(char_before) || char_before == ')' || char_before == ']') {
-        return Option::some(format!("`.` also goes through pointers: `{}.{}`", if before.is_empty() { "x" } else { before }, place.word_at(start + 2)).unwrap().as_slice());
+        return Option::some(format!("`.` dereferences pointers automatically: `{}.{}`", if before.is_empty() { "x" } else { before }, place.word_at(start + 2)).unwrap().as_slice());
     }
     if word == "b" && end <= start + text.len() && start + 1 < source.len() && (source[start + 1] == '\'' || source[start + 1] == '"') {
-        return Option::some(if source[start + 1] == '"' { "strings are bytes already: `\"...\"`" } else { "a byte is written without the `b`: `'a'`" });
+        return Option::some(if source[start + 1] == '"' { "string literals are already byte slices: `\"...\"`" } else { "byte literals have no `b` prefix: `'a'`" });
     }
     if text == "r" && start + 1 < source.len() && source[start + 1] == '"' {
-        return Option::some("there are no raw strings: a `\\` in a string is written `\\\\`");
+        return Option::some("Alumina has no raw strings; escape each `\\` as `\\\\`");
     }
     if char_before == '?' && (char_after == ':' || std::string::contains(text, ":")) {
-        return Option::some("there is no `?:`: `if x { a } else { b }`");
+        return Option::some("Alumina has no `?:` operator; use `if x { a } else { b }`");
     }
     let part = text[..text.find(";").unwrap_or(text.len())];
     if std::string::contains(part, " if ") && std::string::contains(part, " else ") && !std::string::contains(part, "{") {
-        return Option::some("the value of an `if` is that of its branches, which are blocks: `if x { a } else { b }`");
+        return Option::some("the branches of an `if` expression must be blocks: `if x { a } else { b }`");
     }
     if before == "do" && text[0] == '{' {
-        return Option::some("there is no `do ... while`: `loop { ...; if !x { break; } }`");
+        return Option::some("Alumina has no `do ... while` loop; use `loop { ...; if !x { break; } }`");
     }
     if before == "const" && char_after == ':' && place.is_in_type_parameters() {
-        return Option::some("there are no constant parameters: the type of an array can be one, `struct S<A> { items: A }` with `S<[i32; 4]>`");
+        return Option::some("Alumina has no const generics; use the array type as a type parameter: `struct S<A> { items: A }`, `S<[i32; 4]>`");
     }
     if text[0] == ':' && place.is_in_index() && source[start - 1] != ':' {
-        return Option::some("a part of a slice is written with `..`: `a[1..2]`");
+        return Option::some("slice ranges use `..`: `a[1..2]`");
     }
     if text[0] == '<' && before == "impl" {
-        return Option::some("the type parameters follow the name of the type: `impl S<T> { ... }`");
+        return Option::some("the generic parameters go after the type name: `impl S<T> { ... }`");
     }
     if text[0] == '{' && char_before == '"' && place.statement_word() == "extern" {
-        return Option::some("C functions are declared one by one: `extern \"C\" fn f(x: i32) -> i32;`");
+        return Option::some("Alumina has no `extern` blocks; declare each function separately: `extern \"C\" fn f(x: i32) -> i32;`");
     }
     if word == "extern" && place.statement_word() != "extern" {
-        return Option::some("a pointer to a function, of C too, is a `fn(i32) -> i32`");
+        return Option::some("function pointer types are written without the ABI: `fn(i32) -> i32`");
     }
     if start > 0 && source[start - 1] == '\'' && (before == "break" || before == "continue" || before.is_empty() && char_before == '\'') {
-        return Option::some("loops have no labels: use a variable, or a function to `return` from");
+        return Option::some("Alumina has no loop labels; use a flag, or move the loops to a function and `return`");
     }
     if char_before == '(' || char_before == ',' {
         let statement = place.statement_word();
         if text[0] == '(' && (statement == "for" || statement == "let") && !place.is_after_word("in") && !place.is_after_word("=") {
-            return Option::some("tuples in a tuple are taken apart one by one: `(i, pair)`, then `let (a, b) = pair;`");
+            return Option::some("nested tuples cannot be destructured in one step; write `(i, pair)`, then `let (a, b) = pair;`");
         }
     }
     if char_before == '{' && std::string::contains(text, ":") && !word.is_empty() && place.is_after_type_name() {
         // (`if p == P { x: 1 } {`)
-        return Option::some("in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`");
+        return Option::some("struct literals in a condition must be parenthesized: `if x == (S { a: 1 }) { ... }`");
     }
     if text[0] == ':' && start + 1 < source.len() && source[start + 1] == '=' {
-        return Option::some("variables are declared with `let x = ...;`");
+        return Option::some("declare variables with `let x = ...;`");
     }
     if word == "if" && std::string::contains(text, "= ") && std::string::contains(text, " { ") && std::string::contains(text, ": ") {
-        return Option::some("in a condition, a struct value is written in parentheses: `if x == (S { a: 1 }) { ... }`");
+        return Option::some("struct literals in a condition must be parenthesized: `if x == (S { a: 1 }) { ... }`");
     }
     if before == "dyn" {
-        return Option::some("a `dyn` is behind a pointer: `&dyn Protocol`");
+        return Option::some("`dyn` types can only be used behind a pointer: `&dyn Protocol`");
     }
     if before == "mut" && !word.is_empty() && word != "self" && !word[0].is_digit()
         && place.char_before_word() == '&' {
-        return Option::some(format!("a pointer to what can be changed is already a `&mut T`: `&{}`", word).unwrap().as_slice());
+        return Option::some(format!("Alumina has no `&mut` operator; `&` returns a `&mut T` if the operand is mutable: `&{}`", word).unwrap().as_slice());
     }
     if item != "struct" && item != "union" && !word.is_empty() && place.is_after_type_arguments() {
         // (`S<i32> { x: 1 }`)
-        return Option::some("type arguments in expressions follow `::`: `S::<i32> { ... }`");
+        return Option::some("generic arguments in expressions require `::`: `S::<i32> { ... }`");
     }
     if (before == "mut" || before == "const") && place.start > before.len() {
         let pointer = SyntaxErrorPlace { source: source, start: place.before().unwrap() + 1 - before.len(), end: end };
         if pointer.char_before() == '*' {
-            return Option::some("pointers are `&T` and `&mut T`");
+            return Option::some("pointer types are written `&T` and `&mut T`");
         }
     }
     if item == "enum" && text[0] == '(' {
-        return Option::some("the values of an `enum` are plain numbers: use a `struct` with an `enum` and a `union`, or `Option` or `Result`");
+        return Option::some("enum variants cannot have fields; use `Option`, `Result`, or a `struct` with an `enum` tag and a `union`");
     }
     if item == "impl" {
         switch word {
             "struct", "union", "enum", "protocol", "type", "mod", "impl" =>
-                return Option::some(format!("a `{}` is declared outside of the `impl`", word).unwrap().as_slice()),
+                return Option::some(format!("`{}` is not allowed in an `impl` block; declare it outside", word).unwrap().as_slice()),
             _ => {}
         }
     }
     if (word == "struct" || word == "union") && std::string::contains(text, "(") {
-        return Option::some("the fields of a `struct` have names: `struct S { x: i32 }`");
+        return Option::some("Alumina has no tuple structs; name the fields: `struct S { x: i32 }`");
     }
     if (item == "struct" || item == "union") && std::string::contains(text, ";") {
-        return Option::some("fields are separated by `,`");
+        return Option::some("separate the fields with `,`");
     }
     if char_before == '[' && text[text.len() - 1] == ';' {
-        return Option::some("there is no `[x; n]`: declare `let a: [T; n];`, then `a[..].fill(x)`");
+        return Option::some("Alumina has no `[x; n]` expressions; declare `let a: [T; n];`, then call `a[..].fill(x)`");
     }
     if text[0].is_digit() && end < source.len() && SyntaxErrorPlace::is_word(source[end]) {
         let exponent = place.word_at(end);
         return Option::some(if source[end] == '_' {
-            "numbers are written without separators"
+            "digit separators are not supported"
         } else if exponent.starts_with("e") && (exponent.len() > 1 && exponent[1].is_digit() || exponent.len() == 1 && source[end + 1] == '-') {
-            format!("a number with an exponent has a decimal point: `{}.0{}{}`", text, exponent, if exponent.len() == 1 { "-..." } else { "" }).unwrap().as_slice()
+            format!("add a decimal point to the float literal: `{}.0{}{}`", text, exponent, if exponent.len() == 1 { "-..." } else { "" }).unwrap().as_slice()
         } else {
-            "a number can end in its type: `1u8`, `1i64`, `1usize`, `1.5f32`"
+            "the valid suffixes of a number are the numeric types, e.g. `1u8`, `1i64`, `1usize`, `1.5f32`"
         });
     }
     if text[0] == ':' && std::string::contains(text, "[") && !std::string::contains(text, ";") && text[text.len() - 1] == ']' {
-        return Option::some(format!("the type of a slice is `&{0}`, that of an array has its length: `{1}; 3]`",
+        return Option::some(format!("slice types are written `&{0}`; array types include the length: `{1}; 3]`",
             std::string::trim(text[1..]), std::string::trim(text[1..text.len() - 1])).unwrap().as_slice());
     }
     if text[0] == '[' && text[text.len() - 1] == ']' && place.char_before_word() == ':' {
-        return Option::some(format!("the type of an array is `[{}; {}]`", before, text[1..text.len() - 1]).unwrap().as_slice());
+        return Option::some(format!("array types are written `[{}; {}]`", before, text[1..text.len() - 1]).unwrap().as_slice());
     }
     if text[0] == '=' && place.statement_word() == "fn" && place.is_in_list() {
-        return Option::some("parameters have no default values: declare another function, or give an `Option`");
+        return Option::some("Alumina has no default arguments; declare a second function, or use an `Option` parameter");
     }
     if before == "static" && word == "mut" {
-        return Option::some("all statics can be changed: `static X: i32 = 0;`");
+        return Option::some("statics are always mutable; remove `mut`: `static X: i32 = 0;`");
     }
     if text[0] == '$' && (char_before == ':' || char_before == '>' || before == "as")
         || std::string::contains(text, "<$")
         || std::string::contains(text, ": $") || std::string::contains(text, "as $") || text.starts_with("-> $") {
-        return Option::some("the parameters of a macro are expressions, not types: `typeof($x)` is the type of one");
+        return Option::some("macro parameters are expressions, not types; use `typeof($x)` for the type of an argument");
     }
     for name in [word, before] {
         let hint = foreign_syntax_hint(name);
@@ -929,78 +928,78 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     }
 
     if text.starts_with("++") || text.starts_with("--") {
-        return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
+        return Option::some(if text[0] == '+' { "Alumina has no `++` operator; use `x += 1`" } else { "Alumina has no `--` operator; use `x -= 1`" });
     }
     let is_doubled = start > 0 && source[start - 1] == text[0];
     if is_doubled && (text[0] == '+' || text[0] == '-') {
-        return Option::some(if text[0] == '+' { "there is no `++`: `x += 1`" } else { "there is no `--`: `x -= 1`" });
+        return Option::some(if text[0] == '+' { "Alumina has no `++` operator; use `x += 1`" } else { "Alumina has no `--` operator; use `x -= 1`" });
     }
     if text[0] == '|' || char_before == '|' && text.len() == word.len() && !word.is_empty() && char_after == '|' {
-        return Option::some("anonymous functions have types and a block: `|x: i32| -> i32 { x + 1 }`");
+        return Option::some("anonymous functions require parameter types and a block as the body: `|x: i32| -> i32 { x + 1 }`");
     }
     if text[0] == '"' {
         let line = text[..std::string::find(text, "\n").unwrap_or(text.len())];
         return Option::some(if line.len() > 1 && std::string::contains(line[1..], "\"") {
-            "there may be a `,` or an operator missing before the string"
+            "missing `,` or operator before the string?"
         } else {
-            "the string is not closed on its line: write `\\n` for a new line, and join parts with `std::concat!(\"...\", \"...\")`"
+            "unterminated string literal; use `\\n` for a newline, and `std::concat!(\"...\", \"...\")` to split a long string"
         });
     }
     if text[0] == '\'' {
-        return Option::some("there are no lifetimes");
+        return Option::some("Alumina has no lifetimes");
     }
     if word == "self" || text.starts_with("&self") || text.starts_with("&mut self") {
-        return Option::some("`self` has a type like other parameters: `self: &T` (`T` being the type of the `impl`)");
+        return Option::some("`self` requires a type, like any other parameter: `self: &T`, where `T` is the type of the `impl` block");
     }
     if word == "else" || word == "if" {
-        return Option::some("the branches of an `if` are blocks: `if x { ... } else { ... }`");
+        return Option::some("the branches of an `if` must be blocks: `if x { ... } else { ... }`");
     }
     if word == "for" {
         return Option::some(if text.starts_with("for (") {
-            "a `for` loop is over an iterable: `for i in 0..10 { ... }`"
+            "`for` loops iterate over a range or an iterable: `for i in 0..10 { ... }`"
         } else if place.statement_word() == "impl" {
-            "methods are in the `impl` of the type itself, those of protocols too"
+            "protocols are implemented structurally; declare the methods in the `impl` block of the type"
         } else {
-            "the body of a loop is a block: `for x in xs { ... }`"
+            "the body of a loop must be a block: `for x in xs { ... }`"
         });
     }
     if text[0] == ':' && char_before == ')' && place.statement_word() == "fn" {
-        return Option::some("the return type of a function follows `->`: `fn f() -> i32 { ... }`");
+        return Option::some("specify the return type with `->`: `fn f() -> i32 { ... }`");
     }
     if std::string::contains(text, "=>") && char_before == '{' && text[text.len() - 1] == ';' || word == "_" && char_before == ';' {
-        return Option::some("the cases of a `switch` are separated by `,`");
+        return Option::some("separate the arms of a `switch` with `,`");
     }
     if text.len() > word.len() && !word.is_empty() && !word[0].is_digit() && !std::string::contains(text, "=>") && source[SyntaxErrorPlace { source: source, start: start, end: start + word.len() }.after()] == '='
         && (char_before == '{' || char_before == ',') {
-        return Option::some(format!("a field is initialized with `{}: ...`", word).unwrap().as_slice());
+        return Option::some(format!("initialize the field with `{}: ...`", word).unwrap().as_slice());
     }
     // (`name` where there should be `name: ...`)
     let only_word = word.len() == text.len();
     let may_be_field = char_before == ',' || place.is_in_struct_literal();
     if may_be_field && !word.is_empty() && !word[0].is_digit()
         && text.len() > word.len() && text[word.len()] == ',' && !in_type && item != "switch" && place.statement_word() != "fn" {
-        return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+        return Option::some(format!("initialize the field with `{0}: {0}`", word).unwrap().as_slice());
     }
     if char_before == '(' && !word.is_empty() && place.statement_word() == "fn" && text.starts_with(format!("{},", word).unwrap().as_slice()) {
-        return Option::some(format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice());
+        return Option::some(format!("specify the type of the parameter: `{}: T`", word).unwrap().as_slice());
     }
     if only_word && !word[0].is_digit() {
         if (char_before == '(' || char_before == ',') && (char_after == ')' || char_after == ',') {
             return Option::some(if place.statement_word() == "macro" {
-                format!("the parameters of a macro start with `$`: `${}`", word).unwrap().as_slice()
+                format!("macro parameters start with `$`: `${}`", word).unwrap().as_slice()
             } else {
-                format!("a parameter needs a type: `{}: T`", word).unwrap().as_slice()
+                format!("specify the type of the parameter: `{}: T`", word).unwrap().as_slice()
             });
         }
         if may_be_field && (char_after == '}' || char_after == ',') {
-            return Option::some(format!("a field is initialized with `{0}: {0}`", word).unwrap().as_slice());
+            return Option::some(format!("initialize the field with `{0}: {0}`", word).unwrap().as_slice());
         }
     }
     // (A complete operand, and then another one.)
     let statement = place.statement_word();
     let in_header = statement == "for" || statement == "while" || statement == "if";
     if only_word && !in_header && word != "fn" && place.after() > end && (SyntaxErrorPlace::is_word(char_after) || char_after == '"') {
-        return Option::some(format!("there may be a `;` or an operator missing after `{}`", word).unwrap().as_slice());
+        return Option::some(format!("missing `;` or operator after `{}`?", word).unwrap().as_slice());
     }
     Option::none()
 }
@@ -1008,19 +1007,19 @@ fn syntax_hint(source: &[u8], start: usize, end: usize) -> Option<&[u8]> {
 /// For the keywords of other languages, before or in a syntax error.
 fn foreign_syntax_hint(keyword: &[u8]) -> Option<&[u8]> {
     let hint = switch keyword {
-        "mut" => "variables can be changed as they are: `let x = 1;`",
-        "pub" => "all items are public, there is no `pub`",
-        "var" => "variables are declared with `let`",
-        "match" => "it is called `switch`: `switch x { 1, 2 => ..., _ => ... }`",
-        "trait", "interface" => "it is called `protocol`",
-        "import", "include" => "items are imported with `use`, e.g. `use std::collections::Vector;`",
-        "mod" => "each file is a module, which is not declared: give all the files to aluminac",
-        "func", "function", "def" => "functions are declared with `fn`",
-        "class" => "there are no classes: declare a `struct`, and its methods in an `impl` block",
-        "and" => "it is written `&&`",
-        "or" => "it is written `||`",
-        "not" => "it is written `!`",
-        "use" => "there may be a `;` missing",
+        "mut" => "variables are always mutable; remove `mut`: `let x = 1;`",
+        "pub" => "Alumina has no `pub`; all items are public",
+        "var" => "declare variables with `let`",
+        "match" => "use `switch`: `switch x { 1, 2 => ..., _ => ... }`",
+        "trait", "interface" => "use `protocol`",
+        "import", "include" => "import items with `use`, e.g. `use std::collections::Vector;`",
+        "mod" => "module files are not declared in the source; pass all source files to the compiler",
+        "func", "function", "def" => "declare functions with `fn`",
+        "class" => "Alumina has no classes; declare a `struct`, and its methods in an `impl` block",
+        "and" => "use `&&`",
+        "or" => "use `||`",
+        "not" => "use `!`",
+        "use" => "missing `;`?",
         _ => return Option::none(),
     };
     Option::some(hint)
@@ -1032,9 +1031,9 @@ mod tests {
     fn test_syntax_hint() {
         let source: &[u8] = "fn main() { let mut x = 1 foo(); }";
         let mut_at = std::string::find(source, "x =").unwrap();
-        assert!(syntax_hint(source, mut_at, mut_at + 1).unwrap().starts_with("variables can be changed"));
+        assert!(syntax_hint(source, mut_at, mut_at + 1).unwrap().starts_with("variables are always mutable"));
         let one_at = mut_at + 4;
-        assert!(syntax_hint(source, one_at, one_at + 1).unwrap().starts_with("there may be a `;`"));
+        assert!(syntax_hint(source, one_at, one_at + 1).unwrap().starts_with("missing `;` or operator after"));
         assert!(syntax_hint(source, 0, 2).is_none());
         assert!(syntax_hint("", 0, 0).is_none());
         // (At the start of the file.)

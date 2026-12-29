@@ -98,9 +98,9 @@ impl Vector<T> {
 
     /// Reserve capacity for at least `additional` elements.
     ///
-    /// If the capacity is not enough, the new one is at least twice the length, so that adding
-    /// elements one by one takes constant time on average, and at least a few elements. Use
-    /// [with_capacity] for an exact one.
+    /// If the vector has to reallocate, the new capacity is at least twice the length, so appending
+    /// elements one by one takes amortized constant time. Small vectors can also be given more
+    /// capacity than requested. Use [with_capacity] to allocate an exact capacity.
     fn reserve(self: &mut Vector<T>, additional: usize) {
         if self._length + additional > self._data.len() {
             self._grow(additional);
@@ -117,7 +117,10 @@ impl Vector<T> {
         self._data = self._data.realloc(cmp::max(new_size, minimum));
     }
 
-    /// Extend the vector with the elements from a slice, which must not be one of the vector itself.
+    /// Extend the vector with the elements from a slice.
+    ///
+    /// The slice must not point into the vector itself, as the underlying buffer can be
+    /// reallocated.
     ///
     /// ## Example
     /// ```
@@ -226,7 +229,7 @@ impl Vector<T> {
 
     /// Remove an element at the given index, shifting all elements after it.
     ///
-    /// The index must be less than the length of the vector (checked in debug mode).
+    /// The index must be less than the length of the vector. In debug mode, panics if it is not.
     #[track_caller]
     fn remove(self: &mut Vector<T>, index: usize) -> T {
         let value = self.as_slice()[index];
@@ -235,11 +238,13 @@ impl Vector<T> {
         value
     }
 
-    /// Remove the element at the given index and put the last one in its place.
+    /// Remove an element at the given index and return it, replacing it with the last element of
+    /// the vector.
     ///
-    /// This is faster than [remove], which keeps the order of the elements.
+    /// This does not preserve the order of the remaining elements, but takes constant time. Use
+    /// [remove] to preserve the order.
     ///
-    /// The index must be less than the length of the vector (checked in debug mode).
+    /// The index must be less than the length of the vector. In debug mode, panics if it is not.
     ///
     /// ## Example
     /// ```
@@ -259,13 +264,14 @@ impl Vector<T> {
         value
     }
 
-    /// Remove the elements in a range of indices, and return an iterator over them.
+    /// Remove the elements in a range of indices and return an iterator over them.
     ///
-    /// They are removed at once, whether or not the iterator is used. It returns them from the
-    /// buffer of the vector, which must not be modified before that.
+    /// All elements in the range are removed immediately, even if the iterator is not exhausted.
+    /// The iterator reads the removed elements from the spare capacity of the vector, so the vector
+    /// must not be modified or freed while the iterator is in use.
     ///
-    /// The range must not end after the length of the vector, or before it starts (checked in debug
-    /// mode).
+    /// The range must be within the bounds of the vector, and its start must not be greater than
+    /// its end. In debug mode, panics if this is not the case.
     ///
     /// ## Example
     /// ```
@@ -316,8 +322,8 @@ impl Vector<T> {
 
     /// Returns a region of memory "after the last element".
     ///
-    /// This can be used to efficiently append elements to the vector. The memory
-    /// may not be initialized. Once it is, [set_len] sets the new length.
+    /// This can be used to efficiently append elements to the vector. The memory may not be
+    /// initialized. After writing the elements, call [set_len] to update the length of the vector.
     fn spare_capacity(self: &mut Vector<T>) -> &mut [T] {
         self._data[self._length..]
     }
@@ -338,8 +344,8 @@ impl Vector<T> {
 
     /// Truncate the vector, removing all but the first `new_size` elements.
     ///
-    /// `new_size` must not be greater than the length of the vector (checked in debug mode). See
-    /// [resize] and [set_len] for making it longer.
+    /// `new_size` must not be greater than the length of the vector. In debug mode, panics if it
+    /// is. Use [resize] or [set_len] to extend the vector.
     ///
     /// `vec.truncate(0)` is equivalent to `vec.clear()`.
     #[track_caller]
@@ -352,10 +358,11 @@ impl Vector<T> {
         self._length = new_size;
     }
 
-    /// Set the length of the vector, without changing any elements.
+    /// Set the length of the vector without initializing any elements.
     ///
-    /// If it gets longer, the elements must have been written to [spare_capacity] before. The new
-    /// length must not be greater than the capacity (checked in debug mode).
+    /// If the new length is greater than the current length, the additional elements must already
+    /// be initialized, e.g. by writing to [spare_capacity]. The new length must not be greater than
+    /// the capacity. In debug mode, panics if it is.
     ///
     /// ## Example
     /// ```
@@ -378,7 +385,10 @@ impl Vector<T> {
         self._length = length;
     }
 
-    /// Make the vector longer, by adding copies of a value to the end, or shorter.
+    /// Resize the vector to `new_size` elements.
+    ///
+    /// If `new_size` is greater than the current length, the vector is extended with copies of
+    /// `value`, otherwise it is truncated.
     ///
     /// ## Example
     /// ```
@@ -510,7 +520,8 @@ impl Vector<T> {
     }
 }
 
-/// The first index in a range of those of `length` elements, and the one after the last.
+/// Returns the start (inclusive) and the end (exclusive) of a range of indices into a sequence of
+/// `length` elements.
 #[track_caller]
 fn range_bounds<R: RangeOf<usize>>(range: R, length: usize) -> (usize, usize) {
     let lower = when range is Range<usize> || range is RangeInclusive<usize> || range is RangeFrom<usize> {
@@ -523,7 +534,7 @@ fn range_bounds<R: RangeOf<usize>>(range: R, length: usize) -> (usize, usize) {
     } else when range is RangeInclusive<usize> || range is RangeToInclusive<usize> {
         #[cfg(debug)]
         if range.upper == usize::max_value() {
-            panic!("the range ends after the length");
+            panic!("the end of the range is greater than the length");
         }
         range.upper + 1
     } else {
@@ -533,8 +544,8 @@ fn range_bounds<R: RangeOf<usize>>(range: R, length: usize) -> (usize, usize) {
 }
 
 impl Vector<T: Equatable<T>> {
-    /// Returns `true` if both have the same number of elements, which are equal (which `==` and
-    /// `assert_eq!` use).
+    /// Returns `true` if both vectors have the same length and equal elements in the same order.
+    /// Implements the `==` operator.
     ///
     /// ## Example
     /// ```
@@ -552,10 +563,10 @@ impl Vector<T: Equatable<T>> {
         self[..] == other[..]
     }
 
-    /// Remove elements that are equal to the one before them. In a sorted vector, that is all but one
-    /// of each.
+    /// Remove consecutive equal elements, keeping the first one of each run. If the vector is
+    /// sorted, this removes all duplicates.
     ///
-    /// If the elements own memory, this does not free it.
+    /// Memory owned by the removed elements is not freed.
     ///
     /// ## Example
     /// ```
@@ -585,8 +596,8 @@ impl Vector<T: Equatable<T>> {
 }
 
 impl Vector<T: Comparable<T>> {
-    /// Compares the elements one after the other: the first ones that differ decide, or else the
-    /// number of elements.
+    /// Compares the elements lexicographically. If one vector is a prefix of the other, the shorter
+    /// one is less.
     fn compare(self: &Vector<T>, other: &Vector<T>) -> Ordering {
         self[..].compare(&other[..])
     }

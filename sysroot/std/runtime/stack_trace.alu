@@ -1,28 +1,32 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-//! Backtraces with the names of functions, and messages for invalid memory accesses
+//! Stack traces with function names, and error messages for invalid memory accesses
 //!
-//! This is for debug builds (without `--cfg no_backtrace`), and does not need any other library,
-//! nor debug information: the names are those in the symbol table of the program. The stack is
-//! walked by the frame pointers, which `aluminac --debug` keeps. If there are none, as in C code
-//! that is compiled without, the backtrace only gets shorter. (With `--cfg libbacktrace`, those of
-//! panics have files and lines.)
+//! This module is used in debug builds, unless they are compiled with `--cfg no_backtrace`. It does not
+//! require any libraries or debug information, as function names are read from the symbol table of the
+//! program. The stack is unwound using frame pointers, which `aluminac --debug` preserves. The stack
+//! trace can be incomplete if it contains functions compiled without frame pointers, such as those in C
+//! libraries.
+//!
+//! With `--cfg libbacktrace`, the `libbacktrace` library is used for panics instead, which also provides
+//! file names and line numbers.
 
 use panicking::internal::PanicFormatter;
 use fmt::{write, writeln};
 
-/// How many lines of a backtrace are printed.
+/// Maximum number of lines in a stack trace
 const MAX_LINES: usize = 24;
 
-/// The end of the stack of the main thread. (Its size is what `ulimit -s` says.)
+/// Address of the end of the stack of the main thread. The size of the stack is determined by
+/// `ulimit -s`.
 static MAIN_STACK_END: usize;
 
-/// The stack of this thread, if it is one that was started with `std::thread`.
+/// Stack of the current thread, if it was started with `std::thread`
 #[thread_local] static THREAD_STACK: StackBounds;
 
-/// Where signals are handled, as there is no place on a stack that overflowed.
+/// Alternate signal stack of the main thread, which allows signals to be handled after a stack overflow
 static SIGNAL_STACK: [u8; 65536];
 
-/// What every function starts with: a link to that of its caller, and the address to return to.
+/// Frame record, with a pointer to the frame record of the caller, and the return address
 struct Frame {
     next: &Frame,
     return_address: usize,
@@ -34,7 +38,7 @@ struct StackBounds {
 }
 
 impl StackBounds {
-    /// Those of the main thread.
+    /// Returns the bounds of the stack of the main thread.
     fn main() -> StackBounds {
         let limit: libc::rlimit;
         let size = if libc::getrlimit(libc::RLIMIT_STACK, &limit) == 0 {
@@ -49,8 +53,10 @@ impl StackBounds {
         }
     }
 
-    /// Those of this thread, whichever it is. (Not to be called when a signal arrived: on Linux, this
-    /// allocates memory, which is what the program may have been doing.)
+    /// Returns the bounds of the stack of the current thread.
+    ///
+    /// This function must not be called in a signal handler, because it allocates memory on Linux and is
+    /// therefore not async-signal-safe.
     #[cfg(target_os = "macos")]
     fn current() -> StackBounds {
         let thread = libc::pthread_self();
@@ -75,8 +81,8 @@ impl StackBounds {
         StackBounds { start: start as usize, end: start as usize + size }
     }
 
-    /// Those of the stack that `address` is in; empty if it is in none that is known. (Coroutines
-    /// have stacks of their own.)
+    /// Returns the bounds of the stack that contains `address`, or empty bounds if the stack is not
+    /// known. This is the case for coroutines, which have separate stacks.
     fn of(address: usize) -> StackBounds {
         let bounds = StackBounds::main();
         if bounds.contains(address) {
@@ -100,12 +106,12 @@ impl StackBounds {
     const STT_FUNC: u8 = 2;
 }
 
-/// The symbols of the program, from its file.
+/// Symbol table of the program, read from the executable file
 #[cfg(not(target_os = "macos"))]
 struct Symbols {
     symbols: &[libc::Elf64_Sym],
     names: &libc::c_char,
-    /// Where the program is loaded.
+    /// Address where the program is loaded
     base: usize,
 }
 
@@ -155,7 +161,7 @@ impl Symbols {
         ret
     }
 
-    /// The name of the function that `address` is in.
+    /// Returns the name of the function that contains `address`.
     fn find(self: &Symbols, address: usize) -> Option<&[u8]> {
         for i in 0usize..self.symbols.len() {
             let symbol = &self.symbols[i];
@@ -183,8 +189,8 @@ impl Symbols {
     }
 }
 
-/// The name of a function according to the dynamic linker. (On macOS it knows all of them, on Linux
-/// those of shared libraries.)
+/// Returns the name of the function that contains `address`, as determined by the dynamic linker. This
+/// finds all functions on macOS, but only those in shared libraries on Linux.
 fn dynamic_symbol(address: usize) -> Option<&[u8]> {
     let info: libc::Dl_info;
     if libc::dladdr(address as &void, &info) != 0 && info.dli_sname != null {
@@ -194,7 +200,7 @@ fn dynamic_symbol(address: usize) -> Option<&[u8]> {
     }
 }
 
-/// Writes the path of a function (`std::fmt::write`) that has the symbol `name`.
+/// Writes the path of the function with the mangled name `name`, e.g. `std::fmt::write`.
 fn write_name<F: fmt::Formatter<F>>(f: &mut F, name: &[u8]) -> fmt::Result {
     use string::{starts_with, is_digit};
 
@@ -234,8 +240,7 @@ fn write_name<F: fmt::Formatter<F>>(f: &mut F, name: &[u8]) -> fmt::Result {
     fmt::Result::ok(())
 }
 
-/// Prints the function that `address` is in and those that called it, from the innermost one.
-/// `frame` is where that function's frame is.
+/// Prints the stack trace, starting with the function that contains `address`, whose frame is `frame`.
 fn print(formatter: &mut PanicFormatter, address: usize, frame: &Frame) -> fmt::Result {
     let symbols = Symbols::load();
     let bounds = StackBounds::of(frame as usize);
@@ -313,7 +318,7 @@ fn print_line(formatter: &mut PanicFormatter, name: Option<&[u8]>, times: usize)
     std::result::Result::ok(true)
 }
 
-/// Where the frame of the function that calls this is.
+/// Returns the frame of the calling function.
 #[inline(always)]
 fn current_frame() -> &Frame {
     #[cfg(boot)]
@@ -326,7 +331,7 @@ fn current_frame() -> &Frame {
     }
 }
 
-/// Prints the functions that called the one that this is called from.
+/// Prints the stack trace of the calling function, starting with its caller.
 #[inline(never)]
 fn print_current(formatter: &mut PanicFormatter) -> fmt::Result {
     let frame = current_frame();
@@ -340,7 +345,8 @@ fn print_current(formatter: &mut PanicFormatter) -> fmt::Result {
     print(formatter, frame.return_address - 1, frame.next)
 }
 
-/// The address of the instruction, the frame, and the stack pointer, when a signal arrived.
+/// Returns the instruction address, the frame, and the stack pointer at the time when a signal was
+/// received.
 fn registers(context: &void) -> (usize, &Frame, usize) {
     #[cfg(target_os = "macos")]
     {
@@ -375,7 +381,8 @@ fn registers(context: &void) -> (usize, &Frame, usize) {
     }
 }
 
-/// Says why the program ends, and ends it by the same signal, which has its default effect by then.
+/// Signal handler that reports an invalid memory access and terminates the process with the default
+/// action of the signal.
 fn on_invalid_access(signal: libc::c_int, info: &libc::siginfo_t, context: &void) {
     // (Sent by `kill`, rather than caused by an instruction. macOS does not tell, but the processor
     // does: the last exception is a system call then.)
@@ -430,9 +437,9 @@ fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, 
     let overflow = StackBounds { start: stack.start - cmp::min(stack.start, 16usize << 20), end: stack.end };
 
     if overflow.contains(address) && overflow.contains(stack_pointer) {
-        writeln!(formatter, "stack overflow: a function calls itself without end, or has variables that are too large")?;
+        writeln!(formatter, "stack overflow: infinite recursion or local variables that are too large")?;
     } else if address < 4096 && info.si_code <= 2 {
-        writeln!(formatter, "invalid memory access: a null pointer was used (address 0x{})", fmt::hex(address))?;
+        writeln!(formatter, "invalid memory access: null pointer dereference (address 0x{})", fmt::hex(address))?;
     } else if info.si_code <= 2 {
         writeln!(formatter, "invalid memory access at address 0x{}", fmt::hex(address))?;
     } else {
@@ -443,7 +450,7 @@ fn print_invalid_access(formatter: &mut PanicFormatter, info: &libc::siginfo_t, 
     print(formatter, instruction, frame)
 }
 
-/// To be called at the start of the program.
+/// Must be called when the program starts.
 #[inline(always)]
 fn init() {
     let end = 0usize;
@@ -451,8 +458,8 @@ fn init() {
     install_handler();
 }
 
-/// To be called at the start of each other thread. Returns where its signals are handled, for
-/// [end_thread].
+/// Must be called when any thread other than the main thread starts. Returns the alternate signal stack
+/// of the thread, which must be passed to [end_thread].
 fn init_thread() -> &mut void {
     THREAD_STACK = StackBounds::current();
     let stack = libc::mmap(null, SIGNAL_STACK.len(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
@@ -462,12 +469,13 @@ fn init_thread() -> &mut void {
     stack
 }
 
-/// To be called in a new process, after `fork`: not all systems keep the signal stack.
+/// Must be called in the child process after `fork`, because some systems do not preserve the alternate
+/// signal stack.
 fn init_forked() {
     handle_signals_on(&SIGNAL_STACK as &mut void);
 }
 
-/// To be called at the end of a thread that [init_thread] was called in.
+/// Must be called before a thread finishes, if [init_thread] was called when it started.
 fn end_thread(signal_stack: &mut void) {
     if signal_stack != null {
         let none: libc::stack_t = mem::zeroed();
@@ -478,7 +486,8 @@ fn end_thread(signal_stack: &mut void) {
     }
 }
 
-/// Handle the signals of this thread on another stack (of the size of `SIGNAL_STACK`).
+/// Sets the alternate signal stack of the current thread. The size of `stack` must be the size of
+/// `SIGNAL_STACK`.
 fn handle_signals_on(stack: &mut void) -> bool {
     let stack = libc::stack_t { ss_sp: stack, ss_size: SIGNAL_STACK.len(), ss_flags: 0 };
     libc::sigaltstack(&stack, null) == 0

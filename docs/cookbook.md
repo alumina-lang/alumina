@@ -1,21 +1,63 @@
-# How do I...? <!-- omit from toc -->
+# Alumina cookbook <!-- omit from toc -->
 
-Short answers to what comes up in most programs. Each example can be pasted into the `main` function of a file. [Getting started](./getting_started.md) has a whole program, the [language guide](./lang_guide.md) explains the language, and [docs.alumina-lang.net](https://docs.alumina-lang.net) documents the standard library.
+This is a collection of short examples for common tasks. Examples without a `main` function can be pasted into the body of `main`. See also:
 
-- [Text](#text)
+- [Getting started](./getting_started.md) for a tutorial with a complete program
+- The [language guide](./lang_guide.md) for an explanation of the language features
+- [docs.alumina-lang.net](https://docs.alumina-lang.net) for the documentation of the standard library
+
+Contents:
+
+- [Strings](#strings)
+  - [Search, split, and compare strings](#search-split-and-compare-strings)
+  - [Build a string](#build-a-string)
+  - [Work with characters](#work-with-characters)
+  - [Format and join strings](#format-and-join-strings)
+  - [Parse numbers](#parse-numbers)
+  - [Align, pad, and format values](#align-pad-and-format-values)
 - [Input and output](#input-and-output)
+  - [Read lines from standard input](#read-lines-from-standard-input)
+  - [Prompt for input](#prompt-for-input)
+  - [Read and write files](#read-and-write-files)
+  - [List, create, and remove directories](#list-create-and-remove-directories)
+  - [Read command line arguments](#read-command-line-arguments)
 - [Collections](#collections)
+  - [Use a growable array](#use-a-growable-array)
+  - [Use a hash map or a hash set](#use-a-hash-map-or-a-hash-set)
+  - [Use a sorted map](#use-a-sorted-map)
+  - [Transform, filter, and search with iterators](#transform-filter-and-search-with-iterators)
+  - [Compute the union, intersection, and difference of sets](#compute-the-union-intersection-and-difference-of-sets)
 - [Types](#types)
+  - [Make a type comparable and hashable](#make-a-type-comparable-and-hashable)
+  - [Make a type printable](#make-a-type-printable)
+  - [Define a tagged union](#define-a-tagged-union)
+  - [Implement an iterator](#implement-an-iterator)
 - [Memory](#memory)
+  - [Allocate memory on the heap](#allocate-memory-on-the-heap)
+  - [Implement a linked data structure](#implement-a-linked-data-structure)
+  - [Free a collection and its elements](#free-a-collection-and-its-elements)
 - [Errors](#errors)
-- [The rest of the system](#the-rest-of-the-system)
+  - [Return and handle errors](#return-and-handle-errors)
+  - [Return an error from `main`](#return-an-error-from-main)
+- [System](#system)
+  - [Call a C function](#call-a-c-function)
+  - [Run another program](#run-another-program)
+  - [Read environment variables](#read-environment-variables)
+  - [Measure time and generate random numbers](#measure-time-and-generate-random-numbers)
+  - [Write a TCP server](#write-a-tcp-server)
 - [Threads](#threads)
+  - [Run code in other threads](#run-code-in-other-threads)
+  - [Share data between threads](#share-data-between-threads)
+  - [Initialize a static lazily](#initialize-a-static-lazily)
+  - [Send values between threads](#send-values-between-threads)
+  - [Limit concurrency](#limit-concurrency)
+  - [Use a thread pool](#use-a-thread-pool)
 
-# Text
+# Strings
 
-## Work with strings
+## Search, split, and compare strings
 
-A string is a slice of bytes, `&[u8]`. The functions for them are in [`std::string`](https://docs.alumina-lang.net/std/string), and are called like methods where they are imported:
+A string is a slice of bytes (`&[u8]`). String functions are in [`std::string`](https://docs.alumina-lang.net/std/string), and can be called as methods if they are imported:
 
 ```rust
 use std::string::{contains, lines, replace, split_once, split_whitespace, starts_with, trim};
@@ -40,7 +82,9 @@ defer shouted.free();
 assert!(shouted[..] == "a!b!c");
 ```
 
-What makes a new string returns a [`StringBuf`](https://docs.alumina-lang.net/std/string/StringBuf.html), which owns its memory and can grow. `s[..]` is the slice of all of it, which the functions above take, and which can be compared with other strings.
+## Build a string
+
+[`StringBuf`](https://docs.alumina-lang.net/std/string/StringBuf.html) is a growable string that owns its memory. It is also the return type of functions that create a new string, such as `replace`. Use `s[..]` to get a slice of the entire string, e.g. to pass it to the functions in `std::string` or to compare it with another string.
 
 ```rust
 use std::string::StringBuf;
@@ -54,9 +98,9 @@ println!("{}", s); // Hello, world
 println!("{}", s.len()); // 12
 ```
 
-## Work with single characters
+## Work with characters
 
-`'a'` is a byte, a `u8`, and is printed as the number that it is. To print the character, use `char()`:
+A character literal, such as `'a'`, is a byte (`u8`), so it is formatted as a number. Use `char()` to format it as a character:
 
 ```rust
 use std::fmt::char;
@@ -70,9 +114,9 @@ println!("{}", c.is_digit()); // false
 println!("{}", '7' - '0'); // 7
 ```
 
-For text beyond ASCII, see [`std::string::unicode`](https://docs.alumina-lang.net/std/string/unicode).
+For non-ASCII text, see [`std::string::unicode`](https://docs.alumina-lang.net/std/string/unicode).
 
-## Put strings together
+## Format and join strings
 
 ```rust
 use std::fmt::format;
@@ -89,7 +133,7 @@ println!("{}", list); // a, b, c
 
 ## Parse numbers
 
-The number types have a function `parse`. The result is an `Option`, which has no value if the string is not a number of that type:
+Use the `parse` function of the numeric type. It returns an `Option`, which is `none` if the string is not a valid number or if the value is out of range:
 
 ```rust
 println!("{}", i32::parse("42").unwrap()); // 42
@@ -99,16 +143,16 @@ println!("{}", u8::parse("300").is_none()); // true
 println!("{}", u16::parse("http").unwrap_or(80)); // 80
 ```
 
-`parse` needs the whole string to be a number. `parse_prefix` takes the one that it begins with, and returns the rest too:
+`parse` requires the entire string to be a number. Use `parse_prefix` to parse a number at the beginning of a string. It returns the number and the rest of the string:
 
 ```rust
 let (size, unit) = f64::parse_prefix("1.5em").unwrap();
 println!("{} {}", size, unit); // 1.5 em
 ```
 
-## Align, pad and format numbers
+## Align, pad, and format values
 
-Each `{}` is replaced with the next value (`{0}` with the first one). How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
+Each `{}` placeholder in the format string is replaced with the next argument. To customize the formatting of an argument, use an adapter from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
 
 ```rust
 use std::fmt::{center, debug, hex, pad_end, pad_with, precision, repeat, scientific, zero_pad};
@@ -126,13 +170,13 @@ println!("{}", (1, "a").debug()); // (1, "a")
 println!("{{{}}}", 1); // {1}
 ```
 
-The lengths are in bytes, so text with other characters than ASCII is not aligned this way. `.debug().pretty()` writes each field and element on its own line.
+- Widths are in bytes, so non-ASCII text is not aligned correctly.
+- Use `{0}`, `{1}`, etc. to refer to an argument by its index.
+- Use `.debug().pretty()` to print each field and element on a separate line.
 
 # Input and output
 
-## Read lines from the standard input
-
-(`lines` is also a function for strings, in `std::string`. Import only the one that is used, or call the other one as `std::string::lines(text)`.)
+## Read lines from standard input
 
 ```rust,no_run
 use std::io::{BufferedReader, StdioStream, lines};
@@ -148,9 +192,12 @@ for line in lines {
 }
 ```
 
-Each line is only there until the next one is read. To keep it, copy it (`StringBuf::from_slice(line)`).
+- Each line is only valid until the next line is read. Use `StringBuf::from_slice(line)` to make a copy.
+- `std::io::lines` and `std::string::lines` have the same name. To use both in the same scope, import one of them and call the other with its full path, e.g. `std::string::lines(text)`.
 
-To ask for something, read a single line:
+## Prompt for input
+
+Use `read_line` to read a single line:
 
 ```rust,no_run
 use std::io::{BufferedReader, StdioStream, read_line};
@@ -183,12 +230,12 @@ for i in 1..=3 {
 }
 file.close().unwrap();
 
-// All of it at once
+// Read the entire file
 let text = File::read_to_string(path).unwrap();
 defer text.free();
 println!("{}", text);
 
-// Line by line
+// Read the file line by line
 let file = File::open(path).unwrap();
 defer file.close();
 let reader = BufferedReader::new(&file, 4096);
@@ -204,17 +251,17 @@ if exists(path) {
 }
 ```
 
-To add to the end of a file, open it with `OpenOptions::new().append(true).create(true).open(path)`.
+- To append to an existing file, open it with `OpenOptions::new().append(true).create(true).open(path)`.
+- `writeln!` to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html). In functions that return an `io::Result`, use the `?` operator to propagate the error: `writeln!(&file, ...)?`.
+- For many small writes, wrap the file in a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html), and call `flush()` at the end. `writeln!` to a `BufferedWriter` returns a `fmt::Result`, which must be converted to an `io::Result`: `writeln!(&writer, ...).map_err(Error::from_fmt)?`.
 
-Writing to a file returns an [`io::Result`](https://docs.alumina-lang.net/std/io/Result.html), so functions that return one can use `writeln!(&file, ...)?`. To write a lot, write to a [`BufferedWriter`](https://docs.alumina-lang.net/std/io/BufferedWriter.html) around the file, and `flush()` it at the end. (To that, it is a `fmt::Result`: `writeln!(&writer, ...).map_err(Error::from_fmt)?`.)
-
-## List, create and remove directories
+## List, create, and remove directories
 
 ```rust
 use std::fs::{DirBuilder, FileAttr, FileType, Path, read_directory, remove_directory};
 
 let path = Path::new("cookbook_example/nested");
-DirBuilder::new().recursive(true).create(path).unwrap(); // (like `mkdir -p`)
+DirBuilder::new().recursive(true).create(path).unwrap(); // like `mkdir -p`
 
 let entries = read_directory(Path::new("cookbook_example")).unwrap();
 defer entries.close();
@@ -228,13 +275,13 @@ for entry in entries {
 let attributes = FileAttr::from_path(path).unwrap();
 println!("{} {}", attributes.size(), attributes.modified().total_secs());
 
-remove_directory(path).unwrap(); // (It has to be empty.)
+remove_directory(path).unwrap(); // the directory must be empty
 remove_directory(Path::new("cookbook_example")).unwrap();
 ```
 
-## Use the command line's arguments
+## Read command line arguments
 
-`main` can have a parameter for them. The first one is the program itself:
+Declare a parameter of type `&[&[u8]]` in `main`. The first element is the name of the program:
 
 ```rust
 fn main(args: &[&[u8]]) {
@@ -246,7 +293,7 @@ fn main(args: &[&[u8]]) {
 
 # Collections
 
-## Use a list that can grow
+## Use a growable array
 
 ```rust
 use std::cmp::{sort, sort_by_key};
@@ -268,8 +315,8 @@ for (i, x) in v.iter().enumerate() {
     println!("{}: {}", i, x); // 0: 1
 }
 
-// To change the elements, iterate over pointers to them. (`iter_ref()` gives pointers to elements
-// that are only read: `x` above is a copy.)
+// `iter()` returns copies of the elements. To modify the elements in place, use `iter_mut()`, which
+// returns mutable pointers. `iter_ref()` returns const pointers.
 for x in v.iter_mut() {
     *x *= 10;
 }
@@ -278,14 +325,14 @@ println!("{}", v[..].debug()); // [10, 20, 30, 40]
 v[..].sort_by_key(|x: &i32| -> i32 { -*x });
 assert_eq!(v[0], 40);
 
-// Remove one element, some of them, or those that do not fulfill a condition.
-v.remove(0); // `swap_remove` is faster, and does not keep the order
+// Remove a single element, a range, or all elements that do not satisfy a predicate.
+v.remove(0); // `swap_remove` is faster, but does not preserve the order
 v.drain(..1);
 v.retain(|x: &i32| -> bool { *x > 10 });
 println!("{}", v[..].debug()); // [20]
 ```
 
-## Use a map or a set
+## Use a hash map or a hash set
 
 ```rust
 use std::collections::{HashMap, HashSet};
@@ -299,12 +346,12 @@ let ada: &[u8] = "Ada";
 println!("{}", ages.get(&ada).unwrap()); // 36
 println!("{}", ages.contains(&ada)); // true
 
-// (In no particular order)
+// The iteration order is unspecified.
 for (name, age) in ages {
     println!("{} {}", name, age);
 }
 
-// Count something: a pointer to the value, which is 0 at first.
+// Count occurrences. `get_or_insert` returns a pointer to the value, and inserts 0 if there is none.
 let counts: HashMap<u8, i32> = HashMap::new();
 defer counts.free();
 for c in "banana" {
@@ -318,7 +365,7 @@ seen.insert(1);
 println!("{}", seen.contains(&1)); // true
 ```
 
-A map with keys that own their memory can be asked with a slice, and frees them with `free_all`:
+If the keys own memory, such as `StringBuf`, use `get_borrowed` to look up a value by a slice, and `free_all` to free the map together with its keys and values:
 
 ```rust
 use std::collections::HashMap;
@@ -330,7 +377,9 @@ map.insert(StringBuf::from_slice("one"), 1);
 println!("{}", map.get_borrowed("one").unwrap()); // 1
 ```
 
-## Keep things sorted, and find what is in a range
+## Use a sorted map
+
+`BTreeMap` keeps its entries sorted by key, and supports range queries:
 
 ```rust
 use std::collections::BTreeMap;
@@ -341,7 +390,7 @@ events.insert(1969, "Moon landing");
 events.insert(1903, "first flight");
 events.insert(1957, "Sputnik");
 
-// Always in the order of the keys, however they were inserted.
+// Entries are iterated in ascending order of the keys.
 for (year, event) in events {
     println!("{} {}", year, event);
 }
@@ -351,11 +400,11 @@ println!("{}", events.range(..1950).next_back().unwrap().1); // first flight
 println!("{}", events.pop_first().unwrap().0); // 1903
 ```
 
-`BTreeSet` is the same without values. Both need keys that can be compared with `<`, see [below](#compare-my-own-type-with--or-use-it-as-a-key).
+`BTreeSet` is the equivalent for sets. The keys of both collections must be comparable with `<`. See [Make a type comparable and hashable](#make-a-type-comparable-and-hashable) for custom types.
 
-## Transform, filter and search
+## Transform, filter, and search with iterators
 
-Iterators do it one element at a time, without intermediate lists. The types of the function's parameter and result are always written:
+Iterator adapters, such as `map` and `filter`, are lazy and do not allocate intermediate collections. The parameter and return types of anonymous functions are not inferred, and must be specified:
 
 ```rust
 use std::collections::Vector;
@@ -373,9 +422,9 @@ println!("{}", numbers.iter().any(|=limit, x: i32| -> bool { x > limit })); // t
 println!("{}", numbers.iter().find_index(|x: i32| -> bool { x == 3 }).unwrap()); // 2
 ```
 
-`|=limit, ...|` uses the value of a variable around the function, `|&limit, ...|` refers to the variable itself.
+`|=limit, ...|` captures the variable by value, and `|&limit, ...|` captures it by reference.
 
-## Combine two sets
+## Compute the union, intersection, and difference of sets
 
 ```rust
 use std::collections::HashSet;
@@ -385,19 +434,21 @@ defer a.free();
 let b: HashSet<i32> = HashSet::from_iter(&(3..=6));
 defer b.free();
 
-// These are iterators, which can be made into sets.
+// Set operations return iterators, which can be collected into a new set.
 let either: HashSet<i32> = HashSet::from_iter(&a.union(&b));
 defer either.free();
 println!("{}", either.len()); // 6
 
-// (3 and 4 are in both, 1 and 2 only in `a`.)
+// 3 and 4 are in both sets, 1 and 2 are only in `a`.
 println!("{}", a.intersection(&b).sum()); // 7
 println!("{}", a.difference(&b).sum()); // 3
 ```
 
 # Types
 
-## Compare my own type with `==`, or use it as a key
+## Make a type comparable and hashable
+
+Use mixins to implement `==` and hashing for a struct or an enum. Both are required for elements of a `HashSet` and keys of a `HashMap`:
 
 ```rust
 use std::collections::HashSet;
@@ -408,8 +459,8 @@ impl Point {
     use std::cmp::DefaultEquatable;
     use std::hash::{DefaultHashable, Hasher};
 
-    mixin DefaultEquatable<Point>; // ==, by all of the fields
-    mixin<H: Hasher<H>> DefaultHashable<Point, H>; // for HashMap and HashSet
+    mixin DefaultEquatable<Point>; // `==`, compares all fields
+    mixin<H: Hasher<H>> DefaultHashable<Point, H>; // `hash`, for HashMap and HashSet
 }
 
 assert!(Point { x: 1, y: 2 } == Point { x: 1, y: 2 });
@@ -419,11 +470,11 @@ defer points.free();
 points.insert(Point { x: 1, y: 2 });
 ```
 
-It is the same for an `enum`. To compare with `<`, and to sort, use [`LexicographicComparable`](https://docs.alumina-lang.net/std/cmp/LexicographicComparable.html) instead of `DefaultEquatable`: it compares the fields from the first to the last, or the values of an enum.
+To also support `<` and sorting, use [`LexicographicComparable`](https://docs.alumina-lang.net/std/cmp/LexicographicComparable.html) instead of `DefaultEquatable`. Structs are compared field by field in the order of declaration, and enums are compared by their underlying value.
 
-## Print my own type
+## Make a type printable
 
-Give it a method `fmt`. For a quick look at any value, use [`debug()`](https://docs.alumina-lang.net/std/fmt/debug.html).
+Implement the `fmt` method. To print a value for debugging, use the [`debug()`](https://docs.alumina-lang.net/std/fmt/debug.html) adapter instead, which does not require an implementation.
 
 ```rust
 struct Point { x: i32, y: i32 }
@@ -439,9 +490,9 @@ impl Point {
 println!("{}", Point { x: 1, y: 2 }); // (1, 2)
 ```
 
-## Have a value that is one of several types
+## Define a tagged union
 
-There is no `enum` with data. A `union` has the values and an `enum` tells which one it is:
+Enum members cannot carry data. Use a `union` for the data, and an `enum` for the tag:
 
 ```rust
 enum ShapeKind { Circle, Rectangle }
@@ -474,11 +525,11 @@ impl Shape {
 println!("{}", Shape::rectangle(2.0, 3.0).area()); // 6.0
 ```
 
-If the types are open-ended, use a protocol and [`dyn` pointers](./lang_guide.md#dyn-pointers).
+If the set of types is not known in advance, use a protocol and [`dyn` pointers](./lang_guide.md#dyn-pointers) instead.
 
-## Make my own type work with `for`
+## Implement an iterator
 
-Give it a method `next`. With the two mixins it also has the methods of iterators (`map`, `filter`, ...):
+Implement the `next` method to use a type in a `for` loop. The `Iterator` and `IteratorExt` mixins add the iterator adapters, such as `map` and `filter`:
 
 ```rust
 struct Countdown { from: i32 }
@@ -504,7 +555,7 @@ for i in countdown {
 }
 ```
 
-A collection has a method `iter` that returns such an iterator. By convention, `iter_ref` returns one over `&T` and `iter_mut` one over `&mut T`, to change the elements in place. If what a collection contains is in a slice, that one's iterators do:
+To use a collection in a `for` loop, implement the `iter` method, which returns an iterator. By convention, `iter_ref` returns an iterator over `&T`, and `iter_mut` returns an iterator over `&mut T`, which allows modifying the elements in place. If the elements are stored in a slice, return the iterator of the slice:
 
 ```rust
 use std::iter::{DoubleEndedIterator, DoubleEndedIteratorExt, Iterator, IteratorExt};
@@ -524,13 +575,13 @@ for card in hand.iter().rev() {
 }
 ```
 
-An iterator that can also go backwards has a method `next_back`, and `mixin DoubleEndedIterator<...>;` and `mixin DoubleEndedIteratorExt<...>;` for `rev`.
+To support iteration in reverse order with `rev`, implement the `next_back` method, and add the `DoubleEndedIterator` and `DoubleEndedIteratorExt` mixins.
 
 # Memory
 
-## Allocate something
+## Allocate memory on the heap
 
-`mem::alloc` allocates one value, `slice::alloc` several. Neither initializes them. Everything is freed by hand:
+Use `mem::alloc` to allocate a single value, and `slice::alloc` to allocate a slice. The memory is uninitialized, and must be freed explicitly:
 
 ```rust
 use std::mem::{alloc, free, slice};
@@ -544,9 +595,9 @@ defer buf.free();
 buf.fill(0);
 ```
 
-## Make a linked structure
+## Implement a linked data structure
 
-A pointer can be `null`, so the type of the links is simply `&mut Node`:
+Pointers can be `null`, so the links between nodes can be plain `&mut Node` pointers. This example implements a binary search tree:
 
 ```rust
 use std::mem::{alloc, free};
@@ -591,9 +642,9 @@ print(tree); // prints 1, 2 and 3
 free_all(tree);
 ```
 
-## Free what a collection contains
+## Free a collection and its elements
 
-`free()` of a collection only frees its own memory. If the elements own some as well, `free_all()` frees those too:
+`free()` only frees the memory of the collection itself. If the elements also own memory, use `free_all()` to free the elements as well:
 
 ```rust
 use std::collections::Vector;
@@ -607,7 +658,7 @@ names.push(StringBuf::from_slice("Alan"));
 
 # Errors
 
-## Return an error, and handle one
+## Return and handle errors
 
 ```rust
 enum ParseError { Empty, NotANumber }
@@ -616,7 +667,7 @@ fn parse_age(text: &[u8]) -> Result<i32, ParseError> {
     if text.is_empty() {
         return Result::err(ParseError::Empty);
     }
-    // (An `Option` becomes a `Result` with the error to have if it is empty.)
+    // `ok_or` converts an `Option` to a `Result`, with the given error if there is no value.
     let age = i32::parse(text).ok_or(ParseError::NotANumber)?;
     Result::ok(age)
 }
@@ -629,9 +680,11 @@ println!("{}", parse_age("36").unwrap()); // 36
 println!("{}", parse_age("").unwrap_or(0)); // 0
 ```
 
-`?` returns the error of a `Result` as it is. Where the function has another type of error, convert it with `.map_err(...)` before.
+The `?` operator returns the error of a `Result` without converting it. If the enclosing function has a different error type, convert the error with `.map_err(...)` first.
 
 ## Return an error from `main`
+
+If `main` returns an error, the program prints the error and exits with exit code 1.
 
 ```rust
 use std::fs::{File, Path};
@@ -645,13 +698,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-If it is an error, the program prints it and exits with 1.
-
-# The rest of the system
+# System
 
 ## Call a C function
 
-Declare it with `extern "C"`. The C library's functions and types are in the module `libc` already. Text has to end with a zero byte for C: `c_str!` makes that of a constant, [`CString`](https://docs.alumina-lang.net/std/ffi/CString.html) of anything else (and gives C's strings to Alumina).
+Declare the function with `extern "C"`. Declarations for the C standard library are in the `libc` module. C strings must be null-terminated: use `c_str!` for string literals, and [`CString`](https://docs.alumina-lang.net/std/ffi/CString.html) to convert other strings to and from C strings.
 
 ```rust
 use std::ffi::{CString, c_str};
@@ -659,7 +710,7 @@ use libc::{c_char, c_int, c_void};
 
 extern "C" fn setenv(name: &c_char, value: &c_char, overwrite: c_int) -> c_int;
 
-// A function that C can call
+// Callback that is called from C
 extern "C" fn compare(a: &c_void, b: &c_void) -> c_int {
     *(a as &i32) - *(b as &i32)
 }
@@ -676,7 +727,7 @@ fn main() {
 }
 ```
 
-If it is in another library, the linker has to know: `aluminac main.alu --link-args "-lsqlite3"`. The [language guide](./lang_guide.md#foreign-functions) has the rest, such as calling Alumina from C.
+To link a library, use `--link-args`, e.g. `aluminac main.alu --link-args "-lsqlite3"`. See [foreign functions](./lang_guide.md#foreign-functions) in the language guide for more details, including how to call Alumina functions from C.
 
 ## Run another program
 
@@ -687,7 +738,7 @@ use std::string::trim;
 
 let child = Command::new(Path::new("echo"))
     .args(&["hello", "world"])
-    .stdout(Stdio::Piped) // (Without this, it goes where that of this program goes.)
+    .stdout(Stdio::Piped) // inherited from the current process by default
     .spawn()
     .unwrap();
 let output = child.wait_with_output().unwrap();
@@ -696,7 +747,7 @@ println!("{}", output.stdout[..].trim()); // hello world
 println!("{}", output.status.success()); // true
 ```
 
-`Command::new(...).args(...).status()` only runs it and waits. Anything with pipes or `*` in it is for a shell: `Command::new(Path::new("sh")).args(&["-c", "ls *.txt | wc -l"])`.
+To run a program and wait for it to exit without capturing the output, use `Command::new(...).args(...).status()`. The command is not interpreted by a shell. To use shell features, such as pipes and wildcards, run the shell explicitly: `Command::new(Path::new("sh")).args(&["-c", "ls *.txt | wc -l"])`.
 
 ## Read environment variables
 
@@ -711,7 +762,7 @@ for (name, value) in env() {
 }
 ```
 
-## Measure time, wait, and pick random numbers
+## Measure time and generate random numbers
 
 ```rust
 use std::random::thread_rng;
@@ -728,9 +779,9 @@ let cards = [1, 2, 3, 4];
 thread_rng().shuffle(cards[..]);
 ```
 
-## Talk over the network
+## Write a TCP server
 
-A server, which answers each connection in a thread of its own:
+This server handles each connection in a separate thread:
 
 ```rust,no_run
 use std::io::{Error, read_line};
@@ -766,13 +817,16 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`TcpStream::connect(&address)` is the other side. Reading waits until something arrives, or as long as `socket.set_read_timeout(Option::some(Duration::from_secs(5)))` says. [`NameLookup::resolve("example.com", 80)`](https://docs.alumina-lang.net/std/net/NameLookup.html) has the addresses of a name.
+- **Threads:** compile the program with `--cfg threading`.
+- **Client:** use `TcpStream::connect(&address)` to connect to a server.
+- **Timeouts:** reads block until data is available. To set a timeout, use `socket.set_read_timeout(Option::some(Duration::from_secs(5)))`.
+- **Name resolution:** use [`NameLookup::resolve("example.com", 80)`](https://docs.alumina-lang.net/std/net/NameLookup.html) to resolve a host name to a list of addresses.
 
 # Threads
 
-Programs with threads are compiled with `--cfg threading`.
+Programs that use threads must be compiled with `--cfg threading`.
 
-## Do something in other threads
+## Run code in other threads
 
 ```rust
 use std::thread::spawn;
@@ -783,9 +837,13 @@ let second = spawn(|&numbers| -> i32 { numbers[2] + numbers[3] });
 println!("{}", first.join() + second.join()); // 10
 ```
 
-`join` waits for the thread, and has what its function returned. The variables that a thread uses have to be there until then. A panic in a thread ends the whole program, as one in `main` does.
+- `join` waits for the thread to finish, and returns the return value of its function.
+- Variables that are captured by reference must remain valid until the thread finishes.
+- A panic in any thread terminates the entire program.
 
-## Change something from several threads
+## Share data between threads
+
+Use an `Atomic` for a single value, and a `Mutex` to protect other shared data:
 
 ```rust
 use std::collections::Vector;
@@ -803,7 +861,7 @@ for i in 0..4 {
     threads.push(spawn(|=i, &done, &mutex, &results| {
         done.fetch_add(1, Ordering::Relaxed);
 
-        // Only one of them at a time from here on
+        // Only one thread at a time can hold the mutex.
         mutex.lock();
         defer mutex.unlock();
         results.push(i * i);
@@ -815,7 +873,7 @@ for thread in threads.iter_mut() {
 println!("{} {}", done.load(Ordering::Relaxed), results.len()); // 4 4
 ```
 
-## Initialize something when it is first needed
+## Initialize a static lazily
 
 ```rust
 use std::collections::HashMap;
@@ -831,7 +889,7 @@ static planets: Lazy<HashMap<&[u8], i32>> = Lazy::new(|| -> HashMap<&[u8], i32> 
 println!("{}", planets.get_ref().get(&"Mars").unwrap()); // 4
 ```
 
-The first thread that needs it makes it, and others that come meanwhile wait. This works without `--cfg threading` too.
+The value is initialized by the first thread that accesses it. Other threads that access it during the initialization wait until it is complete. `Lazy` can also be used without `--cfg threading`.
 
 ## Send values between threads
 
@@ -855,7 +913,9 @@ for value in channel {
 }
 ```
 
-## Limit how many threads do something at a time
+## Limit concurrency
+
+Use a `Semaphore` to limit the number of threads that can execute a section of code at the same time:
 
 ```rust
 use std::sync::Semaphore;
@@ -865,7 +925,7 @@ let downloads = Semaphore::new(2);
 let threads: [JoinHandle<()>; 5];
 for i in 0usize..5 {
     threads[i] = spawn(|&downloads| {
-        downloads.acquire(); // Waits if two others are here
+        downloads.acquire(); // blocks while two other threads hold a permit
         defer downloads.release();
         // ...
     });
@@ -875,9 +935,11 @@ for thread in threads {
 }
 ```
 
-`Barrier` lets threads wait for each other, and `WaitGroup` waits until a number of tasks are done. They are in [`std::sync`](https://docs.alumina-lang.net/std/sync), as is `Mutex`.
+See [`std::sync`](https://docs.alumina-lang.net/std/sync) for other synchronization primitives, such as `Barrier`, which makes a group of threads wait for each other, and `WaitGroup`, which waits for a number of tasks to complete.
 
-## Spread many small tasks over a few threads
+## Use a thread pool
+
+Use a `ThreadPool` to run many small tasks on a fixed number of threads:
 
 ```rust
 use std::thread::pool::ThreadPool;
@@ -893,6 +955,6 @@ for i in 0usize..numbers.len() {
         squares[i] = numbers[i] * numbers[i];
     }).unwrap();
 }
-pool.join(); // (Waits for all of them.)
+pool.join(); // closes the pool and waits for all tasks to complete
 println!("{}", squares[3]); // 16
 ```

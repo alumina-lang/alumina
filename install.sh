@@ -26,7 +26,7 @@ download() {
     elif command -v wget >/dev/null 2>&1; then
         wget -q -O "$2" "$1"
     else
-        fail "curl or wget is needed"
+        fail "curl or wget is required"
     fi
 }
 
@@ -37,7 +37,7 @@ main() {
         Darwin-arm64) platform=aarch64-macos ;;
         Linux-x86_64 | Linux-amd64) platform=x86_64-linux ;;
         Linux-aarch64 | Linux-arm64) platform=aarch64-linux ;;
-        *) fail "there are no releases for $(uname -s) on $(uname -m); $build_it" ;;
+        *) fail "no release is available for $(uname -s) on $(uname -m); $build_it" ;;
     esac
     if [ "$(uname -s)" = Linux ] && ldd --version 2>&1 | grep -qi musl; then
         platform="$platform-musl"
@@ -54,7 +54,7 @@ main() {
     for program in aluminac alumina-lldb; do
         # (Links are replaced, and what is in the directory of the installation.)
         if [ $links = yes ] && [ -e "$BIN_DIR/$program" ] && [ ! -L "$BIN_DIR/$program" ]; then
-            fail "there is another $BIN_DIR/$program; remove it, or set ALUMINA_BIN to another directory"
+            fail "$BIN_DIR/$program already exists and is not a symbolic link; remove it, or set ALUMINA_BIN to another directory"
         elif [ -d "$HOME_DIR/bin/$program" ]; then
             fail "$HOME_DIR/bin/$program is a directory; set ALUMINA_HOME to another directory"
         fi
@@ -71,24 +71,24 @@ main() {
         version="${ALUMINA_VERSION#v}"
     else
         download "$REPOSITORY/releases/latest/download/VERSION" "$tmp/VERSION" ||
-            fail "cannot find the latest release at $REPOSITORY/releases; $build_it"
+            fail "could not find the latest release at $REPOSITORY/releases; $build_it"
         version="$(cat "$tmp/VERSION")"
     fi
 
     name="aluminac-$version-$platform"
     url="$REPOSITORY/releases/download/v$version/$name.tar.gz"
     echo "Downloading $url"
-    download "$url" "$tmp/$name.tar.gz" || fail "cannot download $url"
-    download "$url.sha256" "$tmp/$name.tar.gz.sha256" || fail "cannot download $url.sha256"
+    download "$url" "$tmp/$name.tar.gz" || fail "could not download $url"
+    download "$url.sha256" "$tmp/$name.tar.gz.sha256" || fail "could not download $url.sha256"
 
     if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null) || fail "the checksum does not match"
+        (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null) || fail "checksum mismatch for $name.tar.gz"
     else
-        (cd "$tmp" && shasum -a 256 -c "$name.tar.gz.sha256" >/dev/null) || fail "the checksum does not match"
+        (cd "$tmp" && shasum -a 256 -c "$name.tar.gz.sha256" >/dev/null) || fail "checksum mismatch for $name.tar.gz"
     fi
 
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
-    "$tmp/$name/bin/aluminac" --version >/dev/null || fail "aluminac does not run on this system; $build_it"
+    "$tmp/$name/bin/aluminac" --version >/dev/null || fail "aluminac cannot run on this system; $build_it"
 
     # (Only what is aluminac's is replaced: the directories may have other
     # things in them, e.g. with ALUMINA_HOME=/usr/local.)
@@ -110,16 +110,16 @@ main() {
 
     echo "Installed aluminac $version in $HOME_DIR"
     if ! command -v cc >/dev/null 2>&1; then
-        echo "aluminac links programs with a C compiler (cc), which is not installed:"
+        echo "aluminac requires a C compiler (cc) for linking, which is not installed. To install it, run:"
         if [ "$(uname -s)" = Darwin ]; then
             echo "  xcode-select --install"
         else
-            echo "  e.g. apt install gcc libc6-dev, or dnf install gcc"
+            echo "  apt install gcc libc6-dev    (or e.g. dnf install gcc)"
         fi
     fi
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
-        *) echo "Add it to your PATH: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+        *) echo "Add $BIN_DIR to your PATH: export PATH=\"$BIN_DIR:\$PATH\"" ;;
     esac
 }
 

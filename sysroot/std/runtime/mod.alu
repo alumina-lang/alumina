@@ -99,7 +99,7 @@ macro const_bake($arg) {
 ///     println!("[out] got {}", val.unwrap());
 /// }
 ///
-/// // Output (there is no `yield` yet for the first value to come from: it only starts the coroutine)
+/// // Output. The first value that is sent only starts the coroutine and is discarded.
 /// // [out] got 0
 /// // [in] got 1
 /// // [out] got 1
@@ -120,7 +120,7 @@ impl Coroutine<YieldT, RecvT> {
     /// This method can be used to gracefully stop the coroutine early, allowing any `defer` statements
     /// in it to run. If the coroutine already ran to completion, this method has no effect.
     ///
-    /// If it has not been started, it completes without running any of its body.
+    /// If the coroutine has not been started yet, it completes without executing any of its body.
     ///
     /// It is still necessary to call [free] to free the coroutine's resources after it has been closed.
     ///
@@ -158,8 +158,9 @@ impl Coroutine<YieldT, RecvT> {
     /// Sends a value to the coroutine and resumes its execution.
     ///
     /// This method can be used to send a value to the coroutine and resume its execution. The coroutine
-    /// will continue executing from the point where it last yielded, or from the beginning if it has
-    /// not been started yet: there is no `yield` then that would receive the value, so it is dropped.
+    /// will continue executing from the point where it last yielded, or from the beginning if it has not
+    /// been started yet. In the latter case, there is no `yield` expression to receive the value, so the
+    /// value is discarded.
     ///
     /// If the coroutine runs to completion after the value is sent, this method will return `Option::none()`.
     /// If the coroutine yields a value, this method will return `Option::some(value)`.
@@ -429,8 +430,8 @@ mod internal {
         /// It converts the `argc` and `argv` arguments to a slice of strings, initializes the main thread
         /// associated data (if threading is enabled) and then invokes the user-defined `main` function.
         ///
-        /// In WebAssembly, a caller has to have the right signature, so clang has a name of its own for a
-        /// `main` that takes arguments.
+        /// On WebAssembly, the signature of a function must match that of its caller, so clang uses a
+        /// separate symbol name for a `main` function that takes arguments.
         #[export]
         #[cfg_attr(target_os="macos", link_name("_main"))]
         #[cfg_attr(target_os="wasi", link_name("__main_argc_argv"))]
@@ -456,7 +457,7 @@ mod internal {
             } else when typing::matches::<arguments_of<UserMain>, ()>() {
                 func()
             } else {
-                compile_fail!("invalid signature for the main function: it takes nothing or the arguments, `&[&[u8]]`")
+                compile_fail!("invalid signature for the main function: expected no parameters or a single parameter of type `&[&[u8]]`")
             };
 
             when ret is ! {} else {
@@ -488,7 +489,7 @@ mod internal {
                     }
                 }
             } else {
-                compile_fail!("invalid signature for the main function: it returns nothing, an integer or a `Result`")
+                compile_fail!("invalid signature for the main function: expected the return type to be `()`, an integer, or a `Result`")
             }
         }
     }

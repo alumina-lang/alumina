@@ -190,11 +190,11 @@ fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: 
                 self.type_name(branch.ty),
             ).unwrap().as_slice(),
         ), if are_numbers {
-            Option::some(std::fmt::format!("numbers of different types are converted with `as`, e.g. `x as {}`", self.type_name(float)).unwrap().as_slice())
+            Option::some(std::fmt::format!("all branches must have the same type; convert one of the values, e.g. `x as {}`", self.type_name(float)).unwrap().as_slice())
         } else if !unit_hint.is_empty() && (result_ty.is_void() || branch.ty.is_void()) {
             Option::some(unit_hint)
         } else if hint.tag == IrTyTag::FnPointer && branches.iter().any(|b: &IrExpr| -> bool { b.tag == IrTag::NullLit }) {
-            Option::some(std::fmt::format!("a null pointer to a function is `null as {}`", self.type_name(hint)).unwrap().as_slice())
+            Option::some(std::fmt::format!("for a null function pointer, use `null as {}`", self.type_name(hint)).unwrap().as_slice())
         } else {
             Option::none()
         });
@@ -271,7 +271,7 @@ fn lower_switch_arms(self: &mut Mono, ir_value: &IrExpr, arms: &[SwitchArm], spa
     let result_ty = self.unify_branches(bodies.as_slice_mut(), outer_expected, span, if has_default {
         ""
     } else {
-        "a `switch` without a default arm has no value: if the others are all there are, add `_ => unreachable!()`"
+        "a `switch` without a default arm has type `()`; if the arms cover all values, add `_ => unreachable!()`"
     });
 
     // Build the chain from the innermost `else` (the default) outwards.
@@ -288,7 +288,7 @@ fn lower_switch_arms(self: &mut Mono, ir_value: &IrExpr, arms: &[SwitchArm], spa
         for pat in arm.pattern {
             if pat.tag == ExprTag::Binary && pat.bin_op() == BinOp::BitOr && pat.lhs().tag == ExprTag::IntLit && pat.rhs().tag == ExprTag::IntLit {
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(pat.span, "bit_or_in_case",
-                    "this is one case, the bitwise `|` of two numbers"), Option::some("cases are separated by `,`: `1, 2 => ...`"));
+                    "this pattern is a single value, the bitwise OR of two numbers"), Option::some("separate alternative patterns with `,`: `1, 2 => ...`"));
             }
             // Patterns are compared with the value, so they get its type as hint.
             let pat_val = self.lower_expr_hinted(pat, ir_value.ty);
@@ -448,7 +448,7 @@ fn lower_loop(self: &mut Mono, expr: &Expr) -> &IrExpr {
 
 fn report_range_not_iterable(self: &mut Mono, element: &IrTy, span: Span) -> &IrExpr {
     self.emit_diag(diagnostics::CodeDiagnostic::generic_error(span,
-        std::fmt::format!("a range of `{}` cannot be iterated over, only those of integers can", self.type_name(element)).unwrap().as_slice()));
+        std::fmt::format!("cannot iterate over a range of `{}`; only integer ranges are iterable", self.type_name(element)).unwrap().as_slice()));
     self.mk_error()
 }
 
@@ -601,7 +601,7 @@ fn lower_return(self: &mut Mono, expr: &Expr) -> &IrExpr {
         if !self.return_type.is_void() {
             let is_result = self.return_type.tag == IrTyTag::Struct && self.return_type.struct_ref().name == "Result";
             self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(expr.span, self.ir_type_name(self.return_type), "()"),
-                if is_result { Option::some("return `Result::ok(...)`, or `Result::err(...)` for an error") } else { Option::none() });
+                if is_result { Option::some("use `return Result::ok(...);` or `return Result::err(...);`") } else { Option::none() });
         }
         let result = IrExpr::void_expr(self.ctx.never_ty);
         result.tag = IrTag::Return;
@@ -739,7 +739,7 @@ fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
         let is_number = iterable_ty.tag == IrTyTag::Builtin && iterable_ty.builtin().is_integer();
         self.emit_diag_with_hint(
             diagnostics::CodeDiagnostic::unresolved_method(expr.lhs().span, "iter", self.ir_type_name(iterable_ty)),
-            if is_number { Option::some("to count up to a number, use a range: `0..n`") } else { Option::none() });
+            if is_number { Option::some("to iterate over a range of numbers, use `0..n`") } else { Option::none() });
         return self.mk_error();
     }
     let ir_next_call = next_result.unwrap();
@@ -844,7 +844,7 @@ fn evaluate_condition(self: &mut Mono, cond: &Expr) -> bool {
     let outcome = self.evaluate(ir_cond, false);
     let value = outcome.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
     if value.is_none() && self.ctx.diag.errors_found == errors_before {
-        self.report_const_outcome(outcome, cond.span, Option::some("a `when` is decided when compiling; an `if` while the program runs"));
+        self.report_const_outcome(outcome, cond.span, Option::some("the condition of a `when` must be a constant; use `if` for a condition that is evaluated at run time"));
     }
     value.unwrap_or(false)
 }
@@ -959,7 +959,7 @@ fn lower_static_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let names = expr.args();
     if !names.is_empty() {
         let message = if elem_ty.tag != IrTyTag::Tuple {
-            std::fmt::format!("type mismatch: expected 'tuple', got '{}'", self.type_name(elem_ty)).unwrap().as_slice()
+            std::fmt::format!("type mismatch: expected a tuple, found `{}`", self.type_name(elem_ty)).unwrap().as_slice()
         } else if names.len() > elem_ty.elems().len() {
             std::fmt::format!("too many loop variables (iterator yields `{}`)", self.type_name(elem_ty)).unwrap().as_slice()
         } else {
@@ -1157,7 +1157,7 @@ fn lower_defer(self: &mut Mono, expr: &Expr) -> &IrExpr {
     if !self.loop_contexts.is_empty() && !self.tentative {
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(expr.span, "defer_in_a_loop",
             "defer inside a loop: this deferred statement will only be executed once"),
-            Option::some("it runs when the function returns: move the body of the loop to a function of its own"));
+            Option::some("deferred statements run when the function returns; to run one in each iteration, move the loop body to a separate function"));
     }
     self.in_defer = true;
     let ir_inner = self.lower_expr(expr.lhs());

@@ -1114,7 +1114,7 @@ impl Mono {
             ExprTag::TupleLit => self.lower_tuple_lit(expr),
             ExprTag::EtCetera, ExprTag::MacroEtCetera => {
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span, "... can only be used inside a tuple"),
-                    Option::some("`(t...)` has the elements of the tuple `t`; in a macro, `f($args$...)` calls `f` with all of the arguments `$args...`"));
+                    Option::some("`(t...)` expands the tuple `t`; to forward macro arguments, use `f($args$...)`"));
                 self.mk_error()
             }
             ExprTag::ArrayLit => {
@@ -1290,7 +1290,7 @@ impl Mono {
             ExprTag::StaticFor => self.lower_static_for(expr),
             ExprTag::MacroInvocation => {
                 self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.span, "macros can only be called"),
-                    Option::some(std::fmt::format!("`{0}` is a macro: `{0}!(...)`", expr.str_val()).unwrap().as_slice()));
+                    Option::some(std::fmt::format!("to invoke the macro, use `{0}!(...)`", expr.str_val()).unwrap().as_slice()));
                 self.mk_error()
             }
             _ => {
@@ -1323,9 +1323,9 @@ impl Mono {
         } else if value.ty.is_void() && result.tag == ExprTag::Block && !result.args().is_empty()
             && result.args()[result.args().len() - 1].tag == ExprTag::If
             && result.args()[result.args().len() - 1].opt_expr().is_none() {
-            Option::some("the `if` has no `else`: the function also needs a value for when the condition is false")
+            Option::some("the `if` has no `else` branch, so the function does not return a value if the condition is false")
         } else if value.ty.is_void() {
-            Option::some("a function returns its last expression, which has no `;` after it")
+            Option::some("the function returns the value of its last expression; remove the `;` after it")
         } else {
             hints::mismatch(self, result, value.ty, self.return_type)
         };
@@ -1459,8 +1459,8 @@ impl Mono {
 
     fn enclosing_variable_used(self: &mut Mono, span: Span) -> &IrExpr {
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(span,
-            "the anonymous function of a macro cannot use the variables that are in the macro's arguments"),
-            Option::some("in the macro, bind the argument's value: `let value = $x;`, then `|=value|`"));
+            "an anonymous function in a macro cannot use local variables from the arguments of the macro"),
+            Option::some("assign the argument to a variable in the macro, `let value = $x;`, and capture it: `|=value|`"));
         self.mk_error()
     }
 
@@ -1649,7 +1649,7 @@ impl Mono {
                     let name = self.ir_type_name(spread.ty);
                     self.emit_diag(diagnostics::CodeDiagnostic::generic_error(
                         arg.span,
-                        std::fmt::format!("`...` of `{}`: only tuples can be spread", name).unwrap().as_slice(),
+                        std::fmt::format!("cannot expand `{}` with `...`, which requires a tuple", name).unwrap().as_slice(),
                     ));
                 }
             }

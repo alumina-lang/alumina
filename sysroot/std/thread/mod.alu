@@ -20,9 +20,9 @@ impl JoinHandle<T> {
         Thread { inner: self._handle.thread_info }
     }
 
-    /// Waits for the associated thread to finish, and returns what its function returned.
+    /// Waits for the associated thread to finish and returns the return value of its function.
     ///
-    /// Panics if the thread ended without returning from its function, by calling `pthread_exit`.
+    /// Panics if the thread exited without returning from its function, i.e. by calling `pthread_exit`.
     ///
     /// Joining a thread that has already been joined or detached is undefined behavior.
     fn join(self: &mut JoinHandle<T>) -> T {
@@ -37,7 +37,7 @@ impl JoinHandle<T> {
         defer handle.free();
 
         if !handle.has_returned {
-            panic!("the thread ended without returning a value");
+            panic!("the thread exited without returning a value");
         }
         handle.ret
     }
@@ -91,9 +91,10 @@ impl Builder {
         }
     }
 
-    /// Sets the name of the new thread, which debuggers and tools such as `top` show.
+    /// Sets the name of the new thread, which is displayed by debuggers and tools such as `top`.
     ///
-    /// The system has at most the first 15 bytes on Linux, and 63 on macOS. [Thread::name] has all of them.
+    /// The name that is passed to the operating system is truncated to 15 bytes on Linux and 63 bytes on
+    /// macOS. [Thread::name] returns the full name.
     fn name(self: &mut Builder, name: &[u8]) -> &mut Builder {
         self._name = Option::some(name);
         self
@@ -186,7 +187,7 @@ impl Builder {
 ///
 /// ## Panic handling
 ///
-/// A panic in any thread ends the process, like one in the main thread. To get it from [JoinHandle::join]
+/// A panic in any thread terminates the entire process. To handle the panic when the thread is joined
 /// instead, use [std::panicking::catch_panic] in the thread.
 fn spawn<T, F: Fn() -> T>(func: F) -> JoinHandle<T> {
     Builder::new().spawn(func).unwrap()
@@ -194,7 +195,7 @@ fn spawn<T, F: Fn() -> T>(func: F) -> JoinHandle<T> {
 
 /// A structure representing an Alumina thread.
 ///
-/// It must not be used anymore after the thread was joined or, if it is detached, has ended.
+/// A `Thread` must not be used after the thread has been joined, or after a detached thread has finished.
 struct Thread {
     inner: &mut internal::ThreadInfo
 }
@@ -226,9 +227,10 @@ impl Thread {
         self.inner.id()
     }
 
-    /// Returns the name of the thread, if it was given one with [Builder::name].
+    /// Returns the name of the thread, if it was set with [Builder::name].
     ///
-    /// It is a part of the thread: once the thread was joined, it is no longer there.
+    /// The returned slice is only valid until the thread has been joined, or until a detached thread has
+    /// finished.
     fn name(self: &Thread) -> Option<&[u8]> {
         self.inner.name
     }
@@ -348,10 +350,11 @@ fn yield_thread() {
     libc::sched_yield();
 }
 
-/// How many threads can run at the same time: the number of processors that the program may use. At least 1.
+/// Returns the number of threads that can run in parallel, which is the number of processors available to
+/// the program. The result is always at least 1.
 ///
-/// This is a good number of threads for a [pool::ThreadPool], if the tasks have something to calculate. It is
-/// not limited by how much time on them the program gets, e.g. in a container.
+/// This is a good default size of a [pool::ThreadPool] for CPU-bound tasks. On Linux, the CPU affinity
+/// mask is taken into account, but CPU time quotas, such as those of containers, are not.
 ///
 /// ## Example
 /// ```
@@ -440,7 +443,8 @@ mod internal {
             self.parker = parker::Parker::new();
         }
 
-        /// Tells the system the name of the thread, which is this one.
+        /// Sets the system name of the current thread, which must be the thread that this object belongs
+        /// to.
         fn set_system_name(self: &ThreadInfo) {
             if self.name.is_none() {
                 return;
@@ -516,7 +520,7 @@ mod internal {
             &handle.inner
         }
 
-        /// Frees it if nobody else uses it.
+        /// Releases a reference, freeing the handle if it was the last one.
         fn release(self: &mut ThreadHandle<T>) {
             if self.ref_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                 self.free();
@@ -664,7 +668,7 @@ mod tests {
     fn test_manual_exit() {
         let t = spawn(|| -> i32 { exit_thread() });
         let info = catch_panic(|&t| -> i32 { t.join() }).unwrap_err();
-        assert_eq!(info.message(), "the thread ended without returning a value");
+        assert_eq!(info.message(), "the thread exited without returning a value");
     }
 
     fn exit_thread() -> ! {

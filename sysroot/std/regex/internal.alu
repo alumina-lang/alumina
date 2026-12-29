@@ -14,7 +14,7 @@ use regex::Error;
 
 const MAX_CHAR: u32 = 0x10FFFF;
 
-/// What the position in the text must be for a transition.
+/// Condition on the position in the text for an epsilon transition
 enum Anchor {
     None,
     /// The start of the text (`^`)
@@ -167,7 +167,7 @@ impl IntervalSet {
         result
     }
 
-    /// Move semantics - transfer ownership leaving empty set behind
+    /// Returns a copy of the set.
     fn clone(self: &IntervalSet) -> IntervalSet {
         IntervalSet { intervals: self.intervals.clone() }
     }
@@ -241,9 +241,10 @@ struct NfaTransition {
     to: usize,
     /// Character class for this transition (None = epsilon transition)
     on_chars: Option<IntervalSet>,
-    /// Where an epsilon transition can be taken
+    /// Condition for taking an epsilon transition
     anchor: Anchor,
-    /// Where a group starts (2 * its number) or ends (2 * its number + 1)
+    /// Capture tag that is set by the transition: `2 * group_id` for the start of a group, and
+    /// `2 * group_id + 1` for the end
     tag: Option<usize>,
 }
 
@@ -263,7 +264,7 @@ impl NfaTransition {
 
 /// NFA state
 struct NfaState {
-    /// The transitions, the preferred ones first
+    /// Transitions, in order of preference
     transitions: Vector<NfaTransition>,
     /// Is this an accepting/final state?
     is_final: bool,
@@ -295,7 +296,7 @@ impl Nfa {
         nfa
     }
 
-    /// Create the NFA of a pattern
+    /// Create an NFA from a pattern
     fn of(node: &RegexNode) -> Nfa {
         let nfa = Nfa::new();
         let end = nfa.construct(node, nfa.start);
@@ -323,7 +324,7 @@ impl Nfa {
         });
     }
 
-    /// Add an epsilon transition where a group starts or ends
+    /// Add an epsilon transition that marks the start or end of a group
     fn add_tagged(self: &mut Nfa, from: usize, to: usize, tag: usize) {
         self.states[from].transitions.push(NfaTransition {
             to: to,
@@ -333,7 +334,7 @@ impl Nfa {
         });
     }
 
-    /// Add an epsilon transition for the start or end of the text only
+    /// Add an epsilon transition that can only be taken at the start or end of the text
     fn add_anchored(self: &mut Nfa, from: usize, to: usize, anchor: Anchor) {
         self.states[from].transitions.push(NfaTransition {
             to: to,
@@ -353,8 +354,8 @@ impl Nfa {
         });
     }
 
-    /// Thompson construction: add the states for `node` after the state `from`, which has no
-    /// transitions yet, and return the one that they lead to (which has none either).
+    /// Thompson construction: add the states for `node` after the state `from`, and return the end state.
+    /// `from` must not have any outgoing transitions yet, and neither does the returned state.
     fn construct(self: &mut Nfa, node: &RegexNode, from: usize) -> usize {
         switch node.kind {
             REGEX_CHAR_CLASS => {
@@ -499,7 +500,7 @@ impl RegexNode {
         node
     }
 
-    /// About how many states it takes.
+    /// Estimate the number of NFA states required for the node
     fn size(self: &RegexNode) -> usize {
         let result = 1usize;
         for child in self.children.iter_ref() {
@@ -524,14 +525,13 @@ impl RegexNode {
     }
 }
 
-/// The most repetitions that `{n}` can ask for, as each of them is a part of
-/// the automaton.
+/// Maximum number of repetitions in `{n}`. The states are duplicated for each repetition.
 const MAX_REPETITIONS: usize = 10000;
-/// The most states that repetitions in repetitions can take.
+/// Maximum number of states for nested repetitions
 const MAX_REPEATED_SIZE: usize = 1000000;
 const INVALID_UTF8: &[u8] = "invalid UTF-8";
 
-/// The parser of regular expressions
+/// Regular expression parser
 struct RegexParser {
     input: &[u8],
     pos: usize,
@@ -588,7 +588,7 @@ impl RegexParser {
         }
     }
 
-    /// The error that something is wrong at the current position.
+    /// Returns an error at the current position.
     fn error<T>(self: &RegexParser, message: &[u8]) -> Result<T, Error> {
         Result::err(Error { position: self.pos, message: message })
     }
@@ -598,7 +598,7 @@ impl RegexParser {
         let node = self.parse_alternation()?;
         if self.pos < self.input.len() {
             node.free();
-            return self.error("there is no group that this `)` closes");
+            return self.error("unmatched `)`");
         }
         Result::ok(node)
     }
@@ -657,7 +657,7 @@ impl RegexParser {
         }
     }
 
-    /// Parse an atom and how often it is repeated: *, +, ?, {n}, {n,}, {n,m}
+    /// Parse an atom with an optional quantifier: *, +, ?, {n}, {n,}, {n,m}
     fn parse_postfix(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let base = self.parse_atom()?;
         let position = self.pos;
@@ -678,16 +678,16 @@ impl RegexParser {
         let next = self.peek().unwrap_or(0);
         if next == '?' {
             node.free();
-            return self.error("repetitions that match as little as possible are not supported");
+            return self.error("non-greedy quantifiers are not supported");
         }
         if next == '*' || next == '+' || next == '{' {
             node.free();
-            return self.error("this is repeated already: put it in a group, `(?:`...`)`");
+            return self.error("nested quantifiers require a group, e.g. `(?:a*)*`");
         }
         Result::ok(node)
     }
 
-    /// The minimum and the maximum of a repetition, if there is one here.
+    /// Parse a quantifier, if there is one, and return the minimum and maximum number of repetitions
     fn parse_repetition(self: &mut RegexParser) -> Result<Option<(usize, Option<usize>)>, Error> {
         switch self.peek().unwrap_or(0) {
             '*' => {
@@ -714,7 +714,7 @@ impl RegexParser {
                         Option::some(self.parse_number()?)
                     };
                     if max.is_some() && max.unwrap() < min {
-                        return self.error("the maximum is less than the minimum");
+                        return self.error("the maximum number of repetitions is less than the minimum");
                     }
                 }
                 if self.peek() != Option::some('}') {
@@ -762,7 +762,7 @@ impl RegexParser {
     fn parse_atom(self: &mut RegexParser) -> Result<RegexNode, Error> {
         let ch = self.peek();
         if ch.is_none() {
-            return self.error("unexpected end");
+            return self.error("unexpected end of pattern");
         }
 
         if ch.unwrap() == '(' {
@@ -777,7 +777,7 @@ impl RegexParser {
                     self.advance();
                     is_non_capturing = true;
                 } else {
-                    return self.error("expected `:`, as `(?:` starts a group that is not captured");
+                    return self.error("expected `:` for a non-capturing group");
                 }
             }
 
@@ -839,7 +839,7 @@ impl RegexParser {
             self.advance();
             Result::ok(RegexNode::anchor(REGEX_END_ANCHOR))
         } else if ch.unwrap() == '*' || ch.unwrap() == '+' || ch.unwrap() == '?' {
-            self.error("there is nothing to repeat")
+            self.error("expected an expression before the quantifier")
         } else {
             // Literal character
             let literal = self.consume_char();
@@ -873,7 +873,7 @@ impl RegexParser {
         }
     }
 
-    /// The character that `\` and `ch` mean.
+    /// Returns the character for the escape sequence consisting of `\` and `ch`.
     fn parse_escape(self: &mut RegexParser, ch: u32) -> Result<u32, Error> {
         if ch >= 0x80 {
             return Result::ok(ch);
@@ -893,9 +893,9 @@ impl RegexParser {
                     return self.error(if ch == 'b' as u32 || ch == 'B' as u32 {
                         "word boundaries are not supported"
                     } else if is_digit {
-                        "references to groups are not supported"
+                        "backreferences are not supported"
                     } else {
-                        "there is no such escape sequence"
+                        "unknown escape sequence"
                     });
                 }
                 // (E.g. `\(`, `\.`)
@@ -932,7 +932,7 @@ impl RegexParser {
 
         // Validate Unicode codepoint range
         if value > 0x10FFFF {
-            return self.error("there is no such Unicode character");
+            return self.error("invalid Unicode codepoint");
         }
 
         Result::ok(value)
@@ -968,7 +968,7 @@ impl RegexParser {
             is_first = false;
             if ch.unwrap() == '[' && self.pos + 1 < self.input.len() && self.input[self.pos + 1] == ':' {
                 class.free();
-                return self.error("classes such as `[:alpha:]` are not supported");
+                return self.error("POSIX character classes, e.g. `[:alpha:]`, are not supported");
             }
 
             // (`\d` and the like)
@@ -983,7 +983,7 @@ impl RegexParser {
                     self.pos += 2;
                     if self.pos + 1 < self.input.len() && self.input[self.pos] == '-' && self.input[self.pos + 1] != ']' {
                         class.free();
-                        return self.error("a range starts with a character");
+                        return self.error("a range cannot start with a character class");
                     }
                     continue;
                 }
@@ -1012,7 +1012,7 @@ impl RegexParser {
                     }
                     if end_result.unwrap() < start {
                         class.free();
-                        return self.error("the range ends before it starts");
+                        return self.error("the end of the range is less than the start");
                     }
                     class.add_interval(start, end_result.unwrap());
                 }
@@ -1031,7 +1031,8 @@ impl RegexParser {
     }
 }
 
-/// The class of characters that `\` and `ch` mean, if it is one.
+/// Returns the predefined character class for the escape sequence consisting of `\` and `ch`, or `none`
+/// if it is not a character class.
 fn class_of_escape(ch: u32) -> Option<IntervalSet> {
     if ch >= 0x80 {
         return Option::none();
@@ -1047,8 +1048,8 @@ fn class_of_escape(ch: u32) -> Option<IntervalSet> {
     }
 }
 
-/// Compute epsilon closure of a set of NFA states: all states reachable via epsilon
-/// transitions, at the start or the end of the text or elsewhere
+/// Compute epsilon closure of a set of NFA states: all states reachable via epsilon transitions. Anchored
+/// transitions are only taken if `at_start` or `at_end` is set.
 fn epsilon_closure(nfa: &Nfa, states: &HashSet<usize>, at_start: bool, at_end: bool) -> HashSet<usize> {
     let result: HashSet<usize> = HashSet::new();
     let stack: Vector<usize> = Vector::new();
@@ -1088,7 +1089,7 @@ fn move_on_char(nfa: &Nfa, states: &HashSet<usize>, ch: u32) -> HashSet<usize> {
     result
 }
 
-/// Whether there is a final state in a set
+/// Returns `true` if the set contains a final state.
 fn has_final(nfa: &Nfa, states: &HashSet<usize>) -> bool {
     for state in states.iter() {
         if nfa.states[state].is_final {
@@ -1219,7 +1220,7 @@ impl DfaTransition {
 struct DfaState {
     transitions: Vector<DfaTransition>,
     is_final: bool,
-    /// Whether it is final at the end of the text (`$`)
+    /// Whether this is a final state if the end of the text has been reached (`$`)
     is_final_at_end: bool,
 }
 
@@ -1239,16 +1240,16 @@ impl DfaState {
     }
 }
 
-/// The most states that a DFA can have. There can be twice as many for each character more in a
-/// pattern, as in `(a|b)*a(a|b){20}`.
+/// Maximum number of states in a DFA. The number of states can grow exponentially with the length of the
+/// pattern, e.g. for `(a|b)*a(a|b){20}`.
 const MAX_DFA_STATES: usize = 10000;
 
 /// Complete DFA
 struct Dfa {
     states: Vector<DfaState>,
-    /// Where a match at the start of the text starts
+    /// Initial state for matches at the start of the text
     start_of_text: usize,
-    /// Where one elsewhere does
+    /// Initial state for matches at any other position
     start: usize,
 }
 
@@ -1262,8 +1263,8 @@ impl Dfa {
         }
     }
 
-    /// Convert an NFA to a DFA using subset construction, unless it has more than
-    /// [MAX_DFA_STATES] states
+    /// Convert an NFA to a DFA using subset construction. Returns `none` if the DFA would have more than
+    /// [MAX_DFA_STATES] states.
     fn from_nfa(nfa: &Nfa) -> Option<Dfa> {
         use collections::HashMap;
 
@@ -1322,7 +1323,8 @@ impl Dfa {
         Option::some(dfa.move())
     }
 
-    /// The state for a set of NFA states (which it takes), a new one if there is none
+    /// Returns the DFA state for a set of NFA states, adding a new state if necessary. Takes ownership of
+    /// `states`.
     fn _state_for(
         self: &mut Dfa,
         nfa: &Nfa,
@@ -1345,7 +1347,7 @@ impl Dfa {
         index
     }
 
-    /// Where the longest match that starts at a position ends
+    /// Returns the end position of the longest match that starts at `start_pos`, if there is one.
     fn match_from(self: &Dfa, text: &[u8], start_pos: usize) -> Option<usize> {
         let state = &self.states[if start_pos == 0 { self.start_of_text } else { self.start }];
         let pos = start_pos;
@@ -1390,25 +1392,25 @@ impl Dfa {
     }
 }
 
-/// For a tag that was not passed
+/// Position of a tag that has not been set
 const NOWHERE: usize = usize::max_value();
 
-/// What is left to do for the epsilon transitions from a state
+/// Pending operation when following epsilon transitions
 struct Step {
-    /// The state to go to, if `is_visit`
+    /// State to visit, if `is_visit` is set
     state: usize,
     is_visit: bool,
-    /// The tag to set (or to set back) to `position`, if there is one
+    /// Tag to set to `position` when visiting a state, or to restore to `position` otherwise
     tag: Option<usize>,
     position: usize,
 }
 
-/// The ways through an NFA that lead to a position in the text, in the order of preference:
-/// one for each state that they lead to, with where it passed the tags
+/// Set of active NFA states at a position in the text, in order of preference. Each state has its own tag
+/// positions.
 struct Threads {
     states: Vector<usize>,
     is_visited: Vector<bool>,
-    /// (For each state of the NFA)
+    /// Tag positions for each state of the NFA
     positions: Vector<usize>,
     num_tags: usize,
 }
@@ -1426,8 +1428,9 @@ impl Threads {
         self.positions[state * self.num_tags..(state + 1) * self.num_tags]
     }
 
-    /// Add a state, reached with the tags passed at `positions`, and those that epsilon
-    /// transitions lead to from it. (`steps` is empty before and after.)
+    /// Adds a state and all states that are reachable from it via epsilon transitions. `positions` are
+    /// the tag positions when reaching the state. `steps` is a scratch buffer, which must be empty and is
+    /// empty when the function returns.
     fn add(self: &mut Threads, nfa: &Nfa, state: usize, pos: usize, text_len: usize, positions: &mut [usize], steps: &mut Vector<Step>) {
         steps.push(Step { state: state, is_visit: true, tag: Option::none(), position: pos });
         while !steps.is_empty() {
@@ -1477,7 +1480,8 @@ impl Threads {
     }
 }
 
-/// Where the longest match that starts at a position ends, as [Dfa::match_from], but without a DFA
+/// Returns the end position of the longest match that starts at `start`, if there is one. Simulates the
+/// NFA directly, unlike [Dfa::match_from].
 fn match_from(nfa: &Nfa, text: &[u8], start: usize) -> Option<usize> {
     let (a, b) = (Threads::new(nfa.states.len(), 0), Threads::new(nfa.states.len(), 0));
     defer a.free();
@@ -1519,8 +1523,8 @@ fn match_from(nfa: &Nfa, text: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Where the match from `start` to `end` passed the tags (`NOWHERE` if it did not): with the
-/// first of the alternatives and the most repetitions with which it is one.
+/// Returns the tag positions for the match from `start` to `end`, or `NOWHERE` for tags that are not part
+/// of the match. Earlier alternatives and more repetitions are preferred.
 fn find_tags(nfa: &Nfa, text: &[u8], start: usize, end: usize, num_tags: usize) -> Vector<usize> {
     let (a, b) = (Threads::new(nfa.states.len(), num_tags), Threads::new(nfa.states.len(), num_tags));
     defer a.free();

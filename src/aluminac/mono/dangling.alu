@@ -70,10 +70,10 @@ fn check_returned_adapter(self: &mut Mono, call: &Expr) {
     }) {
         return;
     }
-    let name = hints::quoted_code_at(self, receiver.span, "a value of the function");
+    let name = hints::quoted_code_at(self, receiver.span, "a temporary");
     self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(call.span, "dangling_pointer",
-        std::fmt::format!("this has a pointer to {}, which is gone when the function returns", name).unwrap().as_slice()),
-        Option::some("have the caller pass a pointer to that, as in `fn f<I: Iterator<I, i32>>(it: &mut I)`"));
+        std::fmt::format!("returning a value that contains a pointer to {}, which is no longer valid after the function returns", name).unwrap().as_slice()),
+        Option::some("take a pointer from the caller instead, e.g. `fn f<I: Iterator<I, i32>>(it: &mut I)`"));
 }
 
 /// Whether a function is `Option::some`, `Result::ok` or `Result::err`.
@@ -120,12 +120,12 @@ fn pointed_variable(self: &mut Mono, value: &Expr) -> Option<&Expr> {
 }
 
 fn report_returned_pointer(self: &mut Mono, value: &Expr, variable: &Expr) {
-    let name = hints::quoted_code_at(self, variable.span, "a variable of the function");
+    let name = hints::quoted_code_at(self, variable.span, "a local variable");
     self.emit_diag_with_hint(diagnostics::CodeDiagnostic::lint(value.span, "dangling_pointer",
-        std::fmt::format!("this points to {}, which is gone when the function returns", name).unwrap().as_slice()),
+        std::fmt::format!("returning a pointer to {}, which is no longer valid after the function returns", name).unwrap().as_slice()),
         Option::some(if self.ctx.loop_elements.contains(&variable.id()._value) {
-            std::fmt::format!("{} is a copy of the element; `iter_ref()` gives pointers to the elements themselves", name).unwrap().as_slice()
+            std::fmt::format!("{} is a copy of the element; use `iter_ref()` to iterate over pointers to the elements", name).unwrap().as_slice()
         } else {
-            "return the value itself, or have the caller pass a pointer to where it goes"
+            "return the value itself, or write it to a pointer passed by the caller"
         }));
 }

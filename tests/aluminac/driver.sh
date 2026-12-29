@@ -109,7 +109,7 @@ check link_name_main 9 "" compile_and_run_link_name_main
 check inline_module_main 1 "the program has no \`main\` function" "$ALUMINAC" inline_module_main.alu
 check multiple_mains 1 "multiple \`main\` functions found" "$ALUMINAC" hello.alu other.alu
 check missing_source_file 1 "cannot read \`missing.alu\`" "$ALUMINAC" missing.alu
-check command_as_in_other_languages 1 "there is no command or file \`run\`: use \`aluminac --run program.alu\`" "$ALUMINAC" run hello.alu
+check command_as_in_other_languages 1 "file \`run\` not found; aluminac has no subcommands, use \`aluminac --run program.alu\`" "$ALUMINAC" run hello.alu
 check unknown_option 1 "unknown option \`--nope\`" "$ALUMINAC" --nope hello.alu
 check output_directory_missing 1 "cannot write \`nowhere/hello\`" "$ALUMINAC" hello.alu -o nowhere/hello
 check intel_syntax 0 "mov	eax, 1" "$ALUMINAC" no_main.alu --target x86_64-unknown-linux-gnu -S -masm=intel -o /dev/stdout
@@ -121,7 +121,7 @@ case "$(uname -m)" in
     x86_64) other=aarch64-unknown-linux-gnu ;;
     *) other=x86_64-unknown-linux-gnu ;;
 esac
-check target_cpu_not_native 1 "is for the host" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
+check target_cpu_not_native 1 "cannot be used when cross-compiling" "$ALUMINAC" hello.alu --target "$other" --target-cpu native -c -o other.o
 # WebAssembly, where addresses have 32 bits
 cat > wasm.alu <<'ALU'
 struct Pair { pointer: &u8, length: usize, wide: u64 }
@@ -130,7 +130,7 @@ ALU
 echo '#[export] fn large() -> usize { 0x100000000usize }' > wasm_large.alu
 check wasm_layout 0 "i64.load	24" "$ALUMINAC" wasm.alu --no-sysroot --target wasm32-wasip1 -O1 -S -o /dev/stdout
 check wasm_usize 1 "4294967296 does not fit into usize" "$ALUMINAC" wasm_large.alu --no-sysroot --target wasm32-wasip1 -c -o wasm.o
-check c_compiler 1 "linking failed (with the C compiler, \`false\`)" env CC=false "$ALUMINAC" hello.alu -o with_cc
+check c_compiler 1 "linking failed (C compiler: \`false\`" env CC=false "$ALUMINAC" hello.alu -o with_cc
 # (Paths are quoted for the shell, and the runtime support of coroutines is
 # linked.)
 cat > coroutine.alu <<'ALU'
@@ -264,7 +264,7 @@ echo 'fn f() -> i32 { 3 }' > my-mod.alu
 check dash_in_name 0 "3" compile_and_run_tree dash.alu my-mod.alu
 mkdir blank && : > blank/main.alu
 check directory_blank_file 1 "the program has no \`main\` function" "$ALUMINAC" blank
-check directory_empty 1 "there are no Alumina files (\`.alu\`) in \`empty\`" "$ALUMINAC" empty
+check directory_empty 1 "no Alumina source files (\`.alu\`) found in \`empty\`" "$ALUMINAC" empty
 
 # --check: nothing is written, and code that is not used is checked too.
 cat > unused.alu <<'ALU'
@@ -286,7 +286,7 @@ rm -f a.out
 check unused_code 0 "" "$ALUMINAC" unused.alu -o unused
 check check_function 1 "unused.alu:4:29" "$ALUMINAC" --check unused.alu
 check check_static 1 "unused.alu:3:22" "$ALUMINAC" --check unused.alu
-check check_generic 1 "error: type mismatch: expected 'i32', got '&[u8]'" "$ALUMINAC" --check unused.alu
+check check_generic 1 "error: type mismatch: expected \`i32\`, found \`&[u8]\`" "$ALUMINAC" --check unused.alu
 cat > in_generic.alu <<'ALU'
 struct W<T> { inner: T }
 impl W<T> {
@@ -335,8 +335,8 @@ check run_panic 134 "too many" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run run.a
 check run_error 1 "cannot read" env TMPDIR="$PWD/run_tmp" "$ALUMINAC" --run missing.alu
 check run_removed 0 "" rmdir run_tmp
 check run_kept 0 "1: x" sh -c '"$0" --run run.alu -o kept -- x; ./kept x | grep x' "$ALUMINAC"
-check run_object 1 "needs a program" "$ALUMINAC" -c --run run.alu
-check arguments_without_run 1 "only for the arguments of a program that is run" "$ALUMINAC" run.alu -- x
+check run_object 1 "cannot be combined with an option that selects another output format" "$ALUMINAC" -c --run run.alu
+check arguments_without_run 1 "program arguments require \`--run\`" "$ALUMINAC" run.alu -- x
 
 # --diagnostics json: each error and warning on a line.
 printf 'fn main() {\n    let a = "\\t\\"\";\n    f(\"ü\", missing);\n}\nfn f(_a: &[u8], _b: i32) {}\n' > json.alu
@@ -355,7 +355,7 @@ echo 'macro bad() { let _x: i32 = "a"; } fn main() { bad!(); }' > in_macro.alu
 check json_macro 1 "in this expansion of \`bad!\`" "$ALUMINAC" --check --diagnostics json in_macro.alu
 echo 'fn main() { let unused = 1; helper(); } fn helper() { std::compile_note!("hello"); }' > note.alu
 check json_note 0 "note hello note.alu" json_diagnostics note.alu
-check json_unknown_format 1 "expected \`text\` or \`json\`, not \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
+check json_unknown_format 1 "expected \`text\` or \`json\`, found \`xml\`" "$ALUMINAC" --diagnostics xml hello.alu
 
 # The options of the test runner.
 cat > tests.alu <<'ALU'
@@ -417,7 +417,7 @@ ALU
 fails() { ./fails "$1" 2>&1; }
 check backtrace 134 "> fails::inner::get<u8>" fails index
 check backtrace_main 134 "> fails::main" fails index
-check null_pointer 139 "a null pointer was used" fails null
+check null_pointer 139 "null pointer dereference" fails null
 check null_pointer_backtrace 139 "> fails::value" fails null
 check null_pointer_thread 139 "> fails::value" fails thread
 # (It must end, whichever way: this fails if it takes longer.)
@@ -477,7 +477,7 @@ ALU
 hook() { ./hook "$1" 2>&1 | tr '\n' ' '; return "${PIPESTATUS[0]}"; }
 check hook_main_returns 134 "hook is over panic at hook.alu:18:24: the reason" hook return
 check hook_threads_crash 134 "hook is over panic at hook.alu:25:13: the reason" hook crash
-check hook_crashes 139 ": the reason invalid memory access: a null pointer was used" hook crash_in_hook
+check hook_crashes 139 ": the reason invalid memory access: null pointer dereference" hook crash_in_hook
 
 # `Once` in a program without threads.
 cat > once.alu <<'ALU'
@@ -496,7 +496,7 @@ ALU
 check once_without_threads 0 "once
 true
 oh no
-\`call_once\` was called by its own closure, or after the closure has panicked" "$ALUMINAC" --run once.alu
+\`Once::call_once\` called recursively, or after its closure panicked" "$ALUMINAC" --run once.alu
 
 # An object file next to the program is left alone.
 echo 'int answer(void) { return 42; }' > answer.c
@@ -514,8 +514,8 @@ check error_at_allowed_lint 1 "not evaluable at compile time" "$ALUMINAC" --chec
 check error_without_warnings 1 "not evaluable at compile time" "$ALUMINAC" --check -Z allow-warnings error_at_lint.alu
 echo 'struct json {} struct other {}' > json.alu
 echo 'use json::{json, other}; fn main() { let _j: json; let _o: other; }' > uses_both.alu
-check import_next_to_same_name 1 'write `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu
-check import_of_same_name 1 'write `use ::json::json;`' "$ALUMINAC" --check uses_json.alu json.alu
+check import_next_to_same_name 1 'use an absolute path: `use ::json::other;`' "$ALUMINAC" --check uses_both.alu json.alu
+check import_of_same_name 1 'use an absolute path: `use ::json::json;`' "$ALUMINAC" --check uses_json.alu json.alu
 check object_file_of_same_name 0 "42" bash -c "'$ALUMINAC' uses_object.alu --link-args answer.o -o answer && ./answer && ls answer.o"
 check no_object_file_left 1 "" bash -c 'ls | grep "aluminac\.o"'
 

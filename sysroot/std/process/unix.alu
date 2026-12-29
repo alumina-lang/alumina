@@ -3,10 +3,10 @@ use io::{Error, Result, Pipe};
 use environ::{env, current_dir};
 use io::unix::errno_try;
 
-/// Returns the path of the running program's executable.
+/// Returns the path of the executable of the current process.
 ///
-/// The path is absolute, with symbolic links resolved. It may be an error if the
-/// executable has been moved or removed since it was started.
+/// The path is absolute, with all symbolic links resolved. This function can return an error if the
+/// executable has been moved or removed since the process was started.
 ///
 /// ## Example
 /// ```
@@ -93,7 +93,7 @@ impl ExitStatus {
         self._wait_status == 0
     }
 
-    /// Returns `true` if the process dumped core when terminated by a signal.
+    /// Returns `true` if the process produced a core dump when it was terminated by a signal.
     fn core_dumped(self: &ExitStatus) -> bool {
         libc::WCOREDUMP(self._wait_status)
     }
@@ -381,9 +381,11 @@ impl Command {
     use internal::ChildStdio;
     use fs::Path;
 
-    /// A command that runs the program at `path`, or if that is only a name (without a `/`), the
-    /// one of that name in the directories of the environment variable `PATH` (that of [env], if
-    /// it is set).
+    /// Creates a new command that runs the program at `path`.
+    ///
+    /// If `path` does not contain a `/`, the program is searched for in the directories listed in the
+    /// `PATH` environment variable. If the environment of the new process was set with [env], its `PATH`
+    /// is used.
     fn new(path: Path) -> Command {
         Command {
             _path: path,
@@ -408,9 +410,11 @@ impl Command {
         self
     }
 
-    /// Set the directory that the program is run in. (It is the one of this process otherwise.)
+    /// Sets the working directory of the new process. By default, the working directory of the current
+    /// process is inherited.
     ///
-    /// A path to the program with a `/` that is relative starts from there.
+    /// If the path of the program is relative and contains a `/`, it is resolved relative to this
+    /// directory.
     ///
     /// ## Example
     /// ```
@@ -511,7 +515,7 @@ impl Command {
         }
     }
 
-    /// Spawn a process and wait for it to finish, returning its exit status.
+    /// Spawns a process, waits for it to finish, and returns its exit status.
     ///
     /// ## Example
     /// ```
@@ -529,8 +533,10 @@ impl Command {
         self.spawn()?.wait()
     }
 
-    /// Run a process and collect what it writes to its standard output and standard error, unless
-    /// they were set to something other than [Stdio::Piped].
+    /// Spawns a process, waits for it to finish, and returns its captured output.
+    ///
+    /// Standard output and standard error are captured, unless they have been redirected to something
+    /// other than [Stdio::Piped].
     ///
     /// ## Example
     /// ```

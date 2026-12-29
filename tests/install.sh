@@ -86,7 +86,7 @@ if ALUMINA_BIN="$dir/bin" sh "$repository/install.sh" 2> "$dir/errors"; then
     echo "another program was replaced" >&2
     exit 1
 fi
-grep -q "there is another" "$dir/errors"
+grep -q "already exists and is not a symbolic link" "$dir/errors"
 expect "another program" "$(cat "$dir/bin/aluminac")" "mine"
 
 # An archive that is not the one that was released is not installed.
@@ -100,7 +100,7 @@ if ALUMINA_VERSION=0.0.0 sh "$repository/install.sh" 2> "$dir/errors"; then
     echo "an archive with a wrong checksum was installed" >&2
     exit 1
 fi
-grep -q "the checksum does not match" "$dir/errors"
+grep -q "checksum mismatch" "$dir/errors"
 expect "version" "$(aluminac --version | head -n 1)" "aluminac $version"
 expect "temporary files" "$(ls -A "$HOME/.alumina")" "$(printf 'bin\nshare')"
 

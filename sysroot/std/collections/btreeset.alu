@@ -4,11 +4,13 @@ use iter::{Iterator, Iterable};
 use builtins::RangeOf;
 use btreemap::{BTreeMap, Items};
 
-/// A set of elements in ascending order, implemented as a B-tree.
+/// An ordered set implemented as a B-tree.
 ///
 /// `BTreeSet<T>` is a wrapper around `BTreeMap<T, ()>`. Elements must satisfy the [Comparable]
-/// protocol. See [collections::HashSet] for a set in which elements are found faster, but which are
-/// in no particular order.
+/// protocol.
+///
+/// Iteration is in ascending order. See [collections::HashSet] for an unordered set, which usually
+/// has faster lookups.
 ///
 /// ## Example
 /// ```
@@ -60,7 +62,7 @@ impl BTreeSet<T: Comparable<T>> {
         self._inner.contains(item)
     }
 
-    /// Returns the lowest element.
+    /// Returns the lowest element, or `Option::none()` if the set is empty.
     ///
     /// ## Example
     /// ```
@@ -76,17 +78,17 @@ impl BTreeSet<T: Comparable<T>> {
         self.iter().next()
     }
 
-    /// Returns the highest element.
+    /// Returns the highest element, or `Option::none()` if the set is empty.
     fn last(self: &BTreeSet<T>) -> Option<T> {
         self.iter().next_back()
     }
 
-    /// Removes the lowest element and returns it.
+    /// Removes the lowest element and returns it, or `Option::none()` if the set is empty.
     fn pop_first(self: &mut BTreeSet<T>) -> Option<T> {
         Option::some(self._inner.pop_first()?.0)
     }
 
-    /// Removes the highest element and returns it.
+    /// Removes the highest element and returns it, or `Option::none()` if the set is empty.
     fn pop_last(self: &mut BTreeSet<T>) -> Option<T> {
         Option::some(self._inner.pop_last()?.0)
     }
@@ -103,15 +105,17 @@ impl BTreeSet<T: Comparable<T>> {
         self._inner.is_empty()
     }
 
-    /// Removes all elements from the set, and frees its memory.
+    /// Removes all elements from the set and frees the underlying storage.
+    ///
+    /// Memory owned by the elements is not freed, use [free_all] if this is desired.
     fn clear(self: &mut BTreeSet<T>) {
         self._inner.clear();
     }
 
-    /// Returns an iterator over the elements, in ascending order. (Use
-    /// [iter::DoubleEndedIteratorExt::rev] for descending order.)
+    /// Returns an iterator over the elements, in ascending order. Use
+    /// [iter::DoubleEndedIteratorExt::rev] for descending order.
     ///
-    /// The set must not be modified while it is iterated over. See [retain] too.
+    /// Modifying the set invalidates the iterator. Use [retain] to remove elements while iterating.
     fn iter(self: &BTreeSet<T>) -> BTreeSetIterator<T> {
         BTreeSetIterator::<T> { _items: self._inner._items() }
     }
@@ -136,20 +140,20 @@ impl BTreeSet<T: Comparable<T>> {
     ///     println!("{}", p); // prints 3, 5 and 7
     /// }
     ///
-    /// assert_eq!(primes.range(..10).next_back(), Option::some(7)); // the last one below 10
-    /// assert_eq!(primes.range(10..).next(), Option::some(11)); // the first one from 10 on
+    /// assert_eq!(primes.range(..10).next_back(), Option::some(7)); // the highest prime below 10
+    /// assert_eq!(primes.range(10..).next(), Option::some(11)); // the lowest prime that is at least 10
     /// ```
     fn range<R: RangeOf<T>>(self: &BTreeSet<T>, range: R) -> BTreeSetIterator<T> {
         BTreeSetIterator::<T> { _items: self._inner._range(range) }
     }
 
-    /// Like [range], with pointers to the elements.
+    /// Like [range], but returns pointers to the elements.
     fn range_ref<R: RangeOf<T>>(self: &BTreeSet<T>, range: R) -> BTreeSetRefIterator<T> {
         BTreeSetRefIterator::<T> { _items: self._inner._range(range) }
     }
 
-    /// Returns an iterator over the elements that are in `self`, in `other`, or in both, in ascending
-    /// order. Of equal elements, only that of `self` is returned.
+    /// Returns an iterator over the elements that are in `self`, in `other`, or in both, in
+    /// ascending order. If both sets contain an equal element, the one from `self` is returned.
     ///
     /// Neither set may be modified while the iterator is used.
     ///
@@ -202,7 +206,8 @@ impl BTreeSet<T: Comparable<T>> {
         BTreeSetDifference::<T> { _items: self.iter_ref(), _other: other }
     }
 
-    /// Removes the elements not matching the given predicate, which is called in ascending order.
+    /// Removes the elements not matching the given predicate. The predicate is called in ascending
+    /// order of the elements.
     ///
     /// ## Example
     /// ```
@@ -229,7 +234,7 @@ impl BTreeSet<T: Comparable<T>> {
         self.intersection(other).next().is_none()
     }
 
-    /// Returns `true` if both sets have the same elements (which `==` and `assert_eq!` use).
+    /// Returns `true` if both sets contain the same elements. Implements the `==` operator.
     fn equals(self: &BTreeSet<T>, other: &BTreeSet<T>) -> bool {
         if self.len() != other.len() {
             return false;
@@ -268,7 +273,7 @@ impl BTreeSet<T: Comparable<T>> {
 }
 
 impl BTreeSet<T: mem::Borrowable<T, B>, B: Comparable<B>> {
-    /// Returns `true` if the set contains the value, given a borrowing of it.
+    /// Returns `true` if the set contains a value given in its borrowed form.
     ///
     /// ## Example
     /// ```
@@ -287,24 +292,25 @@ impl BTreeSet<T: mem::Borrowable<T, B>, B: Comparable<B>> {
         self._inner.contains_borrowed(key)
     }
 
-    /// Removes a value from the set by given borrowing of it, and returns it if it was there.
+    /// Removes a value given in its borrowed form. Returns the element stored in the set, or
+    /// `Option::none()` if the set does not contain the value.
     fn remove_borrowed(self: &mut BTreeSet<T>, key: B) -> Option<T> {
         Option::some(self._inner.remove_borrowed(key)?.0)
     }
 
-    /// Like [range], with a range of borrowings of elements.
+    /// Like [range], but the bounds are elements in their borrowed form.
     fn range_borrowed<R: RangeOf<B>>(self: &BTreeSet<T>, range: R) -> BTreeSetIterator<T> {
         BTreeSetIterator::<T> { _items: self._inner._range_borrowed::<T, (), B, R>(range) }
     }
 
-    /// Like [range_borrowed], with pointers to the elements.
+    /// Like [range_borrowed], but returns pointers to the elements.
     fn range_borrowed_ref<R: RangeOf<B>>(self: &BTreeSet<T>, range: R) -> BTreeSetRefIterator<T> {
         BTreeSetRefIterator::<T> { _items: self._inner._range_borrowed::<T, (), B, R>(range) }
     }
 }
 
 impl BTreeSet<T: Comparable<T>, I: Iterator<I, T>> {
-    /// Creates a set from an iterator, whose elements can be in any order.
+    /// Creates a set from an iterator of elements, which can be in any order.
     fn from_iter(iter: &mut I) -> BTreeSet<T> {
         let set = BTreeSet::new::<T>();
         set.extend(iter);
@@ -381,7 +387,7 @@ impl BTreeSetRefIterator<T> {
     mixin iter::DoubleEndedIteratorExt<BTreeSetRefIterator<T>, &T>;
 }
 
-/// Iterator over the elements in either of two sets, see [BTreeSet::union].
+/// Iterator over the union of two sets, see [BTreeSet::union].
 struct BTreeSetUnion<T: Comparable<T>> {
     _first: Items<T, ()>,
     _second: Items<T, ()>
@@ -411,7 +417,7 @@ impl BTreeSetUnion<T: Comparable<T>> {
     mixin iter::IteratorExt<BTreeSetUnion<T>, T>;
 }
 
-/// Iterator over the elements in both of two sets, see [BTreeSet::intersection].
+/// Iterator over the intersection of two sets, see [BTreeSet::intersection].
 struct BTreeSetIntersection<T: Comparable<T>> {
     _items: BTreeSetRefIterator<T>,
     _other: &BTreeSet<T>,
@@ -434,7 +440,7 @@ impl BTreeSetIntersection<T: Comparable<T>> {
     mixin iter::IteratorExt<BTreeSetIntersection<T>, T>;
 }
 
-/// Iterator over the elements in one set but not in another one, see [BTreeSet::difference].
+/// Iterator over the difference of two sets, see [BTreeSet::difference].
 struct BTreeSetDifference<T: Comparable<T>> {
     _items: BTreeSetRefIterator<T>,
     _other: &BTreeSet<T>
