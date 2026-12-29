@@ -57,6 +57,10 @@ If you have used `alumina-boot`:
 - Regular expressions find the leftmost match, and the longest of those that begin there; `^` and `$` can be anywhere in a pattern, `\d` and the like in `[...]`, and groups are those of the match. A number of patterns matched something else.
 - Regular expressions that would need a very large table are matched without one.
 - `precision(n)` formats floating point numbers with a number of digits.
+- `scientific()` formats them as `1.5e3`, `center` pads on both sides, `.hex().uppercase()` and `.hex().with_prefix()` write `FF` and `0xff`, and `.debug().pretty()` writes each field and element on its own line.
+- `parse_prefix` of numbers parses the one that a string begins with, and returns the rest: `f64::parse_prefix("1.5em")`. `f64::parse` accepts `infinity`, `+inf` and any mix of upper and lower case.
+- `zero_pad(n)` counts the sign: `(-5).zero_pad(4)` is `-005`. It was `-0005`.
+- `debug()` prints text that is not ASCII as it is. Only bytes that are not valid UTF-8, and control characters, are escaped.
 - `debug()` prints collections as lists and maps, and structures that contain themselves.
 - `write!` and `writeln!` to a file or a socket return an `io::Result`, with the error of the stream. It used to be a `fmt::Result`: where that is needed, use `.map_err(std::fmt::Error::from::<std::io::Error>)`.
 - Enums as keys of a `HashMap`, with `DefaultEquatable`, are found. They used to be compared by their addresses.
@@ -65,6 +69,8 @@ If you have used `alumina-boot`:
 - `TcpListener::bind` can use an address again right after a program that did has ended; `File::set_len`, `Socket::bind` and `Socket::listen`; integers are parsed with a `+` too, and a sign alone is an error; characters of several bytes are right when a string is read from its end.
 - Inserting past the end of a `Vector` panics in debug mode.
 - In debug mode, panics print the functions that were called, with their names and without any library, and so do uses of null and other invalid pointers and stack overflows, in all threads, which used to end the program without a word. (`--cfg no_backtrace` turns this off.)
+- Panics with an empty string in their message print all of it: `panic!("[{}]", "")` panicked again after the `[`.
+- Formatting an empty string into a buffer that is exactly full is not a panic in debug mode: `format_in!(&buf, "hello{}", "")` with 5 bytes.
 - `Command` finds programs by their name in `PATH`.
 - Values with an `#[align]` of more than 16 bytes are aligned on the heap too.
 - The bindings in `libc` are those of the newest version of Rust's `libc` crate, and structs that are packed in C are packed: `epoll_event` on x86_64, and `kevent_t` and others on macOS, had the wrong size.

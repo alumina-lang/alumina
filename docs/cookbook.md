@@ -99,22 +99,34 @@ println!("{}", u8::parse("300").is_none()); // true
 println!("{}", u16::parse("http").unwrap_or(80)); // 80
 ```
 
+`parse` needs the whole string to be a number. `parse_prefix` takes the one that it begins with, and returns the rest too:
+
+```rust
+let (size, unit) = f64::parse_prefix("1.5em").unwrap();
+println!("{} {}", size, unit); // 1.5 em
+```
+
 ## Align, pad and format numbers
 
 Each `{}` is replaced with the next value (`{0}` with the first one). How a value is written is decided by a function on it, from [`std::fmt`](https://docs.alumina-lang.net/std/fmt):
 
 ```rust
-use std::fmt::{debug, hex, pad_end, pad_with, precision, repeat, zero_pad};
+use std::fmt::{center, debug, hex, pad_end, pad_with, precision, repeat, scientific, zero_pad};
 
 println!("[{}]", 42.pad_with(6, ' ')); // [    42]
 println!("[{}]", "tea".pad_end(6, ' ')); // [tea   ]
+println!("[{}]", "tea".center(7, ' ')); // [  tea  ]
 println!("[{}]", 42.zero_pad(6)); // [000042]
 println!("[{}]", 255.hex()); // [ff]
+println!("[{}]", 255.hex().uppercase().with_prefix()); // [0xFF]
 println!("[{}]", 3.14159.precision(2)); // [3.14]
+println!("[{}]", 1234.5.scientific()); // [1.2345e3]
 println!("[{}]", "-".repeat(10)); // [----------]
 println!("{}", (1, "a").debug()); // (1, "a")
 println!("{{{}}}", 1); // {1}
 ```
+
+The lengths are in bytes, so text with other characters than ASCII is not aligned this way. `.debug().pretty()` writes each field and element on its own line.
 
 # Input and output
 

@@ -509,51 +509,44 @@ impl Decimal {
     }
 }
 
-/// Parse a decimal string as a correctly-rounded `f64`. Returns `none` for
-/// malformed input (callers handle `inf`/`nan` separately).
-fn parse_f64(s: &[u8]) -> Option<f64> {
+/// The correctly-rounded `f64` for the decimal number that a string begins with, and the rest of
+/// the string. Returns `none` if there is none (callers handle `inf`/`nan` separately).
+fn parse_f64(s: &[u8]) -> Option<(f64, &[u8])> {
     let number = Number::scan(s)?;
-    if number.len != s.len() {
-        return Option::none();
-    }
-    Option::some(f64::from_bits(number.to_bits(&F64_INFO)))
+    Option::some((f64::from_bits(number.to_bits(&F64_INFO)), s[number.len..]))
 }
 
-/// Parse a decimal string as a correctly-rounded `f32`. Returns `none` for
-/// malformed input (callers handle `inf`/`nan` separately).
-fn parse_f32(s: &[u8]) -> Option<f32> {
+/// The same for `f32`.
+fn parse_f32(s: &[u8]) -> Option<(f32, &[u8])> {
     let number = Number::scan(s)?;
-    if number.len != s.len() {
-        return Option::none();
-    }
-    Option::some(f32::from_bits(number.to_bits(&F32_INFO) as u32))
+    Option::some((f32::from_bits(number.to_bits(&F32_INFO) as u32), s[number.len..]))
 }
 
 #[cfg(all(test, test_std))]
 #[docs(hide)]
 mod tests {
     macro check_bits($s, $expected) {
-        assert_eq!(parse_f64($s).unwrap().to_bits(), ($expected).to_bits());
+        assert_eq!(string::parse_float::<f64>($s).unwrap().to_bits(), ($expected).to_bits());
     }
 
     #[test]
     fn parse_basic() {
-        assert_eq!(parse_f64("0.0").unwrap(), 0.0);
-        assert_eq!(parse_f64("1.0").unwrap(), 1.0);
-        assert_eq!(parse_f64("1.5").unwrap(), 1.5);
-        assert_eq!(parse_f64("-2.25").unwrap(), -2.25);
-        assert_eq!(parse_f64("100").unwrap(), 100.0);
-        assert_eq!(parse_f64("0.5").unwrap(), 0.5);
-        assert_eq!(parse_f64(".5").unwrap(), 0.5);
-        assert_eq!(parse_f64("3.14159").unwrap(), 3.14159);
+        assert_eq!(string::parse_float::<f64>("0.0").unwrap(), 0.0);
+        assert_eq!(string::parse_float::<f64>("1.0").unwrap(), 1.0);
+        assert_eq!(string::parse_float::<f64>("1.5").unwrap(), 1.5);
+        assert_eq!(string::parse_float::<f64>("-2.25").unwrap(), -2.25);
+        assert_eq!(string::parse_float::<f64>("100").unwrap(), 100.0);
+        assert_eq!(string::parse_float::<f64>("0.5").unwrap(), 0.5);
+        assert_eq!(string::parse_float::<f64>(".5").unwrap(), 0.5);
+        assert_eq!(string::parse_float::<f64>("3.14159").unwrap(), 3.14159);
     }
 
     #[test]
     fn parse_exponents() {
-        assert_eq!(parse_f64("1.0e10").unwrap(), 1.0e10);
-        assert_eq!(parse_f64("1.5e-10").unwrap(), 1.5e-10);
-        assert_eq!(parse_f64("1.0E3").unwrap(), 1000.0);
-        assert_eq!(parse_f64("2.5e+2").unwrap(), 250.0);
+        assert_eq!(string::parse_float::<f64>("1.0e10").unwrap(), 1.0e10);
+        assert_eq!(string::parse_float::<f64>("1.5e-10").unwrap(), 1.5e-10);
+        assert_eq!(string::parse_float::<f64>("1.0E3").unwrap(), 1000.0);
+        assert_eq!(string::parse_float::<f64>("2.5e+2").unwrap(), 250.0);
     }
 
     #[test]
@@ -572,7 +565,7 @@ mod tests {
             s.extend_from_slice(digits);
         }
         s.extend_from_slice(end);
-        assert_eq!(parse_f64(s[..]).unwrap().to_bits(), expected);
+        assert_eq!(string::parse_float::<f64>(s[..]).unwrap().to_bits(), expected);
     }
 
     #[test]
@@ -593,59 +586,59 @@ mod tests {
     #[test]
     fn parse_round_to_even() {
         // Exactly halfway between two numbers, with the even one below and above
-        assert_eq!(parse_f64("9007199254740993").unwrap().to_bits(), 0x4340000000000000u64);
-        assert_eq!(parse_f64("9007199254740995").unwrap().to_bits(), 0x4340000000000002u64);
-        assert_eq!(parse_f32("16777217").unwrap().to_bits(), 0x4b800000u32);
-        assert_eq!(parse_f32("16777219").unwrap().to_bits(), 0x4b800002u32);
+        assert_eq!(string::parse_float::<f64>("9007199254740993").unwrap().to_bits(), 0x4340000000000000u64);
+        assert_eq!(string::parse_float::<f64>("9007199254740995").unwrap().to_bits(), 0x4340000000000002u64);
+        assert_eq!(string::parse_float::<f32>("16777217").unwrap().to_bits(), 0x4b800000u32);
+        assert_eq!(string::parse_float::<f32>("16777219").unwrap().to_bits(), 0x4b800002u32);
         // With the smallest and the largest power of ten where that can be
-        assert_eq!(parse_f64("8064092289315595625e-4").unwrap().to_bits(), 0x4306eb663d128f3cu64);
-        assert_eq!(parse_f64("2882303761517.11744e28").unwrap().to_bits(), 0x48552d02c7e14af6u64);
-        assert_eq!(parse_f32("397036769.28e2").unwrap().to_bits(), 0x5113e860u32);
+        assert_eq!(string::parse_float::<f64>("8064092289315595625e-4").unwrap().to_bits(), 0x4306eb663d128f3cu64);
+        assert_eq!(string::parse_float::<f64>("2882303761517.11744e28").unwrap().to_bits(), 0x48552d02c7e14af6u64);
+        assert_eq!(string::parse_float::<f32>("397036769.28e2").unwrap().to_bits(), 0x5113e860u32);
         // Smallest subnormal and zero boundaries.
-        assert_eq!(parse_f64("5e-324").unwrap(), 5.0e-324);
-        assert_eq!(parse_f64("0.0").unwrap().to_bits(), 0u64);
-        assert_eq!(parse_f64("-0.0").unwrap().to_bits(), 0x8000000000000000u64);
+        assert_eq!(string::parse_float::<f64>("5e-324").unwrap(), 5.0e-324);
+        assert_eq!(string::parse_float::<f64>("0.0").unwrap().to_bits(), 0u64);
+        assert_eq!(string::parse_float::<f64>("-0.0").unwrap().to_bits(), 0x8000000000000000u64);
     }
 
     #[test]
     fn parse_overflow_underflow() {
-        assert!(parse_f64("1e400").unwrap() == f64::infinity());
-        assert!(parse_f64("-1e400").unwrap() == f64::neg_infinity());
-        assert_eq!(parse_f64("1e-400").unwrap(), 0.0);
+        assert!(string::parse_float::<f64>("1e400").unwrap() == f64::infinity());
+        assert!(string::parse_float::<f64>("-1e400").unwrap() == f64::neg_infinity());
+        assert_eq!(string::parse_float::<f64>("1e-400").unwrap(), 0.0);
     }
 
     #[test]
     fn parse_limits() {
-        assert_eq!(parse_f64("1.7976931348623157e308").unwrap(), f64::max_value());
-        assert_eq!(parse_f64("1.7976931348623159e308").unwrap(), f64::infinity());
+        assert_eq!(string::parse_float::<f64>("1.7976931348623157e308").unwrap(), f64::max_value());
+        assert_eq!(string::parse_float::<f64>("1.7976931348623159e308").unwrap(), f64::infinity());
         // The mantissa gets longer when it is rounded.
-        assert_eq!(parse_f64("0.99999999999999999").unwrap(), 1.0);
+        assert_eq!(string::parse_float::<f64>("0.99999999999999999").unwrap(), 1.0);
         // Around half of the smallest number
-        assert_eq!(parse_f64("2.4703282292062327e-324").unwrap().to_bits(), 0u64);
-        assert_eq!(parse_f64("2.4703282292062328e-324").unwrap().to_bits(), 1u64);
+        assert_eq!(string::parse_float::<f64>("2.4703282292062327e-324").unwrap().to_bits(), 0u64);
+        assert_eq!(string::parse_float::<f64>("2.4703282292062328e-324").unwrap().to_bits(), 1u64);
         // The largest subnormal numbers, and the smallest normal one
-        assert_eq!(parse_f64("2.2250738585072008e-308").unwrap().to_bits(), 0x000fffffffffffffu64);
-        assert_eq!(parse_f64("2.2250738585072012e-308").unwrap().to_bits(), 0x0010000000000000u64);
-        assert_eq!(parse_f64("2.2250738585072014e-308").unwrap().to_bits(), 0x0010000000000000u64);
+        assert_eq!(string::parse_float::<f64>("2.2250738585072008e-308").unwrap().to_bits(), 0x000fffffffffffffu64);
+        assert_eq!(string::parse_float::<f64>("2.2250738585072012e-308").unwrap().to_bits(), 0x0010000000000000u64);
+        assert_eq!(string::parse_float::<f64>("2.2250738585072014e-308").unwrap().to_bits(), 0x0010000000000000u64);
         // Exponents do not overflow.
-        assert_eq!(parse_f64("1e99999999999").unwrap(), f64::infinity());
-        assert_eq!(parse_f64("1e-99999999999").unwrap().to_bits(), 0u64);
-        assert_eq!(parse_f64("0e99999999999").unwrap().to_bits(), 0u64);
+        assert_eq!(string::parse_float::<f64>("1e99999999999").unwrap(), f64::infinity());
+        assert_eq!(string::parse_float::<f64>("1e-99999999999").unwrap().to_bits(), 0u64);
+        assert_eq!(string::parse_float::<f64>("0e99999999999").unwrap().to_bits(), 0u64);
 
-        assert_eq!(parse_f32("1e-45").unwrap().to_bits(), 1u32);
-        assert_eq!(parse_f32("1.17549430e-38").unwrap(), f32::min_positive());
-        assert_eq!(parse_f32("3.4028235e+38").unwrap(), f32::max_value());
-        assert_eq!(parse_f32("3.4028236e+38").unwrap(), f32::infinity());
-        assert_eq!(parse_f32("0.999999999").unwrap(), 1.0f32);
-        assert_eq!(parse_f32("26843549.5").unwrap(), 26843550.0f32);
-        assert_eq!(parse_f32("50000002.5").unwrap(), 50000004.0f32);
+        assert_eq!(string::parse_float::<f32>("1e-45").unwrap().to_bits(), 1u32);
+        assert_eq!(string::parse_float::<f32>("1.17549430e-38").unwrap(), f32::min_positive());
+        assert_eq!(string::parse_float::<f32>("3.4028235e+38").unwrap(), f32::max_value());
+        assert_eq!(string::parse_float::<f32>("3.4028236e+38").unwrap(), f32::infinity());
+        assert_eq!(string::parse_float::<f32>("0.999999999").unwrap(), 1.0f32);
+        assert_eq!(string::parse_float::<f32>("26843549.5").unwrap(), 26843550.0f32);
+        assert_eq!(string::parse_float::<f32>("50000002.5").unwrap(), 50000004.0f32);
     }
 
     #[test]
     fn parse_second_half_of_power() {
         // The first 64 bits of the power are not enough for these, and there is a carry.
-        assert_eq!(parse_f64("151212577922888878e-333").unwrap().to_bits(), 0x1d301c7u64);
-        assert_eq!(parse_f64("453637733768666634e-333").unwrap().to_bits(), 0x5790554u64);
+        assert_eq!(string::parse_float::<f64>("151212577922888878e-333").unwrap().to_bits(), 0x1d301c7u64);
+        assert_eq!(string::parse_float::<f64>("453637733768666634e-333").unwrap().to_bits(), 0x5790554u64);
     }
 
     #[test]
@@ -678,30 +671,30 @@ mod tests {
 
     #[test]
     fn parse_in_constant() {
-        const SHORT: Option<f64> = parse_f64("-1.25e-2");
-        const LONG: Option<f64> = parse_f64("0.1000000000000000055511151231257827021181583404541015625");
+        const SHORT: Option<f64> = string::parse_float::<f64>("-1.25e-2");
+        const LONG: Option<f64> = string::parse_float::<f64>("0.1000000000000000055511151231257827021181583404541015625");
         assert_eq!(SHORT.unwrap(), -0.0125);
         assert_eq!(LONG.unwrap(), 0.1);
     }
 
     #[test]
     fn parse_malformed() {
-        assert!(parse_f64("").is_none());
-        assert!(parse_f64("abc").is_none());
-        assert!(parse_f64("1.2.3").is_none());
-        assert!(parse_f64("1.0e").is_none());
-        assert!(parse_f64("1.0x").is_none());
+        assert!(string::parse_float::<f64>("").is_none());
+        assert!(string::parse_float::<f64>("abc").is_none());
+        assert!(string::parse_float::<f64>("1.2.3").is_none());
+        assert!(string::parse_float::<f64>("1.0e").is_none());
+        assert!(string::parse_float::<f64>("1.0x").is_none());
     }
 
     #[test]
     fn parse_f32_basic() {
         // Hardcoded correctly-rounded bit patterns (verified by exact rational
         // arithmetic), so the test does not depend on the host's literal parser.
-        assert_eq!(parse_f32("1.5").unwrap().to_bits(), 1069547520u32);  // 1.5 (exact)
-        assert_eq!(parse_f32("0.1").unwrap().to_bits(), 1036831949u32);  // round-nearest 0.1
+        assert_eq!(string::parse_float::<f32>("1.5").unwrap().to_bits(), 1069547520u32);  // 1.5 (exact)
+        assert_eq!(string::parse_float::<f32>("0.1").unwrap().to_bits(), 1036831949u32);  // round-nearest 0.1
         // 7.038531e-26 is the canonical double-rounding case: parsing as f64 then
         // rounding to f32 (and some libc strtof) gives 363742206, but the
         // correctly-rounded f32 — straight from the decimal — is 363742205.
-        assert_eq!(parse_f32("7.038531e-26").unwrap().to_bits(), 363742205u32);
+        assert_eq!(string::parse_float::<f32>("7.038531e-26").unwrap().to_bits(), 363742205u32);
     }
 }
