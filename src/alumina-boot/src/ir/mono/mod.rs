@@ -4076,6 +4076,12 @@ impl<'ast, 'ir> Mono<'_, 'ast, 'ir> {
         let lhs = self.lower_expr(inner, None)?;
         let rhs = self.lower_expr(rhs, Some(lhs.ty))?;
 
+        // A place of type `!` counts as diverging, but naming it does not. The right-hand side must still
+        // be evaluated.
+        if rhs.diverges() && lhs.pure() {
+            return Ok(self.exprs.diverges([rhs], ast_span));
+        }
+
         if lhs.diverges() || rhs.diverges() {
             return Ok(self.exprs.diverges([lhs, rhs], ast_span));
         }
