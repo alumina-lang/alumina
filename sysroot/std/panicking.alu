@@ -90,6 +90,10 @@ impl PanicInfo {
 /// takes forever. If several threads panic, only the first one calls the hook and prints its message. If the
 /// hook panics too, both messages are printed.
 ///
+/// If another thread panics, uses an invalid address or returns from `main` meanwhile, it waits for the hook,
+/// but not forever, as the hook may be waiting for that thread: after ten seconds, the message is printed
+/// and the process ends.
+///
 /// It is not called for panics that are caught with [catch_panic], nor when the process ends in another
 /// way, e.g. because of an invalid memory access or a stack overflow.
 ///
@@ -370,6 +374,8 @@ mod internal {
         None,
         /// Its message is formatted, for whoever catches it.
         Catching,
+        /// Its message is formatted, for the hook.
+        Preparing,
         /// The hook runs (see [set_hook]).
         Hook,
         /// Its message is printed.
@@ -421,15 +427,72 @@ mod internal {
         #[thread_local] static IS_ENDING_HERE: bool;
     }
 
+    /// How long the other threads wait for that, in milliseconds.
+    static PATIENCE: i64 = 10000;
+
+    /// The address of what the hook was called with, until its message is printed (or 0).
+    static UNPRINTED: Atomic<usize>;
+
     /// To be called before anything is printed about why the process ends. Returns only in the first
     /// thread that calls it: the others wait for the end.
     fn end_alone() {
         #[cfg(threading)]
         if !IS_ENDING_HERE {
-            while IS_ENDING.exchange(true, Ordering::AcqRel) {
-                thread::sleep(time::Duration::from_secs(1));
+            if IS_ENDING.exchange(true, Ordering::AcqRel) {
+                wait_for_end();
             }
             IS_ENDING_HERE = true;
+        }
+    }
+
+    /// To be called before the process ends for another reason. Does not return if a thread is saying why
+    /// it ends.
+    fn let_end() {
+        #[cfg(threading)]
+        if IS_ENDING.load(Ordering::Acquire) && !IS_ENDING_HERE {
+            wait_for_end();
+        }
+    }
+
+    /// Waits until the thread that says why the process ends has ended it. If that takes too long, this does
+    /// it: the hook may be waiting for something that this thread has.
+    ///
+    /// (It is also called in signal handlers.)
+    #[cfg(threading)]
+    #[cold]
+    fn wait_for_end() -> ! {
+        let start = time::Instant::now();
+        while start.elapsed() < time::Duration::from_millis(PATIENCE) {
+            // (A signal can end it early.)
+            thread::sleep(time::Duration::from_millis(10));
+        }
+        if !print_unprinted() {
+            // (It is being printed, by the thread itself or by another one that has waited.)
+            thread::sleep(time::Duration::from_secs(1));
+        }
+        libc::abort();
+    }
+
+    /// Prints the message of the panic that the hook was called for, if nobody did yet.
+    fn print_unprinted() -> bool {
+        let info = UNPRINTED.exchange(0, Ordering::AcqRel) as &PanicInfo;
+        if info == null {
+            return false;
+        }
+        let _ = fmt::writeln!(&PanicFormatter::new(), "{}", *info);
+        true
+    }
+
+    fn call_hook(hook: fn(&PanicInfo), info: &PanicInfo) {
+        STATE.stage = Stage::Hook;
+        UNPRINTED.store(info as usize, Ordering::Release);
+        hook(info);
+
+        #[allow(pure_statement)]
+        if UNPRINTED.exchange(0, Ordering::AcqRel) == 0 {
+            // Another thread has waited for too long, and prints it.
+            #[cfg(threading)]
+            wait_for_end();
         }
     }
 
@@ -439,6 +502,7 @@ mod internal {
     /// parent process too.
     fn init_forked() {
         STATE.catcher = Option::none();
+        UNPRINTED.store(0, Ordering::Release);
         #[cfg(threading)]
         IS_ENDING.store(false, Ordering::Release);
     }
@@ -613,9 +677,9 @@ mod internal {
 
                 let hook = as_hook(HOOK.load(Ordering::Acquire));
                 if hook.is_some() {
-                    STATE.stage = Stage::Hook;
+                    STATE.stage = Stage::Preparing;
                     let info = panic.info();
-                    (hook.unwrap())(&info);
+                    call_hook(hook.unwrap(), &info);
                 }
 
                 STATE.stage = Stage::Printing;
@@ -634,9 +698,18 @@ mod internal {
                 let (arg, callback) = STATE.catcher.unwrap();
                 callback(arg, &info);
             }
+            Stage::Preparing => {
+                let info = first.info_with_message("(another panic while formatting the message)");
+                let hook = as_hook(HOOK.load(Ordering::Acquire));
+                if hook.is_some() {
+                    call_hook(hook.unwrap(), &info);
+                }
+                STATE.stage = Stage::Printing;
+                print_and_abort("panic", first);
+            }
             Stage::Hook => {
                 STATE.stage = Stage::Printing;
-                let _ = print_panic_message("panic", first, false);
+                print_unprinted();
                 print_and_abort("panic in the panic hook", second);
             }
             Stage::Printing => {
@@ -841,5 +914,15 @@ mod tests {
         let line = lines.next().unwrap();
         assert!(string::starts_with(line, "panic in the panic hook at "));
         assert!(string::ends_with(line, ": b"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn test_hook_if_message_panics() {
+        set_hook(|info: &PanicInfo| { eprintln!("hook: {}", info.message()); });
+        let output = last_words(|| { panic!("{}", Unprintable {}); });
+        defer output.free();
+        assert!(string::starts_with(output[..], "hook: (another panic while formatting the message)\n"));
+        assert!(string::contains(output[..], "panic while printing the message of a panic, at "));
     }
 }
