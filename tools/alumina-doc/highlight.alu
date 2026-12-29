@@ -1,0 +1,232 @@
+//! Syntax highlighting
+//!
+//! Examples in the documentation are often not whole programs, and what is in `` `...` `` can be any
+//! part of one. This goes by what the tokens look like, without a parser.
+
+use alumina_doc::html::{escaped, w};
+use std::string::{
+    StringBuf, contains, is_alphabetic, is_alphanumeric, is_digit, is_whitespace, starts_with, trim_start
+};
+
+/// Write Alumina code as HTML.
+fn write_code(out: &mut StringBuf, code: &[u8]) {
+    let highlighter = Highlighter { out: out, code: code, at: 0, before: "" };
+    while highlighter.at < code.len() {
+        highlighter.next();
+    }
+}
+
+struct Highlighter {
+    out: &mut StringBuf,
+    code: &[u8],
+    at: usize,
+    /// The word before (`fn` in `fn name`), if there is only space in between.
+    before: &[u8],
+}
+
+impl Highlighter {
+    /// Write the code up to `end`, as a token if there is a `class` for it.
+    fn write(self: &mut Highlighter, class: &[u8], end: usize) {
+        let text = escaped(self.code[self.at..end]);
+        if class.is_empty() {
+            w!(self.out, "{}", text);
+        } else {
+            w!(self.out, "<span class=\"token {}\">{}</span>", class, text);
+        }
+        self.at = end;
+    }
+
+    fn next(self: &mut Highlighter) {
+        let rest = self.code[self.at..];
+        let c = rest[0];
+        if c.is_whitespace() {
+            self.write("", self.at + 1);
+            return;
+        }
+        if is_word_char(c) && !c.is_digit() {
+            self.word();
+            return;
+        }
+        self.before = "";
+        if rest.starts_with("//") {
+            self.write("comment", self.at + rest.find_char('\n').unwrap_or(rest.len()));
+        } else if rest.starts_with("/*") {
+            self.write("comment", self.at + rest.find("*/").map(|end: usize| -> usize { end + 2 }).unwrap_or(rest.len()));
+        } else if c == '"' {
+            self.write("string", self.at + string_len(rest));
+        } else if c == '\'' && char_len(rest) > 0 {
+            self.write("char", self.at + char_len(rest));
+        } else if c.is_digit() {
+            self.write("number", self.at + number_len(rest));
+        } else if rest.starts_with("#[") || rest.starts_with("#![") {
+            self.attribute();
+        } else if c == '$' {
+            // (A parameter of a macro, whatever its name is.)
+            self.write("", self.at + 1 + word_len(rest[1..]));
+        } else {
+            self.write("", self.at + 1);
+        }
+    }
+
+    use std::string::{find, find_char};
+
+    /// In attributes, only the strings.
+    fn attribute(self: &mut Highlighter) {
+        let depth = 0;
+        while self.at < self.code.len() {
+            let c = self.code[self.at];
+            if c == '"' {
+                self.write("string", self.at + string_len(self.code[self.at..]));
+                continue;
+            }
+            self.write("", self.at + 1);
+            if c == '[' {
+                depth += 1;
+            } else if c == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn word(self: &mut Highlighter) {
+        let end = self.at + word_len(self.code[self.at..]);
+        let word = self.code[self.at..end];
+        let class = self.class_of(word, self.code[end..]);
+        self.before = word;
+        self.write(class, end);
+    }
+
+    fn class_of(self: &Highlighter, word: &[u8], after: &[u8]) -> &[u8] {
+        switch self.before {
+            "fn" => return "function",
+            "struct", "enum", "union", "protocol", "type" => return "class-name",
+            "mod" => return "namespace",
+            _ => {}
+        }
+        switch word {
+            "Self", "const", "dyn", "enum", "extern", "fn", "Fn", "impl", "let", "macro", "mod", "mut", "self",
+            "static", "struct", "mixin", "protocol", "try", "type", "union", "use", "typeof", "as", "is",
+            "null", "void", "bool", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "usize",
+            "i8", "i16", "i32", "i64", "i128", "isize" => return "keyword",
+            "break", "continue", "else", "for", "if", "in", "defer", "loop", "switch", "return", "yield",
+            "when", "while" => return "control-keyword",
+            "true", "false" => return "boolean",
+            _ => {}
+        }
+        if after.starts_with("!") && !after.starts_with("!=") {
+            return "macro";
+        }
+        let is_lower = word[0] >= 'a' && word[0] <= 'z' || word[0] == '_';
+        let next = after.trim_start();
+        if next.starts_with("::") {
+            // (`name::<T>` is a function with arguments for its generic parameters.)
+            let is_generic = next[2..].trim_start().starts_with("<");
+            return if !is_lower { "class-name" } else if is_generic { "function" } else { "namespace" };
+        }
+        if is_lower {
+            return if next.starts_with("(") { "function" } else { "" };
+        }
+        // (Constants are plain.)
+        let is_constant = word.len() > 1 && word.iter().all(|c: u8| -> bool { !(c >= 'a' && c <= 'z') });
+        if is_constant { "" } else { "class-name" }
+    }
+}
+
+fn is_word_char(c: u8) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_len(code: &[u8]) -> usize {
+    code.iter().find_index(|c: u8| -> bool { !is_word_char(c) }).unwrap_or(code.len())
+}
+
+/// The length of the string that `code` starts with
+fn string_len(code: &[u8]) -> usize {
+    let i = 1usize;
+    while i < code.len() {
+        switch code[i] {
+            '"' => return i + 1,
+            '\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    code.len()
+}
+
+/// The length of the character that `code` starts with, or 0 if it is only a quote
+fn char_len(code: &[u8]) -> usize {
+    let i = 1usize;
+    if code.len() > 2 && code[1] == '\\' {
+        i = 3;
+        while i < code.len() && i < 6 && code[i] != '\'' {
+            i += 1;
+        }
+    } else {
+        i = 2;
+    }
+    if i < code.len() && code[i] == '\'' && code[1] != '\'' { i + 1 } else { 0 }
+}
+
+/// The length of the number that `code` starts with (`0..n` starts with `0`, and `1.max(2)` with 1)
+fn number_len(code: &[u8]) -> usize {
+    let i = 0usize;
+    let is_decimal = !code.starts_with("0x") && !code.starts_with("0b") && !code.starts_with("0o");
+    while i < code.len() {
+        let c = code[i];
+        let is_part = is_word_char(c)
+            || c == '.' && i + 1 < code.len() && code[i + 1].is_digit()
+            || (c == '-' || c == '+') && is_decimal && (code[i - 1] == 'e' || code[i - 1] == 'E');
+        if !is_part {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::replace;
+
+    /// The code with `[class text]` for each token.
+    fn check(code: &[u8], expected: &[u8]) {
+        let out = StringBuf::new();
+        defer out.free();
+        write_code(&out, code);
+        let opened = out[..].replace("<span class=\"token ", "[");
+        defer opened.free();
+        let named = opened[..].replace("\">", " ");
+        defer named.free();
+        let closed = named[..].replace("</span>", "]");
+        defer closed.free();
+        assert_eq!(closed[..], expected);
+    }
+
+    #[test]
+    fn test_words() {
+        check("fn main() {}", "[keyword fn] [function main]() {}");
+        check("let v: Vector<i32> = Vector::new();",
+            "[keyword let] v: [class-name Vector]&lt;[keyword i32]&gt; = [class-name Vector]::[function new]();");
+        check("use std::mem;", "[keyword use] [namespace std]::mem;");
+        check("size_of::<u8>()", "[function size_of]::&lt;[keyword u8]&gt;()");
+        check("println!(MAX != a)", "[macro println]!(MAX != a)");
+        check("if true { return; }", "[control-keyword if] [boolean true] { [control-keyword return]; }");
+        check("macro m($type) { $type }", "[keyword macro] [function m]($type) { $type }");
+    }
+
+    #[test]
+    fn test_literals() {
+        check("0..10", "[number 0]..[number 10]");
+        check("1.0e-3f32 - 1", "[number 1.0e-3f32] - [number 1]");
+        check("0xfe-1", "[number 0xfe]-[number 1]");
+        check("1.max(2)", "[number 1].[function max]([number 2])");
+        check("'a' '\\n' '\\x1f' '\\''", "[char 'a'] [char '\\n'] [char '\\x1f'] [char '\\'']");
+        check("\"a\\\"//\" // b\nc", "[string &quot;a\\&quot;//&quot;] [comment // b]\nc");
+        check("a /* b */ c", "a [comment /* b */] c");
+        check("\"open", "[string &quot;open]");
+        check("#[cfg(a = \"b\")] fn f()", "#[cfg(a = [string &quot;b&quot;])] [keyword fn] [function f]()");
+    }
+}

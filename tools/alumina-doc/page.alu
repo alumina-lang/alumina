@@ -1,0 +1,328 @@
+//! Writing a page: that of a module, type, protocol or macro
+
+use alumina_doc::content::ContentWriter;
+use alumina_doc::doctest::Doctests;
+use alumina_doc::html::{escaped, w};
+use alumina_doc::item::{ImplBlock, Item, ItemKind, path_name};
+use alumina_doc::links::{Links, write_anchor, write_url_at};
+use alumina_doc::signature::{write_impl_signature, write_signature};
+use alumina_doc::site::{Entry, Page, Site};
+use aluminac::diagnostics::CodeDiagnostic;
+use std::collections::{HashSet, Vector};
+use std::string::{StringBuf, contains};
+
+/// The condition of an item is shown if it is not longer than this.
+const MAX_CONDITION_LEN: usize = 40;
+
+const FONTS: &[u8] = "https://fonts.googleapis.com/css2?family=Fira+Sans:wght@400;500&amp;family=Source+Code+Pro:wght@400;600&amp;family=Source+Serif+4:opsz,wght@8..60,400;8..60,700&amp;display=swap";
+
+const HEAD: &[u8] = std::concat!(
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+    "<link rel=\"stylesheet\" href=\"/static/styles.css\">\n",
+    "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/static/apple-touch-icon.png\">\n",
+    "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/static/favicon-32x32.png\">\n",
+    "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"/static/favicon-16x16.png\">\n",
+    "<link rel=\"manifest\" href=\"/static/manifest.json\">\n",
+    "<link rel=\"mask-icon\" href=\"/static/safari-pinned-tab.svg\" color=\"#5bbad5\">\n",
+    "<link rel=\"shortcut icon\" href=\"/static/favicon.ico\">\n",
+    "<meta name=\"msapplication-TileColor\" content=\"#da532c\">\n",
+    "<meta name=\"msapplication-config\" content=\"/static/browserconfig.xml\">\n",
+    "<script src=\"/static/site.js\"></script>\n",
+    "<script src=\"/search_index.js\" async></script>\n",
+    "<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n",
+    "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>\n",
+);
+
+const SEARCH: &[u8] = std::concat!(
+    "<div id=\"search-container\">\n",
+    "<a class=\"mobile-only\" href=\"/\"><img width=\"40\" height=\"40\" class=\"logo\" src=\"/static/logo.svg\" alt=\"Alumina Docs\"></a>\n",
+    "<input id=\"search-input\" class=\"search-input\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"Search the documentation...\" type=\"search\">\n",
+    "</div>\n",
+    "<div id=\"search-results\"></div>\n",
+);
+
+struct PageWriter {
+    out: &mut StringBuf,
+    site: &mut Site,
+    links: &mut Links,
+    page: &Page,
+}
+
+impl PageWriter {
+    fn write(self: &mut PageWriter) {
+        self.out.extend_from_slice("<!DOCTYPE html>\n<html lang=\"en\">\n");
+        self.head();
+        self.out.extend_from_slice("<body>\n");
+        self.sidebar();
+        self.out.extend_from_slice("<div class=\"main-container\">\n");
+        self.out.extend_from_slice(SEARCH);
+        self.main();
+        self.out.extend_from_slice("</div>\n</body>\n</html>\n");
+    }
+
+    fn head(self: &mut PageWriter) {
+        let entry = &self.page.entry;
+        self.out.extend_from_slice("<head>\n<meta charset=\"utf-8\">\n");
+        if entry.path.is_empty() {
+            self.out.extend_from_slice("<title>Alumina Docs</title>\n");
+        } else {
+            w!(self.out, "<title>{} - Alumina Docs</title>\n", path_name(self.site.arena(), entry.path));
+        }
+        let summary = self.site.summary(entry.item);
+        defer summary.free();
+        w!(self.out, "<meta name=\"description\" content=\"{}\">\n", escaped(if summary.is_empty() {
+            "Documentation for the Alumina standard library" as &[u8]
+        } else {
+            summary[..]
+        }));
+        if self.site.options.base_url.is_some() {
+            w!(self.out, "<link rel=\"canonical\" href=\"{}", escaped(self.site.options.base_url.unwrap()));
+            self.links.write_url(self.out, entry.item);
+            self.out.extend_from_slice("\">\n");
+        }
+        self.out.extend_from_slice(HEAD);
+        w!(self.out, "<link href=\"{}\" rel=\"stylesheet\">\n</head>\n", FONTS);
+    }
+
+    /// The path of a page, each part of it a link
+    fn breadcrumbs(self: &mut PageWriter, page: &Page) {
+        if page.parent.is_some() && page.parent.unwrap().parent.is_some() {
+            self.breadcrumbs(page.parent.unwrap());
+            self.out.extend_from_slice("::");
+        }
+        self.out.extend_from_slice("<a class=\"breadcrumbs\" href=\"");
+        write_url_at(self.out, page.entry.item, page.entry.path);
+        w!(self.out, "\">{}</a>", page.entry.path[page.entry.path.len() - 1]);
+    }
+
+    /// What there is in the item, or next to it if it is only one of many
+    fn sidebar(self: &mut PageWriter) {
+        self.out.extend_from_slice("<nav>\n<a href=\"/\"><img width=\"100\" height=\"100\" class=\"logo\" src=\"/static/logo.svg\" alt=\"Alumina Docs\"></a>\n");
+        let page = if self.page.entry.item.kind.has_members() { self.page } else { self.page.parent.unwrap() };
+        if !page.entry.path.is_empty() {
+            self.out.extend_from_slice("<h1>");
+            self.breadcrumbs(page);
+            self.out.extend_from_slice("</h1>\n");
+        }
+        let listed = page.members.iter()
+            .filter(|entry: Entry| -> bool { !entry.item.is_unlisted && entry.item.kind != ItemKind::Mixin });
+        for group in listed.group_by(|entry: Entry| -> i32 { entry.item.kind as i32 }) {
+            w!(self.out, "<h2>{}s</h2>\n<ul>\n", (group.key as ItemKind).title());
+            for entry in group {
+                self.out.extend_from_slice("<li><a href=\"");
+                write_url_at(self.out, entry.item, entry.path);
+                w!(self.out, "\">{}</a></li>\n", entry.path[entry.path.len() - 1]);
+            }
+            self.out.extend_from_slice("</ul>\n");
+        }
+        self.out.extend_from_slice("</nav>\n");
+    }
+
+    fn main(self: &mut PageWriter) {
+        let entry = &self.page.entry;
+        self.out.extend_from_slice("<main id=\"main-content\">\n");
+        if !entry.path.is_empty() {
+            self.title();
+        }
+        if entry.item.kind.has_signature() {
+            self.out.extend_from_slice("<div class=\"signature\" data-nosnippet>\n");
+            self.signature(entry.item, "h3");
+            self.out.extend_from_slice("</div>\n");
+        }
+        self.content(entry.item, self.is_home(entry), true);
+
+        // The names of the methods, which are not mixed in if there already is one
+        let methods: HashSet<&[u8]> = HashSet::new();
+        defer methods.free();
+        let listed = self.page.members.iter().filter(|entry: Entry| -> bool { !entry.item.is_unlisted });
+        for group in listed.group_by(|entry: Entry| -> i32 { entry.item.kind as i32 }) {
+            let title = (group.key as ItemKind).title();
+            w!(self.out, "<h2 id=\"{}\">{}s</h2>\n", title, title);
+            if (group.key as ItemKind).has_page() {
+                self.out.extend_from_slice("<div class=\"item-short-table\">\n");
+                for entry in group {
+                    self.row(&entry);
+                }
+                self.out.extend_from_slice("</div>\n");
+            } else {
+                self.items(&group, &methods);
+            }
+        }
+        self.out.extend_from_slice("</main>\n");
+    }
+
+    fn title(self: &mut PageWriter) {
+        let entry = &self.page.entry;
+        w!(self.out, "<div class=\"main-title\"><h1>{} ", entry.item.kind.title());
+        self.breadcrumbs(self.page);
+        self.out.extend_from_slice("</h1>\n");
+        if entry.path != entry.item.path {
+            self.out.extend_from_slice("<div class=\"defined-in badge\">Re-export from ");
+            let name = path_name(self.site.arena(), entry.item.path);
+            if entry.item.home.unwrap() == entry.item.path {
+                self.out.extend_from_slice("<a href=\"");
+                self.links.write_url(self.out, entry.item);
+                w!(self.out, "\">{}</a>", name);
+            } else {
+                self.out.extend_from_slice(name);
+            }
+            self.out.extend_from_slice("</div>\n");
+        }
+        self.out.extend_from_slice("</div>\n");
+    }
+
+    /// Whether this is the place for the documentation of an item, and not a reexport.
+    fn is_home(self: &PageWriter, entry: &Entry) -> bool {
+        entry.path == entry.item.home.unwrap()
+    }
+
+    fn badges(self: &mut PageWriter, item: &Item) {
+        if item.is_obsolete {
+            self.out.extend_from_slice("<span class=\"badge\">obsolete</span>\n");
+        }
+        self.conditions(item.conditions);
+    }
+
+    fn conditions(self: &mut PageWriter, conditions: &[&[u8]]) {
+        if conditions.is_empty() {
+            return;
+        }
+        let text = std::string::join(", ", &conditions.iter());
+        defer text.free();
+        if text.len() <= MAX_CONDITION_LEN && !text[..].contains("\n") {
+            w!(self.out, "<span class=\"badge\">#[cfg({})]</span>\n", escaped(text[..]));
+        } else {
+            w!(self.out, "<span class=\"badge\" title=\"#[cfg({})]\">#[cfg(...)]</span>\n", escaped(text[..]));
+        }
+    }
+
+    fn signature(self: &mut PageWriter, item: &Item, tag: &[u8]) {
+        w!(self.out, "<{}>", tag);
+        self.badges(item);
+        write_signature(self.out, self.links, item);
+        w!(self.out, "</{}>\n", tag);
+        if item.kind.has_source() {
+            let file = &self.links.front.diag.files[item.span.file_id as usize];
+            let (first, _) = file.line_col(item.span.start);
+            let (last, _) = file.line_col(item.span.end - 1);
+            w!(self.out, "<div class=\"source-link\"><a href=\"{}{}#L{}-L{}\">source</a></div>\n",
+                escaped(self.site.options.source_url), escaped(file.path), first, last);
+        }
+    }
+
+    /// Write the documentation of an item. If `is_home`, the examples in it are tests.
+    fn content(self: &mut PageWriter, item: &mut Item, is_home: bool, has_anchors: bool) {
+        let (document, from) = self.links.document(item);
+        let writer = self.content_writer(from);
+        if is_home && from == item {
+            writer.doctests = Option::some((&self.site.doctests, item as &Item));
+        }
+        writer.has_anchors = has_anchors;
+        writer.blocks(document.blocks);
+    }
+
+    fn content_writer(self: &mut PageWriter, from: &Item) -> ContentWriter {
+        ContentWriter {
+            out: self.out,
+            links: self.links,
+            from: from,
+            playground_url: self.site.options.playground_url,
+            doctests: Option::none(),
+            has_anchors: false,
+        }
+    }
+
+    /// Write a line for an item with a page of its own.
+    fn row(self: &mut PageWriter, entry: &Entry) {
+        self.out.extend_from_slice("<div class=\"row\" id=\"");
+        self.anchor(entry);
+        self.out.extend_from_slice("\">\n<div class=\"cell-name\">");
+        self.badges(entry.item);
+        self.out.extend_from_slice("<a href=\"");
+        write_url_at(self.out, entry.item, entry.path);
+        w!(self.out, "\">{}</a></div>\n<div class=\"cell-doc\">", entry.path[entry.path.len() - 1]);
+        let (document, from) = self.links.document(entry.item);
+        self.content_writer(from).inlines(document.summary());
+        self.out.extend_from_slice("</div>\n</div>\n");
+    }
+
+    fn anchor(self: &mut PageWriter, entry: &Entry) {
+        w!(self.out, "item.{}", entry.path[entry.path.len() - 1]);
+        if entry.item.variant > 0 {
+            w!(self.out, ".{}", entry.item.variant);
+        }
+    }
+
+    /// Write the items without pages (methods with the `impl` that they are in).
+    fn items<It: std::iter::Iterator<It, Entry>>(self: &mut PageWriter, entries: &mut It, methods: &mut HashSet<&[u8]>) {
+        let is_first = true;
+        let impl_block: Option<&ImplBlock> = Option::none();
+        for entry in entries {
+            let item = entry.item;
+            if is_first || !is_same_block(item.impl_block, impl_block) {
+                if !is_first {
+                    self.out.extend_from_slice("</ul>\n");
+                }
+                impl_block = item.impl_block;
+                if impl_block.is_some() {
+                    w!(self.out, "<div class=\"signature impl-header{}\"><h3>", if is_first { "" as &[u8] } else { " not-first" });
+                    self.conditions(impl_block.unwrap().conditions);
+                    write_impl_signature(self.out, self.links, item);
+                    self.out.extend_from_slice("</h3></div>\n");
+                }
+                self.out.extend_from_slice("<ul>\n");
+                is_first = false;
+            }
+            if item.kind == ItemKind::Mixin {
+                self.mixin(item, methods);
+            } else {
+                methods.insert(item.name);
+                self.item(&entry, self.is_home(&entry));
+            }
+        }
+        self.out.extend_from_slice("</ul>\n");
+    }
+
+    fn item(self: &mut PageWriter, entry: &Entry, is_home: bool) {
+        self.out.extend_from_slice("<li>\n<div class=\"signature\" id=\"");
+        self.anchor(entry);
+        self.out.extend_from_slice("\">\n");
+        self.signature(entry.item, "h4");
+        self.out.extend_from_slice("</div>\n<div class=\"item-doc\">\n");
+        self.content(entry.item, is_home, false);
+        self.out.extend_from_slice("</div>\n</li>\n");
+    }
+
+    /// Write a mixin, and the methods that it adds.
+    fn mixin(self: &mut PageWriter, item: &mut Item, methods: &mut HashSet<&[u8]>) {
+        self.out.extend_from_slice("<li>\n<div class=\"signature\">\n");
+        self.signature(item, "h4");
+        self.out.extend_from_slice("</div>\n<div class=\"item-doc\">\n");
+        self.content(item, true, false);
+        self.out.extend_from_slice("</div>\n");
+        let protocol = self.links.protocol_of(item);
+        if protocol.is_none() {
+            self.links.front.diag.emit(CodeDiagnostic::generic_error(item.span, "this is not a mixin of a protocol"));
+            return;
+        }
+        let is_first = true;
+        for method in protocol.unwrap().children {
+            if method.kind != ItemKind::ProvidedMethod || !method.is_public() || !methods.insert(method.name) {
+                continue;
+            }
+            if is_first {
+                self.out.extend_from_slice("<ul class=\"mixin-methods\">\n");
+                is_first = false;
+            }
+            self.item(&Entry { path: method.path, item: method }, false);
+        }
+        if !is_first {
+            self.out.extend_from_slice("</ul>\n");
+        }
+        self.out.extend_from_slice("</li>\n");
+    }
+}
+
+fn is_same_block(a: Option<&ImplBlock>, b: Option<&ImplBlock>) -> bool {
+    a.is_some() == b.is_some() && (a.is_none() || a.unwrap() == b.unwrap())
+}

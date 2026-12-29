@@ -1,0 +1,477 @@
+//! What there is in the text of a block: emphasis, code, links...
+
+use alumina_doc::text::Text;
+use aluminac::ast::Span;
+use aluminac::diagnostics::{CodeDiagnostic, DiagnosticContext};
+use aluminac_common::arena::Arena;
+use std::collections::Vector;
+use std::string::{StringBuf, contains, find, is_alphabetic, is_alphanumeric, is_whitespace, starts_with, trim, trim_end};
+
+enum InlineKind {
+    Text,
+    Code,
+    /// The end of a line, which is not one in the output
+    Space,
+    LineBreak,
+    EmphasisStart,
+    EmphasisEnd,
+    StrongStart,
+    StrongEnd,
+    /// (With the `link`, like the end.)
+    LinkStart,
+    LinkEnd,
+    /// (The text is the description.)
+    Image,
+}
+
+struct Inline {
+    kind: InlineKind,
+    text: &[u8],
+    link: Link,
+}
+
+impl Inline {
+    fn new(kind: InlineKind) -> Inline {
+        Inline { kind: kind, text: "", link: Link { target: "", is_reference: false, span: Span::empty() } }
+    }
+
+    fn with_text(kind: InlineKind, text: &[u8]) -> Inline {
+        Inline { kind: kind, text: text, link: Link { target: "", is_reference: false, span: Span::empty() } }
+    }
+
+    fn with_link(kind: InlineKind, link: Link) -> Inline {
+        Inline { kind: kind, text: "", link: link }
+    }
+}
+
+struct Link {
+    /// The path of an item, or a URL
+    target: &[u8],
+    /// `[path]`, without another text
+    is_reference: bool,
+    span: Span,
+}
+
+impl Link {
+    fn is_url(self: &Link) -> bool {
+        self.target.starts_with("/") || self.target.starts_with("#") || self.target.starts_with("mailto:")
+            || self.target.contains("://")
+    }
+}
+
+/// A run of `*` or `_`, which may be the start or the end of something, or several (`***both***`).
+struct Delimiter {
+    /// The place in the list of what was found.
+    index: usize,
+    kind: u8,
+    len: usize,
+    /// How many there are left.
+    count: usize,
+    can_open: bool,
+    can_close: bool,
+    /// What starts and ends here, both from the inside to the outside: whether it is strong.
+    starts: Vector<bool>,
+    ends: Vector<bool>,
+}
+
+struct InlineParser {
+    text: &Text,
+    arena: &mut Arena,
+    diag: &mut DiagnosticContext,
+    at: usize,
+    /// Characters that are not a part of the output yet.
+    plain: StringBuf,
+    found: Vector<Inline>,
+    delimiters: Vector<Delimiter>,
+}
+
+impl InlineParser {
+    use std::string::find_char;
+
+    fn new(text: &Text, arena: &mut Arena, diag: &mut DiagnosticContext) -> InlineParser {
+        InlineParser {
+            text: text,
+            arena: arena,
+            diag: diag,
+            at: 0,
+            plain: StringBuf::new(),
+            found: Vector::new(),
+            delimiters: Vector::new(),
+        }
+    }
+
+    fn parse(self: &mut InlineParser) -> &[Inline] {
+        defer self.free();
+        self.part(self.text.bytes.len());
+        self.arena.alloc_slice_copy::<Inline>(self.found[..])
+    }
+
+    fn free(self: &mut InlineParser) {
+        self.plain.free();
+        self.found.free();
+        self.delimiters.free();
+    }
+
+    /// Parse up to `end`, in which everything that starts also ends.
+    fn part(self: &mut InlineParser, end: usize) {
+        let first = self.found.len();
+        let outer = self.delimiters.move();
+        defer {
+            self.delimiters.free();
+            self.delimiters = outer;
+        };
+        while self.at < end {
+            self.next(end);
+        }
+        self.flush();
+        self.match_delimiters();
+        self.place_delimiters(first);
+    }
+
+    fn next(self: &mut InlineParser, end: usize) {
+        let text = self.text.bytes[..end];
+        let c = text[self.at];
+        let is_done = switch c {
+            '\\' => self.escape(text),
+            '\n' => self.line_end(),
+            '`' => self.code(text),
+            '*', '_' => self.delimiter(text),
+            '[' => self.link(text, false),
+            '!' => self.at + 1 < end && text[self.at + 1] == '[' && self.link(text, true),
+            '<' => self.url(text),
+            _ => false,
+        };
+        if !is_done {
+            self.plain.push(c);
+            self.at += 1;
+        }
+    }
+
+    /// Add the characters before what comes next.
+    fn flush(self: &mut InlineParser) {
+        if !self.plain.is_empty() {
+            self.found.push(Inline::with_text(InlineKind::Text, self.arena.alloc_slice_copy::<u8>(self.plain[..])));
+            self.plain.clear();
+        }
+    }
+
+    fn add(self: &mut InlineParser, inline: Inline) {
+        self.flush();
+        self.found.push(inline);
+    }
+
+    fn escape(self: &mut InlineParser, text: &[u8]) -> bool {
+        if self.at + 1 == text.len() {
+            return false;
+        }
+        let next = text[self.at + 1];
+        if next == '\n' {
+            self.add(Inline::new(InlineKind::LineBreak));
+        } else if is_punctuation(next) {
+            self.plain.push(next);
+        } else {
+            return false;
+        }
+        self.at += 2;
+        true
+    }
+
+    fn line_end(self: &mut InlineParser) -> bool {
+        let is_break = self.plain.len() >= 2 && self.plain[self.plain.len() - 2..] == "  ";
+        self.plain.truncate(self.plain[..].trim_end().len());
+        self.add(Inline::new(if is_break { InlineKind::LineBreak } else { InlineKind::Space }));
+        self.at += 1;
+        true
+    }
+
+    /// The length of the code that starts at `at`, or 0 if it does not end
+    fn code_len(text: &[u8], at: usize) -> usize {
+        let len = run(text, at);
+        let i = at + len;
+        while i < text.len() {
+            if text[i] == '`' {
+                let closing = run(text, i);
+                i += closing;
+                if closing == len {
+                    return i - at;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        0
+    }
+
+    fn code(self: &mut InlineParser, text: &[u8]) -> bool {
+        let len = run(text, self.at);
+        let whole = InlineParser::code_len(text, self.at);
+        if whole == 0 {
+            self.diag.emit(CodeDiagnostic::generic_warning(self.text.span(self.at, self.at + len),
+                "this ` has no other one after it"));
+            for _ in 0usize..len {
+                self.plain.push('`');
+            }
+            self.at += len;
+            return true;
+        }
+        let code = self.arena.alloc_slice_copy::<u8>(text[self.at + len..self.at + whole - len]);
+        for i in 0usize..code.len() {
+            if code[i] == '\n' {
+                code[i] = ' ';
+            }
+        }
+        // (`` `a` `` has spaces only as there has to be something in between.)
+        if code.len() > 2 && code[0] == ' ' && code[code.len() - 1] == ' ' && !code.trim().is_empty() {
+            code = code[1..code.len() - 1];
+        }
+        self.add(Inline::with_text(InlineKind::Code, code));
+        self.at += whole;
+        true
+    }
+
+    /// `<https://...>`
+    fn url(self: &mut InlineParser, text: &[u8]) -> bool {
+        let rest = text[self.at + 1..];
+        let end = rest.find_char('>');
+        if end.is_none() || !is_web_address(rest[..end.unwrap()]) {
+            return false;
+        }
+        self.add_url(rest[..end.unwrap()], self.at + 1);
+        self.at += end.unwrap() + 2;
+        true
+    }
+
+    fn add_url(self: &mut InlineParser, url: &[u8], at: usize) {
+        let link = Link { target: url, is_reference: false, span: self.text.span(at, at + url.len()) };
+        self.add(Inline::with_link(InlineKind::LinkStart, link));
+        self.add(Inline::with_text(InlineKind::Text, url));
+        self.add(Inline::with_link(InlineKind::LinkEnd, link));
+    }
+
+    /// Where the `]` or `)` is that belongs to the bracket at `at`.
+    fn closing(text: &[u8], at: usize) -> Option<usize> {
+        let open = text[at];
+        let close: u8 = if open == '[' { ']' } else { ')' };
+        let depth = 0;
+        let i = at;
+        while i < text.len() {
+            let c = text[i];
+            if c == '\\' {
+                i += 1;
+            } else if c == '`' && open == '[' {
+                i += std::cmp::max(InlineParser::code_len(text, i), run(text, i)) - 1;
+            } else if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Option::some(i);
+                }
+            }
+            i += 1;
+        }
+        Option::none()
+    }
+
+    /// `[text](target)`, `[path]` or `![description](target)`
+    fn link(self: &mut InlineParser, text: &[u8], is_image: bool) -> bool {
+        let open = self.at + is_image as usize;
+        let close = InlineParser::closing(text, open);
+        if close.is_none() {
+            return false;
+        }
+        let close = close.unwrap();
+        let content = text[open + 1..close];
+
+        if close + 1 < text.len() && text[close + 1] == '(' {
+            let end = InlineParser::closing(text, close + 1);
+            if end.is_some() {
+                let target = text[close + 2..end.unwrap()];
+                // (There can be a title after it.)
+                let target_end = target.trim().iter()
+                    .find_index(|c: u8| -> bool { c.is_whitespace() })
+                    .unwrap_or(target.trim().len());
+                target = target.trim()[..target_end];
+                let link = Link {
+                    target: target,
+                    is_reference: false,
+                    span: self.text.span(close + 2, end.unwrap()),
+                };
+                if target.is_empty() {
+                    self.diag.emit(CodeDiagnostic::generic_error(self.text.span(open, end.unwrap() + 1), "this link has no target"));
+                }
+                if is_image {
+                    let image = Inline::with_link(InlineKind::Image, link);
+                    image.text = content;
+                    self.add(image);
+                } else {
+                    self.add(Inline::with_link(InlineKind::LinkStart, link));
+                    self.at = open + 1;
+                    self.part(close);
+                    self.add(Inline::with_link(InlineKind::LinkEnd, link));
+                }
+                self.at = end.unwrap() + 1;
+                return true;
+            }
+        }
+        if is_image {
+            return false;
+        }
+
+        if is_web_address(content) {
+            self.add_url(content, open + 1);
+            self.at = close + 1;
+            return true;
+        }
+
+        // (`values[index]` is not a link.)
+        let is_after_word = open > 0 && (is_word_char(text[open - 1]) || text[open - 1] == ']' || text[open - 1] == ')');
+        let path = item_path(content);
+        if path.is_empty() || is_after_word {
+            return false;
+        }
+        let link = Link { target: path, is_reference: true, span: self.text.span(open + 1, close) };
+        self.add(Inline::with_link(InlineKind::LinkStart, link));
+        self.add(Inline::with_text(InlineKind::Text, last_segment(path)));
+        self.add(Inline::with_link(InlineKind::LinkEnd, link));
+        self.at = close + 1;
+        true
+    }
+
+    fn delimiter(self: &mut InlineParser, text: &[u8]) -> bool {
+        let c = text[self.at];
+        let len = run(text, self.at);
+        let before: u8 = if self.at == 0 { ' ' } else { text[self.at - 1] };
+        let after: u8 = if self.at + len == text.len() { ' ' } else { text[self.at + len] };
+        // What is after a space cannot end something, and what is before one cannot start it.
+        let is_left = !after.is_whitespace()
+            && (!is_punctuation(after) || before.is_whitespace() || is_punctuation(before));
+        let is_right = !before.is_whitespace()
+            && (!is_punctuation(before) || after.is_whitespace() || is_punctuation(after));
+        self.flush();
+        self.delimiters.push(Delimiter {
+            index: self.found.len(),
+            kind: c,
+            len: len,
+            count: len,
+            // (`_` in the middle of a word is a part of it.)
+            can_open: is_left && (c == '*' || !is_right || is_punctuation(before)),
+            can_close: is_right && (c == '*' || !is_left || is_punctuation(after)),
+            starts: Vector::new(),
+            ends: Vector::new(),
+        });
+        // (To be replaced, see `place_delimiters`)
+        self.found.push(Inline::new(InlineKind::Text));
+        self.at += len;
+        true
+    }
+
+    /// Find out what each of the runs of `*` and `_` starts and ends.
+    fn match_delimiters(self: &mut InlineParser) {
+        let delimiters = self.delimiters[..] as &mut [Delimiter];
+        for closing in 0usize..delimiters.len() {
+            let closer = &delimiters[closing];
+            while closer.can_close && closer.count > 0 {
+                let opening = closing;
+                let is_found = false;
+                while opening > 0 && !is_found {
+                    opening -= 1;
+                    let opener = &delimiters[opening];
+                    // (Of `*a**b*`, the two in the middle do not start or end anything.)
+                    let is_other = (opener.can_close || closer.can_open)
+                        && (opener.len + closer.len) % 3 == 0 && (opener.len % 3 != 0 || closer.len % 3 != 0);
+                    is_found = opener.kind == closer.kind && opener.can_open && opener.count > 0 && !is_other;
+                }
+                if !is_found {
+                    break;
+                }
+                let opener = &delimiters[opening];
+                let is_strong = opener.count >= 2 && closer.count >= 2;
+                let used: usize = if is_strong { 2 } else { 1 };
+                opener.starts.push(is_strong);
+                closer.ends.push(is_strong);
+                opener.count -= used;
+                closer.count -= used;
+                // What is in between cannot start or end anything around it.
+                for i in opening + 1..closing {
+                    delimiters[i].can_open = false;
+                    delimiters[i].can_close = false;
+                }
+            }
+        }
+    }
+
+    /// Replace the runs of `*` and `_` (in what was found from `first` on) by what they are.
+    fn place_delimiters(self: &mut InlineParser, first: usize) {
+        if self.delimiters.is_empty() {
+            return;
+        }
+        let found = Vector::from_slice(self.found[first..]);
+        defer found.free();
+        self.found.truncate(first);
+        let next = 0usize;
+        for (i, inline) in found.iter().enumerate() {
+            if next == self.delimiters.len() || self.delimiters[next].index != first + i {
+                self.found.push(inline);
+                continue;
+            }
+            let delimiter = &self.delimiters[next];
+            next += 1;
+            for is_strong in delimiter.ends {
+                self.found.push(Inline::new(if is_strong { InlineKind::StrongEnd } else { InlineKind::EmphasisEnd }));
+            }
+            if delimiter.count > 0 {
+                let text = self.arena.alloc_slice::<u8>(delimiter.count);
+                text.fill(delimiter.kind);
+                self.found.push(Inline::with_text(InlineKind::Text, text));
+            }
+            for is_strong in delimiter.starts.iter().rev() {
+                self.found.push(Inline::new(if is_strong { InlineKind::StrongStart } else { InlineKind::EmphasisStart }));
+            }
+            delimiter.starts.free();
+            delimiter.ends.free();
+        }
+    }
+}
+
+/// How many times the character at `at` is repeated
+fn run(text: &[u8], at: usize) -> usize {
+    let end = at;
+    while end < text.len() && text[end] == text[at] {
+        end += 1;
+    }
+    end - at
+}
+
+fn is_word_char(c: u8) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_punctuation(c: u8) -> bool {
+    c > ' ' && c < 0x7f && !c.is_alphanumeric()
+}
+
+fn is_web_address(text: &[u8]) -> bool {
+    (text.starts_with("https://") || text.starts_with("http://"))
+        && !text.iter().any(|c: u8| -> bool { c.is_whitespace() })
+}
+
+/// The path in `[path]`, which can also be written `` [`path`] ``, `[path!]` or `[path()]`; or
+/// nothing, if this is not one.
+fn item_path(text: &[u8]) -> &[u8] {
+    use std::string::{trim_prefix, trim_suffix, split};
+
+    if text.len() > 2 && text[0] == '`' && text[text.len() - 1] == '`' {
+        text = text[1..text.len() - 1];
+    }
+    let path = text.trim_suffix("()").trim_suffix("!");
+    let is_path = path.trim_prefix("::").split("::").all(|segment: &[u8]| -> bool {
+        !segment.is_empty() && !(segment[0] >= '0' && segment[0] <= '9')
+            && segment.iter().all(|c: u8| -> bool { is_word_char(c) })
+    });
+    if is_path { path } else { "" }
+}
+
+fn last_segment(path: &[u8]) -> &[u8] {
+    std::string::rsplit_once(path, "::").map(|parts: (&[u8], &[u8])| -> &[u8] { parts.1 }).unwrap_or(path)
+}

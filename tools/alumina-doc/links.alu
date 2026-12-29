@@ -1,0 +1,202 @@
+//! What the names in the documentation refer to
+//!
+//! They are resolved by the compiler, in the scope of the item that they are in: what is imported
+//! there does not need its whole path.
+
+use alumina_doc::collect::Library;
+use alumina_doc::html::{w, url_encoded};
+use alumina_doc::item::{Item, ItemKind, path_name};
+use alumina_doc::markdown::{Document, parse};
+use alumina_doc::markdown::inline::Link;
+use aluminac::ast::Span;
+use aluminac::diagnostics::CodeDiagnostic;
+use aluminac::frontend::Frontend;
+use aluminac::scope::NamedItem;
+use aluminac::suggest::{known_path_hint, Wanted};
+use aluminac_common::common::child_by;
+use aluminac_common::node_kinds::{FieldKind, FIELD_IDS};
+use std::collections::Vector;
+use std::fmt::format;
+use std::string::{StringBuf, split, starts_with, trim};
+
+struct Links {
+    front: &mut Frontend,
+    library: &Library,
+}
+
+impl Links {
+    use std::option::try;
+
+    /// The item that a path refers to in the scope of another one.
+    fn resolve(self: &Links, from: &Item, path: &[&[u8]]) -> Option<&mut Item> {
+        let named = self.front.scopes.resolve_path(from.scope, path);
+        if named.is_some() {
+            let item = self.library.find(named.unwrap());
+            if item.is_some() {
+                return item;
+            }
+            // (`void`, which is a builtin type without a scope)
+            if named.unwrap().kind.tag == aluminac::scope::NamedItemTag::BuiltinType {
+                return self.library.root.member("std")?.member("builtins")?.member(named.unwrap().name);
+            }
+        }
+        // Fields are not in any scope, and neither are methods that are mixed in.
+        let name = path[path.len() - 1];
+        if path.len() > 1 {
+            return self.member(self.resolve(from, path[..path.len() - 1])?, name);
+        }
+        if from.kind.has_members() { self.member(from, name) } else { self.member(from.parent?, name) }
+    }
+
+    fn resolve_name(self: &Links, from: &Item, path: &[u8]) -> Option<&mut Item> {
+        let segments = path.split("::").to_vector();
+        defer segments.free();
+        if segments.iter().skip(1).any(|segment: &[u8]| -> bool { segment.is_empty() }) {
+            return Option::none();
+        }
+        self.resolve(from, segments[..])
+    }
+
+    fn member(self: &Links, item: &Item, name: &[u8]) -> Option<&mut Item> {
+        let own = item.member(name);
+        if own.is_some() {
+            return own;
+        }
+        for mixin in item.children {
+            if mixin.kind == ItemKind::Mixin {
+                let method = self.protocol_of(mixin).and_then(|=name, owner: &mut Item| -> Option<&mut Item> {
+                    owner.member(name)
+                });
+                if method.is_some() {
+                    return method;
+                }
+            }
+        }
+        Option::none()
+    }
+
+    /// The protocol of a mixin
+    fn protocol_of(self: &Links, mixin: &Item) -> Option<&mut Item> {
+        filter_kind!(self.resolve_name(mixin, mixin.name), ItemKind::Protocol)
+    }
+
+    /// What the comment of an item says, and whose names these are: `@ path` is for the
+    /// documentation to be that of another item.
+    fn document(self: &mut Links, item: &mut Item) -> (&Document, &mut Item) {
+        let from = item;
+        let depth = 0;
+        while from.comment.bytes.trim().starts_with("@") {
+            let text = from.comment.bytes.trim();
+            let path = text[1..].trim();
+            let start = from.comment.bytes.len() - from.comment.bytes.trim_start().len();
+            let span = from.comment.span(start, start + text.len());
+            let target = self.resolve_name(from, path);
+            depth += 1;
+            if target.is_none() {
+                self.unresolved(from, path, span, false);
+                return (&EMPTY, item);
+            }
+            if depth > 16 {
+                self.front.diag.emit(CodeDiagnostic::generic_error(span, "this leads back to itself"));
+                return (&EMPTY, item);
+            }
+            from = target.unwrap();
+        }
+        if from.document.is_none() {
+            let document = parse(&from.comment, &self.front.arena, &self.front.diag);
+            from.document = Option::some(self.front.arena.alloc::<Document>(document) as &Document);
+        }
+        (from.document.unwrap(), from)
+    }
+
+    use std::string::trim_start;
+
+    /// Write the URL that a link in the documentation of an item leads to. If there is none, this
+    /// is an error, and the result is false.
+    fn write_target(self: &mut Links, out: &mut StringBuf, from: &Item, link: &Link) -> bool {
+        if link.target.is_empty() {
+            return false;
+        }
+        if link.is_url() {
+            w!(out, "{}", alumina_doc::html::escaped(link.target));
+            return true;
+        }
+        let item = self.resolve_name(from, link.target);
+        if item.is_none() {
+            self.unresolved(from, link.target, link.span, link.is_reference);
+            return false;
+        }
+        if item.unwrap().home.is_none() {
+            let message = format!("`{}` is not in the documentation", link.target).unwrap();
+            defer message.free();
+            self.error(link.span, message[..]);
+            return false;
+        }
+        self.write_url(out, item.unwrap());
+        true
+    }
+
+    fn unresolved(self: &mut Links, from: &Item, path: &[u8], span: Span, is_reference: bool) {
+        let message = format!("there is no `{}`", path).unwrap();
+        defer message.free();
+        self.error(span, message[..]);
+
+        let segments = path.split("::").to_vector();
+        defer segments.free();
+        let hint = known_path_hint(&self.front.scopes, from.scope, segments[..], Wanted::Value);
+        if hint.is_some() {
+            self.front.diag.hint(hint.unwrap());
+        } else if is_reference && segments.len() == 1 {
+            self.front.diag.hint("if this is not a link, it is written `\\[`");
+        }
+    }
+
+    fn error(self: &mut Links, span: Span, message: &[u8]) {
+        self.front.diag.emit(CodeDiagnostic::generic_error(span, self.front.arena.alloc_slice_copy::<u8>(message)));
+    }
+
+    /// Write the URL of an item, which has a [Item::home].
+    fn write_url(self: &Links, out: &mut StringBuf, item: &Item) {
+        write_url_at(out, item, item.home.unwrap());
+    }
+}
+
+macro filter_kind($item, $kind) {
+    $item.and_then(|item: &mut Item| -> Option<&mut Item> {
+        if item.kind == $kind { Option::some(item) } else { Option::none() }
+    })
+}
+
+static EMPTY: Document = Document { blocks: &[] };
+
+/// Write the URL of an item, or of what is at `path` for it (which can be a reexport).
+fn write_url_at(out: &mut StringBuf, item: &Item, path: &[&[u8]]) {
+    if !item.kind.has_page() {
+        write_url_at(out, item.parent.unwrap(), path[..path.len() - 1]);
+        out.push('#');
+        write_anchor(out, item);
+        return;
+    }
+    out.push('/');
+    for (i, segment) in path.iter().enumerate() {
+        w!(out, "{}", url_encoded(segment));
+        if i + 1 < path.len() {
+            out.push('/');
+        }
+    }
+    if path.is_empty() {
+        return;
+    }
+    if item.variant > 0 {
+        w!(out, ".{}", item.variant);
+    }
+    out.extend_from_slice(if item.kind == ItemKind::Module { "/" } else { ".html" });
+}
+
+/// Write the ID of the element for an item on the page of what it is in.
+fn write_anchor(out: &mut StringBuf, item: &Item) {
+    w!(out, "item.{}", item.name);
+    if item.variant > 0 {
+        w!(out, ".{}", item.variant);
+    }
+}

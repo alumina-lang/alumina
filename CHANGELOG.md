@@ -66,6 +66,7 @@ If you have used `alumina-boot`:
 
 ### Tools
 
+- `alumina-doc` is new, and uses the compiler's front end: links in the documentation are resolved as names are in the code, and those that lead nowhere, unknown kinds of examples and examples without an end are errors, with their place and a hint. There are tables, nested lists, quotes and links around code; what depends on the platform says so; the values of enums and short constants are shown; and the pages are valid HTML that needs no script for the colors.
 - Many errors come with a hint of what to write instead, and warnings tell when a function returns a pointer to one of its variables (or an iterator that has one), or reads a variable that has no value yet.
 - An import that does not exist is an error in functions too, also if it is not used.
 - Errors and warnings are in the order of the source, and what only follows from an error before is left out more often.

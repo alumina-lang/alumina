@@ -1,0 +1,200 @@
+//! Writing the documentation of an item
+
+use alumina_doc::doctest::{Doctests, write_indented};
+use alumina_doc::highlight::write_code;
+use alumina_doc::html::{escaped, url_encoded, w};
+use alumina_doc::item::Item;
+use alumina_doc::links::Links;
+use alumina_doc::markdown::{Alignment, Block, BlockKind, CodeKind};
+use alumina_doc::markdown::inline::{Inline, InlineKind};
+use std::string::{StringBuf, is_alphanumeric, to_lower, trim};
+
+struct ContentWriter {
+    out: &mut StringBuf,
+    links: &mut Links,
+    /// The item whose documentation this is, in whose scope its links are
+    from: &Item,
+    playground_url: &[u8],
+    /// Where to add the examples to, for this item
+    doctests: Option<(&mut Doctests, &Item)>,
+    /// Whether there can be links to the headings.
+    has_anchors: bool,
+}
+
+impl ContentWriter {
+    fn blocks(self: &mut ContentWriter, blocks: &[Block]) {
+        for block in blocks.iter_ref() {
+            self.block(block);
+        }
+    }
+
+    fn block(self: &mut ContentWriter, block: &Block) {
+        switch block.kind {
+            BlockKind::Paragraph => {
+                self.out.extend_from_slice("<p>");
+                self.inlines(block.inlines);
+                self.out.extend_from_slice("</p>\n");
+            }
+            BlockKind::Heading => self.heading(block),
+            BlockKind::Code => self.code(block),
+            BlockKind::Quote => {
+                self.out.extend_from_slice("<blockquote>\n");
+                self.blocks(block.children);
+                self.out.extend_from_slice("</blockquote>\n");
+            }
+            BlockKind::List => self.list(block),
+            BlockKind::Table => self.table(block),
+            BlockKind::Rule => self.out.extend_from_slice("<hr>\n"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// (`#` is a heading in a page with a title, which is the `<h1>`.)
+    fn heading(self: &mut ContentWriter, block: &Block) {
+        let level = std::cmp::min(block.level + 1, 6);
+        w!(self.out, "<h{}", level);
+        if self.has_anchors {
+            self.out.extend_from_slice(" id=\"");
+            let text = StringBuf::new();
+            defer text.free();
+            write_plain(&text, block.inlines);
+            for c in text[..].trim() {
+                self.out.push(if c.is_alphanumeric() { c.to_lower() } else { '-' });
+            }
+            self.out.push('"');
+        }
+        self.out.push('>');
+        self.inlines(block.inlines);
+        w!(self.out, "</h{}>\n", level);
+    }
+
+    fn list(self: &mut ContentWriter, block: &Block) {
+        let tag: &[u8] = if block.is_ordered { "ol" } else { "ul" };
+        w!(self.out, "<{} class=\"markdown\"", tag);
+        if block.is_ordered && block.level != 1 {
+            w!(self.out, " start=\"{}\"", block.level);
+        }
+        self.out.extend_from_slice(">\n");
+        for item in block.children.iter_ref() {
+            self.out.extend_from_slice("<li>");
+            for part in item.children.iter_ref() {
+                if part.kind == BlockKind::Paragraph && !block.is_loose {
+                    self.inlines(part.inlines);
+                } else {
+                    self.block(part);
+                }
+            }
+            self.out.extend_from_slice("</li>\n");
+        }
+        w!(self.out, "</{}>\n", tag);
+    }
+
+    fn table(self: &mut ContentWriter, block: &Block) {
+        self.out.extend_from_slice("<table class=\"markdown\">\n");
+        for (i, row) in block.children.iter_ref().enumerate() {
+            let tag: &[u8] = if i == 0 { "th" } else { "td" };
+            self.out.extend_from_slice("<tr>");
+            for cell in row.children.iter_ref() {
+                let style: &[u8] = switch cell.alignment {
+                    Alignment::Left => " style=\"text-align: left\"",
+                    Alignment::Center => " style=\"text-align: center\"",
+                    Alignment::Right => " style=\"text-align: right\"",
+                    _ => "",
+                };
+                w!(self.out, "<{}{}>", tag, style);
+                self.inlines(cell.inlines);
+                w!(self.out, "</{}>", tag);
+            }
+            self.out.extend_from_slice("</tr>\n");
+        }
+        self.out.extend_from_slice("</table>\n");
+    }
+
+    fn code(self: &mut ContentWriter, block: &Block) {
+        let kind = block.code_kind;
+        if self.doctests.is_some() && kind.is_test() {
+            let (doctests, item) = self.doctests.unwrap();
+            doctests.add(self.links.front, item, &block.code, kind);
+        }
+
+        if !kind.is_program() {
+            self.out.extend_from_slice("<pre>");
+        } else {
+            let class: &[u8] = switch kind {
+                CodeKind::Panics, CodeKind::CompileFail, CodeKind::NasalDemons => " panics",
+                CodeKind::Dubious => " dubious",
+                _ => "",
+            };
+            w!(self.out, "<pre class=\"with-playground-link{}\">", class);
+        }
+        if kind.is_highlighted() {
+            self.out.extend_from_slice("<code class=\"language-alumina\">");
+            write_code(self.out, block.code.bytes);
+        } else {
+            w!(self.out, "<code>{}", escaped(block.code.bytes));
+        }
+        self.out.extend_from_slice("</code>");
+        if kind.is_program() {
+            let program = StringBuf::new();
+            defer program.free();
+            if kind == CodeKind::Bare {
+                program.extend_from_slice(block.code.bytes);
+            } else {
+                program.extend_from_slice("fn main() {\n");
+                write_indented(&program, block.code.bytes);
+                program.extend_from_slice("}\n");
+            }
+            w!(self.out, "<a class=\"playground-link\" target=\"_blank\" href=\"{}?q={}\">Run this example</a>",
+                escaped(self.playground_url), url_encoded(program[..]));
+        }
+        self.out.extend_from_slice("</pre>\n");
+    }
+
+    fn inlines(self: &mut ContentWriter, inlines: &[Inline]) {
+        // (A link that is an error is only its text.)
+        let is_link = false;
+        for inline in inlines.iter_ref() {
+            switch inline.kind {
+                InlineKind::Text => w!(self.out, "{}", escaped(inline.text)),
+                InlineKind::Code => {
+                    self.out.extend_from_slice("<code class=\"language-alumina\">");
+                    write_code(self.out, inline.text);
+                    self.out.extend_from_slice("</code>");
+                }
+                InlineKind::Space => self.out.push('\n'),
+                InlineKind::LineBreak => self.out.extend_from_slice("<br>\n"),
+                InlineKind::EmphasisStart => self.out.extend_from_slice("<i>"),
+                InlineKind::EmphasisEnd => self.out.extend_from_slice("</i>"),
+                InlineKind::StrongStart => self.out.extend_from_slice("<b>"),
+                InlineKind::StrongEnd => self.out.extend_from_slice("</b>"),
+                InlineKind::LinkStart => {
+                    let url = StringBuf::new();
+                    is_link = self.links.write_target(&url, self.from, &inline.link);
+                    if is_link {
+                        w!(self.out, "<a{} href=\"{}\">",
+                            if inline.link.is_reference { " class=\"path-link\"" as &[u8] } else { "" }, url);
+                    }
+                    url.free();
+                }
+                InlineKind::LinkEnd => if is_link {
+                    self.out.extend_from_slice("</a>");
+                },
+                InlineKind::Image => {
+                    w!(self.out, "<img src=\"{}\" alt=\"{}\">", escaped(inline.link.target), escaped(inline.text));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Write only the text.
+fn write_plain(out: &mut StringBuf, inlines: &[Inline]) {
+    for inline in inlines.iter_ref() {
+        switch inline.kind {
+            InlineKind::Text, InlineKind::Code, InlineKind::Image => out.extend_from_slice(inline.text),
+            InlineKind::Space, InlineKind::LineBreak => out.push(' '),
+            _ => {}
+        }
+    }
+}

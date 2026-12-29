@@ -1,0 +1,137 @@
+//! Text that knows where in the source code it is from
+//!
+//! What a doc comment says is not one piece of the source file: each line has its `///`, and those
+//! of a list or a quote have more in front. An error in it is still to be reported at the place
+//! where it was written.
+
+use aluminac::ast::Span;
+use aluminac_common::arena::Arena;
+use std::collections::Vector;
+use std::string::StringBuf;
+
+/// The bytes from `at` on (until the next piece) are those from `offset` on in the file.
+struct Piece {
+    at: u32,
+    offset: u32,
+}
+
+struct Text {
+    bytes: &[u8],
+    file_id: u32,
+    pieces: &[Piece],
+}
+
+impl Text {
+    fn empty() -> Text {
+        Text { bytes: "", file_id: 0, pieces: &[] }
+    }
+
+    fn is_empty(self: &Text) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Where a byte is in the file.
+    fn offset(self: &Text, at: usize) -> u32 {
+        let first = 0usize;
+        let last = self.pieces.len();
+        while last - first > 1 {
+            let middle = (first + last) / 2;
+            if self.pieces[middle].at as usize <= at {
+                first = middle;
+            } else {
+                last = middle;
+            }
+        }
+        let piece = self.pieces[first];
+        piece.offset + (at as u32 - piece.at)
+    }
+
+    /// The place in the source code of `bytes[start..end]`.
+    fn span(self: &Text, start: usize, end: usize) -> Span {
+        if self.pieces.is_empty() {
+            return Span::empty();
+        }
+        let first = self.offset(start);
+        let last = if end > start { self.offset(end - 1) } else { first };
+        Span { file_id: self.file_id, start: first, end: std::cmp::max(first, last) + 1, expansion: 0 }
+    }
+}
+
+struct TextBuilder {
+    file_id: u32,
+    bytes: StringBuf,
+    pieces: Vector<Piece>,
+}
+
+impl TextBuilder {
+    use std::string::{starts_with, trim_prefix};
+
+    fn new(file_id: u32) -> TextBuilder {
+        TextBuilder { file_id: file_id, bytes: StringBuf::new(), pieces: Vector::new() }
+    }
+
+    fn is_empty(self: &TextBuilder) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn add(self: &mut TextBuilder, bytes: &[u8], offset: u32) {
+        self.pieces.push(Piece { at: self.bytes.len() as u32, offset: offset });
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Add a part of another text, which is without line breaks.
+    fn add_part(self: &mut TextBuilder, text: &Text, start: usize, end: usize) {
+        self.add(text.bytes[start..end], text.offset(start));
+    }
+
+    /// Add a line of a doc comment, `/// text` or `//! text`.
+    fn add_comment(self: &mut TextBuilder, line: &[u8], offset: u32) {
+        let text = line[3..].trim_prefix(" ");
+        self.add(text, offset + (line.len() - text.len()) as u32);
+        self.bytes.push('\n');
+    }
+
+    /// The text that was added. The builder is empty afterwards.
+    fn finish(self: &mut TextBuilder, arena: &mut Arena) -> Text {
+        let text = Text {
+            bytes: arena.alloc_slice_copy::<u8>(self.bytes[..]),
+            file_id: self.file_id,
+            pieces: arena.alloc_slice_copy::<Piece>(self.pieces[..]),
+        };
+        self.clear();
+        text
+    }
+
+    fn clear(self: &mut TextBuilder) {
+        self.bytes.clear();
+        self.pieces.clear();
+    }
+
+    fn free(self: &mut TextBuilder) {
+        self.bytes.free();
+        self.pieces.free();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_offsets() {
+        let source = "/// First\n    ///  second\n";
+        let arena = Arena::new();
+        defer arena.free();
+        let builder = TextBuilder::new(3);
+        defer builder.free();
+        builder.add_comment(source[..9], 0);
+        builder.add_comment(source[14..25], 14);
+        let text = builder.finish(&arena);
+
+        assert_eq!(text.bytes, "First\n second\n");
+        assert_eq!(text.offset(0), 4);
+        assert_eq!(source[text.offset(7) as usize], 's');
+        let span = text.span(7, 13);
+        assert_eq!(source[span.start as usize..span.end as usize], "second");
+        assert_eq!(span.file_id, 3);
+        assert!(builder.is_empty());
+    }
+}

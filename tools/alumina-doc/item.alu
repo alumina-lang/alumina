@@ -1,0 +1,208 @@
+//! What there is to document: the items in the source code, as a tree
+
+use alumina_doc::markdown::Document;
+use alumina_doc::text::Text;
+use aluminac::ast::Span;
+use aluminac_common::arena::Arena;
+use std::collections::Vector;
+use std::string::StringBuf;
+use tree_sitter::Node;
+
+/// (On a page, there is a section for each of them, in this order.)
+enum ItemKind {
+    Module,
+    Field,
+    Variant,
+    RequiredMethod,
+    ProvidedMethod,
+    Method,
+    BuiltinType,
+    Protocol,
+    Struct,
+    Function,
+    Union,
+    TypeDef,
+    Enum,
+    Macro,
+    Const,
+    Static,
+    Mixin,
+}
+
+impl ItemKind {
+    fn title(self: ItemKind) -> &[u8] {
+        switch self {
+            ItemKind::Module => "Module",
+            ItemKind::Field => "Field",
+            ItemKind::Variant => "Variant",
+            ItemKind::RequiredMethod => "Required method",
+            ItemKind::ProvidedMethod => "Provided method",
+            ItemKind::Method => "Method",
+            ItemKind::BuiltinType => "Builtin type",
+            ItemKind::Protocol => "Protocol",
+            ItemKind::Struct => "Struct",
+            ItemKind::Function => "Function",
+            ItemKind::Union => "Union",
+            ItemKind::TypeDef => "Type",
+            ItemKind::Enum => "Enum",
+            ItemKind::Macro => "Macro",
+            ItemKind::Const => "Const",
+            ItemKind::Static => "Static",
+            ItemKind::Mixin => "Mixin",
+            _ => unreachable!(),
+        }
+    }
+
+    /// Whether there is a page for it. The others are on that of what they are in.
+    fn has_page(self: ItemKind) -> bool {
+        switch self {
+            ItemKind::Module, ItemKind::BuiltinType, ItemKind::Protocol, ItemKind::Struct, ItemKind::Union,
+            ItemKind::Enum, ItemKind::Macro => true,
+            _ => false,
+        }
+    }
+
+    fn has_members(self: ItemKind) -> bool {
+        self.has_page() && self != ItemKind::Macro
+    }
+
+    /// Whether the page says how it is declared. (Builtin types are not really.)
+    fn has_signature(self: ItemKind) -> bool {
+        self != ItemKind::Module && self != ItemKind::BuiltinType
+    }
+
+    /// Whether there is a link to its source code. (Not for what is only a line of something else.)
+    fn has_source(self: ItemKind) -> bool {
+        self != ItemKind::Field && self != ItemKind::Variant && self != ItemKind::Mixin
+    }
+
+    fn is_in_search(self: ItemKind) -> bool {
+        self != ItemKind::Field && self != ItemKind::Mixin
+    }
+}
+
+/// The `impl` block that methods are in
+struct ImplBlock {
+    node: Node,
+    conditions: &[&[u8]],
+    /// Whether it is for all variants of a type which is declared several times (see
+    /// [Item::variant]).
+    is_shared: bool,
+}
+
+struct Item {
+    kind: ItemKind,
+    name: &[u8],
+    /// Where it is declared, e.g. `std`, `option`, `Option`
+    path: &[&[u8]],
+    parent: Option<&mut Item>,
+    children: Vector<&mut Item>,
+    impl_block: Option<&ImplBlock>,
+
+    span: Span,
+    /// (Modules can be a directory without a file.)
+    node: Option<Node>,
+    /// The scope of what is in it, or that it is in if it has none
+    scope: u32,
+
+    /// What is in its `#[cfg(...)]` attributes
+    conditions: &[&[u8]],
+    /// How many there are of the same name before it, for other `#[cfg(...)]`s
+    variant: usize,
+    /// `#[docs(hide)]`: it is not a part of the documentation.
+    is_hidden: bool,
+    /// `#[docs(no_index)]`: it has a page, but is not listed.
+    is_unlisted: bool,
+    is_obsolete: bool,
+
+    comment: Text,
+    /// See `Links::document`
+    document: Option<&Document>,
+    /// The path that it is documented under: usually its own, but that of a reexport if there is no
+    /// page for the module that it is in. It is unset for what is not in the documentation.
+    home: Option<&[&[u8]]>,
+}
+
+impl Item {
+    use std::string::starts_with;
+
+    fn new(kind: ItemKind, name: &[u8], path: &[&[u8]]) -> Item {
+        Item {
+            kind: kind,
+            name: name,
+            path: path,
+            parent: Option::none(),
+            children: Vector::new(),
+            impl_block: Option::none(),
+            span: Span::empty(),
+            node: Option::none(),
+            scope: 0,
+            conditions: &[],
+            variant: 0,
+            is_hidden: false,
+            is_unlisted: false,
+            is_obsolete: false,
+            comment: Text::empty(),
+            document: Option::none(),
+            home: Option::none(),
+        }
+    }
+
+    /// Whether it is meant for others: Alumina has no visibility, but there is a convention.
+    fn is_public(self: &Item) -> bool {
+        !self.is_hidden && !self.name.starts_with("_")
+    }
+
+    /// Whether it, or something that it is in, is hidden.
+    fn is_in_hidden(self: &Item) -> bool {
+        self.is_hidden || self.parent.is_some() && self.parent.unwrap().is_in_hidden()
+    }
+
+    /// The first of its members with a name.
+    fn member(self: &Item, name: &[u8]) -> Option<&mut Item> {
+        self.children.iter().find(|=name, item: &mut Item| -> bool { item.name == name && item.kind != ItemKind::Mixin })
+    }
+
+    /// All that has to hold for it to be there, also of what it is in
+    fn all_conditions(self: &Item) -> Vector<&[u8]> {
+        let result: Vector<&[u8]> = Vector::new();
+        let add = |&result, conditions: &[&[u8]]| {
+            for condition in conditions {
+                if !result.iter().any(|=condition, other: &[u8]| -> bool { other == condition }) {
+                    result.push(condition);
+                }
+            }
+        };
+        let item = Option::some(self);
+        while item.is_some() {
+            add(item.unwrap().conditions);
+            if item.unwrap().impl_block.is_some() {
+                add(item.unwrap().impl_block.unwrap().conditions);
+            }
+            item = item.unwrap().parent.map(|parent: &mut Item| -> &Item { parent });
+        }
+        result
+    }
+}
+
+/// The path of something in a module (or type)
+fn path_with(arena: &mut Arena, path: &[&[u8]], name: &[u8]) -> &[&[u8]] {
+    let result = arena.alloc_slice::<&[u8]>(path.len() + 1);
+    result[..path.len()].copy_from_slice(path);
+    result[path.len()] = name;
+    result
+}
+
+/// `a::b::c`, and `::` for the root module
+fn path_name(arena: &mut Arena, path: &[&[u8]]) -> &[u8] {
+    if path.is_empty() {
+        return "::";
+    }
+    let result = std::string::join("::", &path.iter());
+    defer result.free();
+    arena.alloc_slice_copy::<u8>(result[..])
+}
+
+fn starts_with_path(path: &[&[u8]], prefix: &[&[u8]]) -> bool {
+    path.len() >= prefix.len() && path[..prefix.len()] == prefix
+}

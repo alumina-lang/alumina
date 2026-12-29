@@ -1,0 +1,295 @@
+//! Writing how an item is declared
+//!
+//! This is the source code without what is not of interest: the attributes, the comments, and what is
+//! in the braces. The types are links.
+
+use alumina_doc::highlight::write_code;
+use alumina_doc::html::{escaped, w};
+use alumina_doc::item::{Item, ItemKind};
+use alumina_doc::links::Links;
+use aluminac_common::common::{child_by, children_by};
+use aluminac_common::node_kinds::{FieldKind, FIELD_IDS, NodeKind, NODE_KINDS};
+use std::string::{StringBuf, contains, is_alphabetic, is_whitespace, rsplit_once};
+use tree_sitter::Node;
+
+/// The value of a constant is shown if it is not longer than this.
+const MAX_VALUE_LEN: usize = 48;
+
+const OMITTED: &[u8] = "<span class=\"token comment\">/* ... */</span>";
+
+struct SignatureWriter {
+    out: &mut StringBuf,
+    links: &Links,
+    item: &Item,
+    source: &[u8],
+    /// The last token that was written, and where it ended
+    last: &[u8],
+    last_end: usize,
+    /// (It is not written if nothing comes after it.)
+    has_comma: bool,
+}
+
+/// Write the declaration of an item, and what its generic parameters have to be below it.
+fn write_signature(out: &mut StringBuf, links: &Links, item: &Item) {
+    if item.node.is_some() {
+        let writer = SignatureWriter::new(out, links, item);
+        writer.declaration(item.node.unwrap());
+        writer.bounds(item.node.unwrap());
+    }
+}
+
+/// Write the first line of an `impl` block, which `item` is a method in.
+fn write_impl_signature(out: &mut StringBuf, links: &Links, item: &Item) {
+    let writer = SignatureWriter::new(out, links, item);
+    writer.declaration(item.impl_block.unwrap().node);
+    writer.bounds(item.impl_block.unwrap().node);
+}
+
+impl SignatureWriter {
+    use std::string::{split, starts_with};
+
+    fn new(out: &mut StringBuf, links: &Links, item: &Item) -> SignatureWriter {
+        SignatureWriter {
+            out: out,
+            links: links,
+            item: item,
+            source: links.front.sources[item.span.file_id as usize].contents,
+            last: "",
+            last_end: 0,
+            has_comma: false,
+        }
+    }
+
+    fn declaration(self: &mut SignatureWriter, node: Node) {
+        let name = child_by!(node, FieldKind::Name);
+        let cursor = node.walk();
+        defer cursor.free();
+        for child in node.children(&cursor) {
+            let kind = NODE_KINDS[child.symbol() as usize];
+            let text = child.text(self.source);
+            if kind == NodeKind::Block || text == "{" {
+                if self.item.kind != ItemKind::Function && !self.is_method(node) {
+                    self.out.extend_from_slice(" { ... }");
+                }
+                return;
+            }
+            if text == ";" {
+                return;
+            }
+            if name.is_some() && child == name.unwrap() {
+                self.name(child, node);
+            } else if text == "=" && !child.is_named() {
+                self.token(child);
+                let value = child_by!(node, FieldKind::Init);
+                if value.is_none() {
+                    value = child_by!(node, FieldKind::Value);
+                }
+                if value.is_some() {
+                    self.value(value.unwrap());
+                    return;
+                }
+            } else {
+                self.write(child);
+            }
+        }
+    }
+
+    fn is_method(self: &SignatureWriter, node: Node) -> bool {
+        NODE_KINDS[node.symbol() as usize] == NodeKind::FunctionDefinition
+    }
+
+    /// The name of what is declared by a node
+    fn name(self: &mut SignatureWriter, name: Node, node: Node) {
+        let class: &[u8] = switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::FunctionDefinition, NodeKind::MacroDefinition => "identifier-function",
+            NodeKind::ConstDeclaration, NodeKind::StaticDeclaration => "identifier-constant",
+            NodeKind::StructField, NodeKind::EnumItem => {
+                self.token(name);
+                return;
+            }
+            _ => "identifier-type",
+        };
+        self.space_before(name);
+        w!(self.out, "<span class=\"{}\">{}</span>", class, escaped(name.text(self.source)));
+        self.wrote(name);
+    }
+
+    fn value(self: &mut SignatureWriter, value: Node) {
+        self.space_before(value);
+        let text = value.text(self.source);
+        if text.len() <= MAX_VALUE_LEN && !text.contains("\n") {
+            write_code(self.out, text);
+        } else {
+            self.out.extend_from_slice(OMITTED);
+        }
+        self.wrote(value);
+    }
+
+    /// `T: Protocol`, each in a line of its own.
+    fn bounds(self: &mut SignatureWriter, node: Node) {
+        let parameters = child_by!(node, FieldKind::TypeArguments);
+        if parameters.is_none() {
+            return;
+        }
+        let cursor = parameters.unwrap().walk();
+        defer cursor.free();
+        for parameter in children_by!(parameters.unwrap(), FieldKind::Argument, &cursor) {
+            if child_by!(parameter, FieldKind::Bound).is_none() {
+                continue;
+            }
+            self.out.extend_from_slice("<span class=\"protocol-bound\">");
+            self.last = "";
+            self.has_comma = false;
+            let inner = parameter.walk();
+            for child in parameter.children(&inner) {
+                if child.text(self.source) == "=" {
+                    break;
+                }
+                self.write(child);
+            }
+            inner.free();
+            self.out.extend_from_slice("</span>\n");
+        }
+    }
+
+    /// Write some part of a declaration.
+    fn write(self: &mut SignatureWriter, node: Node) {
+        switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::Attributes, NodeKind::DocComment, NodeKind::LineComment, NodeKind::BlockComment => {}
+            NodeKind::TypeIdentifier, NodeKind::ScopedTypeIdentifier, NodeKind::PrimitiveType =>
+                self.type_name(node, node.text(self.source)),
+            NodeKind::NeverType => self.type_name(node, "std::builtins::never"),
+            NodeKind::TupleType => if child_by!(node, FieldKind::Element).is_some() {
+                self.write_children(node);
+            } else {
+                self.type_name(node, "std::builtins::void");
+            },
+            NodeKind::TypeOf => self.omitted(node, "typeof", "()"),
+            NodeKind::WhenType => self.omitted(node, "when", " "),
+            NodeKind::GenericArgument => {
+                self.token(child_by!(node, FieldKind::Placeholder).unwrap());
+                let default = child_by!(node, FieldKind::Default);
+                if default.is_some() {
+                    self.out.extend_from_slice(" = ");
+                    self.last = "";
+                    self.write(default.unwrap());
+                }
+                self.last_end = node.end_byte();
+            }
+            _ => {
+                let cursor = node.walk();
+                defer cursor.free();
+                if node.children(&cursor).next().is_some() {
+                    self.write_children(node);
+                } else {
+                    self.token(node);
+                }
+            }
+        }
+    }
+
+    fn write_children(self: &mut SignatureWriter, node: Node) {
+        let cursor = node.walk();
+        defer cursor.free();
+        for child in node.children(&cursor) {
+            self.write(child);
+        }
+    }
+
+    fn token(self: &mut SignatureWriter, node: Node) {
+        let text = node.text(self.source);
+        if text == "," {
+            self.has_comma = true;
+            self.wrote(node);
+            return;
+        }
+        self.space_before(node);
+        let class: &[u8] = switch NODE_KINDS[node.symbol() as usize] {
+            NodeKind::StringLiteral => "literal-string",
+            NodeKind::IntegerLiteral => "token number",
+            _ => if !node.is_named() && !text.is_empty() && text[0].is_alphabetic() { "keyword" } else { "" },
+        };
+        if class.is_empty() {
+            w!(self.out, "{}", escaped(text));
+        } else {
+            w!(self.out, "<span class=\"{}\">{}</span>", class, escaped(text));
+        }
+        self.wrote(node);
+    }
+
+    fn wrote(self: &mut SignatureWriter, node: Node) {
+        self.last = node.text(self.source);
+        self.last_end = node.end_byte();
+    }
+
+    /// Write a space, if there is one (or a line break) before a token in the source code. Lists that
+    /// take several lines there are written in one.
+    fn space_before(self: &mut SignatureWriter, node: Node) {
+        if self.last.is_empty() {
+            return;
+        }
+        let text = node.text(self.source);
+        let is_end = text == ")" || text == "]" || text == ">";
+        if self.has_comma && !is_end {
+            self.out.extend_from_slice(", ");
+        } else if !is_end && self.last != "(" && self.last != "[" && self.last != "<"
+            && self.last_end < node.start_byte() && self.source[self.last_end].is_whitespace() {
+            self.out.push(' ');
+        }
+        self.has_comma = false;
+    }
+
+    /// `typeof(...)` or `when ...`, which are types that can be of any length
+    fn omitted(self: &mut SignatureWriter, node: Node, keyword: &[u8], around: &[u8]) {
+        self.space_before(node);
+        w!(self.out, "<span class=\"keyword\">{}</span>", keyword);
+        w!(self.out, "{}{}{}", around[..1], OMITTED, around[1..]);
+        self.wrote(node);
+    }
+
+    /// Write the name of a type (the last part of its path), as a link if there is a page for it.
+    fn type_name(self: &mut SignatureWriter, node: Node, path: &[u8]) {
+        self.space_before(node);
+        let shown = switch path {
+            "std::builtins::never" => "!" as &[u8],
+            "std::builtins::void" => "()",
+            _ => path.rsplit_once("::").map(|parts: (&[u8], &[u8])| -> &[u8] { parts.1 }).unwrap_or(path),
+        };
+        if shown == "__computed__" {
+            self.out.extend_from_slice("<span class=\"token comment\">/* computed */</span>");
+            self.wrote(node);
+            return;
+        }
+        let target = if self.is_parameter(path) { Option::none::<&mut Item>() } else { self.links.resolve_name(self.item, path) };
+        if target.is_some() && target.unwrap().home.is_some() {
+            self.out.extend_from_slice("<a href=\"");
+            self.links.write_url(self.out, target.unwrap());
+            w!(self.out, "\"><span class=\"identifier-type\">{}</span></a>", shown);
+        } else {
+            self.out.extend_from_slice(shown);
+        }
+        self.wrote(node);
+    }
+
+    /// Whether this is a generic parameter, of the item or what it is in.
+    fn is_parameter(self: &SignatureWriter, name: &[u8]) -> bool {
+        self.declares(self.item.node, name)
+            || self.item.impl_block.is_some() && self.declares(Option::some(self.item.impl_block.unwrap().node), name)
+            || self.item.parent.is_some() && self.declares(self.item.parent.unwrap().node, name)
+    }
+
+    fn declares(self: &SignatureWriter, node: Option<Node>, name: &[u8]) -> bool {
+        if node.is_none() {
+            return false;
+        }
+        let parameters = child_by!(node.unwrap(), FieldKind::TypeArguments);
+        if parameters.is_none() {
+            return false;
+        }
+        let cursor = parameters.unwrap().walk();
+        defer cursor.free();
+        children_by!(parameters.unwrap(), FieldKind::Argument, &cursor).any(|=self, =name, parameter: Node| -> bool {
+            child_by!(parameter, FieldKind::Placeholder).unwrap().text(self.source) == name
+        })
+    }
+}

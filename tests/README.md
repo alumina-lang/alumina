@@ -10,6 +10,9 @@
 - [`aluminac`](./aluminac/): programs with the exit code, output or error they
   should have in comments (`make test-features`; `make cross-check` compiles
   them with alumina-boot).
+- [`alumina-doc`](./alumina-doc/): the pages and errors that the documentation
+  generator should give for some files (`make test-alumina-doc`; `run.py
+  --update` writes them).
 - [`debuginfo`](./debuginfo/): programs run in lldb, with the values it should
   show (`make test-debuginfo`).
 

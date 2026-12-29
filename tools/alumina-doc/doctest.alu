@@ -1,0 +1,75 @@
+//! The examples in the documentation, as tests
+
+use alumina_doc::html::w;
+use alumina_doc::item::Item;
+use alumina_doc::markdown::CodeKind;
+use alumina_doc::text::Text;
+use aluminac::frontend::Frontend;
+use std::string::{StringBuf, lines};
+
+struct Doctests {
+    /// A source file, with a function for each of them
+    source: StringBuf,
+    count: usize,
+}
+
+impl Doctests {
+    use std::fmt::debug;
+
+    fn new() -> Doctests {
+        Doctests { source: StringBuf::new(), count: 0 }
+    }
+
+    fn free(self: &mut Doctests) {
+        self.source.free();
+    }
+
+    /// Add an example in the documentation of an item.
+    ///
+    /// It is only a test where the item is there. What the compiler and a test that fails say about
+    /// it is about the place in the documentation.
+    fn add(self: &mut Doctests, front: &Frontend, item: &Item, code: &Text, kind: CodeKind) {
+        if code.is_empty() {
+            return;
+        }
+        let file = &front.diag.files[code.file_id as usize];
+        let (line, _) = file.line_col(code.offset(0));
+        // (The code is in the line after this one, in which there is all else.)
+        w!(&self.source, "#[test] #[location({}, {})]", file.path.debug(), line - 1);
+        if !kind.is_run() {
+            w!(&self.source, " #[test::ignore]");
+        }
+        let conditions = item.all_conditions();
+        defer conditions.free();
+        for condition in conditions {
+            self.source.extend_from_slice(" #[cfg(");
+            // (On one line)
+            for c in condition {
+                self.source.push(if c == '\n' { ' ' } else { c });
+            }
+            self.source.extend_from_slice(")]");
+        }
+        w!(&self.source, " fn test");
+        for segment in item.path {
+            w!(&self.source, "_{}", segment);
+        }
+        w!(&self.source, "_{}() {{", self.count);
+        if kind == CodeKind::Panics {
+            w!(&self.source, " ::test::assert_panics!({{");
+        }
+        self.source.push('\n');
+        write_indented(&self.source, code.bytes);
+        self.source.extend_from_slice(if kind == CodeKind::Panics { "}); }\n\n" } else { "}\n\n" });
+        self.count += 1;
+    }
+}
+
+/// Write code as it is in a function.
+fn write_indented(out: &mut StringBuf, code: &[u8]) {
+    for line in code.lines() {
+        if !line.is_empty() {
+            w!(out, "    {}", line);
+        }
+        out.push('\n');
+    }
+}
