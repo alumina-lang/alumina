@@ -1,15 +1,13 @@
 # Tests
 
 - [`lang`](./lang/): language tests that are compiled into a single test program
-  (`make test-lang`). Both compilers must pass them.
+  (`make test-lang`).
 - [`diag`](./diag/): programs with comments that specify the expected errors and
-  warnings on each line. `make test-diag` checks that aluminac reports an error
-  or warning on each of these lines. `make test-boot-diag` checks that the
-  errors and warnings of alumina-boot match exactly. To generate the comments,
-  use `tools/diag.py --fix <file> <compiler>`.
+  warnings on each line, which must match exactly (`make test-diag`). To
+  generate the comments, use `tests/aluminac/diag_check.py --fix <aluminac>
+  <filter>`.
 - [`aluminac`](./aluminac/): programs with comments that specify the expected
-  exit code, output, or error (`make test-features`). `make cross-check`
-  compiles them with alumina-boot.
+  exit code, output, or error (`make test-features`).
 - [`alumina-doc`](./alumina-doc/): golden tests of the pages and errors that the
   documentation generator outputs (`make test-alumina-doc`). `run.py --update`
   updates the expected output.

@@ -7,26 +7,11 @@ describe the state when they were written. For how the compiler works, see the
 
 ## Where the project stands
 
-**The parity headline is DONE.** There is a single unified `sysroot/`;
-`sysroot-aluminac/` has been deleted. The aluminac self-bootstrap
-converges: alumina-boot compiles aluminac stage 1 (via C), stage 1
-compiles stage 2 (= `build/<profile>/aluminac`), and stage 3 (built by
-stage 2) emits **the same IR as stage 2**, all against `sysroot/`. The
-full test runner (`sysroot/test.alu`) runs under aluminac.
-
-The Makefile is aluminac-first (reworked 2026-09-24): everything but
-alumina-boot itself is compiled with aluminac (tests, examples, docs,
-doc tests, tools). Targets: `make` (aluminac, `./aluminac`), `make test`
-(unit, feature, std, lang, libraries, diag, debug info, doc tests), `make bootstrap`
-(the fixpoint), `make check` (all CI checks, incl. `lint-boot`,
-`test-boot`, `check-node-kinds`, examples), `make boot` / `lint-boot` /
-`test-boot` / `cross-check` (alumina-boot). `make build/debug/aluminac-stage1`
-builds just stage 1; standalone repros: `build/debug/aluminac --sysroot
-sysroot <file>.alu -o out`. alumina-boot is the language spec — when in
-doubt, read `src/alumina-boot/src/` and compare; do not infer semantics
-from aluminac (it is buggy by definition until proven otherwise).
-alumina-boot emits C (not LLVM IR), so an "IR-level diff between the
-two compilers" is not a valid debugging strategy.
+alumina-boot was removed on 2026-12-31. aluminac is compiled by its last
+release (stage 0 -> stage 1 -> stage 2 = `build/<profile>/aluminac`), and
+`make bootstrap` checks that stage 3 has the same IR as stage 2. The entries
+below often refer to alumina-boot, which was the reference for the language:
+its source code is in the tag `v0.2.0`.
 
 Hosts: bootstrap works on x86_64 and aarch64 Linux and on arm64 macOS
 (the supported platforms for now; not Intel macOS, riscv64 or Windows). The C
@@ -34,11 +19,6 @@ calling convention (how aggregates are passed) is `codegen/abi.alu`, per
 target arch (AAPCS64, x86_64 SysV); check both when touching it.
 `tests/aluminac/c_abi.alu` (with its C side, `tests/aluminac/c/c_abi.c`)
 covers the shapes, both ways.
-
-Coroutines / minicoro / `codegen_func` / `codegen_const` are
-deliberately out of scope for aluminac (alumina-boot emits C and
-dispatches through them; aluminac uses LLVM intrinsics). LLVM stackless
-coroutines is a separate future project, not tracked here.
 
 ## Beyond parity (effort started 2026-09-23)
 

@@ -97,7 +97,7 @@ fn lower_const_eval(m: &mut Mono, _ir_type_args: &[&IrTy], expr: &Expr) -> &IrEx
             }
             return m.constvalue_to_ir(value, ir_expr.ty);
         }
-        // `const_eval` must be evaluable (as alumina-boot).
+        // `const_eval` must be evaluable.
         if !outcome.panic_msg.is_empty() {
             // (That of a function in the standard library is about its use.)
             m.emit_diag(diagnostics::CodeDiagnostic::generic_error(m.ctx.use_in_program(message_span), outcome.panic_msg));
@@ -121,14 +121,14 @@ fn lower_is_const_evaluable(m: &mut Mono, expr: &Expr) -> &IrExpr {
 
 fn lower_in_const_context(m: &mut Mono) -> &IrExpr {
     // Lowers to IrTag::InConstContext: const_eval folds this to `true`,
-    // codegen emits `false`. Matches alumina-boot's context-sensitive
-    // semantics so sysroot's `if in_const_context() { ... }` branches
+    // codegen emits `false`. The
+    // sysroot's `if in_const_context() { ... }` branches
     // reach the const-only side when reached during const evaluation.
     m.alloc(IrExpr::of(IrTag::InConstContext, m.ctx.bool_ty))
 }
 
-/// `codegen_type_func::<T, Ret>(name)`: alumina-boot's C type functions.
-/// aluminac supports `sizeof` and `_Alignof`, answered from LLVM's data
+/// `codegen_type_func::<T, Ret>(name)`: the C type functions
+/// `sizeof` and `_Alignof`, answered from LLVM's data
 /// layout (so e.g. the lang tests check aluminac's own layout against it).
 fn lower_codegen_type_func(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExpr {
     let query: &[u8] = if !expr.args().is_empty() && expr.args()[0].tag == ExprTag::StringLit {
@@ -447,7 +447,7 @@ fn lower_type_name(m: &mut Mono, ir_type_args: &[&IrTy], named_only: bool) -> &I
             }
             IrTyTag::Fn => {
                 // Named-function type (e.g. test.alu's `F: NamedFunction`).
-                // alumina-boot's type_name returns the function's short name.
+                // The name is the function's short name.
                 let fn_ref = measured_ty.fn_item_ref();
                 let def_opt = m.ctx.fn_defs.get(&fn_ref.id._value);
                 if def_opt.is_some() {
@@ -619,7 +619,6 @@ fn lower_expect(m: &mut Mono, expr: &Expr) -> &IrExpr {
 fn lower_tuple_invoke(m: &mut Mono, expr: &Expr) -> &IrExpr {
     // tuple_invoke<Fun, Args, Ret>(f: Fun, args: Args) -> Ret
     // Lowers to a call to f with each tuple-element of args as a positional arg.
-    // Mirrors alumina-boot's intr_tuple_invoke.
     if expr.args().len() < 2 {
         m.emit_diag(diagnostics::CodeDiagnostic::generic_error(expr.span,
             "tuple_invoke requires (callee, tuple) arguments"));
@@ -722,9 +721,8 @@ fn lower_stop_iteration(m: &mut Mono) -> &IrExpr {
 }
 
 fn lower_with_span_of(m: &mut Mono, expr: &Expr) -> &IrExpr {
-    // with_span_of<T, E>(expr: E) -> E: identity at the value level. alumina-boot
-    // attaches the span of T to E for diagnostics; aluminac doesn't track that
-    // separately so just return the value unchanged.
+    // with_span_of<T, E>(expr: E) -> E: identity at the value level. The span
+    // of T is not used for diagnostics yet.
     if !expr.args().is_empty() {
         return m.lower_expr(expr.args()[0]);
     }
@@ -747,8 +745,7 @@ fn lower_enum_variants(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
     // enum_variants<T: Enum>() -> [EnumVariant<T>; N]
     //
     // Builds an array literal whose elements are calls to the
-    // `enum_variant_new` lang item — one per variant. Mirrors alumina-boot's
-    // `intr_enum_variants` (in `src/alumina-boot/src/ir/mono/intrinsics.rs`).
+    // `enum_variant_new` lang item — one per variant.
     //
     // Falls back to an empty void slice when:
     //   - the type arg isn't an enum (mis-typed call site);
@@ -812,8 +809,7 @@ fn lower_fields(m: &mut Mono, ir_type_args: &[&IrTy]) -> &IrExpr {
     //   - union: every field starts at offset 0.
     //
     // Falls back to an empty void slice when the type isn't a struct/union
-    // or when the lang item isn't declared. Mirrors alumina-boot's
-    // `intr_fields` (in `src/alumina-boot/src/ir/mono/intrinsics.rs`).
+    // or when the lang item isn't declared.
     if ir_type_args.len() < 1
         || (ir_type_args[0].tag != IrTyTag::Struct && ir_type_args[0].tag != IrTyTag::Closure) {
         return lower_empty_descriptor_slice(m, "field_descriptor");
@@ -871,8 +867,7 @@ fn lower_attributed(m: &mut Mono, ir_type_args: &[&IrTy], expr: &Expr) -> &IrExp
     //
     // Filters fn_defs whose attributes contain `Attribute::Custom(name)`,
     // mono's each with the Args type-args, and returns a tuple of Type<I>
-    // descriptors built via the `type_descriptor_new` lang item. Mirrors
-    // alumina-boot's `intr_attributed`.
+    // descriptors built via the `type_descriptor_new` lang item.
     //
     // Falls back to an empty void slice when the name isn't a string
     // literal, when type_descriptor_new isn't registered, or when no items

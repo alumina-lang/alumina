@@ -4,7 +4,7 @@
 // Usage:
 //   node tests/wasi.mjs <tests.wasm> [part of the name]
 
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WASI } from 'node:wasi';
@@ -18,6 +18,7 @@ if (!file) {
 const module = await WebAssembly.compile(readFileSync(file));
 // (For tests that need files. It is all of the file system that they see.)
 const directory = mkdtempSync(join(tmpdir(), 'alumina-wasi-'));
+mkdirSync(join(directory, 'tmp'));
 process.on('exit', () => rmSync(directory, { recursive: true, force: true }));
 
 async function run(...args) {

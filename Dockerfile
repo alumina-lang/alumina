@@ -15,6 +15,8 @@ RUN . /etc/os-release && mkdir -p /etc/apt/keyrings && \
     apt-get update && \
     apt-get install -y llvm-22-dev lldb-22
 
+# Rust is only required for the Tree-sitter CLI, as npm's program requires a newer
+# glibc than that of Ubuntu 22.04.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"
 
@@ -73,8 +75,6 @@ FROM environment AS builder
 WORKDIR /alumina
 ADD . .
 
-RUN make boot
-
 # aluminac, optimized, with its sysroot and lldb formatters, installed into
 # /alumina/dist. LLVM and libc are linked dynamically; tree-sitter (built
 # above, a version distributions do not have) statically.
@@ -110,14 +110,3 @@ RUN printf 'fn main() {\n    println!("Hello, world!");\n}\n' > /tmp/hello.alu &
     rm /tmp/hello /tmp/hello.alu
 
 ENTRYPOINT [ "/usr/bin/aluminac" ]
-
-# alumina-boot (the default target, which alumina-playground uses).
-FROM ubuntu:24.04 AS alumina-boot
-
-COPY --from=builder /alumina/build/alumina-boot /usr/bin/alumina-boot
-COPY ./sysroot /usr/include/alumina
-
-WORKDIR /workspace
-ENV ALUMINA_SYSROOT=/usr/include/alumina
-
-ENTRYPOINT [ "/usr/bin/alumina-boot" ]

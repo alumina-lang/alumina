@@ -79,6 +79,15 @@ ln -s links "$dir/linked/bin"
 ALUMINA_HOME="$dir/linked" ALUMINA_BIN="$dir/linked/links" sh "$repository/install.sh"
 expect "linked directories" "$("$dir/linked/bin/aluminac" --version | head -n 1)" "aluminac $version"
 
+# Checks that the last installation failed with an error that contains $1.
+expect_error() {
+    if ! grep -q "$1" "$dir/errors"; then
+        echo "expected the error \`$1\`, got:" >&2
+        cat "$dir/errors" >&2
+        exit 1
+    fi
+}
+
 # Another program of the name is not replaced.
 mkdir "$dir/bin"
 echo "mine" > "$dir/bin/aluminac"
@@ -86,21 +95,28 @@ if ALUMINA_BIN="$dir/bin" sh "$repository/install.sh" 2> "$dir/errors"; then
     echo "another program was replaced" >&2
     exit 1
 fi
-grep -q "already exists and is not a symbolic link" "$dir/errors"
+expect_error "already exists and is not a symbolic link"
 expect "another program" "$(cat "$dir/bin/aluminac")" "mine"
 
-# An archive that is not the one that was released is not installed.
+# An archive is not installed if its checksum is wrong, or if the checksum file
+# is malformed or empty.
 mkdir "$releases/download/v0.0.0"
-for archive in "$archives"/*.tar.gz; do
-    name="$(basename "$archive" | sed "s/$version/0.0.0/")"
-    echo "something else" > "$releases/download/v0.0.0/$name"
-    sed "s/$version/0.0.0/" "$archive.sha256" > "$releases/download/v0.0.0/$name.sha256"
+for checksum in wrong malformed empty; do
+    for archive in "$archives"/*.tar.gz; do
+        name="aluminac-0.0.0-$(basename "$archive" | sed "s/^aluminac-$version-//")"
+        cp "$archive" "$releases/download/v0.0.0/$name"
+        case $checksum in
+            wrong) echo "$(printf '%064d' 0)  $name" ;;
+            malformed) echo "<html>Not found</html>" ;;
+            empty) ;;
+        esac > "$releases/download/v0.0.0/$name.sha256"
+    done
+    if ALUMINA_VERSION=0.0.0 sh "$repository/install.sh" 2> "$dir/errors"; then
+        echo "an archive with a checksum file that is $checksum was installed" >&2
+        exit 1
+    fi
+    expect_error "checksum mismatch"
 done
-if ALUMINA_VERSION=0.0.0 sh "$repository/install.sh" 2> "$dir/errors"; then
-    echo "an archive with a wrong checksum was installed" >&2
-    exit 1
-fi
-grep -q "checksum mismatch" "$dir/errors"
 expect "version" "$(aluminac --version | head -n 1)" "aluminac $version"
 expect "temporary files" "$(ls -A "$HOME/.alumina")" "$(printf 'bin\nshare')"
 

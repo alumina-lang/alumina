@@ -81,10 +81,16 @@ main() {
     download "$url" "$tmp/$name.tar.gz" || fail "could not download $url"
     download "$url.sha256" "$tmp/$name.tar.gz.sha256" || fail "could not download $url.sha256"
 
+    # `sha256sum -c` is not used, because on macOS it succeeds if the checksum
+    # file is empty or malformed.
+    expected="$(cut -d ' ' -f 1 "$tmp/$name.tar.gz.sha256")"
     if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null) || fail "checksum mismatch for $name.tar.gz"
+        actual="$(sha256sum < "$tmp/$name.tar.gz" | cut -d ' ' -f 1)"
     else
-        (cd "$tmp" && shasum -a 256 -c "$name.tar.gz.sha256" >/dev/null) || fail "checksum mismatch for $name.tar.gz"
+        actual="$(shasum -a 256 < "$tmp/$name.tar.gz" | cut -d ' ' -f 1)"
+    fi
+    if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+        fail "checksum mismatch for $name.tar.gz"
     fi
 
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"

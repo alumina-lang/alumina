@@ -159,6 +159,7 @@ impl ExprParser {
                         e._data.id_ref.flag = ((pidx as i32) == self.ctx.macro_variadic_param_idx);
                         return self.ctx.alloc_expr(e);
                     }
+                    self.ctx.unknown_macro_identifier(span, text);
                     return self.alloc_void(span);
                 }
 
@@ -176,6 +177,7 @@ impl ExprParser {
                         }
                     }
                 }
+                self.ctx.unknown_macro_identifier(span, text);
                 self.alloc_void(span)
             },
             NodeKind::Turbofish, NodeKind::GenericTypeWithTurbofish => {
@@ -254,8 +256,8 @@ impl ExprParser {
                         pass1.run(inner);
                     },
                     // Items are visible from their declaration on and shadow
-                    // earlier items of the same name (as in alumina-boot's
-                    // linear block scopes): each starts a new scope that the
+                    // earlier items of the same name (linear
+                    // block scopes): each starts a new scope that the
                     // rest of the block is parsed in.
                     NodeKind::StructDefinition,
                     NodeKind::EnumDefinition,
@@ -295,9 +297,7 @@ impl ExprParser {
         }
 
         // Two-pass collection: first gather raw statement nodes (filtering
-        // cfg-suppressed ones), then decide which one is the block's *value*
-        // following alumina-boot's rule (see make_return_expression in
-        // src/alumina-boot/src/ast/expressions.rs:240):
+        // cfg-suppressed ones), then decide which one is the block's *value*:
         //
         //   - If the last non-suppressed statement is an `expression_statement`
         //     whose inner kind is one of the block-ending expressions
@@ -462,7 +462,7 @@ impl ExprParser {
         self.ctx.alloc_expr(e)
     }
 
-    /// A character literal is a `u8` literal (as in alumina-boot): it must
+    /// A character literal is a `u8` literal: it must
     /// denote exactly one byte.
     fn parse_char_literal(self: &ExprParser, node: Node, span: Span) -> &Expr {
         let text = self.ctx.node_text(node);
@@ -593,7 +593,7 @@ impl ExprParser {
         std::fmt::format!("specify the generic arguments after the function name: `{}{}::{}(...)`", name, text[ty.len()..], args).unwrap().as_slice()
     }
 
-    /// Report a path that resolves to nothing (as alumina-boot words it).
+    /// Report a path that resolves to nothing.
     fn unresolved_path(self: &ExprParser, span: Span, path: &[u8]) -> &Expr {
         self.ctx.unresolved_path(span, self.scope_idx, path, suggest::Wanted::Value);
         self.alloc_void(span)
@@ -978,8 +978,7 @@ impl ExprParser {
         }
 
         // Generic arguments go on the function (`Wrapper::new::<i32>(..)`),
-        // not on a type in the path (`Wrapper::<i32>::new(..)`), as in
-        // alumina-boot.
+        // not on a type in the path (`Wrapper::<i32>::new(..)`).
         if func_kind == NodeKind::ScopedIdentifier {
             let path_child = child_by!(func_node, FieldKind::Path);
             if path_child.is_some() {
@@ -1850,7 +1849,7 @@ impl ExprParser {
 
         let inner_expr = self.parse_expr(inner.unwrap());
 
-        // Desugar expr? to try!(expr) macro invocation, matching alumina-boot.
+        // Desugar expr? to try!(expr) macro invocation.
         // Look up the "try" macro via scope resolution (respects use aliases and shadowing).
         let name = self.ctx.intern_str("try");
         // In a macro body, record the invocation (resolved here, at the
@@ -2020,8 +2019,8 @@ impl ExprParser {
         }
 
         // Name resolution does not depend on which `when` branch survives
-        // monomorphization, so an unresolved macro is an error right away
-        // (as in alumina-boot). It used to be silently dropped.
+        // monomorphization, so an unresolved macro is an error right away.
+        // It used to be silently dropped.
         self.ctx.unresolved_path(span, self.scope_idx, name, suggest::Wanted::Macro);
         self.alloc_void(span)
     }
@@ -2031,7 +2030,7 @@ impl ExprParser {
     fn expand_builtin_macro(self: &ExprParser, name: &[u8], args: &[&Expr], span: Span) -> &Expr {
         // For source-location builtins, prefer the outermost macro call's
         // span over the (potentially body-internal) `span` we were called
-        // with. Matches alumina-boot's "outermost macro invocation" rule.
+        // with.
         let span = if (name == "file" || name == "line" || name == "column" || name == "stringify")
             && self.ctx.macro_outer_span.is_some() {
             self.ctx.macro_outer_span.unwrap()
@@ -2067,7 +2066,7 @@ impl ExprParser {
             self.ctx.alloc_expr(e)
         }
         "stringify" => {
-            // (The code as alumina-boot prints it, see parser::pretty.)
+            // (See parser::pretty.)
             let e = self.make_expr(ExprTag::StringLit, span);
             e._data.lit.str_val = if args.is_empty() { "" } else { parser::pretty::pretty_print(self.ctx, self.scope_idx, args[0]) };
             self.ctx.alloc_expr(e)
@@ -2221,7 +2220,7 @@ impl ExprParser {
         // We need to figure out the wrapper macro name and any bound args.
         // For now, collect interleaved pieces.
 
-        // (As alumina-boot: `{}` is the next argument, `{N}` argument N,
+        // (`{}` is the next argument, `{N}` argument N,
         // `{{` and `}}` are braces; every argument must be used.)
         let num_format_args = args.len() - 2;
         let used: Vector<bool> = Vector::from_slice(self.ctx.arena.alloc_slice::<bool>(num_format_args));
@@ -2490,8 +2489,8 @@ impl ExprParser {
         self.alloc_void(span)
     }
 
-    /// Whether a macro is given as many arguments as it takes (as in
-    /// alumina-boot); reported if not.
+    /// Whether a macro is given as many arguments as it takes;
+    /// reported if not.
     fn check_macro_args(self: &ExprParser, entry: MacroEntry, call_args: &[&Expr], span: Span) -> bool {
         let params = entry.params.len();
         let message = if entry.variadic_param_idx != NO_VARIADIC {

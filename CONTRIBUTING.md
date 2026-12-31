@@ -10,7 +10,6 @@ Include the following information:
 - the command line
 - the expected and the actual behavior
 - the output of `aluminac --version`
-- if you have `alumina-boot`, whether it has the same bug
 
 ## Setting up
 
@@ -21,7 +20,7 @@ Include the following information:
    make
    ```
 
-This builds `alumina-boot`, uses it to bootstrap `aluminac`, and creates the symbolic link `./aluminac`. Subsequent builds are incremental. Changes to the standard library do not require a rebuild, as `./aluminac` uses the sources in [`sysroot`](./sysroot).
+This downloads a release of `aluminac`, compiles the source code with it, and creates the symbolic link `./aluminac`. Subsequent builds are incremental. Changes to the standard library do not require a rebuild, as `./aluminac` uses the sources in [`sysroot`](./sysroot).
 
 For an overview of the architecture and for debugging tips, see [docs/internals](./docs/internals).
 
@@ -34,16 +33,15 @@ Every change should include a test that fails without it:
 | Change | Test |
 | --- | --- |
 | Standard library | A `#[test]` function in the same file, and an example in the documentation |
-| Language (both compilers) | `tests/lang` |
-| `aluminac` only, or programs that must not compile | A file in `tests/aluminac` |
+| Language | `tests/lang` |
+| Code generation, or programs that must not compile | A file in `tests/aluminac` |
 | Errors and warnings | `tests/diag`, or `tests/aluminac/hints.txt` for hints |
 | Command line options | `tests/aluminac/driver.sh` |
 | Documentation | None. `rust` code blocks in `docs` and in the library documentation are compiled and run |
 
 ## Conventions
 
-- **Bootstrapping:** the source code of `aluminac`, and the parts of the standard library that it uses, must compile with both compilers, and with the release of `aluminac` specified by `STAGE0_VERSION` in the [Makefile](./Makefile). `make`, `make test-boot-std`, and CI verify this.
-- **Compiler-specific code:** use `#[cfg(boot)]` or `#[cfg(not(boot))]`, and only where it is unavoidable.
+- **Bootstrapping:** the source code of `aluminac`, and the parts of the standard library that it uses, must compile with the release of `aluminac` that is specified by `STAGE0_VERSION` in the [Makefile](./Makefile). `make` verifies this.
 - **Platforms:** `aluminac` supports Linux (x86_64 and aarch64) and macOS (arm64). C types and constants differ between platforms. Use the definitions in [`sysroot/libc`](./sysroot/libc).
 - **Naming:** as in Rust, use `PascalCase` for types, `snake_case` for functions and variables, and `UPPER_CASE` for constants.
 - **Formatting:** indent with four spaces.

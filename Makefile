@@ -1,16 +1,15 @@
 # Alumina: the compiler (aluminac), its standard library, tools, tests and docs.
 #
 # aluminac is written in Alumina and compiles to native code with LLVM. It is
-# bootstrapped with alumina-boot, the original compiler (Rust, emitting C):
+# compiled by an earlier release of itself, stage 0, which is downloaded:
 #
-#   alumina-boot -> aluminac stage 1 (via C) -> stage 2, which is `aluminac`
+#   stage 0 -> aluminac stage 1 -> stage 2, which is `aluminac`
 #
 # and `make bootstrap` checks the fixpoint (stage 3, built by stage 2, emits
 # the same LLVM IR). Everything else is compiled with aluminac.
 #
-# With STAGE0=<path to aluminac>, stage 1 is compiled by an existing aluminac,
-# e.g. a release, instead of alumina-boot. For a platform without a release, use
-# `make stage0-object` (see "Bootstrapping without alumina-boot" below).
+# STAGE0=<path to aluminac> uses another aluminac as stage 0. For a platform
+# without a release, see "Stage 0" below.
 #
 # Common targets:
 #   make                 build aluminac (./aluminac)
@@ -19,10 +18,9 @@
 #   make docs            the standard library's documentation (build/<profile>/html)
 #   make install         aluminac and the sysroot, into PREFIX
 #   make dist            a release archive for this platform (build/dist)
-#   make boot            alumina-boot only (lint-boot, test-boot: its Rust lints and tests)
 #
 # Profiles: debug (default), RELEASE=1 (-O3), PROFILING=1 (optimized, with
-# debug info), DIST=1 (as released, see `dist` below). Requirements: cargo, a C
+# debug info), DIST=1 (as released, see `dist` below). Requirements: curl, a C
 # compiler, tree-sitter (the library and the CLI), LLVM 22 (or
 # LLVM_CONFIG=<path to llvm-config>), python3 (tests).
 
@@ -57,7 +55,7 @@ ALUMINAC_FLAGS += --cfg threading
 BUILD_DIR = $(BUILD_ROOT)/$(PROFILE)
 
 .DEFAULT_GOAL := all
-.PHONY: all aluminac boot
+.PHONY: all aluminac
 all: aluminac
 
 # A list of source files as <module>=<file> arguments: a/b/c.alu under $(2) is
@@ -98,55 +96,8 @@ TREE_SITTER_LIBS ?= -ltree-sitter
 check-llvm:
 	@command -v $(LLVM_CONFIG) >/dev/null 2>&1 || (echo "error: \`$(LLVM_CONFIG)\` not found: install LLVM 22, or pass LLVM_CONFIG=<path to llvm-config>." && exit 1)
 
-## ------------------------------ alumina-boot ------------------------------
-
-# Built by cargo (always optimized: it only generates aluminac's stage 1);
-# here so that it is rebuilt when its sources change.
-BOOT = $(BUILD_ROOT)/alumina-boot
-BOOT_SOURCES := $(shell find src/alumina-boot src/alumina-boot-macros -type f) common/grammar.js
-
-$(BOOT): $(BOOT_SOURCES)
-	cargo build --release
-	@mkdir -p $(@D)
-	cp $${CARGO_TARGET_DIR:-target}/release/alumina-boot $@
-
-boot: $(BOOT)
-
-.PHONY: lint-boot test-boot test-boot-diag test-boot-std test-boot-lang
-lint-boot:
-	cargo fmt -- --check
-	cargo clippy --all-targets
-
-test-boot:
-	cargo test --all-targets
-
-# The diagnostics tests (tests/diag): exactly what the annotations say, one
-# compilation each.
-BOOT_DIAG_TESTS = $(wildcard tests/diag/*$(TEST_FILTER)*.alu)
-test-boot-diag: $(BOOT)
-	@printf '%s\n' $(BOOT_DIAG_TESTS) \
-		| xargs -P 8 -I '{}' python3 tools/diag.py '{}' $(BOOT) --sysroot $(SYSROOT)
-	@echo "$(words $(BOOT_DIAG_TESTS)) diagnostics tests passed"
-
-# The standard library's tests, compiled with alumina-boot.
-test-boot-std: $(BOOT)
-	@mkdir -p $(TESTS_DIR)
-	$(BOOT) --debug --cfg threading --cfg test --cfg test_std --sysroot $(SYSROOT) -o $(TESTS_DIR)/boot-std.c
-	$(CC) -w -o $(TESTS_DIR)/boot-std $(TESTS_DIR)/boot-std.c -lm -lpthread
-	$(TESTS_DIR)/boot-std $(TEST_FLAGS)
-
-# The language tests, which are for both compilers.
-test-boot-lang: $(BOOT)
-	@mkdir -p $(TESTS_DIR)
-	$(BOOT) --debug --cfg threading $(CORO_FLAGS) --cfg test --sysroot $(SYSROOT) \
-		$(call alumina_modules,$(LANG_TEST_FILES),tests/,) -o $(TESTS_DIR)/boot-lang.c
-	$(CC) -w -DMINICORO_IMPL -o $(TESTS_DIR)/boot-lang -x c $(TESTS_DIR)/boot-lang.c \
-		$(SYSROOT)/std/runtime/minicoro.h -lm -lpthread
-	$(TESTS_DIR)/boot-lang $(TEST_FLAGS)
-
 ## ------------------------------ The grammar -------------------------------
 
-# The tree-sitter parser (alumina-boot's build script makes its own).
 PARSER = $(BUILD_DIR)/parser.o
 
 $(BUILD_DIR)/src/parser.c: common/grammar.js
@@ -154,6 +105,38 @@ $(BUILD_DIR)/src/parser.c: common/grammar.js
 
 $(PARSER): $(BUILD_DIR)/src/parser.c
 	$(CC) $(CFLAGS) -I$(BUILD_DIR)/src -c $< -o $@
+
+## -------------------------------- Stage 0 ---------------------------------
+
+# The release that compiles aluminac. Increase it to use a language feature or an
+# intrinsic in aluminac or the standard library that this release does not have.
+STAGE0_VERSION = 0.2.0
+STAGE0_DIR = $(BUILD_ROOT)/stage0
+STAGE0_RELEASE = $(STAGE0_DIR)/$(STAGE0_VERSION)/bin/aluminac
+STAGE0 ?= $(STAGE0_RELEASE)
+
+$(STAGE0_RELEASE):
+	@echo "Installing aluminac $(STAGE0_VERSION) into $(STAGE0_DIR)/$(STAGE0_VERSION)"
+	@ALUMINA_VERSION=$(STAGE0_VERSION) ALUMINA_HOME=$(STAGE0_DIR)/$(STAGE0_VERSION) \
+		ALUMINA_BIN=$(STAGE0_DIR)/$(STAGE0_VERSION)/bin ./install.sh >/dev/null \
+		|| (echo "To compile aluminac without this release, see docs/internals/README.md#stage-0." && exit 1)
+
+# To bootstrap aluminac on a platform without a release, compile it to an object
+# file on another one, with `make stage0-object TARGET=<triple>`. This requires
+# neither LLVM nor a C compiler for the new platform. Then copy the file, link it
+# on the new platform with `make stage0-linked STAGE0_OBJECT=<file>`, and build
+# aluminac with `make STAGE0=$(STAGE0_DIR)/aluminac`.
+.PHONY: stage0-object stage0-linked
+stage0-object: $(BUILD_DIR)/aluminac
+	$(if $(TARGET),,$(error TARGET is not set, e.g. `make stage0-object TARGET=aarch64-unknown-linux-gnu`))
+	@mkdir -p $(STAGE0_DIR)
+	$(ALUMINAC) --target $(TARGET) -O2 --cfg threading --sysroot $(SYSROOT) \
+		-c -o $(STAGE0_DIR)/aluminac-$(TARGET).o $(ALUMINAC_MODULES)
+
+stage0-linked: $(PARSER) | check-llvm
+	$(if $(STAGE0_OBJECT),,$(error STAGE0_OBJECT is not set (the file that `make stage0-object` creates)))
+	@mkdir -p $(STAGE0_DIR)
+	$(CC) -o $(STAGE0_DIR)/aluminac $(STAGE0_OBJECT) $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
 
 ## -------------------------------- aluminac --------------------------------
 
@@ -170,26 +153,8 @@ ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
 
-ifdef STAGE0
-
-$(STAGE1): $(ALUMINAC_DEPS) | check-llvm
+$(STAGE1): $(ALUMINAC_DEPS) | check-llvm $(filter $(STAGE0_RELEASE),$(STAGE0))
 	$(STAGE0) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
-
-else
-
-$(STAGE1).c: $(BOOT) $(ALUMINAC_DEPS) | check-llvm
-	@mkdir -p $(@D)
-	$(BOOT) --sysroot $(SYSROOT) --debug --cfg threading --cfg boot --output $@ $(ALUMINAC_MODULES)
-
-# (Uninitialized locals filled with a pattern: the compiler reading one is
-# then a bug that shows, not one that depends on what the stack held. GCC has it
-# since version 12.)
-INIT_LOCALS = $(shell $(CC) -ftrivial-auto-var-init=pattern -E -xc /dev/null >/dev/null 2>&1 && echo -ftrivial-auto-var-init=pattern)
-
-$(STAGE1): $(STAGE1).c $(PARSER)
-	$(CC) -g -w $(INIT_LOCALS) -o $@ $(STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
-
-endif
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
@@ -215,35 +180,6 @@ $(BUILD_DIR)/bootstrap/stage3.ll: $(STAGE3) $(ALUMINAC_DEPS)
 bootstrap: $(BUILD_DIR)/bootstrap/stage2.ll $(BUILD_DIR)/bootstrap/stage3.ll
 	@cmp -s $^ && echo "Bootstrap successful: stage 2 and stage 3 emit the same IR." \
 		|| (echo "Bootstrap failed: stage 2 and stage 3 emit different IR." && exit 1)
-
-## ------------------ Bootstrapping without alumina-boot --------------------
-
-# The release that must be able to compile aluminac. CI checks this. Increase it
-# to use a language feature or an intrinsic in aluminac or the standard library
-# that this release does not have.
-STAGE0_VERSION = 0.2.0
-
-.PHONY: stage0 stage0-object
-# Installs the release into build/stage0: `make STAGE0=build/stage0/bin/aluminac`.
-stage0:
-	ALUMINA_VERSION=$(STAGE0_VERSION) ALUMINA_HOME=$(BUILD_ROOT)/stage0 ALUMINA_BIN=$(BUILD_ROOT)/stage0/bin ./install.sh
-
-# To bootstrap aluminac on a new platform, compile it to an object file on another
-# one, with `make stage0-object TARGET=<triple>`. This requires neither LLVM nor a
-# C compiler for the new platform. Then copy the file, link it on the new platform
-# with `make $(BUILD_ROOT)/stage0/linked STAGE0_OBJECT=<file>`, and build aluminac
-# with `make STAGE0=$(BUILD_ROOT)/stage0/linked`.
-stage0-object: $(ALUMINAC)
-	$(if $(TARGET),,$(error TARGET is not set, e.g. `make stage0-object TARGET=aarch64-unknown-linux-gnu`))
-	@mkdir -p $(BUILD_ROOT)/stage0
-	$(ALUMINAC) --target $(TARGET) -O2 --cfg threading --sysroot $(SYSROOT) \
-		-c -o $(BUILD_ROOT)/stage0/aluminac-$(TARGET).o $(ALUMINAC_MODULES)
-
-ifdef STAGE0_OBJECT
-$(BUILD_ROOT)/stage0/linked: $(STAGE0_OBJECT) $(PARSER) | check-llvm
-	@mkdir -p $(@D)
-	$(CC) -o $@ $(STAGE0_OBJECT) $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
-endif
 
 ## ------------------------------- Node kinds -------------------------------
 
@@ -301,7 +237,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-alumina-doc test-guide test-wasi check-sysroot cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-alumina-doc test-guide test-wasi check-sysroot
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -383,10 +319,6 @@ test-cross: $(ALUMINAC)
 
 test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-alumina-doc test-guide check-sysroot
 
-# The feature tests compiled with alumina-boot: they must behave the same.
-cross-check: $(BOOT)
-	./tests/aluminac/cross_check.sh $(BOOT) $(TEST_FILTER)
-
 ## ---------------------------------- Docs ----------------------------------
 
 ALUMINA_DOC = $(BUILD_DIR)/alumina-doc
@@ -451,14 +383,14 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 ## ---------------------------------- CI ------------------------------------
 
 .PHONY: check
-check: lint-boot test-boot test-boot-diag test-boot-std test-boot-lang bootstrap check-node-kinds test examples
+check: bootstrap check-node-kinds test examples
 
 ## -------------------------------- Install ---------------------------------
 
 # aluminac finds the sysroot in ../share/alumina, relative to itself. (Build
 # with RELEASE=1 for an optimized compiler.)
 # alumina-lldb is lldb with the formatters for Alumina's types.
-.PHONY: install install-boot
+.PHONY: install
 install: $(ALUMINAC)
 	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/alumina
 	cp $(ALUMINAC) $(DESTDIR)$(PREFIX)/bin/aluminac
@@ -467,12 +399,6 @@ install: $(ALUMINAC)
 	mkdir -p $(DESTDIR)$(PREFIX)/share/aluminac
 	cp tools/lldb/alumina_lldb.py $(DESTDIR)$(PREFIX)/share/aluminac/
 	cp tools/lldb/alumina-lldb $(DESTDIR)$(PREFIX)/bin/
-
-install-boot: $(BOOT)
-	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/alumina
-	cp $(BOOT) $(DESTDIR)$(PREFIX)/bin/alumina-boot
-	rm -rf $(DESTDIR)$(PREFIX)/share/alumina/*
-	cp -R $(SYSROOT)/. $(DESTDIR)$(PREFIX)/share/alumina/
 
 ## -------------------------------- Releases --------------------------------
 
@@ -535,7 +461,7 @@ samply: $(ALUMINAC)
 flamegraph: $(ALUMINAC)
 	flamegraph -F 10000 -o $(BUILD_DIR)/flamegraph.svg -- $(ALUMINAC_CMD) $(BENCH_INPUT)
 
-.PHONY: libc-bindgen cloc clean clean-all
+.PHONY: libc-bindgen cloc clean
 libc-bindgen:
 	./tools/libc-bindgen/generate.sh
 
@@ -545,6 +471,3 @@ cloc:
 clean:
 	rm -rf $(BUILD_ROOT)
 	rm -f aluminac quick quick.ll
-
-clean-all: clean
-	cargo clean

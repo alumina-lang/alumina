@@ -17,68 +17,32 @@ enum Ordering {
     SeqCst = 5
 }
 
-// Atomic primitives, split per compiler. alumina-boot lowers to the C
-// `__atomic_*` builtins via codegen_func (out-of-scope for aluminac);
-// aluminac emits LLVM atomic instructions via its atomic_* intrinsics.
-// Function-level #[cfg] (not statement-level `when cfg!`) — the
-// non-selected branch must not even name-resolve, and codegen_func only
-// exists under cfg(boot).
+// Wrappers of the intrinsics that take the ordering as [libc::c_int].
 #[docs(hide)]
 mod atomic_internal {
-    #[cfg(boot)]
-    {
-        #[inline(always)] fn raw_load<T>(p: &T, o: libc::c_int) -> T {
-            intrinsics::codegen_func::<T>("__atomic_load_n", p, o)
-        }
-        #[inline(always)] fn raw_store<T>(p: &mut T, v: T, o: libc::c_int) {
-            intrinsics::codegen_func::<void>("__atomic_store_n", p, v, o)
-        }
-        #[inline(always)] fn raw_xchg<T>(p: &mut T, v: T, o: libc::c_int) -> T {
-            intrinsics::codegen_func::<T>("__atomic_exchange_n", p, v, o)
-        }
-        #[inline(always)] fn raw_cmpxchg<T>(p: &mut T, exp: &mut T, des: T, weak: bool, so: libc::c_int, fo: libc::c_int) -> bool {
-            intrinsics::codegen_func::<bool>("__atomic_compare_exchange_n", p, exp, des, weak, so, fo)
-        }
-        #[inline(always)] fn raw_fetch_add<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_add", p, v, o) }
-        #[inline(always)] fn raw_fetch_sub<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_sub", p, v, o) }
-        #[inline(always)] fn raw_fetch_and<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_and", p, v, o) }
-        #[inline(always)] fn raw_fetch_nand<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_nand", p, v, o) }
-        #[inline(always)] fn raw_fetch_or<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_or", p, v, o) }
-        #[inline(always)] fn raw_fetch_xor<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::codegen_func::<T>("__atomic_fetch_xor", p, v, o) }
-        #[inline(always)] fn raw_fence(o: libc::c_int) {
-            intrinsics::codegen_func::<void>("__atomic_thread_fence", o)
-        }
-        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
-            intrinsics::codegen_func::<void>("__atomic_signal_fence", o)
-        }
+    #[inline(always)] fn raw_load<T>(p: &T, o: libc::c_int) -> T {
+        intrinsics::atomic_load::<T>(p, o)
     }
-
-    #[cfg(not(boot))]
-    {
-        #[inline(always)] fn raw_load<T>(p: &T, o: libc::c_int) -> T {
-            intrinsics::atomic_load::<T>(p, o)
-        }
-        #[inline(always)] fn raw_store<T>(p: &mut T, v: T, o: libc::c_int) {
-            intrinsics::atomic_store::<T>(p, v, o)
-        }
-        #[inline(always)] fn raw_xchg<T>(p: &mut T, v: T, o: libc::c_int) -> T {
-            intrinsics::atomic_xchg::<T>(p, v, o)
-        }
-        #[inline(always)] fn raw_cmpxchg<T>(p: &mut T, exp: &mut T, des: T, weak: bool, so: libc::c_int, fo: libc::c_int) -> bool {
-            intrinsics::atomic_cmpxchg::<T>(p, exp, des, weak, so, fo)
-        }
-        #[inline(always)] fn raw_fetch_add<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_add::<T>(p, v, o) }
-        #[inline(always)] fn raw_fetch_sub<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_sub::<T>(p, v, o) }
-        #[inline(always)] fn raw_fetch_and<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_and::<T>(p, v, o) }
-        #[inline(always)] fn raw_fetch_nand<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_nand::<T>(p, v, o) }
-        #[inline(always)] fn raw_fetch_or<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_or::<T>(p, v, o) }
-        #[inline(always)] fn raw_fetch_xor<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_xor::<T>(p, v, o) }
-        #[inline(always)] fn raw_fence(o: libc::c_int) {
-            intrinsics::atomic_fence(o)
-        }
-        #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
-            intrinsics::atomic_compiler_fence(o)
-        }
+    #[inline(always)] fn raw_store<T>(p: &mut T, v: T, o: libc::c_int) {
+        intrinsics::atomic_store::<T>(p, v, o)
+    }
+    #[inline(always)] fn raw_xchg<T>(p: &mut T, v: T, o: libc::c_int) -> T {
+        intrinsics::atomic_xchg::<T>(p, v, o)
+    }
+    #[inline(always)] fn raw_cmpxchg<T>(p: &mut T, exp: &mut T, des: T, weak: bool, so: libc::c_int, fo: libc::c_int) -> bool {
+        intrinsics::atomic_cmpxchg::<T>(p, exp, des, weak, so, fo)
+    }
+    #[inline(always)] fn raw_fetch_add<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_add::<T>(p, v, o) }
+    #[inline(always)] fn raw_fetch_sub<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_sub::<T>(p, v, o) }
+    #[inline(always)] fn raw_fetch_and<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_and::<T>(p, v, o) }
+    #[inline(always)] fn raw_fetch_nand<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_nand::<T>(p, v, o) }
+    #[inline(always)] fn raw_fetch_or<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_or::<T>(p, v, o) }
+    #[inline(always)] fn raw_fetch_xor<T>(p: &mut T, v: T, o: libc::c_int) -> T { intrinsics::atomic_fetch_xor::<T>(p, v, o) }
+    #[inline(always)] fn raw_fence(o: libc::c_int) {
+        intrinsics::atomic_fence(o)
+    }
+    #[inline(always)] fn raw_compiler_fence(o: libc::c_int) {
+        intrinsics::atomic_compiler_fence(o)
     }
 }
 
@@ -1238,27 +1202,6 @@ mod internal {
 #[docs(hide)]
 mod tests {
     use time::Duration;
-
-    // Boot-only: verifies the hardcoded Ordering values against the C
-    // compiler's __ATOMIC_* via codegen_const (out-of-scope for
-    // aluminac). aluminac maps Ordering→LLVMAtomicOrdering in codegen,
-    // covered by tests/aluminac/atomic_intrinsics.alu instead.
-    #[cfg(boot)]
-    #[test]
-    fn test_ordering_values_match() {
-        // This test asserts that the ordering constant values we hardcode above match the
-        // builtin constants in the C compiler.
-
-        macro match($a, $b) {
-            assert_eq!($a as libc::c_int, intrinsics::codegen_const::<libc::c_int>($b));
-        }
-
-        match!(Ordering::Relaxed, "__ATOMIC_RELAXED");
-        match!(Ordering::Acquire, "__ATOMIC_ACQUIRE");
-        match!(Ordering::Release, "__ATOMIC_RELEASE");
-        match!(Ordering::AcqRel, "__ATOMIC_ACQ_REL");
-        match!(Ordering::SeqCst, "__ATOMIC_SEQ_CST");
-    }
 
     #[test]
     fn test_load() {

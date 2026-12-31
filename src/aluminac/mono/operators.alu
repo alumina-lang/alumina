@@ -13,7 +13,7 @@ use std::collections::Vector;
 use std::option::{Option, try};
 
 fn try_operator_overload(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr) -> Option<&IrExpr> {
-    // As in alumina-boot: a comparison of values that are not natively
+    // A comparison of values that are not natively
     // comparable is a call to the sysroot's `#[lang(operator_*)]` fn,
     // e.g. `operator_eq<T: Equatable<T>>(&lhs, &rhs)` (whose bound is
     // checked when it is instantiated).
@@ -187,7 +187,7 @@ fn lower_binary_op(self: &mut Mono, op: BinOp, ir_lhs: &IrExpr, ir_rhs: &IrExpr,
     self.mk_error()
 }
 
-/// The type hint for the right operand of `op` (as in alumina-boot).
+/// The type hint for the right operand of `op`.
 fn operand_hint(self: &mut Mono, op: BinOp, lhs_ty: &IrTy) -> &IrTy {
     if op.is_shift() {
         self.ctx.intern_builtin_ty(BuiltinType::USize)
@@ -217,8 +217,7 @@ fn literal_operand_hint(self: &mut Mono, op: BinOp, lhs: &Expr, rhs: &Expr, hint
     if !self.tentative_incomplete && fits!(ty) { ty } else { hint }
 }
 
-/// The result type of a builtin binary operation (as alumina-boot's
-/// `typecheck_binary`), or none if the operands don't support it, in
+/// The result type of a builtin binary operation, or none if the operands don't support it, in
 /// which case comparisons can still go through the operator protocols.
 /// There are no implicit conversions: integer and float operands have
 /// the same type, except for shift amounts.
@@ -299,7 +298,7 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
     switch expr.tag {
         ExprTag::Binary => {
             let op = expr.bin_op();
-            // Hints as in alumina-boot: arithmetic operands have the result's
+            // Hints: arithmetic operands have the result's
             // type, comparison operands have no expected type, and the right
             // operand has the left one's type (except for shift amounts and
             // pointer offsets).
@@ -316,8 +315,8 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
             self.lower_binary_op(op, ir_lhs, ir_rhs, expr.span, Option::some((expr.lhs(), expr.rhs())))
         }
         ExprTag::Unary => {
-            // A negated integer literal is a negative literal (as in
-            // alumina-boot): `-128i8` is in range although `128i8` is not.
+            // A negated integer literal is a negative literal:
+            // `-128i8` is in range although `128i8` is not.
             if expr.un_op() == UnOp::Neg && expr.lhs().tag == ExprTag::IntLit && !expr.lhs().is_negative() {
                 let lit = expr.lhs();
                 let ty = if lit.type_suffix().is_some() {
@@ -359,7 +358,7 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
         }
         ExprTag::Assign => {
             let ir_lhs = self.lower_expr(expr.lhs());
-            // The target must be a mutable place (as in alumina-boot).
+            // The target must be a mutable place.
             if !ir_lhs.ty.is_never() {
                 if !ir_lhs.is_place() {
                     self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(expr.lhs().span, "cannot assign to rvalue"),
@@ -375,8 +374,7 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                         Option::some(hints::const_place(ir_lhs)));
                 }
             }
-            // Compound assignment: typechecked as the binary operation
-            // (as alumina-boot's `lower_assign_op`).
+            // Compound assignment: typechecked as the binary operation.
             let compound = expr.assign_op().bin_op();
             if compound.is_some() {
                 let op = compound.unwrap();
@@ -389,8 +387,7 @@ fn lower_binop(self: &mut Mono, expr: &Expr) -> &IrExpr {
                 if ir_lhs.is_simple_place() {
                     return self.mk_assign(ir_lhs, self.mk_binary(op, ir_lhs, ir_rhs, ir_lhs.ty));
                 }
-                // The place is evaluated once, before the right operand
-                // (as alumina-boot's lang tests expect).
+                // The place is evaluated once, before the right operand.
                 let stmts: Vector<&IrExpr> = Vector::new();
                 defer stmts.free();
                 let place = self.evaluated_once(ir_lhs, &stmts);
@@ -432,8 +429,7 @@ fn lower_range_bounds(self: &mut Mono, expr: &Expr) -> (&IrExpr, &IrExpr, &IrTy)
     let has_lower = expr.lhs() as &void as usize != 0;
     let has_upper = expr.rhs() as &void as usize != 0;
     // The bounds' type, when the context dictates it: usize when
-    // indexing a slice, or `T` when a `Range<T>` (etc.) is expected
-    // (as in alumina-boot).
+    // indexing a slice, or `T` when a `Range<T>` (etc.) is expected.
     let bound_hint = self.range_bound_hint;
     self.range_bound_hint = Option::none();
     if bound_hint.is_none() && self.is_range_ty(self.expected_type)
@@ -441,9 +437,8 @@ fn lower_range_bounds(self: &mut Mono, expr: &Expr) -> (&IrExpr, &IrExpr, &IrTy)
         bound_hint = Option::some(self.expected_type.struct_ref().type_args[0]);
     }
     // The bounds have one type: the context's, else the typed
-    // bound's (`0..n` with `n: usize` is a `Range<usize>`, where
-    // alumina-boot types the untyped literal first and reports a
-    // mismatch), else the lower bound's.
+    // bound's (`0..n` with `n: usize` is a `Range<usize>`),
+    // else the lower bound's.
     let lower_follows = bound_hint.is_none() && has_lower && has_upper
         && mono::infer::is_untyped_literal(expr.lhs()) && !mono::infer::is_untyped_literal(expr.rhs());
     let raw_lower: &IrExpr = null as &IrExpr;
@@ -523,8 +518,7 @@ fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
 
     // Lower the index expression and determine whether it's a range
     // (sub-slicing) or a scalar (element access). Either way the
-    // index is a usize (for a range, its bounds are), as in
-    // alumina-boot.
+    // index is a usize (for a range, its bounds are).
     let usize_ty = self.ctx.intern_builtin_ty(BuiltinType::USize);
     let ir_index = if expr.rhs().tag == ExprTag::Range {
         self.range_bound_hint = Option::some(usize_ty);
@@ -534,7 +528,7 @@ fn lower_index(self: &mut Mono, expr: &Expr) -> &IrExpr {
     };
 
     // Coerce to indexable type (slice/array) via as_slice() if needed
-    // (an array is indexed by ranges as a slice, as in alumina-boot).
+    // (an array is indexed by ranges as a slice).
     let indexee = if derefed.ty.tag == IrTyTag::Array && self.is_range_ty(ir_index.ty) {
         self.slicify(derefed).unwrap_or(derefed)
     } else {
@@ -718,7 +712,7 @@ fn coerce_to_indexable(self: &mut Mono, val: &IrExpr) -> &IrExpr {
     if val.ty.tag == IrTyTag::Slice || val.ty.tag == IrTyTag::Array {
         return val;
     }
-    // As in alumina-boot: a collection is indexed as the slice that
+    // A collection is indexed as the slice that
     // the sysroot's `slice_slicify` gives for a pointer to it (a `&mut`
     // slice if the collection is a mutable place with `as_slice_mut`).
     let slicified = self.slicify(val);

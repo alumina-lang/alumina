@@ -13,7 +13,7 @@ use scope::*;
 use std::collections::{HashMap, Vector};
 use std::option::Option;
 
-/// The body of a coroutine (`fn*`) instance, as in alumina-boot: the
+/// The body of a coroutine (`fn*`) instance: the
 /// written body becomes a function of its own that returns `()` (with
 /// the yielded and received types in scope for `yield`), and the
 /// instance calls the sysroot's `#[lang(coroutine_new)]` with it and its
@@ -77,7 +77,7 @@ fn lower_coroutine(self: &mut Mono, def: &FnDef, body: &Expr, params: &[IrParam]
     call.unwrap()
 }
 
-/// `yield v` in a coroutine's body, as in alumina-boot:
+/// `yield v` in a coroutine's body:
 ///     { let tmp = v; let out: RecvT; if coroutine_yield(&tmp, &out) { return; } else { out } }
 /// (`coroutine_yield` is true when the coroutine is being cancelled).
 fn lower_yield(self: &mut Mono, expr: &Expr) -> &IrExpr {
@@ -125,7 +125,7 @@ fn lower_yield(self: &mut Mono, expr: &Expr) -> &IrExpr {
 }
 
 /// The type of an expression with several branches (`if`, `switch`),
-/// which must agree on it (as in alumina-boot): diverging branches take
+/// which must agree on it: diverging branches take
 /// any type, and otherwise a branch must coerce to the others' type
 /// (e.g. `&[T; 0]` to `&[T]`, or `&mut T` to `&T`), in which case it is
 /// coerced in place, so that all of them produce the same representation.
@@ -167,7 +167,7 @@ fn unify_branches(self: &mut Mono, branches: &mut [&IrExpr], hint: &IrTy, span: 
             continue;
         }
         // Otherwise they may all coerce to the type the context expects
-        // (as in alumina-boot, e.g. arrays of different lengths to a
+        // (e.g. arrays of different lengths to a
         // slice, or pointers to different types to a `dyn`).
         if hint != self.ctx.no_hint && !hint.is_void()
             && branches.iter().all(|=self, =hint, b: &IrExpr| -> bool {
@@ -219,7 +219,7 @@ fn lower_loop_body(self: &mut Mono, body: &Expr) -> &IrExpr {
     result
 }
 
-/// Lower a switch (as alumina-boot, sugar for a chain of `==` tests in
+/// Lower a switch (sugar for a chain of `==` tests in
 /// arm order):
 ///     { let _switch = value; if _switch == p1 || _switch == p2 { a1 } else if ... else { default } }
 /// A missing default arm is `()`, and the arms must agree on a type.
@@ -332,7 +332,7 @@ fn lower_if(self: &mut Mono, expr: &Expr) -> &IrExpr {
         };
 
     // Both branches get the if's hint; lacking one, the else branch
-    // gets the then branch's type (as in alumina-boot), and the then
+    // gets the then branch's type, and the then
     // branch the else branch's if it has none of its own.
     let ir_then = if propagate {
         self.lower_expr_adapted(expr.lhs(), outer_expected)
@@ -393,10 +393,7 @@ fn lower_loop(self: &mut Mono, expr: &Expr) -> &IrExpr {
     // result. To support that without restructuring the IR's
     // Loop node, we allocate a fresh local that each `break
     // value;` assigns into, then wrap the loop in a block whose
-    // trailing expression loads that local. Mirrors alumina-boot's
-    // `lower_loop` (src/alumina-boot/src/ir/mono/mod.rs:4523) —
-    // it uses `local_types` keyed on a synthesized `loop_result`
-    // id and reads the slot after the break label.
+    // trailing expression loads that local.
     //
     // The break-value type is committed on the FIRST break-with-
     // value seen during body lowering; subsequent breaks must
@@ -456,8 +453,7 @@ fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
     // `for i in a..b { body }` (with both bounds; any other range is an
     // iterator) is
     //   { let _i = a; let _end = b; while _i < _end { let i = _i; _i += 1; body } }
-    // so that `i` holds the element, as with the range's iterator (as in
-    // alumina-boot, where it is the last element after the loop).
+    // so that `i` holds the element, as with the range's iterator.
     let range_expr = expr.lhs();
     if range_expr.tag != ExprTag::Range || range_expr.flag()
         || range_expr.lhs() as &void as usize == 0 || range_expr.rhs() as &void as usize == 0 {
@@ -511,7 +507,7 @@ fn lower_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
 }
 
 fn lower_switch(self: &mut Mono, expr: &Expr) -> &IrExpr {
-    // An if-else chain of `==` tests, as alumina-boot (LLVM turns it
+    // An if-else chain of `==` tests (LLVM turns it
     // into a jump table where that pays off).
     let ir_value = self.lower_expr(expr.lhs());
     self.lower_switch_arms(ir_value, expr.switch_arms(), expr.span)
@@ -643,8 +639,7 @@ fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let iter_let_stmt: Option<&IrExpr> = Option::none();
 
     {
-        // `for x in e` calls `e.iter()` on `e` itself (as alumina-boot
-        // does): iterating a copy would be wrong for anything whose
+        // `for x in e` calls `e.iter()` on `e` itself: iterating a copy would be wrong for anything whose
         // identity matters (e.g. a channel's mutex). Only an rvalue is
         // first stored in a local, to take its address.
         let iterable_var_id = self.ctx.id_gen.next_id();
@@ -1123,8 +1118,8 @@ fn check_yields_option(self: &mut Mono, iter_ty: &IrTy, ty: &IrTy, span: Span) -
     false
 }
 
-/// The lint for a condition that is always the same (as alumina-boot's:
-/// `when` decides at compile time, `loop` loops forever). Conditions
+/// The lint for a condition that is always the same
+/// (`when` decides at compile time, `loop` loops forever). Conditions
 /// on `in_const_context()` or volatile memory are not the same at
 /// compile time and run time.
 fn check_condition(self: &mut Mono, cond: &IrExpr, span: Span, is_loop: bool) {

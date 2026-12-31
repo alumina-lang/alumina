@@ -28,14 +28,6 @@ jobs:
             os: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: rustfmt, clippy
-
       - name: Install LLVM 22 and lldb (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -72,30 +64,8 @@ jobs:
         if: matrix.name == 'Linux x86_64'
         run: make test-wasi -j4
 
-  # (On macOS, `make check` does this too, and there are few machines.)
-  boot:
-    name: alumina-boot (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-      - uses: ./.github/actions/tree-sitter
-        with:
-          library: false
-
-      - name: Test alumina-boot
-        timeout-minutes: 10
-        run: make test-boot
-
-  # aluminac can be built with its latest release instead of alumina-boot, i.e.
-  # without Rust, and compiles for another platform.
-  stage0:
-    name: Bootstrap from a release, and cross-compile
+  cross:
+    name: Cross-compile for musl
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -108,15 +78,9 @@ jobs:
           sudo apt-get install -y llvm-22-dev musl-tools
       - uses: ./.github/actions/tree-sitter
 
-      - name: Bootstrap
-        timeout-minutes: 15
-        run: |
-          make stage0
-          make -j4 STAGE0=build/stage0/bin/aluminac bootstrap
-
-      - name: Test programs for musl
-        timeout-minutes: 15
-        run: make STAGE0=build/stage0/bin/aluminac test-cross TARGET=x86_64-unknown-linux-musl
+      - name: Test
+        timeout-minutes: 20
+        run: make -j4 test-cross TARGET=x86_64-unknown-linux-musl
 
   # musl instead of glibc.
   alpine:
@@ -132,7 +96,7 @@ jobs:
             llvm22-dev llvm22-static zstd-dev zstd-static zlib-dev zlib-static
           echo "LLVM_CONFIG=/usr/lib/llvm22/bin/llvm-config" >> $GITHUB_ENV
 
-      - name: Install Rust
+      - name: Install Rust, for Tree-sitter
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
@@ -146,10 +110,6 @@ jobs:
           tar -xzf /tmp/tree-sitter.tar.gz -C /tmp/tree-sitter --strip-components=1
           make -C /tmp/tree-sitter -j4 install
 
-      - name: Test alumina-boot
-        timeout-minutes: 10
-        run: make test-boot
-
       # (Not the debug information: there is no lldb-server for musl.)
       - name: Test aluminac
         timeout-minutes: 30
@@ -162,5 +122,3 @@ jobs:
       - uses: actions/checkout@v4
       - name: aluminac
         run: docker build --target aluminac .
-      - name: alumina-boot
-        run: docker build --target alumina-boot .

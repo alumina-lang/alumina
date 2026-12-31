@@ -1104,30 +1104,6 @@ fn alloc_zeroed<T>() -> &mut T {
 ///
 /// stack_alloc::<i32>(10000000); // stack overflow, probably
 /// ```
-#[cfg(boot)]
-#[inline(ir)]
-fn stack_alloc<T>(len: usize) -> &mut [T] {
-    slice::from_raw(when typing::is_zero_sized::<T>() {
-        dangling::<&mut T>()
-    } else if runtime::in_const_context() {
-        intrinsics::const_alloc::<T>(len)
-    } else {
-        // Cannot use __builtin_alloca_with_align as it may not be valid until the end of the function
-        intrinsics::codegen_func::<&mut void>(
-            "__builtin_alloca",
-            size_of::<T>() * len
-        ) as &mut T
-    }, len)
-}
-
-/// Allocates an array of specified size on the stack.
-///
-/// The values are not initialized. The array is allocated on the stack, so it will be deallocated when
-/// the function returns.
-///
-/// Care must be taken to ensure that the array is not accessed after the function returns. Additionally,
-/// there is no protection against stack overflow, so allocated arrays should not be too large.
-#[cfg(not(boot))]
 #[inline(ir)]
 fn stack_alloc<T>(len: usize) -> &mut [T] {
     slice::from_raw(when typing::is_zero_sized::<T>() {
