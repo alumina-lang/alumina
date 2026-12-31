@@ -56,15 +56,14 @@ struct FnCodegen {
     continue_bb: Option<LLVMBasicBlockRef>,
 
     /// The function's deferred expressions, in order, each with the flag
-    /// set when its `defer` runs (as in alumina-boot: only those reached run,
+    /// set when its `defer` runs (only those reached run,
     /// in reverse, at the function's exit).
     defers: std::collections::Vector<(&IrExpr, LLVMValueRef)>,
     /// With defers: the block every `return` goes to (it runs them), and
     /// the slot for the result.
     cleanup_bb: Option<LLVMBasicBlockRef>,
     ret_slot: LLVMValueRef,
-    /// Whether deferred code is being generated (whose `return`s, as in
-    /// alumina-boot, return directly).
+    /// Whether deferred code is being generated (whose `return`s return directly).
     in_defers: bool,
 
     // Temp counter for naming
@@ -143,7 +142,7 @@ impl FnCodegen {
 
     /// The debug location of code at `span`, in the current lexical block;
     /// null where the location is not to change: code expanded from a macro
-    /// is at the (outermost) invocation, as alumina-boot's `#line`, and code
+    /// is at the (outermost) invocation, and code
     /// of another file (the body of a function inlined as IR) is where the
     /// call is.
     fn debug_loc(self: &mut FnCodegen, span: Span) -> LLVMMetadataRef {
@@ -775,7 +774,7 @@ impl FnCodegen {
             // through const_eval, which surfaces the message as a compile
             // error. If the call is somehow reached at runtime (e.g. inside
             // a generic body that wasn't const-evaluated), fall through to
-            // unreachable just like alumina-boot does.
+            // unreachable.
             LLVMBuildUnreachable(self.ctx.builder);
             LLVMGetUndef(self.ctx.void_type)
         }
@@ -1384,7 +1383,7 @@ impl FnCodegen {
     /// The address of a zero-sized value: where it is, if it is a part of
     /// something in memory or reached through a pointer. Otherwise
     /// (variables, temporaries, ...), it is nowhere, and its address is the
-    /// type's alignment (as in alumina-boot).
+    /// type's alignment.
     fn gen_zero_sized_place(self: &mut FnCodegen, expr: &IrExpr) -> LLVMValueRef {
         // (A part of a temporary is a temporary.)
         if expr.is_place() {
@@ -1648,8 +1647,7 @@ impl FnCodegen {
             let result = if op == BinOp::Eq { equal } else { LLVMBuildNot(self.ctx.builder, equal, self.temp_cname()) };
             return LLVMBuildZExt(self.ctx.builder, result, self.ctx.i8_type, self.temp_cname());
         }
-        // Offsetting a pointer to a zero-sized type is a no-op (as in
-        // alumina-boot, which warns about it).
+        // Offsetting a pointer to a zero-sized type is a no-op.
         if (op == BinOp::Add || op == BinOp::Sub) && lhs_kind == LLVMTypeKind::Pointer
             && rhs_kind == LLVMTypeKind::Integer && lhs.ty.tag == IrTyTag::Pointer && lhs.ty.inner().is_zero_sized() {
             return lhs_val;

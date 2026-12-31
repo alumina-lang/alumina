@@ -2,19 +2,9 @@
 
 This document is an overview of the architecture of `aluminac` for contributors. See also the [development log](./development_log.md), which records findings, design decisions, and open issues, and the [idiom backlog](./idiom_backlog.md), a list of code in the compiler that could be more idiomatic.
 
-## Two compilers
-
-[`alumina-boot`](../../src/alumina-boot) is the original compiler, written in Rust, and generates C. [`aluminac`](../../src/aluminac) is the self-hosted compiler and generates native code with LLVM 22. Releases contain only `aluminac`. The two compilers share the Tree-sitter grammar ([`common/grammar.js`](../../common/grammar.js)) and the standard library ([`sysroot`](../../sysroot)).
-
-`aluminac` is bootstrapped with an earlier release of itself, but must also compile with `alumina-boot` until `alumina-boot` is removed. This has the following consequences:
-
-- The source code of `aluminac`, and the parts of the standard library that it uses, must compile with `alumina-boot`. `make check-boot` verifies this, and that `aluminac` behaves the same when it is compiled with `alumina-boot`. This requires Rust.
-- `alumina-boot` is the reference implementation of the language. Unintentional differences in behavior are bugs in `aluminac`. `aluminac` may accept programs that `alumina-boot` rejects, e.g. because it infers more types, if the meaning of the program is unambiguous.
-- Code that is specific to `alumina-boot` is marked with `#[cfg(boot)]`. It is mostly limited to primitives that differ between C and LLVM.
-
 ## Bootstrapping
 
-The build has the following stages:
+`aluminac` is written in Alumina, and is compiled with an earlier release of itself. The build has the following stages:
 
 - **Stage 0** is an existing `aluminac`. By default, `make` downloads a release and installs it into `build/stage0`.
 - **Stage 1** is the current source code, compiled with stage 0.
@@ -25,15 +15,7 @@ The build has the following stages:
 
 `STAGE0_VERSION` in the [Makefile](../../Makefile) specifies the release. The source code of `aluminac`, and the parts of the standard library that it uses, must compile with it. To use a new language feature or intrinsic there, first release a version of `aluminac` that supports it, and then increase `STAGE0_VERSION`.
 
-To use another compiler as stage 0, set `STAGE0`:
-
-```bash
-# Another aluminac
-make STAGE0=/path/to/aluminac
-
-# alumina-boot, which requires Rust
-make STAGE0=boot
-```
+To use another `aluminac` as stage 0, set `STAGE0`, e.g. `make STAGE0=/path/to/aluminac`.
 
 To bootstrap `aluminac` on a platform without a release, compile it to an object file on another platform. LLVM for the new platform is only required for linking:
 
@@ -45,6 +27,18 @@ make stage0-object TARGET=aarch64-unknown-linux-gnu
 make stage0-linked STAGE0_OBJECT=aluminac-aarch64-unknown-linux-gnu.o
 make STAGE0=build/stage0/aluminac
 ```
+
+### Bootstrapping from scratch
+
+The original compiler, `alumina-boot`, was written in Rust and generated C. It was removed after version 0.2.0. To bootstrap `aluminac` without an existing binary, first build version 0.2.0 with `alumina-boot`, which requires Rust:
+
+```bash
+git worktree add ../alumina-0.2.0 v0.2.0
+make -C ../alumina-0.2.0
+make STAGE0=../alumina-0.2.0/build/debug/aluminac
+```
+
+If the current source code does not compile with version 0.2.0, build the versions that `STAGE0_VERSION` specified in between, each with the previous one.
 
 ## From source to program
 
@@ -78,7 +72,7 @@ Errors can have hints. Hints for unresolved names and syntax errors are in [`sug
 | Command | Description | Location |
 | --- | --- | --- |
 | `make test-features` | programs that must run successfully, or fail to compile with a specific error | `tests/aluminac/*.alu` |
-| `make test-diag` | locations of errors and warnings, and hints | `tests/diag`, `tests/aluminac/hints.txt` |
+| `make test-diag` | errors, warnings, and hints | `tests/diag`, `tests/aluminac/hints.txt` |
 | `make test-driver` | command line options | `tests/aluminac/driver.sh` |
 | `make test-vscode` | Visual Studio Code extension (requires Node.js, not included in `make test`) | `tools/vscode-highlighting/test` |
 | `make test-lang` | language tests | `tests/lang` |
@@ -90,24 +84,21 @@ Errors can have hints. Hints for unresolved names and syntax errors are in [`sug
 | `make test-debuginfo` | debug information, tested with lldb | `tests/debuginfo` |
 | `make test-cross TARGET=<triple>` | standard library and language tests, compiled for another Linux platform (set `RUNNER` to an emulator if the host cannot run them) | in the source files, `tests/lang` |
 | `make bootstrap` | checks that the compiler reproduces itself | |
-| `make check-boot` | tests of `alumina-boot`, and the standard library, the language tests, and `aluminac` compiled with it (requires Rust) | |
-| `make cross-check` | runs the feature tests with `alumina-boot` (requires Rust) | |
 
-Most test suites take a few seconds, while `test-features` and `cross-check` take a few minutes. Test suites can run in parallel (`make -j4 ...`). `make check` runs all checks of `aluminac`, the standard library, and the tools.
+Most test suites take a few seconds, while `test-features` takes a few minutes. Test suites can run in parallel (`make -j4 ...`). `make check` runs all checks that CI runs.
 
 To run individual tests:
 
-- `test-features`, `test-diag`, `test-debuginfo`, and `cross-check`: set `TEST_FILTER=<name>`.
+- `test-features`, `test-diag`, and `test-debuginfo`: set `TEST_FILTER=<name>`.
 - `test-std`, `test-lang`, `test-unit`, `test-libraries`, and `test-docs`: set `TEST_FLAGS="--filter <name>"`.
 
-Every bug fix requires a test that fails without the fix. For miscompiled programs, add a file to `tests/aluminac`. For missing or incorrect errors, add a file to `tests/diag`. The expected errors are generated with `alumina-boot`:
+Every bug fix requires a test that fails without the fix. For miscompiled programs, add a file to `tests/aluminac`. For missing or incorrect errors, add a file to `tests/diag`. To add the current errors and warnings to a file as the expected ones, use the following command, and check that they are correct:
 
 ```bash
-make boot
-python3 tools/diag.py --fix tests/diag/x.alu build/alumina-boot --sysroot sysroot
+python3 tests/aluminac/diag_check.py --fix build/debug/aluminac x.alu
 ```
 
 To investigate a miscompiled program:
 
-- Compare its behavior with `alumina-boot`, which `make boot` builds: `build/alumina-boot --sysroot sysroot main=x.alu -o x.c && cc -w x.c -o x -lm`
+- Compare its behavior with `-O0` and `-O2`, and with an earlier release
 - Inspect the LLVM IR: `aluminac x.alu --emit-llvm -o x.ll`

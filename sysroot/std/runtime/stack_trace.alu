@@ -204,13 +204,10 @@ fn dynamic_symbol(address: usize) -> Option<&[u8]> {
 fn write_name<F: fmt::Formatter<F>>(f: &mut F, name: &[u8]) -> fmt::Result {
     use string::{starts_with, is_digit};
 
-    // `_ZN3std3fmt5writeE` with aluminac, `_AL5write...` (the name only) with alumina-boot
     let rest = if name.starts_with("_ZN") {
         name[3..]
     } else if name.starts_with("_Z") {
         name[2..]
-    } else if name.starts_with("_AL") {
-        name[3..]
     } else {
         return f.write_str(name);
     };
@@ -321,14 +318,7 @@ fn print_line(formatter: &mut PanicFormatter, name: Option<&[u8]>, times: usize)
 /// Returns the frame of the calling function.
 #[inline(always)]
 fn current_frame() -> &Frame {
-    #[cfg(boot)]
-    {
-        intrinsics::codegen_func::<&void>("__builtin_frame_address", 0) as &Frame
-    }
-    #[cfg(not(boot))]
-    {
-        intrinsics::llvm::<&void>("llvm.frameaddress", 0i32) as &Frame
-    }
+    intrinsics::llvm::<&void>("llvm.frameaddress", 0i32) as &Frame
 }
 
 /// Prints the stack trace of the calling function, starting with its caller.
@@ -350,8 +340,6 @@ fn print_current(formatter: &mut PanicFormatter) -> fmt::Result {
 fn registers(context: &void) -> (usize, &Frame, usize) {
     #[cfg(target_os = "macos")]
     {
-        // (`ucontext_t`, which alumina-boot cannot resolve: it is an alias of a type that refers to
-        // the alias.)
         let state = &(*((context as &libc::__darwin_ucontext).uc_mcontext)).__ss;
         #[cfg(target_arch = "aarch64")]
         {

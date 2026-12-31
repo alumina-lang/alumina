@@ -22,7 +22,7 @@ use std::string::{starts_with, split};
 // Sentinel value for "no variadic parameter" / "not in et cetera expansion"
 const NO_VARIADIC: i32 = -1i32;
 
-/// The attributes there are (alumina-boot's, and aluminac's own); others
+/// The attributes there are; others
 /// are custom ones (for tools and `has_attribute`), which should be
 /// namespaced (`tool::name`).
 const KNOWN_ATTRIBUTES: [&[u8]; 33] = [
@@ -294,7 +294,7 @@ impl ParseContext {
     /// The arguments of a meta item (`name(arg, ...)`), or none if the meta
     /// item has no argument list.
     /// An item's `#[location("file", line)]`: its lines count from `line`
-    /// at the start of the item (attributes included), as in alumina-boot.
+    /// at the start of the item (attributes included).
     fn item_location(self: &mut ParseContext, item: Node) -> Option<diagnostics::LocationOverride> {
         let attrs = child_by!(item, FieldKind::Attributes)?;
         let cursor = attrs.walk();
@@ -473,6 +473,16 @@ impl ParseContext {
         let outer = self.scopes.resolve_local(self.item_scope.unwrap(), name);
         outer.is_some() && outer.unwrap().kind.tag == variable.kind.tag
             && outer.unwrap().kind.id()._value == variable.kind.id()._value
+    }
+
+    /// Report a `$` identifier that is not a parameter of the macro around it, or not in a macro.
+    fn unknown_macro_identifier(self: &mut ParseContext, span: Span, identifier: &[u8]) {
+        let message = if self.in_macro_body {
+            std::fmt::format!("this macro does not have a parameter `{}`", identifier).unwrap()
+        } else {
+            std::fmt::format!("`{}`: `$` identifiers can only be used in macros", identifier).unwrap()
+        };
+        self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, message.as_slice()));
     }
 
     /// Report a path that resolves to nothing.
@@ -672,7 +682,7 @@ fn parse_assign_op(text: &[u8]) -> AssignOp {
 }
 
 /// The contents of a string literal (without the quotes), with escape
-/// sequences replaced (as in alumina-boot: `\n`, `\r`, `\t`, `\\`, `\'`, `\"`,
+/// sequences replaced (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`,
 /// `\0`, `\xNN` and `\uNNNN` / `\u{N...}` as UTF-8), or none if one is invalid.
 fn unescape(text: &[u8], arena: &mut Arena) -> Option<&[u8]> {
     let buf: Vector<u8> = Vector::with_capacity(text.len());

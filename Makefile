@@ -8,19 +8,16 @@
 # and `make bootstrap` checks the fixpoint (stage 3, built by stage 2, emits
 # the same LLVM IR). Everything else is compiled with aluminac.
 #
-# STAGE0=<path to aluminac> uses another aluminac as stage 0, and STAGE0=boot
-# uses alumina-boot, the original compiler (Rust, emitting C). For a platform
+# STAGE0=<path to aluminac> uses another aluminac as stage 0. For a platform
 # without a release, see "Stage 0" below.
 #
 # Common targets:
 #   make                 build aluminac (./aluminac)
 #   make test            aluminac's test suites (see `test` below)
-#   make check           all checks of aluminac, the standard library, and the tools
-#   make check-boot      all checks of alumina-boot, including that it compiles aluminac
+#   make check           everything CI checks
 #   make docs            the standard library's documentation (build/<profile>/html)
 #   make install         aluminac and the sysroot, into PREFIX
 #   make dist            a release archive for this platform (build/dist)
-#   make boot            alumina-boot only (lint-boot, test-boot: its Rust lints and tests)
 #
 # Profiles: debug (default), RELEASE=1 (-O3), PROFILING=1 (optimized, with
 # debug info), DIST=1 (as released, see `dist` below). Requirements: curl, a C
@@ -58,7 +55,7 @@ ALUMINAC_FLAGS += --cfg threading
 BUILD_DIR = $(BUILD_ROOT)/$(PROFILE)
 
 .DEFAULT_GOAL := all
-.PHONY: all aluminac boot
+.PHONY: all aluminac
 all: aluminac
 
 # A list of source files as <module>=<file> arguments: a/b/c.alu under $(2) is
@@ -99,55 +96,8 @@ TREE_SITTER_LIBS ?= -ltree-sitter
 check-llvm:
 	@command -v $(LLVM_CONFIG) >/dev/null 2>&1 || (echo "error: \`$(LLVM_CONFIG)\` not found: install LLVM 22, or pass LLVM_CONFIG=<path to llvm-config>." && exit 1)
 
-## ------------------------------ alumina-boot ------------------------------
-
-# Built by cargo (always optimized, as only its output is of interest);
-# here so that it is rebuilt when its sources change.
-BOOT = $(BUILD_ROOT)/alumina-boot
-BOOT_SOURCES := $(shell find src/alumina-boot src/alumina-boot-macros -type f) common/grammar.js
-
-$(BOOT): $(BOOT_SOURCES)
-	cargo build --release
-	@mkdir -p $(@D)
-	cp $${CARGO_TARGET_DIR:-target}/release/alumina-boot $@
-
-boot: $(BOOT)
-
-.PHONY: check-boot lint-boot test-boot test-boot-diag test-boot-std test-boot-lang test-boot-bootstrap
-lint-boot:
-	cargo fmt -- --check
-	cargo clippy --all-targets
-
-test-boot:
-	cargo test --all-targets
-
-# The diagnostics tests (tests/diag): exactly what the annotations say, one
-# compilation each.
-BOOT_DIAG_TESTS = $(wildcard tests/diag/*$(TEST_FILTER)*.alu)
-test-boot-diag: $(BOOT)
-	@printf '%s\n' $(BOOT_DIAG_TESTS) \
-		| xargs -P 8 -I '{}' python3 tools/diag.py '{}' $(BOOT) --sysroot $(SYSROOT)
-	@echo "$(words $(BOOT_DIAG_TESTS)) diagnostics tests passed"
-
-# The standard library's tests, compiled with alumina-boot.
-test-boot-std: $(BOOT)
-	@mkdir -p $(TESTS_DIR)
-	$(BOOT) --debug --cfg threading --cfg test --cfg test_std --sysroot $(SYSROOT) -o $(TESTS_DIR)/boot-std.c
-	$(CC) -w -o $(TESTS_DIR)/boot-std $(TESTS_DIR)/boot-std.c -lm -lpthread
-	$(TESTS_DIR)/boot-std $(TEST_FLAGS)
-
-# The language tests, which are for both compilers.
-test-boot-lang: $(BOOT)
-	@mkdir -p $(TESTS_DIR)
-	$(BOOT) --debug --cfg threading $(CORO_FLAGS) --cfg test --sysroot $(SYSROOT) \
-		$(call alumina_modules,$(LANG_TEST_FILES),tests/,) -o $(TESTS_DIR)/boot-lang.c
-	$(CC) -w -DMINICORO_IMPL -o $(TESTS_DIR)/boot-lang -x c $(TESTS_DIR)/boot-lang.c \
-		$(SYSROOT)/std/runtime/minicoro.h -lm -lpthread
-	$(TESTS_DIR)/boot-lang $(TEST_FLAGS)
-
 ## ------------------------------ The grammar -------------------------------
 
-# The tree-sitter parser (alumina-boot's build script makes its own).
 PARSER = $(BUILD_DIR)/parser.o
 
 $(BUILD_DIR)/src/parser.c: common/grammar.js
@@ -193,7 +143,6 @@ stage0-linked: $(PARSER) | check-llvm
 ALUMINAC = $(BUILD_DIR)/aluminac
 STAGE1 = $(BUILD_DIR)/aluminac-stage1
 STAGE3 = $(BUILD_DIR)/aluminac-stage3
-BOOT_STAGE1 = $(BUILD_DIR)/aluminac-boot
 
 ALUMINAC_MODULES = \
 	$(call alumina_modules,$(TREE_SITTER_SOURCES) $(ALUMINAC_COMMON_SOURCES),libraries/,/) \
@@ -204,12 +153,8 @@ ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 # Compiling with aluminac.
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
 
-ifeq ($(STAGE0),boot)
-STAGE1 = $(BOOT_STAGE1)
-else
 $(STAGE1): $(ALUMINAC_DEPS) | check-llvm $(filter $(STAGE0_RELEASE),$(STAGE0))
 	$(STAGE0) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
-endif
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
@@ -235,29 +180,6 @@ $(BUILD_DIR)/bootstrap/stage3.ll: $(STAGE3) $(ALUMINAC_DEPS)
 bootstrap: $(BUILD_DIR)/bootstrap/stage2.ll $(BUILD_DIR)/bootstrap/stage3.ll
 	@cmp -s $^ && echo "Bootstrap successful: stage 2 and stage 3 emit the same IR." \
 		|| (echo "Bootstrap failed: stage 2 and stage 3 emit different IR." && exit 1)
-
-# aluminac compiled with alumina-boot, through C.
-$(BOOT_STAGE1).c: $(BOOT) $(ALUMINAC_DEPS) | check-llvm
-	@mkdir -p $(@D)
-	$(BOOT) --sysroot $(SYSROOT) --debug --cfg threading --cfg boot --output $@ $(ALUMINAC_MODULES)
-
-# (Uninitialized locals filled with a pattern: the compiler reading one is
-# then a bug that shows, not one that depends on what the stack held. GCC has it
-# since version 12.)
-INIT_LOCALS = $(shell $(CC) -ftrivial-auto-var-init=pattern -E -xc /dev/null >/dev/null 2>&1 && echo -ftrivial-auto-var-init=pattern)
-
-$(BOOT_STAGE1): $(BOOT_STAGE1).c $(PARSER)
-	$(CC) -g -w $(INIT_LOCALS) -o $@ $(BOOT_STAGE1).c $(PARSER) -lm -lpthread $(TREE_SITTER_LIBS) $(LLVM_LIBS)
-
-$(BUILD_DIR)/bootstrap/boot.ll: $(BOOT_STAGE1) $(ALUMINAC_DEPS)
-	@mkdir -p $(@D)
-	$(BOOT_STAGE1) $(ALUMINAC_FLAGS) -Z deny-warnings --sysroot $(SYSROOT) --emit-llvm -o $@ $(ALUMINAC_MODULES)
-
-# aluminac behaves the same when compiled with alumina-boot: it compiles itself to
-# the same LLVM IR.
-test-boot-bootstrap: $(BUILD_DIR)/bootstrap/boot.ll $(BUILD_DIR)/bootstrap/stage2.ll
-	@cmp -s $^ && echo "aluminac compiled with alumina-boot emits the same IR." \
-		|| (echo "aluminac compiled with alumina-boot emits different IR." && exit 1)
 
 ## ------------------------------- Node kinds -------------------------------
 
@@ -315,7 +237,7 @@ $(TESTS_DIR)/aluminac: $(ALUMINAC) $(ALUMINAC_DEPS)
 	@mkdir -p $(@D)
 	$(ALUMINAC_CMD) --test --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
-.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-alumina-doc test-guide test-wasi check-sysroot cross-check
+.PHONY: test test-std test-lang test-libraries test-unit test-features test-driver test-diag test-debuginfo test-docs test-alumina-doc test-guide test-wasi check-sysroot
 test-std: $(TESTS_DIR)/std
 	$< $(TEST_FLAGS)
 
@@ -397,10 +319,6 @@ test-cross: $(ALUMINAC)
 
 test: test-unit test-features test-driver test-std test-lang test-libraries test-diag test-debuginfo test-docs test-alumina-doc test-guide check-sysroot
 
-# The feature tests compiled with alumina-boot: they must behave the same.
-cross-check: $(BOOT)
-	./tests/aluminac/cross_check.sh $(BOOT) $(TEST_FILTER)
-
 ## ---------------------------------- Docs ----------------------------------
 
 ALUMINA_DOC = $(BUILD_DIR)/alumina-doc
@@ -467,15 +385,12 @@ examples: $(patsubst examples/%.alu,$(BUILD_DIR)/examples/%,$(EXAMPLES))
 .PHONY: check
 check: bootstrap check-node-kinds test examples
 
-# Requires Rust.
-check-boot: lint-boot test-boot test-boot-diag test-boot-std test-boot-lang test-boot-bootstrap
-
 ## -------------------------------- Install ---------------------------------
 
 # aluminac finds the sysroot in ../share/alumina, relative to itself. (Build
 # with RELEASE=1 for an optimized compiler.)
 # alumina-lldb is lldb with the formatters for Alumina's types.
-.PHONY: install install-boot
+.PHONY: install
 install: $(ALUMINAC)
 	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/alumina
 	cp $(ALUMINAC) $(DESTDIR)$(PREFIX)/bin/aluminac
@@ -484,12 +399,6 @@ install: $(ALUMINAC)
 	mkdir -p $(DESTDIR)$(PREFIX)/share/aluminac
 	cp tools/lldb/alumina_lldb.py $(DESTDIR)$(PREFIX)/share/aluminac/
 	cp tools/lldb/alumina-lldb $(DESTDIR)$(PREFIX)/bin/
-
-install-boot: $(BOOT)
-	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/alumina
-	cp $(BOOT) $(DESTDIR)$(PREFIX)/bin/alumina-boot
-	rm -rf $(DESTDIR)$(PREFIX)/share/alumina/*
-	cp -R $(SYSROOT)/. $(DESTDIR)$(PREFIX)/share/alumina/
 
 ## -------------------------------- Releases --------------------------------
 
@@ -552,7 +461,7 @@ samply: $(ALUMINAC)
 flamegraph: $(ALUMINAC)
 	flamegraph -F 10000 -o $(BUILD_DIR)/flamegraph.svg -- $(ALUMINAC_CMD) $(BENCH_INPUT)
 
-.PHONY: libc-bindgen cloc clean clean-all
+.PHONY: libc-bindgen cloc clean
 libc-bindgen:
 	./tools/libc-bindgen/generate.sh
 
@@ -562,6 +471,3 @@ cloc:
 clean:
 	rm -rf $(BUILD_ROOT)
 	rm -f aluminac quick quick.ll
-
-clean-all: clean
-	cargo clean

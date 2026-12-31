@@ -18,7 +18,7 @@ use tree_sitter::{Node, TSFieldId, TSTreeCursor};
 use std::collections::{HashMap, Vector};
 use std::option::Option;
 
-/// The builtin macros there are (as in alumina-boot).
+/// The builtin macros there are.
 const BUILTIN_MACROS: [&[u8]; 11] = [
     "env", "cfg", "include_bytes", "concat", "line", "column", "file", "format_args", "bind", "reduce",
     "stringify",
@@ -289,7 +289,7 @@ impl Pass2 {
         }
     }
 
-    /// The checks alumina-boot makes on a function's declaration.
+    /// Check a function's declaration.
     fn check_fn_declaration(self: &mut Pass2, node: Node, is_protocol_fn: bool, has_generic_params: bool) {
         let is_extern = child_by!(node, FieldKind::Extern).is_some();
         let is_coroutine = child_by!(node, FieldKind::Coroutine).is_some();
@@ -923,8 +923,7 @@ impl Pass2 {
             return ty.unwrap();
         }
         // `T::name` with `T` a generic parameter: the type of its
-        // associated function `name`, once `T` is known (as in
-        // alumina-boot).
+        // associated function `name`, once `T` is known.
         if segments.len() == 2 {
             let param = self.ctx.scopes.resolve(scope_idx, segments[0]);
             if param.is_some() && param.unwrap().kind.tag == scope::NamedItemTag::GenericParam {
@@ -1007,6 +1006,7 @@ impl Pass2 {
                 param_expr._data.id_ref.flag = (param_idx == self.ctx.macro_variadic_param_idx);
                 return self.ctx.alloc_ty(Ty::typeof_ty(self.ctx.alloc_expr(param_expr)));
             }
+            self.ctx.unknown_macro_identifier(self.ctx.make_span(node), text);
             return self.ctx.alloc_ty(Ty::unresolved());
         }
 
@@ -1018,6 +1018,8 @@ impl Pass2 {
             if expr.ty() as &void as usize != 0usize {
                 return expr.ty();
             }
+        } else {
+            self.ctx.unknown_macro_identifier(self.ctx.make_span(node), text);
         }
         self.ctx.alloc_ty(Ty::unresolved())
     }
@@ -1350,7 +1352,7 @@ impl Pass2 {
                     self.ctx.scopes.unchecked_scopes.insert(fn_scope_idx);
                 }
 
-                // Mirror alumina-boot: a protocol method's generic_params are
+                // A protocol method's generic_params are
                 // *only* the method's own. The protocol's generics (Self + any
                 // others like F in `Formattable<Self, F>`) are bound at the
                 // dispatch site via type_map using `proto_method_proto_gp_ids`

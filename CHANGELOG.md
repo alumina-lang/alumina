@@ -9,7 +9,8 @@
 - Fixed static initializers not running in Linux programs that are linked with LLD, e.g. with `CC="clang -fuse-ld=lld"`.
 - `--run` and `--target-cpu native` can be combined with a `--target` that is equivalent to the host.
 - The vendor in target triples is optional, e.g. `x86_64-linux-gnu`.
-- `aluminac` is built from source with an earlier release of `aluminac` instead of `alumina-boot`, so that Rust is not required. See [Bootstrapping](./docs/internals/README.md#bootstrapping).
+- Fixed `$` identifiers outside of macros, and those that are not a parameter of the macro, being accepted or causing misleading errors.
+- `alumina-boot`, the original compiler written in Rust, is removed, including its Docker image and support for platforms that only it could target, such as riscv64 Linux and Android. Version 0.2.0 is the last one that contains it. `aluminac` is built from source with an earlier release of itself, so Rust is not required. See [Bootstrapping](./docs/internals/README.md#bootstrapping).
 
 ## 0.2.0
 

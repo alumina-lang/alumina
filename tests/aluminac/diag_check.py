@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Check aluminac's diagnostics against alumina-boot's diagnostics tests
-(tests/diag/*.alu, annotated with `// diag: level(kind): "message"`).
+Check the errors and warnings of aluminac for the programs in tests/diag.
 
-For every expected error and warning, aluminac should report a diagnostic of
-the same level on that line: the diagnostic's own location if it is in the
-test file, otherwise the first instantiation note in it (as alumina-boot's
-harness attributes a diagnostic to the first frame of its backtrace in the
-file). Errors aluminac reports on other lines are "unexpected". Messages are
-not compared (the wording differs between the compilers), but are printed
-for mismatches.
+The expected errors and warnings are in a comment at the end of the line that
+they are reported on, with their lint if they have one:
 
-Usage: tests/aluminac/diag_check.py [aluminac] [filter]
+    let a = 1;  // diag: warning(unused_variable): "unused variable `a`"
+
+An error or a warning outside of the program, e.g. in the standard library, is
+expected on the line of the first note that is in the program. The first line of
+the program is `//! exit_code: 1` if it must not compile. `//! extra_args: [...]`
+specifies additional arguments for aluminac.
+
+Usage: tests/aluminac/diag_check.py [--fix] [aluminac] [filter]
+
+With --fix, the comments are replaced with the current errors and warnings. Check
+the changes, as this also accepts incorrect ones.
 """
 
 import json
@@ -20,87 +24,107 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-ALUMINAC = sys.argv[1] if len(sys.argv) > 1 else "build/debug/aluminac"
-FILTER = sys.argv[2] if len(sys.argv) > 2 else ""
+ARGS = [a for a in sys.argv[1:] if a != "--fix"]
+FIX = "--fix" in sys.argv[1:]
+ALUMINAC = ARGS[0] if len(ARGS) > 0 else "build/debug/aluminac"
+FILTER = ARGS[1] if len(ARGS) > 1 else ""
 DIAG_DIR = "tests/diag"
 
-DIAG_RE = re.compile(r'([a-z]+)\(([a-z0-9_]+)\): ("(.*?)(?<!\\)")')
+COMMENT_RE = re.compile(r"\s*// diag: (.*)$")
+DIAG_RE = re.compile(r'(error|warning)(?:\((\w+)\))?: ("(?:[^"\\]|\\.)*")(?:, |$)')
+DIRECTIVE_RE = re.compile(r"^//!\s*(\w+):\s*(.*)$", flags=re.MULTILINE)
 
 
-def expected_diagnostics(contents):
-    expected = {}
-    for line_num, line in enumerate(contents.split("\n"), start=1):
-        m = re.fullmatch(r"^.*\s*// diag: (.*)$", line)
-        if not m:
+def parse_comment(line):
+    """The errors and warnings that are expected on a line."""
+    comment = COMMENT_RE.search(line)
+    if not comment:
+        return []
+    if DIAG_RE.sub("", comment[1]):
+        raise ValueError(f"invalid comment: {comment[1]}")
+    return sorted((level, lint, json.loads(message)) for level, lint, message in DIAG_RE.findall(comment[1]))
+
+
+def format_comment(diags):
+    return ", ".join(
+        level + (f"({lint})" if lint else "") + ": " + json.dumps(message, ensure_ascii=False)
+        for level, lint, message in diags
+    )
+
+
+def run(path, directives):
+    """The errors and warnings of a program by line, problems, and the exit code."""
+    extra_args = json.loads(directives.get("extra_args", "[]"))
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [ALUMINAC, "--sysroot", "sysroot", "--diagnostics", "json", "-o", os.path.join(tmp, "out"),
+             *extra_args, f"main={path}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+        )
+
+    by_line = defaultdict(list)
+    problems = []
+    seen = set()
+    for line in proc.stderr.splitlines():
+        try:
+            diag = json.loads(line)
+        except ValueError:
+            problems.append(f"  unexpected output: {line}")
             continue
-        for level, kind, message, _ in DIAG_RE.findall(m[1]):
-            if level in ("error", "warning"):
-                expected.setdefault(line_num, []).append((level, kind, json.loads(message)))
-    return expected
-
-
-def aluminac_diagnostics(output, path):
-    """(level, message, line, column) of each error/warning, located in `path`."""
-    diags = []
-    current = None
-    for line in output.split("\n"):
-        m = re.match(r"^(error|warning): (.*)$", line)
-        if m:
-            current = {"level": m[1], "message": m[2], "places": []}
-            diags.append(current)
+        places = [p for p in [diag, *diag["related"]] if os.path.normpath(p.get("file", "")) == path]
+        if diag["level"] not in ("error", "warning"):
             continue
-        m = re.match(r"^\s*--> (.*):(\d+):(\d+)$", line)
-        if m and current is not None:
-            if os.path.normpath(m[1]) == os.path.normpath(path):
-                current["places"].append((int(m[2]), int(m[3])))
-    return [(d["level"], d["message"], *d["places"][0]) for d in diags if d["places"]]
-
-
-# What aluminac does not report on purpose.
-DIVERGES = {
-    "macros_with_lambdas.alu",  # it supports them
-}
+        if not places:
+            problems.append(f"  {diag['level']} outside of the program: {diag['message']}")
+            continue
+        key = (diag["level"], diag["message"], places[0]["line"], places[0]["column"])
+        if key in seen:
+            problems.append(f"  line {key[2]}: {key[0]} reported more than once: {key[1]}")
+        seen.add(key)
+        by_line[key[2]].append((diag["level"], diag.get("lint", ""), diag["message"]))
+    return {line: sorted(diags) for line, diags in by_line.items()}, problems, proc.returncode
 
 
 def check(name):
-    """What is wrong with the diagnostics of a test."""
+    """The differences from what a test expects."""
     path = os.path.join(DIAG_DIR, name)
     with open(path) as f:
         contents = f.read()
-    directives = dict(re.findall(r"^//!\s*([a-zA-Z0-9_]+):\s*(.*)$", contents, flags=re.MULTILINE))
-    extra = [a for a in json.loads(directives.get("extra_args", "[]")) if not a.startswith("-Z")]
-    expected = expected_diagnostics(contents)
+    directives = dict(DIRECTIVE_RE.findall(contents))
+    actual, problems, exit_code = run(path, directives)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        proc = subprocess.run(
-            [ALUMINAC, "--sysroot", "sysroot", "-o", os.path.join(tmp, "out"), *extra, f"main={path}"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
-        )
-    got = aluminac_diagnostics(proc.stderr, path)
+    if FIX:
+        directives.pop("exit_code", None)
+        if exit_code != 0:
+            directives["exit_code"] = str(exit_code)
+        lines = []
+        for number, line in enumerate(contents.rstrip("\n").split("\n"), start=1):
+            line = COMMENT_RE.sub("", line)
+            if number in actual:
+                line += "  // diag: " + format_comment(actual[number])
+            lines.append(line)
+        lines = [line for line in lines if not DIRECTIVE_RE.match(line)]
+        lines = [f"//! {key}: {value}" for key, value in sorted(directives.items())] + lines
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return problems
 
-    problems = []
-    # (Each diagnostic is given once, as alumina-boot's.)
-    for diag in sorted(set(got)):
-        if got.count(diag) > 1:
-            problems.append(f"  line {diag[2]}: {diag[0]} given {got.count(diag)} times: {diag[1]}")
-    got = [(level, message, line) for level, message, line, _ in got]
-    for line, diags in sorted(expected.items()):
-        for level, kind, message in diags:
-            if not any(g[0] == level and g[2] == line for g in got):
-                problems.append(f"  line {line}: missing {level}({kind}): {message}")
-    for level, message, line in got:
-        if level == "error" and not any(e[0] == "error" for e in expected.get(line, [])):
-            problems.append(f"  line {line}: unexpected error: {message}")
-    expects_failure = int(directives.get("exit_code", "0")) != 0
-    if expects_failure != (proc.returncode != 0) and not problems:
-        problems.append(f"  exit code {proc.returncode} (alumina-boot: {directives.get('exit_code', '0')})")
+    for number, line in enumerate(contents.split("\n"), start=1):
+        expected = parse_comment(line)
+        if expected != actual.get(number, []):
+            problems.append(f"  line {number}: expected: {format_comment(expected) or 'nothing'}")
+            problems.append(f"  line {number}: actual:   {format_comment(actual.get(number, [])) or 'nothing'}")
+    expected_exit_code = int(directives.get("exit_code", "0"))
+    if exit_code != expected_exit_code:
+        problems.append(f"  exit code {exit_code}, expected {expected_exit_code}")
     return problems
 
 
 def main():
-    names = [n for n in sorted(os.listdir(DIAG_DIR)) if n.endswith(".alu") and FILTER in n and n not in DIVERGES]
+    names = [n for n in sorted(os.listdir(DIAG_DIR)) if n.endswith(".alu") and FILTER in n]
     failed = 0
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for name, problems in zip(names, pool.map(check, names)):
@@ -109,7 +133,7 @@ def main():
                 print(f"{name}: FAIL")
                 print("\n".join(problems))
 
-    print(f"\ndiag check: {len(names) - failed} match alumina-boot; {failed} differ")
+    print(f"\ndiagnostics check: {len(names) - failed} passed; {failed} failed")
     sys.exit(1 if failed else 0)
 
 

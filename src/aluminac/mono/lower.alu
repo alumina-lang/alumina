@@ -91,7 +91,7 @@ struct Mono {
     inside_arg_inference: bool,
     // True while lowering an expression only to learn its type (for
     // inference); it is lowered again for real, so diagnostics are
-    // dropped (as alumina-boot's `tentative` mode). Functions instantiated
+    // dropped. Functions instantiated
     // meanwhile are lowered for real (see enter_fn).
     tentative: bool,
     // Lambdas lowered in the current function body, by their AST node: a
@@ -103,7 +103,7 @@ struct Mono {
     recv_type: &IrTy,
     // Hints for untyped `let`s of locals that are the value of a block with
     // a hint, by local id: in `{ let x = ...; x }` expected to be `T`, `x`
-    // is expected to be `T` (as in alumina-boot).
+    // is expected to be `T`.
     local_type_hints: HashMap<usize, &IrTy>,
     // Which generic parameters the last `infer_type_args` inferred.
     inferred_found: &[bool],
@@ -115,8 +115,7 @@ struct Mono {
     range_bound_hint: Option<&IrTy>,
     // Set when a call's generic arguments could not all be inferred (the
     // missing ones become void). Tentative argument lowering during
-    // inference checks it to ignore such an argument's type, as
-    // alumina-boot does with arguments that need a type hint.
+    // inference checks it to ignore such an argument's type.
     inference_incomplete: bool,
     /// How many type aliases are being resolved, one in the target of another.
     alias_depth: usize,
@@ -517,8 +516,7 @@ impl Mono {
     }
 
     fn mk_block(self: &mut Mono, stmts: &[&IrExpr]) -> &IrExpr {
-        // alumina-boot's fill_block (src/alumina-boot/src/ir/builder.rs)
-        // treats a diverging statement as the block's *return* — anything
+        // A diverging statement is treated as the block's *return* — anything
         // after it is dead code that the IR drops entirely. parse_block
         // appends a synthetic Void when the trailing statement has `;`, so a
         // block like `{ unwrap_panic(); }` (else-arm in a Result::unwrap-style
@@ -702,7 +700,7 @@ impl Mono {
         }
 
         // Its signature cannot depend on itself (e.g. through `typeof` of a
-        // call that leads back to it), as in alumina-boot.
+        // call that leads back to it).
         if self.ctx.signatures_in_progress.iter().any(|=cache_key, k: MonoKey| -> bool { k.equals(&cache_key) }) {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(self.type_span,
                 "cyclic dependency during type resolution"));
@@ -790,7 +788,7 @@ impl Mono {
             for i in 0usize..def.generic_params.len() {
                 bound_args[i] = self.type_map.get(&def.generic_params[i].id._value).unwrap_or(self.ctx.void_ty);
             }
-            // (Reported at the function, as alumina-boot; the instantiation
+            // (Reported at the function; the instantiation
             // notes locate the use.)
             bounds_ok = self.check_generic_bounds(def.generic_params, bound_args, def.span);
         }
@@ -807,7 +805,7 @@ impl Mono {
             self.local_types.insert(def.params[i].id._value, param_ty);
         }
 
-        // #[tuple_args] (as in alumina-boot): the instance takes the elements
+        // #[tuple_args]: the instance takes the elements
         // of its single tuple parameter as separate parameters, and the body
         // starts by assembling the tuple from them.
         let tuple_param: Option<IrParam> = Option::none();
@@ -998,7 +996,7 @@ impl Mono {
         self.alloc(IrExpr::void_expr(self.ctx.void_ty))
     }
 
-    /// A call whose generic arguments cannot be inferred (as alumina-boot):
+    /// A call whose generic arguments cannot be inferred:
     /// an error, unless lowered only tentatively, where it means "no type
     /// from this argument" (see `inference_incomplete`).
     fn type_hint_required(self: &mut Mono, span: Span) -> &IrExpr {
@@ -1035,7 +1033,7 @@ impl Mono {
         self.lower_expr_hinted(expr, self.ctx.no_hint)
     }
 
-    /// Lower an expression with a type hint (as alumina-boot's `type_hint`):
+    /// Lower an expression with a type hint:
     /// the type the context expects it to have, which steers inference and
     /// literal types, but is not enforced. The hint is `expected_type` while
     /// the expression itself is lowered; its subexpressions get only the
@@ -1144,8 +1142,7 @@ impl Mono {
                 }
                 let ir_elems = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
                 // (An empty array's element type is the hint's.)
-                // Lacking a hint, the elements after the first get its type
-                // (as in alumina-boot).
+                // Lacking a hint, the elements after the first get its type.
                 let elem_ty = expected_elem_ty;
                 let has_elem_ty = false;
                 for i in 0usize..expr.args().len() {
@@ -1196,7 +1193,7 @@ impl Mono {
                 // The element type T is inferred from the present operand. When
                 // both are present they must agree (else fallback to usize); when
                 // neither is present (RangeFull), T is the context's, else i32
-                // (as for an untyped integer literal, and in alumina-boot).
+                // (as for an untyped integer literal).
                 let has_lower = expr.lhs() as &void as usize != 0;
                 let has_upper = expr.rhs() as &void as usize != 0;
                 let is_inclusive = expr.flag();
@@ -1339,8 +1336,8 @@ impl Mono {
     }
 
     // Lower literal expressions: ExprTag::IntLit, ExprTag::FloatLit, ExprTag::BoolLit, ExprTag::StringLit, ExprTag::NullLit
-    /// An integer literal of the given type, checked to be in its range
-    /// (as in alumina-boot). `negative` is for a negated literal.
+    /// An integer literal of the given type, checked to be in its range.
+    /// `negative` is for a negated literal.
     fn mk_checked_int_lit(self: &mut Mono, ty: &IrTy, value: u128, negative: bool, span: Span) -> &IrExpr {
         if ty.tag == IrTyTag::Builtin && ty.builtin().is_integer() {
             let bits = layout::compute_type_size(ty, self.ctx.pointer_size) * 8;
@@ -1543,8 +1540,8 @@ impl Mono {
                         }
                     }
                     // A generic function taken as a value is instantiated with the
-                    // type arguments its expected signature implies (as in
-                    // alumina-boot), e.g. `say` passed as a `fn(&[u8])`.
+                    // type arguments its expected signature implies,
+                    // e.g. `say` passed as a `fn(&[u8])`.
                     let type_args: &[&IrTy] = &[];
                     if !def.generic_params.is_empty() {
                         let inf = mono::infer::Inference::new(self, def.generic_params);
@@ -1674,8 +1671,7 @@ impl Mono {
         self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()))
     }
 
-    /// The name of a type as written in source code (as alumina-boot's
-    /// `type_name`), e.g. `(Option<i32>, &mut [u8])`; for diagnostics and
+    /// The name of a type as written in source code, e.g. `(Option<i32>, &mut [u8])`; for diagnostics and
     /// `std::typing::type_name`.
     /// A type, formatted as its name.
     fn type_name(self: &Mono, ty: &IrTy) -> mono::names::TypeName {
@@ -1934,7 +1930,6 @@ impl Mono {
         let idx = self.ctx.ir_functions.len();
         let placeholder = IrFunction {
             id: lambda_id,
-            // (As alumina-boot names anonymous functions.)
             name: "{{anonymous}}",
             mangled_name: mangled,
             params: params,
@@ -2106,7 +2101,7 @@ impl Mono {
             if expr.field_inits().is_empty() {
                 return self.alloc(IrExpr::of(IrTag::Undef, ir_ty));
             }
-            // (The last initializer wins, as in alumina-boot.)
+            // (The last initializer wins.)
             if expr.field_inits().len() > 1 {
                 self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.span, "union_initializer_override",
                     "initializer overrides prior initialization of this union"));
@@ -2164,7 +2159,7 @@ impl Mono {
         }
         for (i, f) in fields.iter_ref().enumerate() {
             if !initialized[i] {
-                // (Left uninitialized, as in alumina-boot.)
+                // (Left uninitialized.)
                 self.emit_diag(diagnostics::CodeDiagnostic::lint(expr.span, "uninitialized_field",
                     std::fmt::format!("field `{}` is not initialized", f.name).unwrap().as_slice()));
                 ir_fields[i] = self.alloc(IrExpr::of(IrTag::Undef, f.ty));
@@ -2191,7 +2186,7 @@ impl Mono {
         self.mk_block(self.ctx.arena.alloc_slice_copy::<&IrExpr>(stmts.as_slice()))
     }
 
-    /// The lints for a statement (as alumina-boot's): code after a statement
+    /// The lints for a statement: code after a statement
     /// that never completes, values of `#[diag::must_use]` types that are
     /// dropped, and statements without effects.
     fn check_statement(self: &mut Mono, stmt: &IrExpr, span: Span, after_diverging: bool) {
