@@ -10967,8 +10967,6 @@ const index = [
 ["std::intrinsics::expect","Hint that the value is expected to be to_be.","/std/intrinsics/#item.expect"],
 ["std::intrinsics::const_bake","Bake an value containing a dynamic allocation during constant evaluation into rodata","/std/intrinsics/#item.const_bake"],
 ["std::intrinsics::with_span_of","Lowers the inner expression using the definition span of the provided generic argument.","/std/intrinsics/#item.with_span_of"],
-["std::intrinsics::codegen_const","Return the value of a C builtin constant","/std/intrinsics/#item.codegen_const"],
-["std::intrinsics::codegen_func","Call a builtin C function","/std/intrinsics/#item.codegen_func"],
 ["std::intrinsics::codegen_type_func","Call a builtin C \"type function\" on T, such as sizeof. aluminac only supports sizeof and _Alignof.","/std/intrinsics/#item.codegen_type_func"],
 ["std::intrinsics::llvm","Call an LLVM intrinsic by name. Variadic arguments are passed to the intrinsic.","/std/intrinsics/#item.llvm"],
 ["std::intrinsics::stack_alloc","Allocate size bytes on the stack of the current function. The memory is deallocated when the function returns.","/std/intrinsics/#item.stack_alloc"],
