@@ -12,6 +12,10 @@
 - Fixed `$` identifiers outside of macros, and those that are not a parameter of the macro, being accepted or causing misleading errors.
 - `alumina-boot`, the original compiler written in Rust, is removed, including its Docker image and support for platforms that only it could target, such as riscv64 Linux and Android. Version 0.2.0 is the last one that contains it. `aluminac` is built from source with an earlier release of itself, so Rust is not required. See [Bootstrapping](./docs/internals/README.md#bootstrapping).
 
+### Installer
+
+- Fixed `install.sh` accepting an archive on macOS if its checksum file is empty or malformed.
+
 ## 0.2.0
 
 ### Migrating from 0.1.0
