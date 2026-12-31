@@ -28,14 +28,6 @@ jobs:
             os: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          components: rustfmt, clippy
-
       - name: Install LLVM 22 and lldb (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -72,10 +64,19 @@ jobs:
         if: matrix.name == 'Linux x86_64'
         run: make test-wasi -j4
 
-  # (On macOS, `make check` does this too, and there are few machines.)
+  # aluminac must compile with alumina-boot as well. This is not checked on
+  # macOS, for which there are few machines.
   boot:
-    name: alumina-boot (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: alumina-boot (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+          - name: Linux aarch64
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -84,18 +85,22 @@ jobs:
           profile: minimal
           toolchain: stable
           override: true
+          components: rustfmt, clippy
+      - name: Install LLVM 22
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y llvm-22-dev
       - uses: ./.github/actions/tree-sitter
-        with:
-          library: false
 
-      - name: Test alumina-boot
-        timeout-minutes: 10
-        run: make test-boot
+      - name: Check
+        timeout-minutes: 30
+        run: make check-boot -j4
 
-  # aluminac can be built with its latest release instead of alumina-boot, i.e.
-  # without Rust, and compiles for another platform.
-  stage0:
-    name: Bootstrap from a release, and cross-compile
+  cross:
+    name: Cross-compile for musl
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -108,15 +113,9 @@ jobs:
           sudo apt-get install -y llvm-22-dev musl-tools
       - uses: ./.github/actions/tree-sitter
 
-      - name: Bootstrap
-        timeout-minutes: 15
-        run: |
-          make stage0
-          make -j4 STAGE0=build/stage0/bin/aluminac bootstrap
-
-      - name: Test programs for musl
-        timeout-minutes: 15
-        run: make STAGE0=build/stage0/bin/aluminac test-cross TARGET=x86_64-unknown-linux-musl
+      - name: Test
+        timeout-minutes: 20
+        run: make -j4 test-cross TARGET=x86_64-unknown-linux-musl
 
   # musl instead of glibc.
   alpine:
@@ -132,7 +131,7 @@ jobs:
             llvm22-dev llvm22-static zstd-dev zstd-static zlib-dev zlib-static
           echo "LLVM_CONFIG=/usr/lib/llvm22/bin/llvm-config" >> $GITHUB_ENV
 
-      - name: Install Rust
+      - name: Install Rust, for Tree-sitter
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
@@ -145,10 +144,6 @@ jobs:
           curl -fsSL --retry 5 -o /tmp/tree-sitter.tar.gz https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.26.5.tar.gz
           tar -xzf /tmp/tree-sitter.tar.gz -C /tmp/tree-sitter --strip-components=1
           make -C /tmp/tree-sitter -j4 install
-
-      - name: Test alumina-boot
-        timeout-minutes: 10
-        run: make test-boot
 
       # (Not the debug information: there is no lldb-server for musl.)
       - name: Test aluminac

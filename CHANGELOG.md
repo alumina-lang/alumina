@@ -9,7 +9,7 @@
 - Fixed static initializers not running in Linux programs that are linked with LLD, e.g. with `CC="clang -fuse-ld=lld"`.
 - `--run` and `--target-cpu native` can be combined with a `--target` that is equivalent to the host.
 - The vendor in target triples is optional, e.g. `x86_64-linux-gnu`.
-- `aluminac` can be built from source with an existing `aluminac` instead of `alumina-boot`: `make STAGE0=<path to aluminac>`.
+- `aluminac` is built from source with an earlier release of `aluminac` instead of `alumina-boot`, so that Rust is not required. See [Bootstrapping](./docs/internals/README.md#bootstrapping).
 
 ## 0.2.0
 

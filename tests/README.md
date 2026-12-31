@@ -19,6 +19,6 @@
 Unit tests are in the same files as the code that they test: `make test-std`
 runs the tests in [`sysroot`](../sysroot/), and `make test-unit` runs the tests
 in [`src/aluminac`](../src/aluminac/). `make test` runs all tests of aluminac,
-and `make check` runs all checks that CI runs. To run
+and `make check` and `make check-boot` run all checks that CI runs. To run
 individual tests, see [the overview of the test
 suites](../docs/internals/README.md#tests).

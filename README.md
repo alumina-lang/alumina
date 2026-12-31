@@ -112,7 +112,7 @@ fn main() {
 Alumina has two compilers:
 
 - [`aluminac`](./src/aluminac) is the self-hosted compiler. It generates native code with LLVM 22, including debug information. It compiles itself, and the bootstrap process verifies that the result is a fixpoint.
-- [`alumina-boot`](./src/alumina-boot) is the original compiler, written in Rust. It generates C11 code with GCC extensions, which Clang also supports. It is used to bootstrap `aluminac` and to target platforms that `aluminac` does not support.
+- [`alumina-boot`](./src/alumina-boot) is the original compiler, written in Rust. It generates C11 code with GCC extensions, which Clang also supports. It is used to target platforms that `aluminac` does not support, and is not required to build `aluminac`.
 
 `aluminac` supports the following targets:
 
@@ -230,7 +230,6 @@ Build from source to work on the compiler, or if there is no release for your pl
 ## Prerequisites
 
 - A C compiler (GCC or Clang) and Make
-- A Rust toolchain for `alumina-boot` (`rustup install stable`), unless you [build with an existing `aluminac`](#building-with-an-existing-aluminac)
 - LLVM 22 (e.g. `apt install llvm-22-dev` from [apt.llvm.org](https://apt.llvm.org), or `brew install llvm`). If `llvm-config-22` is not on your `PATH`, pass `LLVM_CONFIG=/path/to/llvm-config` to `make`.
 - Node.js and the Tree-sitter CLI (`npm install -g tree-sitter-cli@0.26.5` or `cargo install tree-sitter-cli --version 0.26.5`)
 - The Tree-sitter library:
@@ -242,8 +241,9 @@ Build from source to work on the compiler, or if there is no release for your pl
   # sudo ldconfig
   ```
 - Python 3 for the tests, and lldb for the debug information tests
+- A Rust toolchain (`rustup install stable`), only for `alumina-boot`
 
-On Alpine Linux, install the following packages in addition to Rust and Tree-sitter, and set `LLVM_CONFIG` to `/usr/lib/llvm22/bin/llvm-config`:
+On Alpine Linux, install the following packages in addition to Tree-sitter, and set `LLVM_CONFIG` to `/usr/lib/llvm22/bin/llvm-config`:
 
 ```bash
 apk add gcc g++ musl-dev make bash coreutils curl git nodejs clang-libclang llvm22-dev llvm22-static zstd-dev zstd-static zlib-dev zlib-static python3
@@ -255,26 +255,15 @@ apk add gcc g++ musl-dev make bash coreutils curl git nodejs clang-libclang llvm
 make
 ```
 
-This builds `alumina-boot`, bootstraps `aluminac`, and creates a symbolic link `./aluminac` to `build/debug/aluminac`.
+This downloads a release of `aluminac` into `build/stage0`, compiles the source code with it, and creates a symbolic link `./aluminac` to `build/debug/aluminac`. To use another compiler, or if there is no release for your platform, see [Stage 0](./docs/internals/README.md#stage-0).
 
 | Command | Description |
 | --- | --- |
 | `make RELEASE=1` | Builds an optimized compiler, `build/release/aluminac`. |
 | `make install` | Installs `aluminac`, the standard library, and `alumina-lldb` into `PREFIX` (default: `/usr/local`). `DESTDIR` is supported. |
 | `make dist` | Builds a release archive, with LLVM linked statically. |
-| `make boot` | Builds only `alumina-boot`. |
+| `make boot` | Builds `alumina-boot`. |
 | `make install-boot` | Installs `alumina-boot`. |
-
-## Building with an existing aluminac
-
-An existing `aluminac` can be used instead of `alumina-boot`, so that Rust is not required. `make stage0` downloads a suitable release:
-
-```bash
-make stage0
-make STAGE0=build/stage0/bin/aluminac
-```
-
-If there is no release for your platform, compile `aluminac` for it on another platform. See [Bootstrapping without alumina-boot](./docs/internals/README.md#bootstrapping-without-alumina-boot).
 
 # Using the compiler
 
@@ -372,7 +361,7 @@ Issues, pull requests, and feature requests are most welcome. See [CONTRIBUTING.
 
 ## Repository layout
 
-- [`src/aluminac`](./src/aluminac): the compiler; [`src/alumina-boot`](./src/alumina-boot): the bootstrap compiler
+- [`src/aluminac`](./src/aluminac): the compiler; [`src/alumina-boot`](./src/alumina-boot): the original compiler, written in Rust
 - [`sysroot`](./sysroot): the standard library (`std`) and libc bindings
 - [`libraries`](./libraries): libraries used by the compiler and tools (Tree-sitter bindings, JSON)
 - [`tools`](./tools): the documentation generator ([`alumina-doc`](./tools/alumina-doc)), lldb formatters, editor highlighting and development scripts
@@ -391,7 +380,7 @@ make test
 
 This runs all tests of the compiler, the language, the standard library, and the libraries. It also compiles and runs the examples in the library documentation and in [`docs`](./docs).
 
-Test suites can also be run separately, e.g. `make test-std`, `make test-docs`, or `make test-guide`. `make check` runs all checks that CI runs, which include the tests of `alumina-boot` and a check that `aluminac` reproduces itself.
+Test suites can also be run separately, e.g. `make test-std`, `make test-docs`, or `make test-guide`. `make check` also compiles the examples and checks that `aluminac` reproduces itself. `make check-boot` runs the tests of `alumina-boot`.
 
 Standard library contributions are especially welcome! Ideas for contribution:
 

@@ -9,7 +9,8 @@ describe the state when they were written. For how the compiler works, see the
 
 **The parity headline is DONE.** There is a single unified `sysroot/`;
 `sysroot-aluminac/` has been deleted. The aluminac self-bootstrap
-converges: alumina-boot compiles aluminac stage 1 (via C), stage 1
+converges: the last release (or, with `STAGE0=boot`, alumina-boot via C)
+compiles aluminac stage 1, stage 1
 compiles stage 2 (= `build/<profile>/aluminac`), and stage 3 (built by
 stage 2) emits **the same IR as stage 2**, all against `sysroot/`. The
 full test runner (`sysroot/test.alu`) runs under aluminac.
@@ -18,9 +19,9 @@ The Makefile is aluminac-first (reworked 2026-09-24): everything but
 alumina-boot itself is compiled with aluminac (tests, examples, docs,
 doc tests, tools). Targets: `make` (aluminac, `./aluminac`), `make test`
 (unit, feature, std, lang, libraries, diag, debug info, doc tests), `make bootstrap`
-(the fixpoint), `make check` (all CI checks, incl. `lint-boot`,
-`test-boot`, `check-node-kinds`, examples), `make boot` / `lint-boot` /
-`test-boot` / `cross-check` (alumina-boot). `make build/debug/aluminac-stage1`
+(the fixpoint), `make check` (the above, `check-node-kinds`, examples),
+`make check-boot` / `boot` / `lint-boot` / `test-boot` / `cross-check`
+(alumina-boot). `make build/debug/aluminac-stage1`
 builds just stage 1; standalone repros: `build/debug/aluminac --sysroot
 sysroot <file>.alu -o out`. alumina-boot is the language spec — when in
 doubt, read `src/alumina-boot/src/` and compare; do not infer semantics
