@@ -113,7 +113,7 @@ fn infer_proto_generics_from_call(
 
 /// The parameter types (without a closure's environment) and the return
 /// type of a function item, closure or function pointer.
-fn callable_signature(self: &Mono, ty: &IrTy) -> Option<(&[&IrTy], &IrTy)> {
+fn callable_signature(self: &mut Mono, ty: &IrTy) -> Option<(&[&IrTy], &IrTy)> {
     let fn_ref = switch ty.tag {
         IrTyTag::FnPointer => return Option::some((ty.elems(), ty.ret_ty())),
         IrTyTag::Fn => ty.fn_item_ref(),
@@ -121,14 +121,14 @@ fn callable_signature(self: &Mono, ty: &IrTy) -> Option<(&[&IrTy], &IrTy)> {
         _ => return Option::none(),
     };
     // Instances of a function share its id, so match the mangled name too.
-    for func in self.ctx.ir_functions.iter() {
+    for (i, func) in self.ctx.ir_functions.iter().enumerate() {
         if func.id._value == fn_ref.id._value && func.mangled_name == fn_ref.mangled_name {
             let skip: usize = if ty.tag == IrTyTag::Closure { 1 } else { 0 };
             let params = self.ctx.arena.alloc_slice::<&IrTy>(func.params.len() - skip);
-            for (i, param) in func.params[skip..].iter().enumerate() {
-                params[i] = param.ty;
+            for (k, param) in func.params[skip..].iter().enumerate() {
+                params[k] = param.ty;
             }
-            return Option::some((params as &[&IrTy], func.return_type));
+            return Option::some((params as &[&IrTy], mono::impls::known(self, func.return_type, i)));
         }
     }
     Option::none()
@@ -467,7 +467,9 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
     for (i, param) in method.params.iter().enumerate() {
         expected[i] = self.resolve_type(param.ty);
     }
-    let expected_ret = self.resolve_type(method.return_type);
+    // An `impl` type can be different for each type that implements the protocol.
+    let returns_impl = method.return_type.tag == TyTag::Impl;
+    let expected_ret = if returns_impl { self.ctx.void_ty } else { self.resolve_type(method.return_type) };
 
     // The candidate's generic parameters, from it (and those of the
     // protocol it is from, for one mixed in).
@@ -489,7 +491,9 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
     for (i, param) in candidate.params.iter().enumerate() {
         self.unify_type_for_inference(param.ty, expected[i], inferred, found, params.as_slice());
     }
-    self.unify_type_for_inference(candidate.return_type, expected_ret, inferred, found, params.as_slice());
+    if !returns_impl {
+        self.unify_type_for_inference(candidate.return_type, expected_ret, inferred, found, params.as_slice());
+    }
     self.infer_from_pointer_bounds(params.as_slice(), inferred, found);
     // Those of the protocol it is from can also be only in the `mixin`.
     let scope_idx = self.method_scope(ty);
@@ -522,8 +526,14 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
                 self.type_name(ty), param.name, self.type_name(expected[i])).unwrap().as_slice());
         }
     }
-    let ret = self.resolve_type(candidate.return_type);
-    if !ret.same_as(expected_ret) {
+    let ret = mono::impls::return_type_of(self, candidate, inferred[..candidate.generic_params.len()]);
+    if returns_impl {
+        let unsatisfied = mono::impls::unsatisfied_protocol(self, method.return_type, ret);
+        if unsatisfied.is_some() {
+            return Result::err(std::fmt::format!(" returns `{}`, which does not match `{}`",
+                self.type_name(ret), self.type_name(self.resolve_type(unsatisfied.unwrap()))).unwrap().as_slice());
+        }
+    } else if !ret.same_as(expected_ret) {
         return Result::err(std::fmt::format!(" returns `{}`, expected `{}`",
             self.type_name(ret), self.type_name(expected_ret)).unwrap().as_slice());
     }

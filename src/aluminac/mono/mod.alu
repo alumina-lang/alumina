@@ -78,6 +78,10 @@ struct MonoCtx {
     fn_cache: HashMap<MonoKey, usize>,
     // Index in `ir_functions` of each function, by mangled name.
     fn_indices: HashMap<&[u8], usize>,
+    /// The functions with an `impl` return type whose bodies are being lowered.
+    pending_impls: Vector<mono::impls::PendingImpl>,
+    /// The bodies that are lowered when there are no `pending_impls`.
+    postponed_bodies: Vector<mono::lower::PostponedBody>,
     /// The namespace of each function (by definition id), for debug
     /// information; built on first use (see `fn_namespace`).
     fn_namespaces: HashMap<usize, &[u8]>,
@@ -127,6 +131,8 @@ struct MonoCtx {
     /// `void_ty`, so that a hint of `()` (e.g. a `T = ()` parameter) can be
     /// told apart from no hint.
     no_hint: &IrTy,
+    /// The return type of a function with an `impl` one, until its body returns a value.
+    unknown_ty: &IrTy,
     never_ty: &IrTy,
     bool_ty: &IrTy,
     i8_ty: &IrTy,
@@ -257,6 +263,8 @@ impl MonoCtx {
             baked_globals: HashMap::new(),
             fn_cache: HashMap::new(),
             fn_indices: HashMap::new(),
+            pending_impls: Vector::new(),
+            postponed_bodies: Vector::new(),
             fn_namespaces: HashMap::new(),
             fn_namespaces_built: false,
             statics_in_progress: Vector::new(),
@@ -275,6 +283,7 @@ impl MonoCtx {
             mangle_counter: 0,
             fn_symbols: HashMap::new(),
             void_ty: void_ty,
+            unknown_ty: arena.alloc(IrTy::mk_void()),
             no_hint: arena.alloc(IrTy::mk_void()),
             never_ty: never_ty,
             bool_ty: bool_ty,
@@ -774,6 +783,8 @@ impl MonoCtx {
         self.static_inits.free();
         self.const_values.free();
         self.fn_indices.free();
+        self.pending_impls.free();
+        self.postponed_bodies.free();
         self.statics_in_progress.free();
         self.refs_in_statics.free();
         self.structs_in_progress.free();

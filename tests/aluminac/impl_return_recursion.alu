@@ -1,0 +1,39 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// Two functions can call each other if only one of them has an `impl` return type. This must not depend
+// on which one is called first, so each pair has two instances, which are called in a different order.
+use std::builtins::Any;
+
+fn even<Tag>(n: u32) -> impl Any { if n == 0 { return true; } odd::<Tag>(n - 1) }
+fn odd<Tag>(n: u32) -> bool { if n == 0 { return false; } even::<Tag>(n - 1) }
+
+// The call is before the value that is returned.
+fn not_odd<Tag>(n: u32) -> impl Any { let r = not_even::<Tag>(n); !r }
+fn not_even<Tag>(n: u32) -> bool { if n == 0 { return false; } not_odd::<Tag>(n - 1) }
+
+// The call is in an anonymous function, which a local function of a generic function calls.
+fn deep<Tag>(n: u32) -> impl Any { let r = apply(n, |n: u32| -> u64 { back::<Tag>(n) }); r + 1 }
+fn apply<T, R>(n: T, f: fn(T) -> R) -> R { fn inner<Q>(f: fn(T) -> Q, n: T) -> Q { f(n) } inner(f, n) }
+fn back<Tag>(n: u32) -> u64 { if n == 0 { 0 } else { deep::<Tag>(n - 1) } }
+
+#[track_caller]
+fn tracked<Tag>(n: i32) -> i32 { if n == 0 { 0 } else { untracked::<Tag>(n - 1) } }
+fn untracked<Tag>(n: i32) -> impl Any { tracked::<Tag>(n) + 1 }
+
+// The bodies of other functions are needed at compile time.
+fn size(n: usize) -> usize { twice(n) + 1 }
+fn twice(n: usize) -> usize { n * 2 }
+fn array() -> impl Any { let a: [u8; size(2)]; when twice(1) == 2 { a.len() } else { "x" } }
+fn steps() -> impl Any { let n = 0usize; for const i in 0..size(1) { n += i; } n }
+
+fn main() {
+    assert!(even::<u8>(4) && odd::<u8>(3));
+    assert!(odd::<u16>(3) && even::<u16>(4));
+    assert!(not_odd::<u8>(2) && !not_even::<u8>(0));
+    assert!(!not_even::<u16>(0) && not_odd::<u16>(2));
+    assert_eq!(deep::<u8>(3) + back::<u8>(3), 7u64);
+    assert_eq!(back::<u16>(3) + deep::<u16>(3), 7u64);
+    assert_eq!(tracked::<u8>(3) + untracked::<u8>(3), 7);
+    assert_eq!(untracked::<u16>(3) + tracked::<u16>(3), 7);
+    assert_eq!(array(), 5usize);
+    assert_eq!(steps(), 3usize);
+}

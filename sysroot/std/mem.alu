@@ -801,22 +801,13 @@ mod internal {
         }
     }
 
-    // Some gnarly metaprogramming to determine whether collection-to-slice coercion is possible,
-    // what the slice element type is, and with what mutability.
     type slicify_element_t<T> = typeof(*(null as &T).as_slice()._ptr);
-    type slicify_slice_t<T: AsSlice<T, slicify_element_t<T>>, Ptr: builtins::PointerOf<T>> = when typing::matches::<Ptr, &T>() {
-        &[slicify_element_t<T>]
-    } else when typing::matches::<T, AsSliceMut<T, slicify_element_t<T>>>() {
-        &mut [slicify_element_t<T>]
-    } else {
-        &[slicify_element_t<T>]
-    };
 
     /// Convert anything that has the appropriate as_slice/as_slice_mut methods to a slice.
     /// Invoked by the compiler when indexing into a collection.
     #[inline(ir)]
     #[lang(slice_slicify)]
-    fn slice_slicify<T, Ptr>(ptr: Ptr) -> slicify_slice_t<T, Ptr> {
+    fn slice_slicify<T: AsSlice<T, slicify_element_t<T>>, Ptr: builtins::PointerOf<T>>(ptr: Ptr) -> impl builtins::Any {
         when ptr is &T {
             ptr.as_slice()
         } else when typing::matches::<T, AsSliceMut<T, slicify_element_t<T>>>() {

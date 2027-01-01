@@ -27,13 +27,24 @@ fn lower_constant(self: &mut Mono, expr: &Expr, ty: Option<&IrTy>) -> &IrExpr {
 /// Evaluate an expression at compile time, as if in a constant context
 /// or (`at_run_time`) with the values it would have at run time.
 fn evaluate(self: &mut Mono, expr: &IrExpr, at_run_time: bool) -> const_eval::ConstEvalOutcome {
+    loop {
+        let (outcome, missing_body) = self.evaluate_lowered(expr, at_run_time);
+        if outcome.value.is_some() || missing_body.is_none() || !self.lower_postponed_body(missing_body.unwrap()) {
+            return outcome;
+        }
+    }
+}
+
+/// Evaluates an expression with the function bodies that have been lowered. If one is missing, also
+/// returns its index.
+fn evaluate_lowered(self: &mut Mono, expr: &IrExpr, at_run_time: bool) -> (const_eval::ConstEvalOutcome, Option<usize>) {
     let evaluator = self.const_evaluator(self.ctx.arena.alloc(HashMap::new::<usize, ConstValue>()));
     if at_run_time {
         // (This is tried for every condition: a small budget.)
         evaluator.run_time = true;
         evaluator.steps_remaining = 10000;
     }
-    evaluator.outcome(expr)
+    (evaluator.outcome(expr), *evaluator.missing_body)
 }
 
 /// The value of a static's initializer that is known when compiling. (Not
@@ -80,17 +91,13 @@ fn try_const_eval_u64(self: &mut Mono, expr: &IrExpr) -> Option<u64> {
     self.try_const_eval(expr).and_then(|v: ConstValue| -> Option<u64> { v.as_u64() })
 }
 
-fn try_const_eval_bool(self: &mut Mono, expr: &IrExpr) -> Option<bool> {
-    self.try_const_eval(expr).and_then(|v: ConstValue| -> Option<bool> { v.as_bool() })
-}
-
 /// A condition's value at run time, if it is known when compiling.
 fn try_bool_at_run_time(self: &mut Mono, expr: &IrExpr) -> Option<bool> {
     // (Most conditions are not constant; this saves trying.)
     if !expr.may_be_constant() {
         return Option::none();
     }
-    self.evaluate(expr, true).value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() })
+    self.evaluate_lowered(expr, true).0.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() })
 }
 
 /// A const evaluator over the current IR, with the given variable store.

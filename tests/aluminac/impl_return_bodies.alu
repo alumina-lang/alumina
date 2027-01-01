@@ -1,0 +1,29 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// `impl` return types in functions with different kinds of bodies, and uses of these functions.
+use std::builtins::{Any, return_type_of};
+fn in_closure(n: i32) -> impl Any { if n == 0 { return 0i64; } let f = |=n| -> i64 { in_closure(n - 1) + 1 }; f() }
+fn nested() -> impl Any { fn inner<T>(t: T) -> impl Any { (t, t) } inner(1u8) }
+fn sw(n: i32) -> impl Any { switch n { 0 => "zero", 1 => { return "one"; }, _ => "many" } }
+fn lp(n: i32) -> impl Any { loop { n += 1; if n > 10 { break n; } } }
+#[inline(always)] fn il(x: i32) -> impl Any { x + 1 }
+#[inline(ir)] fn ilr(x: i32) -> impl Any { x + 1 }
+fn def() -> impl Any { defer { DEFERRED = true; }; (1, 2u8) }
+fn generic<T, U>(t: T) -> impl Fn(U) -> (T, U) { |=t, u: U| -> (T, U) { (t, u) } }
+fn arr() -> impl Any { [1u8, 2, 3] }
+fn tst() -> impl Any { when std::typing::matches::<i32, i32>() { 5u8 } else { "x" } }
+fn apply<T, R>(t: T, f: fn(T) -> R) -> R { f(t) }
+fn p() -> impl Any { il }
+fn mutp(v: &mut i32, c: bool) -> impl Any { let q = v as &i32; if c { return q; } v }
+static DEFERRED: bool;
+static S: return_type_of<arr> = arr();
+fn main() {
+    assert_eq!(in_closure(3), 3i64); assert_eq!(nested().1, 1u8);
+    assert_eq!(sw(1), "one"); assert_eq!(lp(3), 11); assert_eq!(il(1) + ilr(1), 4);
+    let (a, b) = def(); assert!(DEFERRED); assert_eq!(a, 1); assert_eq!(b, 2u8);
+    let g = generic::<u8, u16>(3); assert_eq!(g(4).1, 4u16);
+    assert_eq!(arr()[..].len() + S.len(), 6); assert_eq!(tst(), 5u8);
+    assert_eq!(apply(4, il), 5); assert_eq!(p()(1), 2);
+    let fp: fn(i32) -> i32 = ilr; assert_eq!(fp(3), 4);
+    let x = 1; assert_eq!(*mutp(&x, false), 1);
+    let v = (0..3).map(|i: i32| -> i32 { il(i) }).to_vector(); defer v.free(); assert_eq!(v.len(), 3);
+}

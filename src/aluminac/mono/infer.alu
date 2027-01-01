@@ -55,7 +55,11 @@ impl Inference {
     /// Bind the type arguments `param` (a type written in terms of them)
     /// takes to be `arg`.
     fn unify(self: &mut Inference, m: &mut Mono, param: &Ty, arg: &IrTy) {
-        m.unify_type_for_inference(param, arg, self.types, self.found, self.params);
+        if param.tag == TyTag::Impl {
+            mono::impls::infer_from_result(m, self, param, arg);
+        } else {
+            m.unify_type_for_inference(param, arg, self.types, self.found, self.params);
+        }
     }
 
     /// Which of the parameters a type is, if it is one.
@@ -395,12 +399,12 @@ fn from_hint(m: &mut Mono, inf: &mut Inference, ret: &Ty) {
     }
     // (A result that is a type parameter itself takes no hint meant for an
     // enclosing call, which an argument lowered for inference would see.)
-    if ret.tag == TyTag::Placeholder && m.inside_arg_inference {
+    if (ret.tag == TyTag::Placeholder || ret.tag == TyTag::Impl) && m.inside_arg_inference {
         return;
     }
     // (A pointer to any type with the protocols can become a `&dyn P`: this
     // does not say which one it is.)
-    if ret.tag == TyTag::Pointer && m.dyn_protocols(hint).is_some() {
+    if (ret.tag == TyTag::Pointer || ret.tag == TyTag::Impl) && m.dyn_protocols(hint).is_some() {
         return;
     }
     // (`&dyn P` is written as one type, the pointer to the `dyn` struct.)
@@ -487,7 +491,7 @@ fn from_protocol(m: &mut Mono, inf: &mut Inference, ty: &IrTy, proto: &ProtocolD
         for (i, param) in candidate.params.iter_ref().enumerate() {
             of_proto.unify(m, method.params[i].ty, m.resolve_type(param.ty));
         }
-        of_proto.unify(m, method.return_type, m.resolve_type(candidate.return_type));
+        of_proto.unify(m, method.return_type, mono::impls::return_type_of(m, candidate, of_type.types));
         m.leave_type(captured);
         m.type_map.free();
         m.type_map = outer_type_map;

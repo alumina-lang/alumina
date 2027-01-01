@@ -51,6 +51,7 @@ With regards to syntax, the language is very similar to Rust and in terms of sem
   - [`typeof` type](#typeof-type)
   - [Reflection and specialization](#reflection-and-specialization)
   - [Unit testing](#unit-testing)
+  - [`impl` return types](#impl-return-types)
   - [Dyn pointers](#dyn-pointers)
   - [Operator overloading](#operator-overloading)
 - [Miscellaneous](#miscellaneous)
@@ -1803,18 +1804,14 @@ let increment = 1;
 accepts_closure(|=increment, x: i32| -> i32 { x + increment });
 ```
 
-Since the type of a closure cannot be named, functions cannot return closures. Use a struct with the captured variables and a method instead:
+The type of a closure cannot be named. Functions that return closures have an [`impl` return type](#impl-return-types):
 
 ```rust
-struct Adder { n: i32 }
-
-impl Adder {
-    fn add(self: &Adder, x: i32) -> i32 { x + self.n }
+fn adder(n: i32) -> impl Fn(i32) -> i32 {
+    |=n, x: i32| -> i32 { x + n }
 }
 
-fn adder(n: i32) -> Adder { Adder { n: n } }
-
-assert_eq!(adder(1).add(2), 3);
+assert_eq!(adder(1)(2), 3);
 ```
 
 # Protocols and mixins
@@ -2327,6 +2324,70 @@ mod tests {
 
 Use the `#[test::ignore]` attribute to skip a test. It can be combined with `cfg_attr` to skip a test only on some platforms, e.g. `#[cfg_attr(not(target_os = "linux"), test::ignore)]`.
 
+## `impl` return types
+
+The return type of a function can be inferred from its body. Instead of the type, the signature specifies the protocols that the type implements. This is useful for types that have no name, such as closures, or have a long one.
+
+```rust
+use std::iter::{Iterator, from_fn};
+
+fn countdown(n: &mut i32) -> impl Iterator<Self, i32> {
+    from_fn(|=n| -> Option<i32> {
+        if *n == 0 {
+            return Option::none();
+        }
+        *n -= 1;
+        Option::some(*n)
+    })
+}
+
+let n = 3;
+for i in countdown(&n) {
+    println!("{}", i);
+}
+```
+
+`Self` is the returned type. In a function of a protocol, where `Self` is the type that implements the protocol, it is the returned type only as the first argument, e.g. `fn items(self: &Self) -> impl Iterator<Self, T>`.
+
+Builtin protocols can be used, and multiple protocols are specified as `impl (A + B)`. Every type implements `std::builtins::Any`, so the return type `impl Any` does not restrict the type. It is equivalent to `auto` in C++.
+
+`impl` does not hide the type. Callers can use all of its fields and methods, and not only those of the protocols. A change to the body can therefore break callers. `std::builtins::return_type_of` refers to the type by the name of the function, e.g. for the field of a struct:
+
+```rust
+use std::builtins::return_type_of;
+
+fn adder(n: i32) -> impl Fn(i32) -> i32 {
+    |=n, x: i32| -> i32 { x + n }
+}
+
+struct Transform {
+    f: return_type_of<adder>,
+}
+
+let t = Transform { f: adder(1) };
+assert_eq!((t.f)(2), 3);
+```
+
+All values that the function returns must have the same type. If the type of the first one is incomplete, e.g. `Option::none()`, it is inferred from the others:
+
+```rust
+use std::builtins::Any;
+
+fn middle(s: &[u8]) -> impl Any {
+    if s.is_empty() {
+        return Option::none(); // Option<u8>
+    }
+    Option::some(s[s.len() / 2])
+}
+```
+
+The following restrictions apply:
+
+- Only the whole return type of a function with a body can be an `impl` type. `Option<impl Any>` and `impl` types of parameters, variables, anonymous functions, and [coroutines](#coroutines) are errors. For parameters, use [generic functions](#generic-functions).
+- A recursive function can only call itself after a `return` with a value. If two functions call each other, only one of them can have an `impl` return type.
+- A protocol with a function that returns an `impl` type cannot be used with [`dyn`](#dyn-pointers), as the type can be different for each implementation.
+- Iterator adapters, such as `map` and `filter`, contain a pointer to the original iterator. The result of `v.iter().map(f)` is not valid after the function returns, as the original iterator is a temporary in that function. The `dangling_pointer` lint reports most of these cases.
+
 ## Dyn pointers
 
 The common way to achieve polymorphism in Alumina is using generics (static polymorphism). This is preferred as it usually leads to better performance (e.g. since monomorphized functions can be inlined), but can also lead to an explosion of program size.
@@ -2396,6 +2457,18 @@ let dynamic: &dyn (Hello<Self> + Goodbye<Self>) = &greeter;
 
 dynamic.hello(); // "Hello!"
 dynamic.goodbye(); // "Goodbye!"
+```
+
+`for` loops accept `dyn` pointers to iterators:
+
+```rust
+use std::iter::Iterator;
+
+let range = 0..3;
+let iter: &mut dyn Iterator<Self, i32> = &range;
+for i in iter {
+    println!("{}", i);
+}
 ```
 
 Dyn pointers cannot currently be used with builtin protocols, such as `Fn(Args) -> Ret`. To store functions of different types, use function pointers (`fn(Args) -> Ret`). For closures, define a protocol with a method for the call, store the closure in a generic struct that implements the method, and use a dyn pointer to the protocol.

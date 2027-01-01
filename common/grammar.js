@@ -393,6 +393,21 @@ module.exports = grammar({
         )
       ),
 
+    impl_of: ($) =>
+      seq(
+        "impl",
+        choice(
+          field("inner", $._type),
+          seq(
+            "(",
+            field("inner", $._type),
+            "+",
+            sepBy1("+", field("inner", $._type)),
+            ")"
+          )
+        )
+      ),
+
     array_of: ($) =>
       seq("[", field("inner", $._type), ";", field("size", $._expression), "]"),
 
@@ -435,6 +450,7 @@ module.exports = grammar({
         $.generic_type,
         $.slice_of,
         $.dyn_of,
+        $.impl_of,
         $.array_of,
         $.tuple_type,
         $.function_pointer,

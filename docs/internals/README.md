@@ -13,9 +13,13 @@ This document is an overview of the architecture of `aluminac` for contributors.
 
 ### Stage 0
 
-`STAGE0_VERSION` in the [Makefile](../../Makefile) specifies the release. The source code of `aluminac`, and the parts of the standard library that it uses, must compile with it. To use a new language feature or intrinsic there, first release a version of `aluminac` that supports it, and then increase `STAGE0_VERSION`.
+`STAGE0_VERSION` in the [Makefile](../../Makefile) specifies the release. Stage 0 compiles the source code of `aluminac` with the standard library of that release, and stage 1 compiles it again with the one in this repository. Therefore:
 
-To use another `aluminac` as stage 0, set `STAGE0`, e.g. `make STAGE0=/path/to/aluminac`.
+- The standard library can use a new language feature or intrinsic immediately.
+- The source code of `aluminac` cannot use it, or a new function in the standard library, until `STAGE0_VERSION` is increased to a release that has it.
+- A breaking change in the standard library must not affect code that `aluminac` uses, as `aluminac` must compile with both versions.
+
+To use another `aluminac` as stage 0, set `STAGE0`, e.g. `make STAGE0=/path/to/aluminac`. If it is not installed with a standard library, the one in this repository is used. `STAGE0_SYSROOT` specifies another one.
 
 To bootstrap `aluminac` on a platform without a release, compile it to an object file on another platform. LLVM for the new platform is only required for linking:
 

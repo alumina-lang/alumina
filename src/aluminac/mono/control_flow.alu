@@ -586,7 +586,11 @@ fn lower_return(self: &mut Mono, expr: &Expr) -> &IrExpr {
     }
     if expr.opt_expr().is_some() {
         let ret_expr = expr.opt_expr().unwrap();
-        let ir_val = self.lower_expr_coerced(ret_expr, self.return_type);
+        let ir_val = if mono::impls::is_unknown(self) {
+            mono::impls::lower_returned(self, ret_expr)
+        } else {
+            self.lower_expr_coerced(ret_expr, self.return_type)
+        };
         self.check_returned_pointer(ret_expr);
         let result = IrExpr::void_expr(self.ctx.never_ty);
         result.tag = IrTag::Return;
@@ -594,6 +598,7 @@ fn lower_return(self: &mut Mono, expr: &Expr) -> &IrExpr {
         self.alloc(result)
     } else {
         // (Without a value, it is `()`.)
+        mono::impls::infer(self, self.ctx.void_ty);
         if !self.return_type.is_void() {
             let is_result = self.return_type.tag == IrTyTag::Struct && self.return_type.struct_ref().name == "Result";
             self.emit_diag_with_hint(diagnostics::CodeDiagnostic::type_mismatch(expr.span, self.ir_type_name(self.return_type), "()"),
@@ -729,6 +734,9 @@ fn lower_for_iterator(self: &mut Mono, expr: &Expr) -> &IrExpr {
 
     // _iter.next() - resolve via method call on the iterator type
     let next_result = self.resolve_method_call_on_type(iter_ty, "next", ir_iter_ref, &[]);
+    if next_result.is_none() && self.dyn_protocols(iter_ty).is_some() {
+        next_result = self.lower_dyn_call_with(expr, &[], self.mk_local(iter_var_id, iter_ty), iter_ty, "next");
+    }
 
     if next_result.is_none() {
         let is_number = iterable_ty.tag == IrTyTag::Builtin && iterable_ty.builtin().is_integer();
@@ -943,6 +951,7 @@ fn lower_static_for(self: &mut Mono, expr: &Expr) -> &IrExpr {
     // ir_functions / ir_globals, which the evaluator holds slices of.
     let sf_vars: HashMap<usize, ConstValue> = HashMap::new();
     defer sf_vars.free();
+    self.lower_postponed_bodies();
     let init = self.const_evaluator(&sf_vars).outcome(init_block);
     if init.value.is_none() {
         self.report_const_outcome(init, expr.lhs().span, Option::none());
@@ -1126,7 +1135,7 @@ fn check_condition(self: &mut Mono, cond: &IrExpr, span: Span, is_loop: bool) {
     if self.tentative || cond.may_differ_at_run_time() {
         return;
     }
-    let value = self.try_const_eval_bool(cond);
+    let value = self.evaluate_lowered(cond, false).0.value.and_then(|v: ConstValue| -> Option<bool> { v.as_bool() });
     if value.is_none() {
         return;
     }

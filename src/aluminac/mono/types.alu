@@ -192,6 +192,10 @@ fn resolve_type(self: &mut Mono, ty: &Ty) -> &IrTy {
             dyn_args[1] = ptr_ty;
             self.mono_struct(sd.unwrap(), dyn_args)
         }
+        TyTag::Impl => {
+            // `mono_function` handles return types, and the parser reports all others.
+            self.ctx.never_ty
+        }
         TyTag::Typeof => {
             let in_typeof = self.in_typeof;
             self.in_typeof = true;
@@ -263,7 +267,7 @@ fn check_dyn_protocol(self: &mut Mono, proto: &IrTy) -> bool {
             && method.params[0].ty.inner().tag == TyTag::Placeholder
             && method.params[0].ty.inner().id()._value == self_id._value
             && !method.params[1..].iter().any(|=self_id, p: FnParam| -> bool { p.ty.mentions(self_id) })
-            && !method.return_type.mentions(self_id);
+            && !method.return_type.mentions(self_id) && method.return_type.tag != TyTag::Impl;
         if !dispatchable {
             self.emit_diag(diagnostics::CodeDiagnostic::generic_error(self.type_span,
                 std::fmt::format!("signature of `{}` is incompatible with virtual dispatch", method.name).unwrap().as_slice()));

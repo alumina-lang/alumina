@@ -109,11 +109,15 @@ $(PARSER): $(BUILD_DIR)/src/parser.c
 ## -------------------------------- Stage 0 ---------------------------------
 
 # The release that compiles aluminac. Increase it to use a language feature or an
-# intrinsic in aluminac or the standard library that this release does not have.
+# intrinsic in aluminac that this release does not have.
 STAGE0_VERSION = 0.2.0
 STAGE0_DIR = $(BUILD_ROOT)/stage0
 STAGE0_RELEASE = $(STAGE0_DIR)/$(STAGE0_VERSION)/bin/aluminac
 STAGE0 ?= $(STAGE0_RELEASE)
+# The standard library that stage 0 compiles aluminac with: the one that it was
+# installed with, or the one in this repository if there is none. This allows the
+# latter to use features that the release does not have.
+STAGE0_SYSROOT ?= $(if $(filter $(STAGE0_RELEASE),$(STAGE0)),$(STAGE0_DIR)/$(STAGE0_VERSION)/share/alumina,$(or $(wildcard $(dir $(STAGE0))../share/alumina),$(SYSROOT)))
 
 $(STAGE0_RELEASE):
 	@echo "Installing aluminac $(STAGE0_VERSION) into $(STAGE0_DIR)/$(STAGE0_VERSION)"
@@ -154,7 +158,7 @@ ALUMINAC_LINK = $(TREE_SITTER_LIBS) $(PARSER) $(LLVM_LIBS)
 ALUMINAC_CMD = $(ALUMINAC) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT)
 
 $(STAGE1): $(ALUMINAC_DEPS) | check-llvm $(filter $(STAGE0_RELEASE),$(STAGE0))
-	$(STAGE0) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
+	$(STAGE0) $(ALUMINAC_FLAGS) --sysroot $(STAGE0_SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
 
 $(ALUMINAC): $(STAGE1) $(ALUMINAC_DEPS)
 	$(STAGE1) $(ALUMINAC_FLAGS) --sysroot $(SYSROOT) --link-args "$(ALUMINAC_LINK)" -o $@ $(ALUMINAC_MODULES)
