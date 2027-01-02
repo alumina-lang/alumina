@@ -96,16 +96,16 @@ fn call_method_on_type(self: &mut Mono, def: &FnDef, ty: &IrTy, ir_lhs: &IrExpr,
 
     let type_args: &[&IrTy] = if mixin_args_opt.is_some() {
         let ast_args = mixin_args_opt.unwrap();
-        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, def.id._value);
+        let impl_gp_ids = self.ctx.scopes.get_mixin_params(scope_idx, def.id._value);
         if impl_gp_ids.is_some() {
             let ids = impl_gp_ids.unwrap();
             for i in 0usize..std::cmp::min(ids.len(), ty.type_args().len()) {
-                self.type_map.insert(ids[i]._value, ty.type_args()[i]);
+                self.type_map.insert(ids[i].id._value, ty.type_args()[i]);
             }
             if ty.tag == IrTyTag::Tuple && ids.len() == 1 {
                 // Tuple's impl is `impl tuple<Tup: Tuple>` — the single
                 // impl-generic Tup binds to the whole tuple type.
-                self.type_map.insert(ids[0]._value, ty);
+                self.type_map.insert(ids[0].id._value, ty);
             }
         }
         let resolved = self.resolve_types(ast_args);
@@ -206,6 +206,22 @@ fn alias_argument(self: &mut Mono, defered: &Expr, def: &FnDef, i: usize) -> Opt
     if args.len() == def.impl_params && i < def.impl_params { Option::some(args[i]) } else { Option::none() }
 }
 
+/// What the path `defered` says about the protocol that `def`, a function of the type `ty`, is from,
+/// if it is from one.
+fn defered_mixin(self: &mut Mono, defered: &Expr, def: &FnDef, ty: &IrTy) -> Option<mono::mixins::Target> {
+    let scope_idx = self.method_scope(ty);
+    let alias = self.ctx.type_aliases.get(&defered.id()._value);
+    if self.type_map.contains(&defered.id()._value) || alias.is_none() {
+        return mono::mixins::target(self, def, scope_idx, Option::some(ty), Option::none());
+    }
+    let meant = if alias.unwrap().generic_params.is_empty() {
+        Option::some(self.resolve_type(alias.unwrap().target))
+    } else {
+        Option::none()
+    };
+    mono::mixins::target(self, def, scope_idx, Option::none(), meant)
+}
+
 /// `T::f` as a value: a path to the associated function.
 fn lower_defered_value(self: &mut Mono, expr: &Expr) -> &IrExpr {
     let target = self.defered_target(expr);
@@ -213,6 +229,10 @@ fn lower_defered_value(self: &mut Mono, expr: &Expr) -> &IrExpr {
     if def.is_none() {
         self.emit_diag(diagnostics::CodeDiagnostic::unresolved_function(expr.span, expr.str_val()));
         return self.mk_error();
+    }
+    let mixed_in = self.defered_mixin(expr, def.unwrap(), target.unwrap());
+    if mixed_in.is_some() {
+        return mono::mixins::lower(self, expr, def.unwrap(), mixed_in.unwrap());
     }
     let path = *expr;
     path.tag = ExprTag::FnRef;
@@ -230,8 +250,12 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
     let method_def = self.find_method_in_scope(concrete_ty, method_name);
     let def = method_def?;
 
+    let mixed_in = self.defered_mixin(defered, def, concrete_ty);
+    if mixed_in.is_some() {
+        return Option::some(mono::mixins::lower(self, expr, def, mixed_in.unwrap()));
+    }
+
     let caller_type_map = self.enter_type(concrete_ty);
-    defer self.leave_type(caller_type_map);
 
     // Build type args from the concrete type's struct type args.
     // Only use them when the count matches the method's generic params,
@@ -267,7 +291,7 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
             }
         }
         let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
-        self.caller_type_map = caller_type_map;
+        self.caller_type_map = Option::some(caller_type_map);
         mono::infer::infer_call(self, &inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
         self.caller_type_map = Option::none();
         let is_missing = |=def, i: usize, inf: &mono::infer::Inference| -> bool {
@@ -283,6 +307,7 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
                     inf.bind(i, implied.unwrap());
                 }
                 if is_missing(i, &inf) {
+                    self.leave_type(caller_type_map);
                     return Option::some(self.uninferred_call(def, expr, 0));
                 }
             }
@@ -290,38 +315,9 @@ fn lower_defered_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         method_type_args = inf.types;
     }
 
-    // For mixin'd protocol methods on a known receiver type (e.g.
-    // `T::infinity()` where T resolves to f64), bind the protocol's
-    // generics from the receiver's scope's mixin args. Without this,
-    // static calls with no args (no receiver to infer Self from) leave
-    // Self unbound and the body lowers to void.
-    let proto_gp_ids_opt = self.ctx.proto_method_proto_gp_ids.get(&def.id._value);
-    if proto_gp_ids_opt.is_some() {
-        let receiver_scope_idx = self.method_scope(concrete_ty);
-        if receiver_scope_idx != 0u32 {
-            let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(receiver_scope_idx, def.id._value);
-            if mixin_ast_args.is_some() {
-                let ast_args = mixin_ast_args.unwrap();
-                // Walk the mixin's first AST arg against the receiver
-                // type and bind every placeholder encountered. See
-                // `bind_placeholders_from_ast_vs_ir` for why this is
-                // more robust than looking up impl_generic_param_ids:
-                // the parser creates fresh placeholder ids while
-                // parsing the mixin's protocol type-args, so those
-                // ids don't always match the impl block's gp ids.
-                if ast_args.len() > 0 {
-                    self.bind_placeholders_from_ast_vs_ir(ast_args[0], concrete_ty);
-                }
-                let resolved = self.resolve_types(ast_args);
-                let _ = self.bind_proto_generics(def, resolved);
-            }
-        }
-    }
-
     let fn_idx = self.mono_function(def, method_type_args);
     let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
     self.leave_type(caller_type_map);
-    caller_type_map = Option::none();
 
     // Lower call arguments, coercing to parameter types
     let call_args = self.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
@@ -376,10 +372,6 @@ fn resolve_method_call_on_type(self: &mut Mono, ty: &IrTy, method_name: &[u8], s
     let caller_types = self.enter_type(resolved_ty);
     defer self.leave_type(caller_types);
 
-    // The protocol bindings are for instantiating this method only (see
-    // try_lower_method_call).
-    let caller_type_map = self.type_map.clone();
-
     // For mixin'd methods, resolve the mixin's type args.
     // The mixin type args contain Placeholder refs to the IMPL's generic params,
     // so we must map those impl param IDs to concrete types from the struct's type_args.
@@ -392,11 +384,11 @@ fn resolve_method_call_on_type(self: &mut Mono, ty: &IrTy, method_name: &[u8], s
         if ast_args.len() > 0 {
             self.bind_placeholders_from_ast_vs_ir(ast_args[0], resolved_ty);
         }
-        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
+        let impl_gp_ids = self.ctx.scopes.get_mixin_params(scope_idx, fn_id._value);
         if impl_gp_ids.is_some() {
             let ids = impl_gp_ids.unwrap();
             for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
-                self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
+                self.type_map.insert(ids[i].id._value, resolved_ty.type_args()[i]);
             }
         }
         let resolved = self.resolve_types(ast_args);
@@ -442,8 +434,6 @@ fn resolve_method_call_on_type(self: &mut Mono, ty: &IrTy, method_name: &[u8], s
     }
 
     let fn_idx = self.mono_function(def, all_type_args);
-    self.type_map.free();
-    self.type_map = caller_type_map;
     let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
 
     // Build call args: self_arg + args
@@ -1006,12 +996,6 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
 
     let caller_types = self.enter_type(resolved_ty);
 
-    // The protocol bindings below are for instantiating this method only:
-    // they must not leak into the caller's context (e.g. an `IteratorExt`
-    // `T` bound for an argument's `.map(...)` becoming the `T` of the
-    // outer `.chain(...)`), so the caller's type map is restored after.
-    let caller_type_map = self.type_map.clone();
-
     // For mixin'd methods, resolve the mixin's type args. The mixin
     // records `proto_args` for the protocol it injects (Self + protocol's
     // other generics, in declaration order). Bind those into `type_map`
@@ -1029,7 +1013,7 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         // shape of the impl type, e.g. `MapIterator<It,F,T,U>`) against
         // the actual receiver IR type to bind the placeholders directly
         // from the receiver's concrete type-args. This is more robust
-        // than `get_mixin_impl_generic_ids` because the impl block's
+        // than `get_mixin_params` because the impl block's
         // generic-param ids stored at parse time don't always match
         // the ids the mixin AST actually uses for placeholders (the
         // parser creates fresh placeholder ids while parsing the
@@ -1041,11 +1025,11 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         // the receiver's struct type_args, in case some other path
         // depends on the same ids being bound. Cheap (4 inserts) and
         // strictly additive.
-        let impl_gp_ids = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, fn_id._value);
+        let impl_gp_ids = self.ctx.scopes.get_mixin_params(scope_idx, fn_id._value);
         if impl_gp_ids.is_some() {
             let ids = impl_gp_ids.unwrap();
             for i in 0usize..std::cmp::min(ids.len(), resolved_ty.type_args().len()) {
-                self.type_map.insert(ids[i]._value, resolved_ty.type_args()[i]);
+                self.type_map.insert(ids[i].id._value, resolved_ty.type_args()[i]);
             }
         }
         let resolved = self.resolve_types(ast_args);
@@ -1098,7 +1082,7 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
             inf.unify(self, self_param_ty, resolved_ty);
         }
         let implied = combined_type_args[0..std::cmp::min(method_type_args.len(), combined_type_args.len())];
-        self.caller_type_map = caller_types;
+        self.caller_type_map = Option::some(caller_types);
         let params = if def.params.len() > 0 { def.params[1..] } else { def.params };
         mono::infer::infer_call(self, &inf, params, expr.args(), def.return_type, false, implied);
         self.caller_type_map = Option::none();
@@ -1106,6 +1090,7 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
         // A generic parameter that nothing determines needs a type hint.
         for (i, param) in def.generic_params.iter().enumerate() {
             if !inf.found[i] && param.default_ty.is_none() {
+                self.leave_type(caller_types);
                 return Option::some(self.uninferred_call(def, expr, 1));
             }
         }
@@ -1127,8 +1112,6 @@ fn try_lower_method_call(self: &mut Mono, expr: &Expr) -> Option<&IrExpr> {
     // Monomorphize the method with type args (for generic impls + turbofish)
     let fn_idx = self.mono_function(def, combined_type_args);
     let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
-    self.type_map.free();
-    self.type_map = caller_type_map;
     self.leave_type(caller_types);
 
     // Build args: &obj as first arg, then the call args
@@ -1224,6 +1207,17 @@ fn lower_call(self: &mut Mono, expr: &Expr) -> &IrExpr {
                 // Resolve type args for intrinsics
                 let ir_type_args = self.resolve_types(expr.type_args());
                 return self.lower_intrinsic(def.name, expr.type_args(), ir_type_args, expr);
+            }
+        }
+    }
+
+    if expr.lhs().tag == ExprTag::FnRef {
+        let def = self.ctx.fn_defs.get(&expr.lhs().id()._value);
+        if def.is_some() {
+            let scope_idx = expr.lhs().id2()._value as u32;
+            let mixed_in = mono::mixins::target(self, def.unwrap(), scope_idx, Option::none(), Option::none());
+            if mixed_in.is_some() {
+                return mono::mixins::lower(self, expr, def.unwrap(), mixed_in.unwrap());
             }
         }
     }
@@ -1423,43 +1417,6 @@ fn lower_call(self: &mut Mono, expr: &Expr) -> &IrExpr {
                 }
             } else {
                 // Non-generic function call: emit as CallKind::Direct
-                // For protocol methods, set up Self type from first argument
-                let self_param_opt = self.ctx.proto_method_self_id.get(&def.id._value);
-                // A *static path-call* to a mixin'd protocol method
-                // (`Type::method(args)`, e.g. `u16::parse(s)` or
-                // `f64::nan()`) — the path resolver stashed the
-                // impl_scope_idx in lhs.id2 (set in process_mixins).
-                // Self must come from the *path type* (the mixin's
-                // type-args), NOT the first value argument. This must
-                // take precedence over the first-arg heuristic below:
-                // for `u16::parse(s: &[u8])` the first-arg rule would
-                // wrongly bind Self=&[u8] (surfaced via net's
-                // address parser → parse_integer::<&[u8]>).
-                let did_mixin_self = false;
-                if self.ctx.proto_method_proto_gp_ids.get(&def.id._value).is_some()
-                    && expr.lhs().tag == ExprTag::FnRef
-                    && expr.lhs().id2()._value != 0usize {
-                    let impl_scope_idx = expr.lhs().id2()._value as u32;
-                    let mixin_ast_args = self.ctx.scopes.get_mixin_type_args(impl_scope_idx, def.id._value);
-                    if mixin_ast_args.is_some() {
-                        let ast_args = mixin_ast_args.unwrap();
-                        let resolved = self.resolve_types(ast_args);
-                        let _ = self.bind_proto_generics(def, resolved);
-                        did_mixin_self = true;
-                    }
-                }
-                if !did_mixin_self && self_param_opt.is_some() && expr.args().len() > 0 {
-                    // Receiver-style call (e.g. UFCS / value call where
-                    // the first arg IS the receiver): infer Self from
-                    // the first argument's type.
-                    let first_arg_ir = self.lower_expr(expr.args()[0]);
-                    let self_ty = if first_arg_ir.ty.tag == IrTyTag::Pointer {
-                        first_arg_ir.ty.inner()
-                    } else {
-                        first_arg_ir.ty
-                    };
-                    self.type_map.insert(self_param_opt.unwrap(), self_ty);
-                }
                 let fn_idx = self.mono_function(def, &[]);
                 let ir_fn = self.ctx.ir_functions[fn_idx]; // copy: lowering below may grow ir_functions
 

@@ -107,7 +107,11 @@ impl Pass2 {
             }
 
             // Parse the protocol type reference
-            let proto_ty = self.with_self(self.parse_type(proto_node.unwrap(), pending.type_scope_idx), pending.self_ty);
+            let written = self.parse_type(proto_node.unwrap(), pending.type_scope_idx);
+            let proto_ty = self.with_self(written, pending.self_ty);
+            if proto_ty as &void != written as &void && !self.check_impl_type(&pending) {
+                continue;
+            }
 
             // Extract the protocol ID and type args from the type
             // It could be TyTag::Named (simple) or TyTag::Generic (with type args)
@@ -131,6 +135,8 @@ impl Pass2 {
                         count, if count == 1 { "" } else { "s" }, given).unwrap().as_slice());
                 }
             }
+
+            let params = self.mixin_params(&pending);
 
             // Find the protocol's scope and copy its methods to the impl scope.
             // Uses the shared scope system so cross-file mixins work.
@@ -183,13 +189,47 @@ impl Pass2 {
                             }
                             // Store mixin type args so mono can substitute protocol generics
                             if mixin_ty_args.len() > 0 {
-                                self.ctx.scopes.set_mixin_info(impl_scope_idx, fn_id_val._value, proto_id_val, mixin_ty_args, pending.impl_generic_param_ids);
+                                self.ctx.scopes.set_mixin_info(impl_scope_idx, fn_id_val._value, proto_id_val, mixin_ty_args, params);
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Whether the `impl` block that a `mixin` is in has the generic parameters of its type.
+    fn check_impl_type(self: &mut Pass2, mixin: &PendingMixin) -> bool {
+        let ty = mixin.self_ty;
+        let base = if ty.tag == TyTag::Generic { ty.inner() } else { ty };
+        if base.tag != TyTag::Named {
+            return true;
+        }
+        let params = self.ctx.scopes.struct_params.get(&base.id()._value);
+        let given = if ty.tag == TyTag::Generic { ty.elems().len() } else { 0usize };
+        if params.is_none() || given >= params.unwrap().1 {
+            return true;
+        }
+        let name = self.ctx.node_text(child_by!(mixin.impl_decl.unwrap(), FieldKind::Name).unwrap());
+        self.ctx.error(mixin.node, std::fmt::format!("the `impl` block does not have the generic parameters of `{}`, which `Self` needs", name).unwrap().as_slice());
+        self.ctx.diag.hint(std::fmt::format!("declare them in the `impl` block: `impl {}<{}> {{`", name, std::string::join(", ", &params.unwrap().0.iter())).unwrap().as_slice());
+        false
+    }
+
+    /// The generic parameters of the `impl` block that a `mixin` is in, then those of the `mixin`.
+    fn mixin_params(self: &mut Pass2, mixin: &PendingMixin) -> &[GenericParam] {
+        if mixin.params.is_empty() {
+            return &[];
+        }
+        let of_impl = self.parse_generic_params(mixin.impl_decl.unwrap(), mixin.type_scope_idx);
+        let own = self.parse_generic_params(mixin.node, mixin.type_scope_idx);
+        let params = self.ctx.arena.alloc_slice::<GenericParam>(mixin.params.len());
+        params[..of_impl.len()].copy_from_slice(of_impl);
+        params[of_impl.len()..].copy_from_slice(own);
+        for (i, id) in mixin.params.iter().enumerate() {
+            params[i].id = id;
+        }
+        params
     }
 
     fn process_macros(self: &mut Pass2) {

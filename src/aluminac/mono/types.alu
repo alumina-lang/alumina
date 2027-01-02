@@ -636,32 +636,30 @@ fn concat_types(self: &mut Mono, a: &[&IrTy], b: &[&IrTy]) -> &[&IrTy] {
     types
 }
 
-/// Make the generic parameters of the function around a local type stand
-/// for what they are in `ty`, in order to use a method of it, until
-/// `leave_type`.
-fn enter_type(self: &mut Mono, ty: &IrTy) -> Option<HashMap<usize, &IrTy>> {
+/// Keep what the generic parameters stand for, in order to use a method of `ty`, until
+/// `leave_type`. If `ty` is a local type, those of the function around it stand for what they
+/// are in `ty`.
+fn enter_type(self: &mut Mono, ty: &IrTy) -> HashMap<usize, &IrTy> {
+    let outer = self.type_map;
+    self.type_map = outer.clone();
     let captured = ty.captured();
     if captured.is_empty() {
-        return Option::none();
+        return outer;
     }
     let ids = if ty.tag == IrTyTag::Struct {
         self.ctx.struct_defs.get(&ty.struct_ref().id._value).unwrap().captures
     } else {
         self.ctx.enum_defs.get(&ty.enum_ref().id._value).unwrap().captures
     };
-    let outer = self.type_map;
-    self.type_map = outer.clone();
     for (i, id) in ids.iter().enumerate() {
         self.type_map.insert(id._value, captured[i]);
     }
-    Option::some(outer)
+    outer
 }
 
-fn leave_type(self: &mut Mono, outer: Option<HashMap<usize, &IrTy>>) {
-    if outer.is_some() {
-        self.type_map.free();
-        self.type_map = outer.unwrap();
-    }
+fn leave_type(self: &mut Mono, outer: HashMap<usize, &IrTy>) {
+    self.type_map.free();
+    self.type_map = outer;
 }
 
 /// Make the generic parameters stand for what they do in the arguments of

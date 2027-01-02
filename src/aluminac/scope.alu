@@ -205,7 +205,7 @@ struct ScopeArena {
     // to monomorphization when calling mixin'd methods.
     mixin_proto_ids: HashMap<u64, usize>,
     mixin_type_args: HashMap<u64, &[&Ty]>,
-    mixin_impl_generic_ids: HashMap<u64, &[Id]>,
+    mixin_params: HashMap<u64, &[GenericParam]>,
     // The declarations (by `span_key`) names have resolved to, for the
     // unused-item lints.
     used: std::collections::HashSet<u64>,
@@ -225,8 +225,8 @@ struct ScopeArena {
     /// The struct that is the placeholder for the `Self` type of a protocol where there is no type,
     /// e.g. in `&dyn P`.
     self_placeholder: Id,
-    /// The number of type parameters of each struct.
-    struct_param_counts: HashMap<usize, usize>,
+    /// The names of the type parameters of each struct, and how many of these have no default.
+    struct_params: HashMap<usize, (&[&[u8]], usize)>,
     /// The lang item `std::typing::Self`. In a protocol, names and paths that lead to it resolve to
     /// the type that implements the protocol (see `PROTOCOL_SELF`).
     self_item: Option<Id>,
@@ -247,7 +247,7 @@ impl ScopeArena {
             scopes: std::collections::Vector::new(),
             mixin_proto_ids: HashMap::new(),
             mixin_type_args: HashMap::new(),
-            mixin_impl_generic_ids: HashMap::new(),
+            mixin_params: HashMap::new(),
             used: std::collections::HashSet::new(),
             unchecked_scopes: std::collections::HashSet::new(),
             closure_scopes: std::collections::HashSet::new(),
@@ -257,7 +257,7 @@ impl ScopeArena {
             bodyless: std::collections::HashSet::new(),
             protocols: HashMap::new(),
             self_placeholder: Id { _value: 0 },
-            struct_param_counts: HashMap::new(),
+            struct_params: HashMap::new(),
             self_item: Option::none(),
             impl_types: HashMap::new(),
             has_all_modules: false,
@@ -548,11 +548,11 @@ impl ScopeArena {
         ((scope_idx as u64) << 32u64) | (fn_id as u64)
     }
 
-    fn set_mixin_info(self: &mut ScopeArena, scope_idx: u32, fn_id: usize, proto_id: usize, type_args: &[&Ty], impl_generic_ids: &[Id]) {
+    fn set_mixin_info(self: &mut ScopeArena, scope_idx: u32, fn_id: usize, proto_id: usize, type_args: &[&Ty], params: &[GenericParam]) {
         let key = ScopeArena::mixin_key(scope_idx, fn_id);
         self.mixin_proto_ids.insert(key, proto_id);
         self.mixin_type_args.insert(key, type_args);
-        self.mixin_impl_generic_ids.insert(key, impl_generic_ids);
+        self.mixin_params.insert(key, params);
     }
 
     fn get_mixin_type_args(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[&Ty]> {
@@ -564,8 +564,8 @@ impl ScopeArena {
         item.kind.tag == NamedItemTag::Method && item.kind.scope_idx == scope_idx && self.bodyless.contains(&item.kind.id()._value)
     }
 
-    fn get_mixin_impl_generic_ids(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[Id]> {
-        self.mixin_impl_generic_ids.get(&ScopeArena::mixin_key(scope_idx, fn_id))
+    fn get_mixin_params(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[GenericParam]> {
+        self.mixin_params.get(&ScopeArena::mixin_key(scope_idx, fn_id))
     }
 
     // Resolve a name starting from the given scope

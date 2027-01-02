@@ -1906,6 +1906,25 @@ println!("0x{}", x.next_u64().hex()); // 0x400000004
 println!("0x{}", x.next_u128().hex()); // 0x4000000040000000400000004
 ```
 
+In a mixin, `Self` is the type that the `impl` block is for, with the type parameters of the block as its type arguments. If the type is generic, the block has to declare them. The functions of the protocol can then be used like those that are written in the block, which includes type inference:
+
+```rust
+protocol Describe {
+    fn empty() -> Self;
+    fn size() -> usize { std::mem::size_of::<Self>() }
+}
+
+struct Buffer<T> { value: Option<T> }
+
+impl Buffer<T> {
+    fn empty() -> Buffer<T> { Buffer { value: Option::none() } }
+
+    mixin Describe; // `Self` is `Buffer<T>`
+}
+
+println!("{}", Buffer::size::<u8>()); // 2
+```
+
 Protocols can be generic. `Self` is not one of the type parameters, and it is not specified when the protocol is used. It can be the default of a type parameter:
 
 ```rust

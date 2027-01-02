@@ -558,7 +558,22 @@ impl Pass1 {
 
         let child_scope = self.ctx.scopes.create_scope(ScopeKind::Module, Option::some(self.current_scope));
         let (param_scope, params) = self.visit_type_params(node, child_scope);
-        self.ctx.scopes.struct_param_counts.insert(id._value, params.len());
+        let required = params.len();
+        if required > 0 {
+            let type_args = child_by!(node, FieldKind::TypeArguments).unwrap();
+            let cursor = type_args.walk();
+            defer cursor.free();
+            for param in children_by!(type_args, FieldKind::Argument, &cursor) {
+                if child_by!(param, FieldKind::Default).is_some() {
+                    required -= 1;
+                }
+            }
+        }
+        let names = self.ctx.arena.alloc_slice::<&[u8]>(params.len());
+        for (i, param) in params.iter().enumerate() {
+            names[i] = param.0;
+        }
+        self.ctx.scopes.struct_params.insert(id._value, (names, required));
         if attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Lang && a.str_val() == "protocol_self" }) {
             self.ctx.scopes.self_item = Option::some(id);
         }
@@ -843,7 +858,7 @@ impl Pass1 {
         } else {
             let id = item?.kind.id();
             // (The last parameters can have defaults.)
-            let declared = self.ctx.scopes.struct_param_counts.get(&id._value).unwrap_or(0);
+            let declared = self.ctx.scopes.struct_params.get(&id._value).map(|p: (&[&[u8]], usize)| -> usize { p.0.len() }).unwrap_or(0);
             let count = std::cmp::min(declared, params.len());
             if count == declared {
                 let names = params[..count].iter().map(|p: (&[u8], Id)| -> &[u8] { p.0 });
@@ -1259,7 +1274,8 @@ impl Pass1 {
             node: node,
             impl_scope_idx: self.current_scope,
             type_scope_idx: type_scope,
-            impl_generic_param_ids: self.ctx.arena.alloc_slice_copy::<Id>(ids.as_slice()),
+            impl_decl: self.impl_decl,
+            params: self.ctx.arena.alloc_slice_copy::<Id>(ids.as_slice()),
             self_ty: self.impl_type.unwrap(),
         });
     }
