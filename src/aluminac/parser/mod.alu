@@ -121,8 +121,6 @@ struct PendingFunction {
     impl_generic_params: &[(&[u8], Id)],
     // That block, if any, for the bounds of its parameters.
     impl_decl: Option<Node>,
-    // What `Self` is in that block.
-    impl_self: Option<NamedItem>,
 }
 
 struct PendingStruct {
@@ -498,9 +496,16 @@ impl ParseContext {
             self.scopes.report_unresolved_alias(first.unwrap(), self.diag);
             return;
         }
-        if segments[0] == "Self" && first.is_none() {
-            self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, "`Self` is only known in `impl` blocks and protocols"));
-            return;
+        for i in 1usize..=segments.len() {
+            let item = self.scopes.resolve_path(scope_idx, segments[..i]);
+            if item.is_some() && self.scopes.is_self_item(item.unwrap()) {
+                self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, "`Self` can only be used in protocols"));
+                let ty = self.scopes.enclosing_impl_type(scope_idx);
+                if ty.is_some() {
+                    self.diag.hint(std::fmt::format!("specify the type: `{}`", ty.unwrap()).unwrap().as_slice());
+                }
+                return;
+            }
         }
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
         // (In a nested function, it may be a variable of the function around

@@ -277,7 +277,7 @@ protocol Nested {
     fn id(self: &Self) -> i32;
     fn d(self: &Self) -> i32 {
         struct R { s: &Self }
-        impl R { fn w(self: &R) -> i32 { fn dd(r: &Self) -> i32 { r.s.id() } dd(self) } }
+        impl R { fn w(self: &R) -> i32 { fn dd(s: &Self) -> i32 { s.id() } dd(self.s) } }
         R { s: self }.w()
     }
 }

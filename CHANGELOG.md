@@ -19,7 +19,7 @@
   | `x is Foo<T>` | `x is Foo` |
 
   The previous syntax is deprecated. It is still accepted, and is reported by the `self_confusion` lint.
-- In an `impl` block, `Self` is the type of the block, e.g. `fn new() -> Self`. It cannot be used outside `impl` blocks and protocols, and cannot be declared as the name of an item or a type parameter. `std::typing::Self` was removed.
+- `std::typing::Self` is the `Self` of the enclosing protocol. It can be imported with another name, and shadowed by another declaration, which is reported by the `self_confusion` lint. Using it outside protocols is an error. Previously, it was an empty struct there.
 - A `mixin` with a wrong number of type arguments is an error.
 
 ### Compiler

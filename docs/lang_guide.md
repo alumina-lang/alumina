@@ -1111,28 +1111,6 @@ let rotated = Point::rotate_180deg::<f64>(&point);
 // Not `Point::<f64>::rotate_180deg(&point);`
 ```
 
-In an `impl` block, `Self` is the type of the block, with its type parameters. In the previous example, it is equivalent to `Point<T>`:
-
-```rust
-struct Point<T> {
-    x: T,
-    y: T,
-}
-
-impl Point<T> {
-    fn new(x: T, y: T) -> Self {
-        Self { x: x, y: y }
-    }
-
-    fn rotate_180deg(self: &Self) -> Self {
-        Self::new(-self.x, -self.y)
-    }
-}
-
-let rotated = Point::new(1.0, 2.0).rotate_180deg();
-println!("{}", rotated.x); // -1.0
-```
-
 If the method has the same name as a field, the field has precedence
 
 ```rust,compile_fail
@@ -1842,7 +1820,9 @@ Protocols can be used to constrain the type parameters in generic items. Their m
 
 They are similar to [C++ concepts](https://en.cppreference.com/w/cpp/language/constraints), though much more limited.
 
-Protocols are defined with `protocol` keyword and the list of function signatures that types must implement. In a protocol, `Self` is the type that implements the protocol.
+Protocols are defined with `protocol` keyword and the list of function signatures that types must implement. In a protocol, `Self` is the type that implements the protocol. It is only available in protocols, as functions in `impl` blocks are not bound to a type, and have to specify it.
+
+`Self` is not a keyword. It is the item [`std::typing::Self`](https://docs.alumina-lang.net/std/typing/Self.html), which the prelude imports, so it can be imported with another name or shadowed by another declaration. The `self_confusion` lint reports such declarations.
 
 ```rust
 protocol Additive {
@@ -1936,8 +1916,8 @@ protocol Scale<Factor = Self> {
 struct Meters { value: f64 }
 
 impl Meters {
-    fn scale(self: &Self, by: f64) -> Self {
-        Self { value: self.value * by }
+    fn scale(self: &Meters, by: f64) -> Meters {
+        Meters { value: self.value * by }
     }
 }
 
@@ -2002,7 +1982,7 @@ use std::cmp::Equatable;
 struct Pair<T> { a: T, b: T }
 
 impl Pair<T: Equatable> {
-    fn equals(self: &Self, other: &Self) -> bool {
+    fn equals(self: &Pair<T>, other: &Pair<T>) -> bool {
         self.a == other.a && self.b == other.b
     }
 
@@ -2616,7 +2596,7 @@ Common lints:
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported in a function body but not used. Unused imports in modules are not reported.
- - `self_confusion` - The `Self` type of a protocol is declared or specified as a type parameter, which is deprecated. See [this section](#protocols-and-mixins) for more details.
+ - `self_confusion` - The `Self` type of a protocol is declared or specified as a type parameter, which is deprecated, or is shadowed by another declaration. See [this section](#protocols-and-mixins) for more details.
  - `unresolved_import` - A star import (`use m::*;`) refers to a module that does not exist.
 
 ## Style conventions

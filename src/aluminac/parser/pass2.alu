@@ -353,10 +353,6 @@ impl Pass2 {
             }
         }
 
-        if pending.impl_self.is_some() && !self.ctx.scopes.get(pending.scope_idx).items.contains(&"Self") {
-            self.ctx.scopes.add_item(pending.scope_idx, pending.impl_self.unwrap());
-        }
-
         // Parse generic parameters
         let fn_generic_params = self.parse_generic_params(node, pending.scope_idx);
 
@@ -563,6 +559,13 @@ impl Pass2 {
     /// where the item is that it is a part of.
     fn collect_uses(self: &mut Pass2, node: Node, scope_idx: u32, uses: &mut ItemUses) {
         let kind = NODE_KINDS[node.symbol() as usize];
+        if kind == NodeKind::ScopedIdentifier || kind == NodeKind::ScopedTypeIdentifier {
+            // (The only parameter that can have a path is the `Self` of a protocol, `std::typing::Self`.)
+            let item = self.ctx.scopes.resolve_path(scope_idx, self.collect_type_path_segments(node));
+            if item.is_some() && item.unwrap().name == scope::PROTOCOL_SELF {
+                uses.params.insert(item.unwrap().kind.id()._value);
+            }
+        }
         let shadowed = uses.shadowed.len();
         self.add_type_parameter_names(node, &uses.shadowed);
         let cursor = node.walk();
@@ -594,6 +597,13 @@ impl Pass2 {
             return;
         }
         let item = self.ctx.scopes.resolve_local(scope_idx, name);
+        if item.is_none() || item.unwrap().kind.tag == scope::NamedItemTag::UseAlias {
+            // (The `Self` of a protocol is an imported name.)
+            let imported = self.ctx.scopes.resolve(scope_idx, name);
+            if imported.is_some() && imported.unwrap().name == scope::PROTOCOL_SELF {
+                item = imported;
+            }
+        }
         if item.is_none() {
             return;
         }
@@ -604,10 +614,6 @@ impl Pass2 {
         }
         if kind.tag == scope::NamedItemTag::GenericParam {
             uses.params.insert(kind.id()._value);
-        } else if kind.tag == scope::NamedItemTag::TypeAlias && self.ctx.scopes.self_aliases.contains(&kind.id()._value) {
-            for param in self.ctx.scopes.self_aliases.get(&kind.id()._value).unwrap().elems() {
-                uses.params.insert(param.id()._value);
-            }
         } else if uses.items.insert(kind.id()._value) {
             self.item_parts(kind, &uses.pending);
         }
@@ -971,6 +977,10 @@ impl Pass2 {
         // that can't appear in a type position).
         let text = self.ctx.node_text(node);
         let value = self.ctx.scopes.resolve_path(scope_idx, segments[..]);
+        if value.is_some() && self.ctx.scopes.is_self_item(value.unwrap()) {
+            self.ctx.unresolved_path(self.ctx.make_span(node), scope_idx, text, suggest::Wanted::Type);
+            return self.ctx.alloc_ty(Ty::unresolved());
+        }
         if value.is_some() && value.unwrap().kind.tag == scope::NamedItemTag::EnumVariant {
             self.ctx.error(node, std::fmt::format!("`{}` is a value, not a type", text).unwrap().as_slice());
             self.ctx.diag.hint(std::fmt::format!("to compare values, use `==`: `x == {}`", text).unwrap().as_slice());
@@ -1083,9 +1093,8 @@ impl Pass2 {
         if item.kind.tag == scope::NamedItemTag::Protocol {
             return Option::some(self.protocol_type(item.kind.id(), &[]));
         }
-        // (Type inference does not resolve aliases.)
-        if item.kind.tag == scope::NamedItemTag::TypeAlias && self.ctx.scopes.self_aliases.contains(&item.kind.id()._value) {
-            return self.ctx.scopes.self_aliases.get(&item.kind.id()._value);
+        if self.ctx.scopes.is_self_item(item) {
+            return Option::none();
         }
         let ty = switch item.kind.tag {
             scope::NamedItemTag::Struct, scope::NamedItemTag::Enum, scope::NamedItemTag::TypeAlias,
@@ -1165,11 +1174,13 @@ impl Pass2 {
         self.ctx.diag.hint(std::fmt::format!("remove the first argument, `{}`", text).unwrap().as_slice());
         let protocol = self.protocol_type(id, self.parse_type_args(args_node, scope_idx, 1));
         // (`Self` was also the placeholder, except in protocols.)
-        let in_protocol = self.ctx.scopes.resolve(scope_idx, "Self").map(|&self, item: scope::NamedItem| -> bool {
-            item.kind.tag == scope::NamedItemTag::GenericParam
-                && self.ctx.scopes.protocols.values().any(|=item, p: scope::ProtocolParams| -> bool { p.self_id._value == item.kind.id()._value })
-        }).unwrap_or(false);
-        if text == "Self" && !in_protocol || text == "::Self" || text == "std::typing::Self" {
+        let kind = NODE_KINDS[first.unwrap().symbol() as usize];
+        let item = if kind == NodeKind::TypeIdentifier || kind == NodeKind::ScopedTypeIdentifier {
+            self.ctx.scopes.resolve_path(scope_idx, self.collect_type_path_segments(first.unwrap()))
+        } else {
+            Option::none()
+        };
+        if item.is_some() && self.ctx.scopes.is_self_item(item.unwrap()) {
             return protocol;
         }
         self.with_self(protocol, self.parse_type(first.unwrap(), scope_idx))

@@ -183,6 +183,10 @@ struct MixedInMethod {
     span: Span,
 }
 
+/// The name of a protocol's `Self` type parameter in the scope of the protocol. Source code refers to
+/// it by the lang item `std::typing::Self`, which can be imported with another name or shadowed.
+const PROTOCOL_SELF: &[u8] = "{Self}";
+
 /// The type parameters of a protocol.
 struct ProtocolParams {
     self_id: Id,
@@ -223,9 +227,12 @@ struct ScopeArena {
     self_placeholder: Id,
     /// The number of type parameters of each struct.
     struct_param_counts: HashMap<usize, usize>,
-    /// The type alias `Self` of each `impl` block of a generic type, with the type that it refers to,
-    /// e.g. `Vector<T>`.
-    self_aliases: HashMap<usize, &ast::Ty>,
+    /// The lang item `std::typing::Self`. In a protocol, names and paths that lead to it resolve to
+    /// the type that implements the protocol (see `PROTOCOL_SELF`).
+    self_item: Option<Id>,
+    /// The type of the `impl` block that a function is in as it is written (e.g. `Vector<T>`), by the
+    /// scope of the function.
+    impl_types: HashMap<u32, &[u8]>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
     /// For tools that work with source code.
@@ -251,7 +258,8 @@ impl ScopeArena {
             protocols: HashMap::new(),
             self_placeholder: Id { _value: 0 },
             struct_param_counts: HashMap::new(),
-            self_aliases: HashMap::new(),
+            self_item: Option::none(),
+            impl_types: HashMap::new(),
             has_all_modules: false,
             trace: Option::none(),
         }
@@ -567,11 +575,36 @@ impl ScopeArena {
             let item = found.unwrap();
             // Follow use aliases
             if item.kind.tag == NamedItemTag::UseAlias {
-                return self.follow_use_alias(item);
+                found = self.follow_use_alias(item);
             }
-            return found;
+            return self.with_protocol_self(scope_idx, found);
         }
         Option::none()
+    }
+
+    /// Whether `item` is the lang item `std::typing::Self`.
+    fn is_self_item(self: &ScopeArena, item: NamedItem) -> bool {
+        item.kind.tag == NamedItemTag::Struct && self.self_item.is_some() && item.kind.id()._value == self.self_item.unwrap()._value
+    }
+
+    /// What `found` is in the scope `scope_idx`: if it is `std::typing::Self`, the type that implements
+    /// the protocol that the scope is in, if any.
+    fn with_protocol_self(self: &ScopeArena, scope_idx: u32, found: Option<NamedItem>) -> Option<NamedItem> {
+        if found.is_none() || !self.is_self_item(found.unwrap()) {
+            return found;
+        }
+        self.resolve_raw(scope_idx, PROTOCOL_SELF).or(found)
+    }
+
+    /// The type of the `impl` block that the scope is in.
+    fn enclosing_impl_type(self: &ScopeArena, scope_idx: u32) -> Option<&[u8]> {
+        loop {
+            let ty = self.impl_types.get(&scope_idx);
+            if ty.is_some() {
+                return ty;
+            }
+            scope_idx = self.get(scope_idx).parent?;
+        }
     }
 
     /// Whether a variable is one of a function around the closure that the
@@ -685,7 +718,7 @@ impl ScopeArena {
 
         // (A path from the root module, `::x::y`.)
         if segments[0].is_empty() {
-            return self.resolve_in_module(0u32, segments[1..]);
+            return self.with_protocol_self(scope_idx, self.resolve_in_module(0u32, segments[1..]));
         }
 
         if segments.len() == 1 {
@@ -715,7 +748,7 @@ impl ScopeArena {
         } else {
             Option::none()
         };
-        result
+        self.with_protocol_self(scope_idx, result)
     }
 
     // Resolve a name but only return items that can have :: children

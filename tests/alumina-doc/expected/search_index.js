@@ -27,7 +27,6 @@ const index = [
 ["library::Scalable::scale","","/library/Scalable.html#item.scale"],
 ["library::Shape::size","The size","/library/Shape.html#item.size"],
 ["library::Shape::half","","/library/Shape.html#item.half"],
-["library::Shape::scaled","Self in an impl block","/library/Shape.html#item.scaled"],
 ["library::Shape::old","","/library/Shape.html#item.old"],
 ["library::shapes::Circle","A circle, with a radius of 0","/library/shapes/Circle.html"],
 ["library::Unit","","/library/units/Unit.html"],
