@@ -362,9 +362,32 @@ fn check_protocol_conformance(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, p
     if cached.is_some() {
         return cached.unwrap();
     }
-    let result = self.check_protocol_conformance_uncached(ty, proto, proto_args);
+    // (Requirements can lead back to `proto`. This is an error, which is reported when a protocol is resolved.)
+    self.ctx.conformance_cache.insert(key, true);
+    let result = self.meets_requirements(ty, proto, proto_args) && self.check_protocol_conformance_uncached(ty, proto, proto_args);
     self.ctx.conformance_cache.insert(key, result);
     result
+}
+
+/// Whether `ty` has the protocols that `proto` requires, e.g. `Q` for `protocol P: Q`.
+fn meets_requirements(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
+    if proto_args.is_empty() || proto_args.len() != proto.generic_params.len() {
+        return true;
+    }
+    let param = &proto.generic_params[0];
+    if param.bounds.is_empty() && param.negative_bounds.is_empty() {
+        return true;
+    }
+    let outer_type_map = self.type_map;
+    self.type_map = outer_type_map.clone();
+    defer {
+        self.type_map.free();
+        self.type_map = outer_type_map;
+    };
+    self.bind_type_params(proto.generic_params, proto_args);
+    let has = |&self, =ty, b: &Ty| -> bool { self.satisfies_bound(ty, b) };
+    (param.bounds.is_empty() || if param.any_bounds { param.bounds.iter().any(has) } else { param.bounds.iter().all(has) })
+        && !param.negative_bounds.iter().any(has)
 }
 
 fn check_protocol_conformance_uncached(self: &mut Mono, ty: &IrTy, proto: &ProtocolDef, proto_args: &[&IrTy]) -> bool {
@@ -499,9 +522,9 @@ fn protocol_method_args(self: &mut Mono, ty: &IrTy, candidate: &FnDef, method: &
     let scope_idx = self.method_scope(ty);
     let mixin_args = self.ctx.scopes.get_mixin_type_args(scope_idx, candidate.id._value);
     if mixin_args.is_some() {
-        let impl_params = self.ctx.scopes.get_mixin_impl_generic_ids(scope_idx, candidate.id._value).unwrap_or(&[]);
+        let impl_params = self.ctx.scopes.get_mixin_params(scope_idx, candidate.id._value).unwrap_or(&[]);
         for i in 0usize..std::cmp::min(impl_params.len(), ty.type_args().len()) {
-            self.type_map.insert(impl_params[i]._value, ty.type_args()[i]);
+            self.type_map.insert(impl_params[i].id._value, ty.type_args()[i]);
         }
         for (k, arg) in mixin_args.unwrap().iter().enumerate() {
             let i = candidate.generic_params.len() + k;
@@ -997,6 +1020,12 @@ fn type_matches(self: &mut Mono, val_ty: &IrTy, check_ty: &Ty) -> bool {
         }
     }
     if has_proto_id {
+        // The type that is checked is the protocol's `Self`.
+        if proto_args.len() > 0 && self.ctx.is_self_placeholder(proto_args[0]) {
+            let args = self.ctx.arena.alloc_slice_copy::<&IrTy>(proto_args);
+            args[0] = val_ty;
+            proto_args = args;
+        }
         let protocol = self.ctx.protocol_defs.get(&proto_id_value);
         if protocol.is_some() {
             let proto = protocol.unwrap();

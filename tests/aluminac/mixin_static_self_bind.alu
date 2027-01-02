@@ -1,32 +1,31 @@
 // ALUMINAC_FLAGS: --sysroot sysroot
 
 // Static `Type::method()` calls into a mixin'd protocol method must bind
-// `Self` to the impl's mixin type-args.
+// its type parameters to the impl's mixin type-args.
 //
-// After the proto-Self-uniformity refactor, protocol generics (Self +
-// others) live in `proto_method_proto_gp_ids` rather than each FnDef's
+// Protocol generics (Self + others) live in `proto_method_proto_gp_ids` rather than each FnDef's
 // own `generic_params`, and dispatchers bind them via
 // `bind_proto_generics` / `infer_proto_generics_from_call`. Instance
-// calls and direct-with-args calls infer Self from the receiver / first
+// calls and direct-with-args calls infer them from the receiver / first
 // arg, but a static call with no arguments has neither — the
 // dispatcher reads the impl_scope_idx (stashed on the resolved Method
 // by `process_mixins`) and looks up the mixin's own type-args via
 // `get_mixin_type_args`.
 //
-// Without the bind, the body `0 as Self` lowers with Self=void and
+// Without the bind, the body `0 as T` lowers with T=void and
 // the call returns 0, so downstream `.is_*()` calls on the result
 // fail to dispatch ("could not resolve method 'X' on type '()').
 
-protocol Constants<Self> {
-    fn zero() -> Self {
-        0 as Self
+protocol Constants<T> {
+    fn zero() -> T {
+        0 as T
     }
-    fn one() -> Self {
-        1 as Self
+    fn one() -> T {
+        1 as T
     }
-    fn neg_one() -> Self {
+    fn neg_one() -> T {
         // `0 - 1` wraps for unsigned (giving MAX) and gives -1 for signed.
-        (0 as Self) - (1 as Self)
+        (0 as T) - (1 as T)
     }
 }
 
@@ -42,7 +41,7 @@ impl B {
 
 fn main() -> i32 {
     // Static call into the mixin'd Constants::zero() should produce
-    // i32 zero, not unit/void. With the bug, Self stays unbound and
+    // i32 zero, not unit/void. With the bug, T stays unbound and
     // the call returned 0 typed as ().
     let zero_a = A::zero();
     when zero_a is i32 {} else { return 1; }
@@ -56,7 +55,7 @@ fn main() -> i32 {
     when neg is i32 {} else { return 5; }
     if neg != -1i32 { return 6; }
 
-    // B's mixin binds Self=u8. Same protocol method, different impl
+    // B's mixin binds T=u8. Same protocol method, different impl
     // — must not share state via type_map.
     let zero_b = B::zero();
     when zero_b is u8 {} else { return 7; }

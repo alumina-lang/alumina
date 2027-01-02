@@ -210,6 +210,15 @@ module.exports = grammar({
         field("kind", "protocol"),
         field("name", $.identifier),
         optional(field("type_arguments", $.generic_argument_list)),
+        optional(
+          seq(
+            ":",
+            choice(
+              field("all_bounds", sepBy1("+", field("bound", $.protocol_bound))),
+              field("any_bounds", sepBy1("|", field("bound", $.protocol_bound)))
+            )
+          )
+        ),
         "{",
         field("body", repeat($._protocol_item)),
         "}"

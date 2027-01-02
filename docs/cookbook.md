@@ -459,8 +459,8 @@ impl Point {
     use std::cmp::DefaultEquatable;
     use std::hash::{DefaultHashable, Hasher};
 
-    mixin DefaultEquatable<Point>; // `==`, compares all fields
-    mixin<H: Hasher<H>> DefaultHashable<Point, H>; // `hash`, for HashMap and HashSet
+    mixin DefaultEquatable; // `==`, compares all fields
+    mixin<H: Hasher> DefaultHashable<H>; // `hash`, for HashMap and HashSet
 }
 
 assert!(Point { x: 1, y: 2 } == Point { x: 1, y: 2 });
@@ -482,7 +482,7 @@ struct Point { x: i32, y: i32 }
 impl Point {
     use std::fmt::{Formatter, Result, write};
 
-    fn fmt<F: Formatter<F>>(self: &Point, f: &mut F) -> Result {
+    fn fmt<F: Formatter>(self: &Point, f: &mut F) -> Result {
         write!(f, "({}, {})", self.x, self.y)
     }
 }
@@ -545,8 +545,8 @@ impl Countdown {
         Option::some(self.from + 1)
     }
 
-    mixin Iterator<Countdown, i32>;
-    mixin IteratorExt<Countdown, i32>;
+    mixin Iterator<i32>;
+    mixin IteratorExt<i32>;
 }
 
 let countdown = Countdown { from: 3 };

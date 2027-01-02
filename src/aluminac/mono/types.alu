@@ -558,8 +558,8 @@ fn resolve_named_type(self: &mut Mono, item_ref: ItemRef, type_args: &[&IrTy]) -
                 "recursive protocol bounds are not supported"));
             return self.ctx.make_protocol_ty(item_ref.id._value, type_args);
         }
-        // The protocol's own parameters' bounds (e.g. `F: Formatter<F>`
-        // in `Formattable<Self, F>`) must hold for the arguments.
+        // The protocol's own parameters' bounds (e.g. `F: Formatter`
+        // in `Formattable<F>`) must hold for the arguments.
         let params = def.generic_params;
         self.resolving_protocols.push((item_ref.id._value, type_args));
         defer self.resolving_protocols.pop();
@@ -571,7 +571,9 @@ fn resolve_named_type(self: &mut Mono, item_ref: ItemRef, type_args: &[&IrTy]) -
             for i in 0usize..std::cmp::min(params.len(), type_args.len()) {
                 self.type_map.insert(params[i].id._value, type_args[i]);
             }
-            self.check_generic_bounds(params, type_args, self.type_span);
+            // (If `Self` is a placeholder, its bounds are checked for the type that is used instead.)
+            let first = if self.ctx.is_self_placeholder(type_args[0]) { 1usize } else { 0usize };
+            self.check_generic_bounds(params[first..], type_args[first..], self.type_span);
             self.type_map.free();
             self.type_map = outer_type_map;
         }
@@ -634,32 +636,30 @@ fn concat_types(self: &mut Mono, a: &[&IrTy], b: &[&IrTy]) -> &[&IrTy] {
     types
 }
 
-/// Make the generic parameters of the function around a local type stand
-/// for what they are in `ty`, in order to use a method of it, until
-/// `leave_type`.
-fn enter_type(self: &mut Mono, ty: &IrTy) -> Option<HashMap<usize, &IrTy>> {
+/// Keep what the generic parameters stand for, in order to use a method of `ty`, until
+/// `leave_type`. If `ty` is a local type, those of the function around it stand for what they
+/// are in `ty`.
+fn enter_type(self: &mut Mono, ty: &IrTy) -> HashMap<usize, &IrTy> {
+    let outer = self.type_map;
+    self.type_map = outer.clone();
     let captured = ty.captured();
     if captured.is_empty() {
-        return Option::none();
+        return outer;
     }
     let ids = if ty.tag == IrTyTag::Struct {
         self.ctx.struct_defs.get(&ty.struct_ref().id._value).unwrap().captures
     } else {
         self.ctx.enum_defs.get(&ty.enum_ref().id._value).unwrap().captures
     };
-    let outer = self.type_map;
-    self.type_map = outer.clone();
     for (i, id) in ids.iter().enumerate() {
         self.type_map.insert(id._value, captured[i]);
     }
-    Option::some(outer)
+    outer
 }
 
-fn leave_type(self: &mut Mono, outer: Option<HashMap<usize, &IrTy>>) {
-    if outer.is_some() {
-        self.type_map.free();
-        self.type_map = outer.unwrap();
-    }
+fn leave_type(self: &mut Mono, outer: HashMap<usize, &IrTy>) {
+    self.type_map.free();
+    self.type_map = outer;
 }
 
 /// Make the generic parameters stand for what they do in the arguments of
@@ -1042,13 +1042,16 @@ fn check_generic_arity(self: &mut Mono, item: usize, params: &[GenericParam], ar
         required -= 1;
     }
     if given < required || given > params.len() {
+        // (The `Self` type of a protocol is not written.)
+        let hidden = if self.ctx.scopes.protocols.contains(&item) { 1usize } else { 0usize };
+        let count = params.len() - hidden;
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!(
                 "{} generic parameter{} expected, {} found",
-                params.len(), if params.len() == 1 { "" } else { "s" }, given,
+                count, if count == 1 { "" } else { "s" }, given - hidden,
             ).unwrap().as_slice(),
-        ), hints::declaration(self, item, params));
+        ), hints::declaration(self, item, params[hidden..]));
     }
     args[..std::cmp::min(given, params.len())]
 }

@@ -24,7 +24,7 @@ const LANG_ITEMS: [&[u8]; 102] = [
     "builtin_never", "builtin_tuple", "builtin_u128", "builtin_u16", "builtin_u32",
     "array_index", "builtin_u64", "builtin_u8", "builtin_usize", "coroutine", "coroutine_new",
     "coroutine_yield", "divisor", "shift_amount", "dyn", "dyn_const_cast", "dyn_const_coerce", "dyn_data", "dyn_new",
-    "dyn_self", "dyn_vtable_index", "entrypoint_glue", "enum_variant_new",
+    "dyn_vtable_index", "entrypoint_glue", "enum_variant_new",
     "field_descriptor_new", "field_descriptor_new_unnamed", "format_arg", "operator_eq",
     "operator_gt", "operator_gte", "operator_lt", "operator_lte", "operator_neq", "proto_any",
     "proto_array", "proto_array_of", "proto_callable", "proto_closure", "proto_const",
@@ -32,7 +32,7 @@ const LANG_ITEMS: [&[u8]; 102] = [
     "proto_meta", "proto_named_function", "proto_none", "proto_numeric", "proto_pointer",
     "proto_pointer_of", "proto_primitive", "proto_range", "proto_range_of",
     "proto_same_base_as", "proto_same_layout_as", "proto_signed", "proto_static",
-    "proto_struct", "proto_tuple", "proto_union", "proto_unsigned", "proto_zero_sized", "range",
+    "proto_struct", "proto_tuple", "proto_union", "proto_unsigned", "proto_zero_sized", "protocol_self", "range",
     "range_from", "range_from_new", "range_full", "range_full_new", "range_inclusive",
     "range_inclusive_new", "range_new", "range_to", "range_to_inclusive",
     "range_to_inclusive_new", "range_to_new", "slice", "slice_const_cast", "slice_const_coerce",
@@ -53,6 +53,12 @@ struct Pass1 {
     impl_generic_params: &[(&[u8], Id)],
     impl_param_scope: u32,
     impl_decl: Option<Node>,
+    // Its type.
+    impl_type: Option<&Ty>,
+    // That type as it is written, e.g. `Vector<T>`.
+    impl_type_text: Option<&[u8]>,
+    // Whether the type parameters of a protocol are being visited.
+    in_protocol_params: bool,
     skip_item: bool,      // set by parse_attributes when #[cfg] evaluates to false
     // The functions of the `impl` block being visited (one of a type's
     // blocks may shadow a function of another, with a warning).
@@ -75,6 +81,9 @@ impl Pass1 {
             impl_generic_params: &[],
             impl_param_scope: 0,
             impl_decl: Option::none(),
+            impl_type: Option::none(),
+            impl_type_text: Option::none(),
+            in_protocol_params: false,
             skip_item: false,
             impl_fn_names: std::collections::HashSet::new(),
             attr_owner: std::mem::zeroed::<Node>(),
@@ -85,6 +94,13 @@ impl Pass1 {
 
     /// Declare an item in the current scope, whose names must be unique.
     fn declare(self: &mut Pass1, item: NamedItem) {
+        // (`use std::typing::Self;` does not. Whether the path leads there is not known yet.)
+        let path: &[&[u8]] = if item.kind.tag == NamedItemTag::UseAlias { item.kind.path_segments() } else { &[] };
+        let is_import = !path.is_empty() && path[path.len() - 1] == "Self";
+        if item.name == "Self" && !is_import && !self.ctx.scopes.is_self_item(item) {
+            self.ctx.diag.emit(diagnostics::CodeDiagnostic::lint(item.span, "self_confusion",
+                "this declaration shadows `std::typing::Self`, the type that implements a protocol"));
+        }
         let existing = self.ctx.scopes.get(self.current_scope).items.get(&item.name);
         // (`const _` has no name, only a value to check.)
         if existing.is_some() && !item.name.is_empty() && !(item.name == "_" && item.kind.tag == NamedItemTag::Const) {
@@ -418,7 +434,7 @@ impl Pass1 {
                     self.ctx.diag.emit(diagnostics::CodeDiagnostic::lint(self.ctx.make_span(meta), "unknown_attribute",
                         std::fmt::format!("unknown attribute `{}`", name).unwrap().as_slice()));
                     if name == "derive" {
-                        self.ctx.diag.hint("Alumina has no `derive`; add a mixin to the `impl` block, e.g. `mixin std::cmp::DefaultEquatable<S>;`. `=` copies values of any type, and `std::fmt::debug(x)` formats them");
+                        self.ctx.diag.hint("Alumina has no `derive`; add a mixin to the `impl` block, e.g. `mixin std::cmp::DefaultEquatable;`. `=` copies values of any type, and `std::fmt::debug(x)` formats them");
                     }
                 }
                 attrs.push(Attribute::custom(self.ctx.intern_str(name)));
@@ -503,6 +519,9 @@ impl Pass1 {
         if child_by!(node, FieldKind::Body).is_none() {
             self.ctx.scopes.bodyless.insert(id._value);
         }
+        if self.impl_type_text.is_some() {
+            self.ctx.scopes.impl_types.insert(child_scope, self.impl_type_text.unwrap());
+        }
         self.ctx.pending_functions.push(PendingFunction {
             node: node,
             scope_idx: child_scope,
@@ -538,7 +557,26 @@ impl Pass1 {
         let is_union = kind_node.is_some() && self.ctx.node_text(kind_node.unwrap()) == "union";
 
         let child_scope = self.ctx.scopes.create_scope(ScopeKind::Module, Option::some(self.current_scope));
-        let (param_scope, _params) = self.visit_type_params(node, child_scope);
+        let (param_scope, params) = self.visit_type_params(node, child_scope);
+        let required = params.len();
+        if required > 0 {
+            let type_args = child_by!(node, FieldKind::TypeArguments).unwrap();
+            let cursor = type_args.walk();
+            defer cursor.free();
+            for param in children_by!(type_args, FieldKind::Argument, &cursor) {
+                if child_by!(param, FieldKind::Default).is_some() {
+                    required -= 1;
+                }
+            }
+        }
+        let names = self.ctx.arena.alloc_slice::<&[u8]>(params.len());
+        for (i, param) in params.iter().enumerate() {
+            names[i] = param.0;
+        }
+        self.ctx.scopes.struct_params.insert(id._value, (names, required));
+        if attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Lang && a.str_val() == "protocol_self" }) {
+            self.ctx.scopes.self_item = Option::some(id);
+        }
 
         self.declare(NamedItem {
             name: name,
@@ -674,12 +712,59 @@ impl Pass1 {
 
         let type_args = child_by!(node, FieldKind::TypeArguments);
         if type_args.is_some() {
+            self.in_protocol_params = true;
             self.visit_node(type_args.unwrap());
+            self.in_protocol_params = false;
+        }
+        // (The compiler checks the builtin protocols itself. They have no functions, and no `Self`.)
+        if !attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::Lang && a.str_val().starts_with("proto_") }) {
+            self.declare_protocol_self(id, type_args, child_scope);
         }
         self.visit_children_by_field(node, FieldKind::Body);
 
         self.current_scope = prev;
         self.in_container = prev_container;
+    }
+
+    /// Declare the `Self` type of the protocol `id`, which has the scope `scope_idx`.
+    fn declare_protocol_self(self: &mut Pass1, id: Id, type_args: Option<Node>, scope_idx: u32) {
+        let count = 0usize;
+        let required = 0usize;
+        let has_self = false;
+        if type_args.is_some() {
+            let cursor = type_args.unwrap().walk();
+            defer cursor.free();
+            for param in children_by!(type_args.unwrap(), FieldKind::Argument, &cursor) {
+                let name = child_by!(param, FieldKind::Placeholder);
+                has_self = has_self || count == 0 && name.is_some() && self.ctx.node_text(name.unwrap()) == "Self";
+                count += 1;
+                if child_by!(param, FieldKind::Default).is_none() {
+                    required += 1;
+                }
+            }
+        }
+        // (Only as the first one. See `visit_generic_args_p1`.)
+        let declared = if has_self { self.ctx.scopes.get(scope_idx).items.get(&"Self") } else { Option::none() };
+        let self_id = declared.map(|item: NamedItem| -> Id { item.kind.id() }).unwrap_or_else(|&self| -> Id { self.ctx.next_id() });
+        if declared.is_some() {
+            count -= 1;
+            required -= 1;
+            self.ctx.diag.emit(diagnostics::CodeDiagnostic::lint(declared.unwrap().span, "self_confusion",
+                "declaring `Self` as a type parameter of a protocol is deprecated"));
+            self.ctx.diag.hint("remove the parameter; if it has bounds, write them after the name of the protocol, e.g. `protocol P<T>: Q {`");
+        } else {
+            self.ctx.scopes.add_item(scope_idx, NamedItem {
+                name: scope::PROTOCOL_SELF,
+                kind: NamedItemKind::generic_param(self_id),
+                span: Span::empty(),
+            });
+        }
+        self.ctx.scopes.protocols.insert(id._value, scope::ProtocolParams {
+            self_id: self_id,
+            count: count,
+            required: required,
+            declares_self: declared.is_some(),
+        });
     }
 
     fn visit_impl_p1(self: &mut Pass1, node: Node) {
@@ -738,6 +823,8 @@ impl Pass1 {
         let prev_impl_params = self.impl_generic_params;
         let prev_param_scope = self.impl_param_scope;
         let prev_impl_decl = self.impl_decl;
+        let prev_impl_type = self.impl_type;
+        let prev_impl_type_text = self.impl_type_text;
         self.current_scope = child_scope;
         self.in_container = true;
 
@@ -745,6 +832,7 @@ impl Pass1 {
         self.impl_param_scope = param_scope;
         self.impl_generic_params = params;
         self.impl_decl = Option::some(node);
+        self.impl_type = self.type_of_impl(name, resolved);
         self.visit_children_by_field(node, FieldKind::Body);
 
         self.current_scope = prev;
@@ -752,6 +840,42 @@ impl Pass1 {
         self.impl_generic_params = prev_impl_params;
         self.impl_param_scope = prev_param_scope;
         self.impl_decl = prev_impl_decl;
+        self.impl_type = prev_impl_type;
+        self.impl_type_text = prev_impl_type_text;
+    }
+
+    /// The type of the current `impl` block, which is for the type `name`. An `impl` block can have
+    /// more parameters than the type, which come last.
+    fn type_of_impl(self: &mut Pass1, name: &[u8], item: Option<NamedItem>) -> Option<&Ty> {
+        let params = self.impl_generic_params;
+        self.impl_type_text = Option::none();
+        let builtin = parse_builtin_type(name);
+        let ty = if builtin.is_some() {
+            Ty::builtin_ty(builtin.unwrap())
+        } else if (name == "array" || name == "tuple") && !params.is_empty() {
+            // (These types have no name, so the `impl` block has the type as a parameter.)
+            Ty::placeholder(params[0].1)
+        } else {
+            let id = item?.kind.id();
+            // (The last parameters can have defaults.)
+            let declared = self.ctx.scopes.struct_params.get(&id._value).map(|p: (&[&[u8]], usize)| -> usize { p.0.len() }).unwrap_or(0);
+            let count = std::cmp::min(declared, params.len());
+            if count == declared {
+                let names = params[..count].iter().map(|p: (&[u8], Id)| -> &[u8] { p.0 });
+                let text = if count == 0 { name } else { std::fmt::format!("{}<{}>", name, std::string::join(", ", &names)).unwrap().as_slice() };
+                self.impl_type_text = Option::some(text);
+            }
+            if count == 0 {
+                Ty::named(id)
+            } else {
+                let args = self.ctx.arena.alloc_slice::<&Ty>(count);
+                for i in 0..count {
+                    args[i] = self.ctx.arena.alloc(Ty::placeholder(params[i].1));
+                }
+                Ty::generic_ty(self.ctx.arena.alloc(Ty::named(id)), args)
+            }
+        };
+        Option::some(self.ctx.arena.alloc(ty) as &Ty)
     }
 
     fn visit_type_def_p1(self: &mut Pass1, node: Node) {
@@ -1075,6 +1199,7 @@ impl Pass1 {
     }
 
     fn visit_generic_args_p1(self: &mut Pass1, node: Node) {
+        let is_first = true;
         let cursor = node.walk();
         defer cursor.free();
         for child in children_by!(node, FieldKind::Argument, &cursor) {
@@ -1083,12 +1208,18 @@ impl Pass1 {
                 let placeholder = child_by!(child, FieldKind::Placeholder);
                 if placeholder.is_some() {
                     let name = self.ctx.intern_str(self.ctx.node_text(placeholder.unwrap()));
-                    let id = self.ctx.next_id();
-                    self.declare(NamedItem {
+                    let item = NamedItem {
                         name: name,
-                        kind: NamedItemKind::generic_param(id),
+                        kind: NamedItemKind::generic_param(self.ctx.next_id()),
                         span: self.ctx.make_span(child),
-                    });
+                    };
+                    // (This was the way to declare the `Self` of a protocol. See `declare_protocol_self`.)
+                    if name == "Self" && is_first && self.in_protocol_params {
+                        self.ctx.scopes.add_item(self.current_scope, item);
+                    } else {
+                        self.declare(item);
+                    }
+                    is_first = false;
                 }
             }
         }
@@ -1126,6 +1257,9 @@ impl Pass1 {
         // A mixin can introduce its own generic params: `mixin<T: Bound> Proto<X<T>>;`.
         // Mono's dispatch substitution binds them from the dispatch type's
         // args, like the impl's.
+        if self.impl_type.is_none() {
+            return;
+        }
         let (type_scope, params) = self.visit_type_params(node, self.impl_param_scope);
         let ids: Vector<Id> = Vector::new();
         defer ids.free();
@@ -1140,7 +1274,9 @@ impl Pass1 {
             node: node,
             impl_scope_idx: self.current_scope,
             type_scope_idx: type_scope,
-            impl_generic_param_ids: self.ctx.arena.alloc_slice_copy::<Id>(ids.as_slice()),
+            impl_decl: self.impl_decl,
+            params: self.ctx.arena.alloc_slice_copy::<Id>(ids.as_slice()),
+            self_ty: self.impl_type.unwrap(),
         });
     }
 }

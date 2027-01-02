@@ -19,7 +19,7 @@ impl Error {
     }
 
     /// @ Formattable::fmt
-    fn fmt<F: Formatter<F>>(self: &Error, f: &mut F) -> Result {
+    fn fmt<F: Formatter>(self: &Error, f: &mut F) -> Result {
         f.write_str("error occurred during formatting")
     }
 
@@ -31,7 +31,7 @@ impl Error {
 }
 
 /// A sink for string formatting operations
-protocol Formatter<Self> {
+protocol Formatter {
     /// Write a string
     fn write_str(self: &mut Self, buf: &[u8]) -> Result;
     /// Write a single character
@@ -41,7 +41,7 @@ protocol Formatter<Self> {
 }
 
 /// Types that implement custom debug formatting.
-protocol DebugFormattable<Self, F: Formatter<F>> {
+protocol DebugFormattable<F: Formatter> {
     /// Write the debug representation object into a given formatter.
     ///
     /// See [Formattable] for details.
@@ -57,7 +57,7 @@ protocol DebugFormattable<Self, F: Formatter<F>> {
 /// impl Point3D {
 ///     use std::fmt::{Formatter, Result, write};
 ///
-///     fn fmt<F: Formatter<F>>(self: &Point3D, f: &mut F) -> Result {
+///     fn fmt<F: Formatter>(self: &Point3D, f: &mut F) -> Result {
 ///         write!(f, "({}, {}, {})", self.x, self.y, self.z)
 ///     }
 /// }
@@ -65,7 +65,7 @@ protocol DebugFormattable<Self, F: Formatter<F>> {
 /// // prints "You are at (1, 2, 3)"
 /// println!("You are at {}", Point3D { x: 1, y: 2, z: 3 });
 /// ```
-protocol Formattable<Self, F: Formatter<F> = NullFormatter> {
+protocol Formattable<F: Formatter = NullFormatter> {
     /// Write the object into a given formatter.
     ///
     /// See [Formattable] for details.
@@ -257,13 +257,13 @@ impl NullFormatter {
 ///
 /// Consider also using [io::BufferedWriter], which implements [Formatter] directly to wrap the stream
 /// in order to avoid performance penalty as string formatting usually performs many small writes.
-struct StreamFormatter<W: io::Writable<W>> {
+struct StreamFormatter<W: io::Writable> {
     inner: &mut W,
     /// Error returned by the stream, if writing to it failed
     error: Option<io::Error>,
 }
 
-impl StreamFormatter<W: io::Writable<W>> {
+impl StreamFormatter<W: io::Writable> {
     /// Creates a formatter that writes to a stream.
     fn new(inner: &mut W) -> StreamFormatter<W> {
         StreamFormatter {
@@ -297,7 +297,7 @@ impl StreamFormatter<W: io::Writable<W>> {
         self.write_str(mem::slice::from_raw(&byte, 1))
     }
 
-    mixin Formatter<StreamFormatter<W>>;
+    mixin Formatter;
 }
 
 #[docs(no_index)]
@@ -305,7 +305,7 @@ mod internal {
     /// Returns a type-erased wrapper around a formattable object.
     #[lang(format_arg)]
     #[inline(always)]
-    fn dyn_format_arg<F: Formatter<F>, T: Formattable<T, F>>(self: &T) -> &dyn Formattable<Self, F> {
+    fn dyn_format_arg<F: Formatter, T: Formattable<F>>(self: &T) -> &dyn Formattable<F> {
         self
     }
 
@@ -314,8 +314,8 @@ mod internal {
     #[inline(ir)]
     fn is_stream<T>(fmt: T) -> bool {
         when fmt is builtins::Pointer {
-            typing::matches::<typeof(*fmt), io::Writable<typeof(*fmt)>>()
-                && !typing::matches::<typeof(*fmt), Formatter<typeof(*fmt)>>()
+            typing::matches::<typeof(*fmt), io::Writable>()
+                && !typing::matches::<typeof(*fmt), Formatter>()
         } else {
             false
         }
@@ -362,7 +362,7 @@ mod internal {
         (&$arg$...,)
     }
 
-    fn write_fmt_tuple<T: builtins::Tuple, F: Formatter<F>>(f: &mut F, args: T) -> Result {
+    fn write_fmt_tuple<T: builtins::Tuple, F: Formatter>(f: &mut F, args: T) -> Result {
         for const i in 0usize..args.len() {
             args.(i).fmt(f)?;
         }
@@ -396,7 +396,7 @@ mod internal {
         }
     }
 
-    fn format_integer<T: builtins::Integer, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+    fn format_integer<T: builtins::Integer, F: Formatter>(val: T, fmt: &mut F) -> Result {
         let buf: [u8; 128];
         let digits = integer_digits(val, 10, &buf);
         when val is builtins::Signed {
@@ -407,14 +407,14 @@ mod internal {
         fmt.write_str(digits)
     }
 
-    fn write_repeated<F: Formatter<F>>(byte: u8, times: usize, fmt: &mut F) -> Result {
+    fn write_repeated<F: Formatter>(byte: u8, times: usize, fmt: &mut F) -> Result {
         for _ in 0usize..times {
             fmt.write_byte(byte)?;
         }
         Result::ok(())
     }
 
-    fn format_non_finite<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+    fn format_non_finite<T: builtins::FloatingPoint, F: Formatter>(val: T, fmt: &mut F) -> Result {
         fmt.write_str(if val.is_nan() {
             "NaN"
         } else if val.is_sign_negative() {
@@ -425,7 +425,7 @@ mod internal {
     }
 
     /// Writes the shortest decimal representation that round-trips to the same value.
-    fn format_float<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+    fn format_float<T: builtins::FloatingPoint, F: Formatter>(val: T, fmt: &mut F) -> Result {
         if !val.is_finite() {
             return format_non_finite(val, fmt);
         }
@@ -443,7 +443,7 @@ mod internal {
 
     /// Writes the shortest representation in scientific notation that round-trips to the same value, e.g.
     /// `1.5e3`.
-    fn format_float_scientific<T: builtins::FloatingPoint, F: Formatter<F>>(val: T, fmt: &mut F) -> Result {
+    fn format_float_scientific<T: builtins::FloatingPoint, F: Formatter>(val: T, fmt: &mut F) -> Result {
         if !val.is_finite() {
             return format_non_finite(val, fmt);
         }
@@ -474,7 +474,7 @@ mod internal {
     }
 
     /// Writes digits in scientific notation, with the decimal point after the first digit.
-    fn write_scientific<F: Formatter<F>>(digits: &[u8], exponent: i32, fmt: &mut F) -> Result {
+    fn write_scientific<F: Formatter>(digits: &[u8], exponent: i32, fmt: &mut F) -> Result {
         fmt.write_byte(digits[0])?;
         if digits.len() > 1 {
             fmt.write_byte('.')?;
@@ -600,7 +600,7 @@ mod internal {
 
     /// Writes a number in fixed-point notation with `precision` fractional digits, padded with leading
     /// zeros to at least `width` characters.
-    fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
+    fn format_float_fixed<T: builtins::FloatingPoint, F: Formatter>(
         val: T, precision: u16, width: usize, fmt: &mut F
     ) -> Result {
         if !val.is_finite() {
@@ -635,7 +635,7 @@ mod internal {
     }
 
     /// Writes a number in scientific notation with `precision` fractional digits, e.g. `1.50e3`.
-    fn format_float_scientific_fixed<T: builtins::FloatingPoint, F: Formatter<F>>(
+    fn format_float_scientific_fixed<T: builtins::FloatingPoint, F: Formatter>(
         val: T, precision: u16, fmt: &mut F
     ) -> Result {
         if !val.is_finite() {
@@ -669,7 +669,7 @@ mod internal {
         format_integer(exponent, fmt)
     }
 
-    fn write_fmt<F: Formatter<F>>(parts: &[&dyn Formattable<Self, F>], f: &mut F) -> Result {
+    fn write_fmt<F: Formatter>(parts: &[&dyn Formattable<F>], f: &mut F) -> Result {
         for part in parts {
             part.fmt(f)?;
         }
@@ -689,7 +689,7 @@ mod internal {
             NumFormatAdapter { _radix: radix, _width: 0, _uppercase: false, _prefix: false, value: value }
         }
 
-        fn fmt<F: Formatter<F>>(self: &NumFormatAdapter<T>, fmt: &mut F) -> Result {
+        fn fmt<F: Formatter>(self: &NumFormatAdapter<T>, fmt: &mut F) -> Result {
             let buf: [u8; 128];
             let digits = integer_digits(self.value, self._radix, &buf);
             if self._uppercase {
@@ -768,7 +768,7 @@ mod internal {
     }
 
     impl FloatFormatAdapter<T: builtins::FloatingPoint> {
-        fn fmt<F: Formatter<F>>(self: &FloatFormatAdapter<T>, fmt: &mut F) -> Result {
+        fn fmt<F: Formatter>(self: &FloatFormatAdapter<T>, fmt: &mut F) -> Result {
             format_float_fixed::<T, F>(self.value, self._precision, self._width, fmt)
         }
 
@@ -786,7 +786,7 @@ mod internal {
     }
 
     impl ScientificAdapter<T: builtins::FloatingPoint> {
-        fn fmt<F: Formatter<F>>(self: &ScientificAdapter<T>, fmt: &mut F) -> Result {
+        fn fmt<F: Formatter>(self: &ScientificAdapter<T>, fmt: &mut F) -> Result {
             if self._precision.is_some() {
                 format_float_scientific_fixed::<T, F>(self.value, self._precision.unwrap(), fmt)
             } else {
@@ -801,13 +801,13 @@ mod internal {
         }
     }
 
-    struct RepeatAdapter<T: Formattable<T>> {
+    struct RepeatAdapter<T: Formattable> {
         times: usize,
         inner: T
     }
 
     impl RepeatAdapter {
-        fn fmt<T: Formattable<T, F>, F: Formatter<F>>(self: &RepeatAdapter<T>, fmt: &mut F) -> Result {
+        fn fmt<T: Formattable<F>, F: Formatter>(self: &RepeatAdapter<T>, fmt: &mut F) -> Result {
             for _ in 0usize..self.times {
                 self.inner.fmt(fmt)?;
             }
@@ -822,7 +822,7 @@ mod internal {
         Right
     }
 
-    struct GenericPadAdapter<T: Formattable<T>> {
+    struct GenericPadAdapter<T: Formattable> {
         len: usize,
         pad: u8,
         alignment: Alignment,
@@ -830,7 +830,7 @@ mod internal {
     }
 
     impl GenericPadAdapter {
-        fn fmt<T: Formattable<T, F>, F: Formatter<F>>(self: &GenericPadAdapter<T>, fmt: &mut F) -> Result {
+        fn fmt<T: Formattable<F>, F: Formatter>(self: &GenericPadAdapter<T>, fmt: &mut F) -> Result {
             let buf: [u8; 32];
             let res = format_in!(&buf, "{}", self.inner);
             let s: &[u8] = if res.is_ok() {
@@ -859,7 +859,7 @@ mod internal {
     }
 
     impl CharAdapter {
-        fn fmt<F: Formatter<F>>(self: &CharAdapter, fmt: &mut F) -> Result {
+        fn fmt<F: Formatter>(self: &CharAdapter, fmt: &mut F) -> Result {
             fmt.write_byte(self.inner)
         }
     }
@@ -876,7 +876,7 @@ mod internal {
 
     impl StackGuard {
         /// Writes the separator and indentation before an item of a list.
-        fn begin_item<F: Formatter<F>>(self: &StackGuard, is_first: bool, f: &mut F) -> Result {
+        fn begin_item<F: Formatter>(self: &StackGuard, is_first: bool, f: &mut F) -> Result {
             if !self.pretty {
                 return if is_first { Result::ok(()) } else { f.write_str(", ") };
             }
@@ -885,7 +885,7 @@ mod internal {
         }
 
         /// Writes the trailing separator and indentation after the last item of a list.
-        fn end_items<F: Formatter<F>>(self: &StackGuard, is_empty: bool, f: &mut F) -> Result {
+        fn end_items<F: Formatter>(self: &StackGuard, is_empty: bool, f: &mut F) -> Result {
             if !self.pretty || is_empty {
                 return Result::ok(());
             }
@@ -928,7 +928,7 @@ mod internal {
 
     /// Writes a quoted string. Control characters, quotes, backslashes, and bytes that are not valid
     /// UTF-8 are escaped.
-    fn write_debug_string<F: Formatter<F>>(value: &[u8], f: &mut F) -> Result {
+    fn write_debug_string<F: Formatter>(value: &[u8], f: &mut F) -> Result {
         f.write_byte('"')?;
         let i = 0usize;
         while i < value.len() {
@@ -958,7 +958,7 @@ mod internal {
     }
 
     /// Writes the debug representation of a list. `items` is an iterator over pointers to the items.
-    fn write_debug_items<I, F: Formatter<F>>(
+    fn write_debug_items<I, F: Formatter>(
         items: I, open: &[u8], close: &[u8], f: &mut F, stack_guard: &StackGuard
     ) -> Result {
         f.write_str(open)?;
@@ -976,7 +976,7 @@ mod internal {
     impl DebugAdapter<T> {
         use collections::{Vector, Deque, BinaryHeap, HashSet, HashMap};
 
-        fn fmt<F: Formatter<F>>(self: &DebugAdapter<T>, f: &mut F) -> Result {
+        fn fmt<F: Formatter>(self: &DebugAdapter<T>, f: &mut F) -> Result {
             let root = StackGuard {
                 previous: null,
                 ptr: null,
@@ -993,7 +993,7 @@ mod internal {
             self
         }
 
-        fn write<F: Formatter<F>>(value: T, f: &mut F, stack_guard: &StackGuard) -> Result {
+        fn write<F: Formatter>(value: T, f: &mut F, stack_guard: &StackGuard) -> Result {
             let stack_guard = StackGuard {
                 previous: stack_guard,
                 ptr: null,
@@ -1019,7 +1019,7 @@ mod internal {
                     DebugAdapter::write(value.unwrap_err(), f, &stack_guard)?;
                 }
                 f.write_str(")")?;
-            } else when value is DebugFormattable<T, F> {
+            } else when value is DebugFormattable<F> {
                 value.debug_fmt(f)?;
             } else when ty.is_numeric() || value is bool {
                 value.fmt(f)?;
@@ -1255,7 +1255,7 @@ fn scientific<T: builtins::FloatingPoint>(val: T) -> internal::ScientificAdapter
 ///
 /// println!("{}", "ha".repeat(3)); // prints 'hahaha'
 /// ```
-fn repeat<T: Formattable<T>>(inner: T, times: usize) -> impl Formattable<Self> {
+fn repeat<T: Formattable>(inner: T, times: usize) -> impl Formattable {
     internal::RepeatAdapter { times: times, inner: inner }
 }
 
@@ -1272,7 +1272,7 @@ fn repeat<T: Formattable<T>>(inner: T, times: usize) -> impl Formattable<Self> {
 /// ```
 ///
 /// See also [pad_end] and [center].
-fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<Self> {
+fn pad_with<T: Formattable>(val: T, len: usize, pad: u8) -> impl Formattable {
     internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Right, inner: val }
 }
 
@@ -1290,7 +1290,7 @@ fn pad_with<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<
 ///
 /// assert_eq!(row[..] as &[u8], "tea   |  12");
 /// ```
-fn pad_end<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<Self> {
+fn pad_end<T: Formattable>(val: T, len: usize, pad: u8) -> impl Formattable {
     internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Left, inner: val }
 }
 
@@ -1307,7 +1307,7 @@ fn pad_end<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<S
 ///
 /// println!("{}", "tea".center(8, '*')); // prints '**tea***'
 /// ```
-fn center<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<Self> {
+fn center<T: Formattable>(val: T, len: usize, pad: u8) -> impl Formattable {
     internal::GenericPadAdapter { len: len, pad: pad, alignment: internal::Alignment::Center, inner: val }
 }
 
@@ -1322,7 +1322,7 @@ fn center<T: Formattable<T>>(val: T, len: usize, pad: u8) -> impl Formattable<Se
 /// println!("{}", 'A'); // prints '65'
 /// println!("{}", 'A'.char()); // prints 'A'
 /// ```
-fn char(val: u8) -> impl Formattable<Self> {
+fn char(val: u8) -> impl Formattable {
     internal::CharAdapter { inner: val }
 }
 
@@ -1354,7 +1354,7 @@ mod tests {
         // Padding first tries a buffer of 32 bytes.
         struct Id { value: i32 }
         impl Id {
-            fn fmt<F: Formatter<F>>(self: &Id, f: &mut F) -> Result {
+            fn fmt<F: Formatter>(self: &Id, f: &mut F) -> Result {
                 write!(f, "identifier of this object is: 0x{}", self.value.hex())
             }
         }
@@ -1491,10 +1491,10 @@ mod tests {
     #[test]
     fn test_format_args() {
         /// Compile-only test
-        let _: [&dyn Formattable<Self, NullFormatter>; 0] = format_args!(fmt::internal::dyn_format_args,  "");
-        let _: [&dyn Formattable<Self, NullFormatter>; 1] = format_args!(fmt::internal::dyn_format_args,  "hello");
-        let _: [&dyn Formattable<Self, NullFormatter>; 2] = format_args!(fmt::internal::dyn_format_args,  "hello {}", 1);
-        let _: [&dyn Formattable<Self, NullFormatter>; 4] = format_args!(fmt::internal::dyn_format_args,  "hello {} {}", 1, 2);
+        let _: [&dyn Formattable<NullFormatter>; 0] = format_args!(fmt::internal::dyn_format_args,  "");
+        let _: [&dyn Formattable<NullFormatter>; 1] = format_args!(fmt::internal::dyn_format_args,  "hello");
+        let _: [&dyn Formattable<NullFormatter>; 2] = format_args!(fmt::internal::dyn_format_args,  "hello {}", 1);
+        let _: [&dyn Formattable<NullFormatter>; 4] = format_args!(fmt::internal::dyn_format_args,  "hello {} {}", 1, 2);
     }
 
     #[test]
@@ -1549,7 +1549,7 @@ mod tests {
 
         struct Custom {}
         impl Custom {
-            fn debug_fmt<F: Formatter<F>>(self: &Custom, f: &mut F) -> Result {
+            fn debug_fmt<F: Formatter>(self: &Custom, f: &mut F) -> Result {
                 f.write_str("hello")
             }
         }
@@ -1665,7 +1665,7 @@ mod tests {
             fn flush(self: &mut Full) -> io::Result<()> {
                 io::Result::ok(())
             }
-            mixin Writable<Full>;
+            mixin Writable;
         }
 
         fn fill(stream: &mut Full) -> io::Result<()> {

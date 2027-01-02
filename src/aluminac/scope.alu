@@ -183,6 +183,21 @@ struct MixedInMethod {
     span: Span,
 }
 
+/// The name of a protocol's `Self` type parameter in the scope of the protocol. Source code refers to
+/// it by the lang item `std::typing::Self`, which can be imported with another name or shadowed.
+const PROTOCOL_SELF: &[u8] = "{Self}";
+
+/// The type parameters of a protocol.
+struct ProtocolParams {
+    self_id: Id,
+    /// How many there are, apart from `Self`.
+    count: usize,
+    /// How many of these have no default.
+    required: usize,
+    /// Whether `Self` is declared as the first one, which is deprecated.
+    declares_self: bool,
+}
+
 struct ScopeArena {
     scopes: std::collections::Vector<Scope>,
     // Mixin info: maps (scope_idx << 32 | fn_id) -> (protocol_id, type_args, impl_generic_ids)
@@ -190,7 +205,7 @@ struct ScopeArena {
     // to monomorphization when calling mixin'd methods.
     mixin_proto_ids: HashMap<u64, usize>,
     mixin_type_args: HashMap<u64, &[&Ty]>,
-    mixin_impl_generic_ids: HashMap<u64, &[Id]>,
+    mixin_params: HashMap<u64, &[GenericParam]>,
     // The declarations (by `span_key`) names have resolved to, for the
     // unused-item lints.
     used: std::collections::HashSet<u64>,
@@ -205,6 +220,19 @@ struct ScopeArena {
     mixed_in: std::collections::Vector<MixedInMethod>,
     /// The functions without a body (by id).
     bodyless: std::collections::HashSet<usize>,
+    /// The protocols that have a `Self` type, i.e. all except the builtin ones.
+    protocols: HashMap<usize, ProtocolParams>,
+    /// The struct that is the placeholder for the `Self` type of a protocol where there is no type,
+    /// e.g. in `&dyn P`.
+    self_placeholder: Id,
+    /// The names of the type parameters of each struct, and how many of these have no default.
+    struct_params: HashMap<usize, (&[&[u8]], usize)>,
+    /// The lang item `std::typing::Self`. In a protocol, names and paths that lead to it resolve to
+    /// the type that implements the protocol (see `PROTOCOL_SELF`).
+    self_item: Option<Id>,
+    /// The type of the `impl` block that a function is in as it is written (e.g. `Vector<T>`), by the
+    /// scope of the function.
+    impl_types: HashMap<u32, &[u8]>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
     /// For tools that work with source code.
@@ -219,7 +247,7 @@ impl ScopeArena {
             scopes: std::collections::Vector::new(),
             mixin_proto_ids: HashMap::new(),
             mixin_type_args: HashMap::new(),
-            mixin_impl_generic_ids: HashMap::new(),
+            mixin_params: HashMap::new(),
             used: std::collections::HashSet::new(),
             unchecked_scopes: std::collections::HashSet::new(),
             closure_scopes: std::collections::HashSet::new(),
@@ -227,6 +255,11 @@ impl ScopeArena {
             star_imports: std::collections::Vector::new(),
             mixed_in: std::collections::Vector::new(),
             bodyless: std::collections::HashSet::new(),
+            protocols: HashMap::new(),
+            self_placeholder: Id { _value: 0 },
+            struct_params: HashMap::new(),
+            self_item: Option::none(),
+            impl_types: HashMap::new(),
             has_all_modules: false,
             trace: Option::none(),
         }
@@ -515,11 +548,11 @@ impl ScopeArena {
         ((scope_idx as u64) << 32u64) | (fn_id as u64)
     }
 
-    fn set_mixin_info(self: &mut ScopeArena, scope_idx: u32, fn_id: usize, proto_id: usize, type_args: &[&Ty], impl_generic_ids: &[Id]) {
+    fn set_mixin_info(self: &mut ScopeArena, scope_idx: u32, fn_id: usize, proto_id: usize, type_args: &[&Ty], params: &[GenericParam]) {
         let key = ScopeArena::mixin_key(scope_idx, fn_id);
         self.mixin_proto_ids.insert(key, proto_id);
         self.mixin_type_args.insert(key, type_args);
-        self.mixin_impl_generic_ids.insert(key, impl_generic_ids);
+        self.mixin_params.insert(key, params);
     }
 
     fn get_mixin_type_args(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[&Ty]> {
@@ -531,8 +564,8 @@ impl ScopeArena {
         item.kind.tag == NamedItemTag::Method && item.kind.scope_idx == scope_idx && self.bodyless.contains(&item.kind.id()._value)
     }
 
-    fn get_mixin_impl_generic_ids(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[Id]> {
-        self.mixin_impl_generic_ids.get(&ScopeArena::mixin_key(scope_idx, fn_id))
+    fn get_mixin_params(self: &ScopeArena, scope_idx: u32, fn_id: usize) -> Option<&[GenericParam]> {
+        self.mixin_params.get(&ScopeArena::mixin_key(scope_idx, fn_id))
     }
 
     // Resolve a name starting from the given scope
@@ -542,11 +575,36 @@ impl ScopeArena {
             let item = found.unwrap();
             // Follow use aliases
             if item.kind.tag == NamedItemTag::UseAlias {
-                return self.follow_use_alias(item);
+                found = self.follow_use_alias(item);
             }
-            return found;
+            return self.with_protocol_self(scope_idx, found);
         }
         Option::none()
+    }
+
+    /// Whether `item` is the lang item `std::typing::Self`.
+    fn is_self_item(self: &ScopeArena, item: NamedItem) -> bool {
+        item.kind.tag == NamedItemTag::Struct && self.self_item.is_some() && item.kind.id()._value == self.self_item.unwrap()._value
+    }
+
+    /// What `found` is in the scope `scope_idx`: if it is `std::typing::Self`, the type that implements
+    /// the protocol that the scope is in, if any.
+    fn with_protocol_self(self: &ScopeArena, scope_idx: u32, found: Option<NamedItem>) -> Option<NamedItem> {
+        if found.is_none() || !self.is_self_item(found.unwrap()) {
+            return found;
+        }
+        self.resolve_raw(scope_idx, PROTOCOL_SELF).or(found)
+    }
+
+    /// The type of the `impl` block that the scope is in.
+    fn enclosing_impl_type(self: &ScopeArena, scope_idx: u32) -> Option<&[u8]> {
+        loop {
+            let ty = self.impl_types.get(&scope_idx);
+            if ty.is_some() {
+                return ty;
+            }
+            scope_idx = self.get(scope_idx).parent?;
+        }
     }
 
     /// Whether a variable is one of a function around the closure that the
@@ -660,7 +718,7 @@ impl ScopeArena {
 
         // (A path from the root module, `::x::y`.)
         if segments[0].is_empty() {
-            return self.resolve_in_module(0u32, segments[1..]);
+            return self.with_protocol_self(scope_idx, self.resolve_in_module(0u32, segments[1..]));
         }
 
         if segments.len() == 1 {
@@ -690,7 +748,7 @@ impl ScopeArena {
         } else {
             Option::none()
         };
-        result
+        self.with_protocol_self(scope_idx, result)
     }
 
     // Resolve a name but only return items that can have :: children

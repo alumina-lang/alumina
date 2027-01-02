@@ -6,7 +6,7 @@
 /// Types that can be "freed".
 ///
 /// Usually these types contain something that is heap-allocated.
-protocol Freeable<Self> {
+protocol Freeable {
     /// Frees the memory backing the object.
     fn free(self: &mut Self);
 }
@@ -31,7 +31,7 @@ protocol Freeable<Self> {
 /// do_something(foo.move());
 /// // will not lead to double free when this function returns.
 /// ```
-protocol Movable<Self> {
+protocol Movable {
     /// Creates a copy of the object, leaving an inert object behind.
     ///
     /// See [Movable] for details.
@@ -39,19 +39,19 @@ protocol Movable<Self> {
 }
 
 /// Types that be copied non-trivially (usually types containing a heap allocation).
-protocol Clonable<Self> {
+protocol Clonable {
     /// Returns a copy of the object.
     fn clone(self: &Self) -> Self;
 }
 
 /// Types that can be borrowed as an immutable view of the value that they contain.
-protocol Borrowable<Self, C> {
+protocol Borrowable<C> {
     /// Returns a view to the object.
     fn borrow(self: &Self) -> C;
 }
 
 /// Types that can be borrowed as a mutable view of the value that they contain.
-protocol BorrowableMut<Self, M> {
+protocol BorrowableMut<M> {
     /// Returns a mutable view to the object.
     fn borrow_mut(self: &mut Self) -> M;
 }
@@ -71,7 +71,7 @@ protocol BorrowableMut<Self, M> {
 ///
 /// assert_eq!(v[1], 2);
 /// ```
-protocol AsSlice<Self, T> {
+protocol AsSlice<T> {
     /// Returns the contents of the object as a slice.
     ///
     /// See [AsSlice] for details.
@@ -95,7 +95,7 @@ protocol AsSlice<Self, T> {
 ///
 /// assert_eq!(v.pop(), Option::some(4));
 /// ```
-protocol AsSliceMut<Self: AsSlice<Self, T>, T> {
+protocol AsSliceMut<T>: AsSlice<T> {
     /// Returns the contents of the object as a mutable slice.
     ///
     /// See [AsSliceMut] for details.
@@ -518,7 +518,7 @@ impl slice {
     }
 
     /// @ std::cmp::Equatable::equals
-    fn equals<T: Equatable<T>, Ptr: PointerOf<T>>(lhs: &slice<Ptr>, rhs: &slice<Ptr>) -> bool {
+    fn equals<T: Equatable, Ptr: PointerOf<T>>(lhs: &slice<Ptr>, rhs: &slice<Ptr>) -> bool {
         when *lhs._ptr is ZeroSized {
             lhs.len() == rhs.len()
         } else when *lhs._ptr is FloatingPoint {
@@ -538,7 +538,7 @@ impl slice {
     }
 
     /// @ std::cmp::Comparable::compare
-    fn compare<T: Comparable<T>, Ptr: PointerOf<T>>(lhs: &slice<Ptr>, rhs: &slice<Ptr>) -> Ordering {
+    fn compare<T: Comparable, Ptr: PointerOf<T>>(lhs: &slice<Ptr>, rhs: &slice<Ptr>) -> Ordering {
         use cmp::min;
 
         when *lhs._ptr is ZeroSized {
@@ -562,7 +562,7 @@ impl slice {
     }
 
     /// @ std::hash::Hashable::hash
-    fn hash<T: Hashable<T, H>, Ptr: PointerOf<T>, H: Hasher<H>>(self: &slice<Ptr>, hasher: &mut H) {
+    fn hash<T: Hashable<H>, Ptr: PointerOf<T>, H: Hasher>(self: &slice<Ptr>, hasher: &mut H) {
         when *self._ptr is ZeroSized {
             // no-op
         } else when *self._ptr is u8 {
@@ -577,7 +577,7 @@ impl slice {
     }
 
     /// @ std::fmt::Formattable::fmt
-    fn fmt<Ptr: PointerOf<u8>, F: fmt::Formatter<F>>(self: &slice<Ptr>, f: &mut F) -> Result<(), fmt::Error> {
+    fn fmt<Ptr: PointerOf<u8>, F: fmt::Formatter>(self: &slice<Ptr>, f: &mut F) -> Result<(), fmt::Error> {
         f.write_str(*self)
     }
 
@@ -609,8 +609,14 @@ impl slice {
         }
     }
 
-    mixin<T: Equatable<T>, Ptr: PointerOf<T>> Equatable<slice<Ptr>>;
-    mixin<T: Comparable<T>, Ptr: PointerOf<T>> Comparable<slice<Ptr>>;
+}
+
+impl slice<Ptr: PointerOf<T>, T: Equatable> {
+    mixin Equatable;
+}
+
+impl slice<Ptr: PointerOf<T>, T: Comparable> {
+    mixin Comparable;
 }
 
 /// Iterator over elements of a slice
@@ -649,10 +655,10 @@ impl SliceIterator<Ptr: builtins::Pointer> {
         Option::some(self.inner.len())
     }
 
-    mixin iter::Iterator<SliceIterator<Ptr>, *Ptr>;
-    mixin iter::IteratorExt<SliceIterator<Ptr>, *Ptr>;
-    mixin iter::DoubleEndedIterator<SliceIterator<Ptr>, *Ptr>;
-    mixin iter::DoubleEndedIteratorExt<SliceIterator<Ptr>, *Ptr>;
+    mixin iter::Iterator<*Ptr>;
+    mixin iter::IteratorExt<*Ptr>;
+    mixin iter::DoubleEndedIterator<*Ptr>;
+    mixin iter::DoubleEndedIteratorExt<*Ptr>;
 }
 
 /// Iterator over overlapping windows of a slice
@@ -689,10 +695,10 @@ impl WindowsIterator<T> {
         Option::some(if self.rest.len() < self.len { 0usize } else { self.rest.len() - self.len + 1 })
     }
 
-    mixin iter::Iterator<WindowsIterator<T>, &[T]>;
-    mixin iter::IteratorExt<WindowsIterator<T>, &[T]>;
-    mixin iter::DoubleEndedIterator<WindowsIterator<T>, &[T]>;
-    mixin iter::DoubleEndedIteratorExt<WindowsIterator<T>, &[T]>;
+    mixin iter::Iterator<&[T]>;
+    mixin iter::IteratorExt<&[T]>;
+    mixin iter::DoubleEndedIterator<&[T]>;
+    mixin iter::DoubleEndedIteratorExt<&[T]>;
 }
 
 /// Iterator over pointers to elements of a slice
@@ -731,10 +737,10 @@ impl SliceRefIterator<Ptr: builtins::Pointer> {
         Option::some(self.inner.len())
     }
 
-    mixin iter::Iterator<SliceRefIterator<Ptr>, Ptr>;
-    mixin iter::IteratorExt<SliceRefIterator<Ptr>, Ptr>;
-    mixin iter::DoubleEndedIterator<SliceRefIterator<Ptr>, Ptr>;
-    mixin iter::DoubleEndedIteratorExt<SliceRefIterator<Ptr>, Ptr>;
+    mixin iter::Iterator<Ptr>;
+    mixin iter::IteratorExt<Ptr>;
+    mixin iter::DoubleEndedIterator<Ptr>;
+    mixin iter::DoubleEndedIteratorExt<Ptr>;
 }
 
 #[docs(no_index)]
@@ -807,10 +813,10 @@ mod internal {
     /// Invoked by the compiler when indexing into a collection.
     #[inline(ir)]
     #[lang(slice_slicify)]
-    fn slice_slicify<T: AsSlice<T, slicify_element_t<T>>, Ptr: builtins::PointerOf<T>>(ptr: Ptr) -> impl builtins::Any {
+    fn slice_slicify<T: AsSlice<slicify_element_t<T>>, Ptr: builtins::PointerOf<T>>(ptr: Ptr) -> impl builtins::Any {
         when ptr is &T {
             ptr.as_slice()
-        } else when typing::matches::<T, AsSliceMut<T, slicify_element_t<T>>>() {
+        } else when typing::matches::<T, AsSliceMut<slicify_element_t<T>>>() {
             ptr.as_slice_mut()
         } else {
             ptr.as_slice()

@@ -29,7 +29,7 @@
 /// assert_eq!(hash_of::<&[u8], CountingHash>(&"a"), 1);
 /// assert_eq!(hash_of::<&[u8], CountingHash>(&"ab"), 2);
 /// ```
-protocol Hasher<Self> {
+protocol Hasher {
     /// Create a new hasher.
     fn new() -> Self;
     /// Write a byte slice into a hasher.
@@ -55,7 +55,7 @@ protocol Hasher<Self> {
 /// impl FancyI32 {
 ///    use std::hash::{DefaultHashable, Hasher};
 ///
-///    mixin<H: Hasher<H>> DefaultHashable<FancyI32, H>;
+///    mixin<H: Hasher> DefaultHashable<H>;
 /// }
 ///
 /// use std::hash::hash_of;
@@ -73,7 +73,7 @@ protocol Hasher<Self> {
 ///
 /// impl Foo {
 ///     use std::hash::Hasher;
-///     fn hash<H: Hasher<H>>(self: &Foo, hasher: &mut H) {
+///     fn hash<H: Hasher>(self: &Foo, hasher: &mut H) {
 ///         self.a.hash(hasher);
 ///         self.b.hash(hasher);
 ///         // Skip the `extra`, if two instances of `Foo` are otherwise equal,
@@ -90,7 +90,7 @@ protocol Hasher<Self> {
 /// assert_eq!(v1.hash_of(), v2.hash_of());
 /// assert_ne!(v1.hash_of(), v3.hash_of());
 /// ```
-protocol Hashable<Self, H: Hasher<H>> {
+protocol Hashable<H: Hasher> {
     /// Update hasher state with the contents of this object.
     ///
     /// See [Hashable] for details.
@@ -108,7 +108,7 @@ protocol Hashable<Self, H: Hasher<H>> {
 /// hashable, the program will not compile.
 ///
 /// See also [cmp::DefaultEquatable] for a similar mixin for equality comparison.
-protocol DefaultHashable<Self, H: Hasher<H>> {
+protocol DefaultHashable<H: Hasher> {
     /// @ Hashable::hash
     fn hash(self: &Self, hasher: &mut H) {
         let ty = typing::Type::new::<Self>();
@@ -123,7 +123,7 @@ protocol DefaultHashable<Self, H: Hasher<H>> {
                     // Pointers are always hashable
                     #[allow(unnecessary_cast)]
                     (*field_ptr as &void as usize).hash(hasher);
-                } else when *field_ptr is Hashable<typeof(*field_ptr), H> {
+                } else when *field_ptr is Hashable<H> {
                     field_ptr.hash(hasher);
                 } else when field_ty.is_enum() {
                     (*field_ptr as builtins::underlying_type_of<typeof(*field_ptr)>).hash(hasher);
@@ -144,7 +144,7 @@ protocol DefaultHashable<Self, H: Hasher<H>> {
 
 /// Calculate the hash of a value passed by pointer.
 #[inline]
-fn hash_of<T: Hashable<T, H>, H: Hasher<H> = DefaultHash>(val: &T) -> u64 {
+fn hash_of<T: Hashable<H>, H: Hasher = DefaultHash>(val: &T) -> u64 {
     let hasher = H::new();
     val.hash(&hasher);
     hasher.finish()
@@ -168,7 +168,7 @@ mod tests {
             c: Option<i32>,
         }
         impl Foo {
-            mixin<H: Hasher<H>> DefaultHashable<Foo, H>;
+            mixin<H: Hasher> DefaultHashable<H>;
         }
 
         struct Quux {
@@ -176,7 +176,7 @@ mod tests {
             p2: fn()
         }
         impl Quux {
-            mixin<H: Hasher<H>> DefaultHashable<Quux, H>;
+            mixin<H: Hasher> DefaultHashable<H>;
         }
 
         enum Bar {
@@ -186,7 +186,7 @@ mod tests {
         }
 
         impl Bar {
-            mixin<H: Hasher<H>> DefaultHashable<Bar, H>;
+            mixin<H: Hasher> DefaultHashable<H>;
         }
 
         assert_eq!(

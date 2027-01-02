@@ -51,8 +51,8 @@ use builtins::{Unsigned, Integer, FloatingPoint};
 ///         (self.next_u32() as u64) << 32 | (self.next_u32() as u64)
 ///     }
 ///
-///     mixin Rng<Lcg>;
-///     mixin RngExt<Lcg>;
+///     mixin Rng;
+///     mixin RngExt;
 /// }
 ///
 /// let rng = Lcg::with_seed(0x15b3249);
@@ -60,7 +60,7 @@ use builtins::{Unsigned, Integer, FloatingPoint};
 ///    println!("{}", rng.next(0..10));
 /// }
 /// ```
-protocol Rng<Self> {
+protocol Rng {
     /// Generate a 32-bit integer.
     fn next_u32(self: &mut Self) -> u32;
 
@@ -105,8 +105,8 @@ impl DistIterator<D, T, R> {
         Option::some(self.dist.sample(self.rng))
     }
 
-    mixin iter::Iterator<DistIterator<D, T, R>, T>;
-    mixin iter::IteratorExt<DistIterator<D, T, R>, T>;
+    mixin iter::Iterator<T>;
+    mixin iter::IteratorExt<T>;
 }
 
 /// Probability distributions
@@ -116,7 +116,7 @@ impl DistIterator<D, T, R> {
 ///
 /// Distributions should be cheap to clone and should not store any state. The state should be
 /// stored in the random number generator.
-protocol Distribution<Self, T, R: Rng<R>> {
+protocol Distribution<T, R: Rng> {
     /// Samples a distribution using a provided random number generator.
     fn sample(self: &Self, rng: &mut R) -> T;
 
@@ -175,11 +175,11 @@ impl UniformInteger<T: builtins::Integer, Range: builtins::RangeOf<T>> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &UniformInteger<T, Range>, rng: &mut R) -> T {
+    fn sample<R: Rng>(self: &UniformInteger<T, Range>, rng: &mut R) -> T {
         rng.next(self._range)
     }
 
-    mixin<R: Rng<R>> Distribution<UniformInteger<T, Range>, T, R>;
+    mixin<R: Rng> Distribution<T, R>;
 }
 
 /// Bernoulli distribution. Returns `true` with probability `p` and `false` with
@@ -216,12 +216,12 @@ impl Bernoulli {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &Bernoulli, rng: &mut R) -> bool {
+    fn sample<R: Rng>(self: &Bernoulli, rng: &mut R) -> bool {
         self._threshold == u64::max_value() ||
             (rng.next_u64() < self._threshold)
     }
 
-    mixin<R: Rng<R>> Distribution<Bernoulli, bool, R>;
+    mixin<R: Rng> Distribution<bool, R>;
 }
 
 /// Weighted discrete distribution.
@@ -265,7 +265,7 @@ impl WeightedIndex<T: builtins::Numeric> {
     ///
     /// Panics if the iterator is empty, if any of the weights are negative, or if the total weight is
     /// zero.
-    fn from_iter<I: iter::Iterator<I, T>>(iter: &mut I) -> WeightedIndex<T> {
+    fn from_iter<I: iter::Iterator<T>>(iter: &mut I) -> WeightedIndex<T> {
         let cumulative = iter.next().unwrap();
         if cumulative < (0 as T) {
             panic!("negative weight");
@@ -294,7 +294,7 @@ impl WeightedIndex<T: builtins::Numeric> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &WeightedIndex<T>, rng: &mut R) -> usize {
+    fn sample<R: Rng>(self: &WeightedIndex<T>, rng: &mut R) -> usize {
         use cmp::{Ordering, binary_search_by};
 
         let sample: T = when typing::is_integer::<T>() {
@@ -327,7 +327,7 @@ impl WeightedIndex<T: builtins::Numeric> {
         self._cumulative_weights.free();
     }
 
-    mixin<R: Rng<R>> Distribution<WeightedIndex<T>, usize, R>;
+    mixin<R: Rng> Distribution<usize, R>;
 }
 
 
@@ -354,7 +354,7 @@ impl StandardFloat<F: builtins::FloatingPoint> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &StandardFloat<F>, rng: &mut R) -> F {
+    fn sample<R: Rng>(self: &StandardFloat<F>, rng: &mut R) -> F {
         when typing::is_same::<F, f32>() {
             let scale = 1.0f32 / ((1u32 << 24) as f32);
             let x = rng.next_u32() >> 8;
@@ -366,7 +366,7 @@ impl StandardFloat<F: builtins::FloatingPoint> {
         }
     }
 
-    mixin<R: Rng<R>> Distribution<StandardFloat<F>, F, R>;
+    mixin<R: Rng> Distribution<F, R>;
 }
 
 /// Uniform floating point distribution over the `(0, 1]` interval.
@@ -389,7 +389,7 @@ impl OpenClosed01<F: builtins::FloatingPoint> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &OpenClosed01<F>, rng: &mut R) -> F {
+    fn sample<R: Rng>(self: &OpenClosed01<F>, rng: &mut R) -> F {
         when typing::is_same::<F, f32>() {
             let scale = 1.0f32 / ((1u32 << 24) as f32);
             let x = rng.next_u32() >> 8;
@@ -401,7 +401,7 @@ impl OpenClosed01<F: builtins::FloatingPoint> {
         }
     }
 
-    mixin<R: Rng<R>> Distribution<OpenClosed01<F>, F, R>;
+    mixin<R: Rng> Distribution<F, R>;
 }
 
 
@@ -425,7 +425,7 @@ impl Open01<F: builtins::FloatingPoint> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &Open01<F>, rng: &mut R) -> F {
+    fn sample<R: Rng>(self: &Open01<F>, rng: &mut R) -> F {
         when typing::is_same::<F, f32>() {
             let float_size = mem::size_of::<f32>() as u32 * 8;
             let value: u32 = rng.next(range::RangeFull::new::<u32>());
@@ -441,7 +441,7 @@ impl Open01<F: builtins::FloatingPoint> {
         }
     }
 
-    mixin<R: Rng<R>> Distribution<Open01<F>, F, R>;
+    mixin<R: Rng> Distribution<F, R>;
 }
 
 /// Normal (Gaussian) distribution over the real numbers.
@@ -480,7 +480,7 @@ impl Normal<F: builtins::FloatingPoint> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &Normal<F>, rng: &mut R) -> F {
+    fn sample<R: Rng>(self: &Normal<F>, rng: &mut R) -> F {
         let zscore: F = ziggurat::ziggurat(
             rng,
             true, // this is symmetric
@@ -492,7 +492,7 @@ impl Normal<F: builtins::FloatingPoint> {
         self._mean + self._std_dev * zscore
     }
 
-    mixin<R: Rng<R>> Distribution<Normal<F>, F, R>;
+    mixin<R: Rng> Distribution<F, R>;
 }
 
 /// Exponential distribution over the positive real numbers.
@@ -519,7 +519,7 @@ impl Exponential<F: builtins::FloatingPoint> {
     }
 
     /// @ Distribution::sample
-    fn sample<R: Rng<R>>(self: &Exponential<F>, rng: &mut R) -> F {
+    fn sample<R: Rng>(self: &Exponential<F>, rng: &mut R) -> F {
         let ret: F = ziggurat::ziggurat(
             rng,
             false,
@@ -532,7 +532,7 @@ impl Exponential<F: builtins::FloatingPoint> {
         ret * self._lambda_inv
     }
 
-    mixin<R: Rng<R>> Distribution<Exponential<F>, F, R>;
+    mixin<R: Rng> Distribution<F, R>;
 }
 
 /// PCG-32 random number generator
@@ -607,8 +607,8 @@ impl Pcg32 {
         self.state = self.state * MUTLIPLIER + self.increment;
     }
 
-    mixin Rng<Pcg32>;
-    mixin RngExt<Pcg32>;
+    mixin Rng;
+    mixin RngExt;
 }
 
 /// Default general purpose random number generator.
@@ -667,8 +667,8 @@ impl OsRng {
         libc::getentropy(&dest[0] as &mut void, dest.len());
     }
 
-    mixin Rng<OsRng>;
-    mixin RngExt<OsRng>;
+    mixin Rng;
+    mixin RngExt;
 }
 
 
@@ -694,7 +694,7 @@ fn thread_rng() -> &mut DefaultRng {
 /// Extension mixin for the [Rng] protocol
 ///
 /// Contains useful methods for random number generation.
-protocol RngExt<Self: Rng<Self>> {
+protocol RngExt: Rng {
     /// Generate a random number in a given [integer range](std::range).
     ///
     /// All range types are supported.
@@ -798,7 +798,7 @@ mod internal {
     }
 
     /// Generate a random integer between 0 (inclusive) and `upper_bound` (exclusive)
-    fn gen_uniform<R: Rng<R>, T: Unsigned>(rng: &mut R, upper_bound: T) -> T {
+    fn gen_uniform<R: Rng, T: Unsigned>(rng: &mut R, upper_bound: T) -> T {
         debug_assert!(upper_bound > 0);
 
         loop {
@@ -811,7 +811,7 @@ mod internal {
     }
 
     #[track_caller]
-    fn gen_integer<R: Rng<R>, T: Integer, U: builtins::RangeOf<T>>(rng: &mut R, range: U) -> T {
+    fn gen_integer<R: Rng, T: Integer, U: builtins::RangeOf<T>>(rng: &mut R, range: U) -> T {
         use builtins::unsigned_of;
         use range::{Range, RangeInclusive, RangeTo, RangeToInclusive, RangeFrom, RangeFull};
 
@@ -853,7 +853,7 @@ mod internal {
     ///
     /// Each possible value that the integer can take is equally likely
     #[inline]
-    fn gen_unsigned<R: Rng<R>, T: Unsigned>(rng: &mut R) -> T {
+    fn gen_unsigned<R: Rng, T: Unsigned>(rng: &mut R) -> T {
         when mem::size_of::<T>() == 16 {
             (((rng.next_u64() as u128)  << 64) | (rng.next_u64() as u128)) as T
         } else when mem::size_of::<T>() == 8 {
@@ -869,7 +869,7 @@ mod internal {
     }
 
     #[inline]
-    fn normal_zero_case<R: Rng<R>>(rng: &mut R, u: f64) -> f64 {
+    fn normal_zero_case<R: Rng>(rng: &mut R, u: f64) -> f64 {
         // compute a random number in the tail by hand
 
         // strange initial conditions, because the loop is not
@@ -901,7 +901,7 @@ mod internal {
     }
 
     #[inline]
-    fn exponential_zero_case<R: Rng<R>>(rng: &mut R, _u: f64) -> f64 {
+    fn exponential_zero_case<R: Rng>(rng: &mut R, _u: f64) -> f64 {
         let std = StandardFloat::new::<f64>();
         ziggurat::ZIG_EXP_R - std.sample(rng).log()
     }
@@ -1103,8 +1103,8 @@ mod tests {
             self.val_u64
         }
 
-        mixin Rng<CannedRng>;
-        mixin RngExt<CannedRng>;
+        mixin Rng;
+        mixin RngExt;
     }
 
     #[test]

@@ -172,7 +172,9 @@ struct PendingMixin {
     node: Node,
     impl_scope_idx: u32,     // the impl block's scope
     type_scope_idx: u32,     // the scope for resolving the protocol type ref
-    impl_generic_param_ids: &[Id],  // generic param IDs from the enclosing impl
+    impl_decl: Option<Node>,
+    params: &[Id],                  // those of the impl block, then those of the mixin
+    self_ty: &Ty,                   // the type of the impl block
 }
 
 struct PendingImpl {
@@ -494,6 +496,17 @@ impl ParseContext {
         if first.is_some() && self.scopes.is_unresolved_alias(first.unwrap()) {
             self.scopes.report_unresolved_alias(first.unwrap(), self.diag);
             return;
+        }
+        for i in 1usize..=segments.len() {
+            let item = self.scopes.resolve_path(scope_idx, segments[..i]);
+            if item.is_some() && self.scopes.is_self_item(item.unwrap()) {
+                self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, "`Self` can only be used in protocols"));
+                let ty = self.scopes.enclosing_impl_type(scope_idx);
+                if ty.is_some() {
+                    self.diag.hint(std::fmt::format!("specify the type: `{}`", ty.unwrap()).unwrap().as_slice());
+                }
+                return;
+            }
         }
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);
         // (In a nested function, it may be a variable of the function around

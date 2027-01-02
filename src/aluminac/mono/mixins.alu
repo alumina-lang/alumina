@@ -1,0 +1,245 @@
+//! Uses by path of functions that belong to protocols.
+
+use mono::*;
+use mono::lower::Mono;
+use mono::bounds::*;
+use mono::calls::*;
+use mono::types::*;
+use mono::infer::Inference;
+use ast::*;
+use ir::*;
+use std::collections::HashMap;
+use std::fmt::format;
+
+/// What a path to a function of a protocol says about the protocol's parameters.
+struct Target {
+    /// The type arguments of the `mixin` that the function is from, in terms of `params`.
+    /// None if the path is that of the protocol (`P::f`), or the function's name in the protocol.
+    mixin_args: Option<&[&Ty]>,
+    /// The generic parameters of the `impl` block and of the `mixin`.
+    params: &[GenericParam],
+    /// The type that the path starts with, if its type arguments are known (`T::f`).
+    ty: Option<&IrTy>,
+    /// The type that is meant if the use does not say which (`Ints::f`, with
+    /// `type Ints = Vector<i32>;`).
+    alias: Option<&IrTy>,
+}
+
+/// The target of a path to `def`, which is in the `impl` scope `scope_idx` if that is not 0. None
+/// if `def` is not a function of a protocol.
+fn target(m: &mut Mono, def: &FnDef, scope_idx: u32, ty: Option<&IrTy>, alias: Option<&IrTy>) -> Option<Target> {
+    if !m.ctx.proto_method_proto_gp_ids.contains(&def.id._value) {
+        return Option::none();
+    }
+    let mixin_args = if scope_idx == 0 { Option::none() } else { m.ctx.scopes.get_mixin_type_args(scope_idx, def.id._value) };
+    let params: &[GenericParam] = if mixin_args.is_some() {
+        m.ctx.scopes.get_mixin_params(scope_idx, def.id._value).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    Option::some(Target { mixin_args: mixin_args, params: params, ty: ty, alias: alias })
+}
+
+/// Instantiate `def`, a function of a protocol, for `expr`, which calls it or uses it as a value.
+/// Returns its index, or the error that was reported.
+///
+/// In `impl W<T> { mixin P; }`, a function `fn f<U>()` of `P` is used as if it were a function
+/// `fn f<T, U>()` of the `impl` block, with `W<T>` as its `Self`.
+fn instantiate(m: &mut Mono, expr: &Expr, def: &FnDef, target: Target) -> Result<usize, &IrExpr> {
+    let proto_ids = m.ctx.proto_method_proto_gp_ids.get(&def.id._value).unwrap();
+    let mixin_args = target.mixin_args.unwrap_or(&[]);
+    let has_type_args = expr.tag == ExprTag::Call || expr.tag == ExprTag::TurbofishValue;
+    let explicit: &[&IrTy] = if has_type_args { m.resolve_types(expr.type_args()) } else { &[] };
+    let own = def.generic_params;
+    // `T::f::<U>`: those of the type are known.
+    let is_own_only = explicit.len() <= own.len();
+    if target.alias.is_some() && !explicit.is_empty() && is_own_only && !target.params.is_empty() {
+        target.ty = target.alias;
+        target.alias = Option::none();
+    }
+
+    // (The call's arguments are still the caller's.)
+    let caller = m.enter_type(target.ty.unwrap_or(m.ctx.void_ty));
+    defer m.leave_type(caller);
+
+    // The parameters of the `impl` block.
+    let of_impl = Inference::new(m, target.params);
+    if target.ty.is_some() && !mixin_args.is_empty() {
+        of_impl.unify(m, mixin_args[0], target.ty.unwrap());
+        mono::infer::from_bounds(m, &of_impl, &[], &[]);
+    }
+
+    // The parameters of the protocol, then those of the function.
+    let count = proto_ids.len();
+    let params = m.ctx.arena.alloc_slice::<GenericParam>(count + own.len());
+    for (i, id) in proto_ids.iter().enumerate() {
+        params[i] = GenericParam::plain(Id { _value: id }, "");
+    }
+    params[count..].copy_from_slice(own);
+    let inf = Inference::new(m, params);
+
+    if !explicit.is_empty() {
+        if target.ty.is_some() && is_own_only {
+            explicit = m.check_generic_arity(0, own, explicit, expr.span);
+            for (i, ty) in explicit.iter().enumerate() {
+                inf.bind(count + i, ty);
+            }
+        } else {
+            let all: &[GenericParam] = own;
+            if !target.params.is_empty() {
+                let both = m.ctx.arena.alloc_slice::<GenericParam>(target.params.len() + own.len());
+                both[..target.params.len()].copy_from_slice(target.params);
+                both[target.params.len()..].copy_from_slice(own);
+                all = both;
+            }
+            explicit = m.check_generic_arity(0, all, explicit, expr.span);
+            for (i, ty) in explicit.iter().enumerate() {
+                if i < target.params.len() {
+                    of_impl.bind(i, ty);
+                } else {
+                    inf.bind(count + i - target.params.len(), ty);
+                }
+            }
+        }
+    }
+
+    // What is known about the `impl` block's parameters tells more about those of the protocol,
+    // and the other way around.
+    loop {
+        for (i, arg) in mixin_args.iter().enumerate() {
+            if !inf.found[i] && is_known(&of_impl, arg) {
+                inf.bind(i, of_impl.resolve(m, arg));
+            }
+        }
+        if inf.found.iter().all(|f: bool| -> bool { f }) {
+            break;
+        }
+        let found = of_impl.found_count();
+        let outer = m.type_map;
+        m.type_map = outer.clone();
+        for (i, id) in proto_ids.iter().enumerate() {
+            if inf.found[i] {
+                m.type_map.insert(id, inf.types[i]);
+            } else if !mixin_args.is_empty() {
+                let _ = m.type_map.remove(&id);
+            }
+        }
+        infer_from_use(m, &inf, expr, def, caller);
+        m.type_map.free();
+        m.type_map = outer;
+        for (i, arg) in mixin_args.iter().enumerate() {
+            if inf.found[i] {
+                of_impl.unify(m, arg, inf.types[i]);
+            }
+        }
+        mono::infer::from_bounds(m, &of_impl, &[], &[]);
+        if of_impl.found_count() == found {
+            break;
+        }
+    }
+
+    // In the protocol, and for its own functions, `Self` is that of the caller.
+    if mixin_args.is_empty() {
+        for (i, id) in proto_ids.iter().enumerate() {
+            let current = m.type_map.get(&id);
+            if current.is_some() {
+                inf.bind(i, current.unwrap());
+            }
+        }
+    }
+
+    // (Those of the protocol follow from the `mixin`.)
+    let needed = if mixin_args.is_empty() { 0usize } else { count };
+    if !is_complete(&of_impl, 0) || !is_complete(&inf, needed) {
+        if target.alias.is_some() {
+            target.ty = target.alias;
+            target.alias = Option::none();
+            return instantiate(m, expr, def, target);
+        }
+        let is_complete_call = expr.tag != ExprTag::Call || def.is_variadic || expr.args().len() == def.params.len();
+        return Result::err(if is_complete_call {
+            m.type_hint_required_with(expr.span, hint(m, expr, def, target))
+        } else {
+            m.uninferred_call(def, expr, 0)
+        });
+    }
+
+    let impl_types = m.default_missing_type_args(target.params, of_impl.types, of_impl.found);
+    m.bind_type_params(target.params, impl_types);
+    if !m.check_generic_bounds(target.params, impl_types, expr.span) {
+        return Result::err(m.mk_error());
+    }
+    let types = if mixin_args.is_empty() { inf.types[..count] as &[&IrTy] } else { m.resolve_types(mixin_args) };
+    let _ = m.bind_proto_generics(def, types);
+    Result::ok(m.mono_function(def, m.default_missing_type_args(own, inf.types[count..], inf.found[count..])))
+}
+
+/// Infer type arguments of `def` from the call `expr`, or from the type that is expected of it as
+/// a value.
+fn infer_from_use(m: &mut Mono, inf: &mut Inference, expr: &Expr, def: &FnDef, caller: HashMap<usize, &IrTy>) {
+    if expr.tag == ExprTag::Call {
+        let tuple_args = def.attributes.iter().any(|a: Attribute| -> bool { a.tag == AttrTag::TupleArgs });
+        let outer = m.caller_type_map;
+        m.caller_type_map = Option::some(caller);
+        mono::infer::infer_call(m, inf, def.params, expr.args(), def.return_type, tuple_args, &[]);
+        m.caller_type_map = outer;
+        return;
+    }
+    let signature = m.callable_signature(m.expected_type);
+    if signature.is_some() && signature.unwrap().0.len() == def.params.len() {
+        let (params, ret) = signature.unwrap();
+        inf.unify(m, def.return_type, ret);
+        mono::infer::infer_from_types(m, inf, def.params, params, &[]);
+    }
+}
+
+/// How to specify the type arguments that do not follow from the use `expr` of `def`, if the type
+/// of its result does not say.
+fn hint(m: &mut Mono, expr: &Expr, def: &FnDef, target: Target) -> Option<&[u8]> {
+    let self_id = Id { _value: m.ctx.proto_method_proto_gp_ids.get(&def.id._value).unwrap()[0] };
+    if def.return_type.mentions(self_id) {
+        return Option::none();
+    }
+    if target.mixin_args.is_none() {
+        return Option::some(format!("use the function of a type that implements the protocol, e.g. `i32::{}`", def.name).unwrap().as_slice());
+    }
+    let is_needed = |p: GenericParam| -> bool { p.default_ty.is_none() };
+    let needed = target.params.iter().filter(is_needed).count() + def.generic_params.iter().filter(is_needed).count();
+    let has_path = expr.tag == ExprTag::Call || expr.tag == ExprTag::TurbofishValue;
+    let path = hints::code_at(m, if has_path { expr.lhs().span } else { expr.span }, def.name);
+    let args = std::string::join(", ", &std::iter::repeat("i32" as &[u8]).take(needed));
+    Option::some(format!("specify the type arguments, e.g. `{}::<{}>`", path, args).unwrap().as_slice())
+}
+
+/// Whether the parameters that `ty` mentions are all known.
+fn is_known(inf: &Inference, ty: &Ty) -> bool {
+    for (i, param) in inf.params.iter().enumerate() {
+        if !inf.found[i] && ty.mentions(param.id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the parameters without a default, from `first` on, are known.
+fn is_complete(inf: &Inference, first: usize) -> bool {
+    (first..inf.params.len()).all(|=inf, i: usize| -> bool { inf.found[i] || inf.params[i].default_ty.is_some() })
+}
+
+/// Lower `expr`, a call of `def` or `def` as a value.
+fn lower(m: &mut Mono, expr: &Expr, def: &FnDef, target: Target) -> &IrExpr {
+    let instance = instantiate(m, expr, def, target);
+    if instance.is_err() {
+        return instance.unwrap_err();
+    }
+    let function = m.ctx.ir_functions[instance.unwrap()]; // (A copy, as lowering adds functions.)
+    let fn_ref = IrFnRef { id: function.id, mangled_name: function.mangled_name };
+    if expr.tag != ExprTag::Call {
+        return m.alloc(IrExpr::of_fn(m.ctx.make_fn_ty(fn_ref), fn_ref));
+    }
+    let args = m.ctx.arena.alloc_slice::<&IrExpr>(expr.args().len());
+    for (i, arg) in expr.args().iter().enumerate() {
+        args[i] = if i < function.params.len() { m.lower_argument(expr, def, arg, function.params[i].ty) } else { m.lower_expr(arg) };
+    }
+    m.mk_call(fn_ref, args, function.return_type)
+}
