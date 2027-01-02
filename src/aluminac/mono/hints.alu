@@ -51,6 +51,9 @@ fn in_try(m: &Mono, span: Span) -> bool {
 
 /// For `?` in a function that does not return what it needs.
 fn try_return_type(m: &mut Mono) -> &[u8] {
+    if mono::impls::is_unknown(m) {
+        return "the type that the function returns does not follow from its body; write the type instead of `impl`";
+    }
     if is_std_type(m.return_type, "Result") {
         return "the function returns a `Result`, but the operand is an `Option`; convert it with `.ok_or(...)?` and remove `use std::option::try;`";
     }
@@ -632,6 +635,9 @@ fn type_arguments(m: &mut Mono, span: Span) -> &[u8] {
 
 /// For the value of a function which has no return type.
 fn no_return_type(m: &mut Mono, ty: &IrTy) -> Option<&[u8]> {
+    if m.ctx.pending_impls.iter_ref().any(|=m, p: &mono::impls::PendingImpl| -> bool { p.idx + 1 == m.current_fn_idx }) {
+        return Option::none();
+    }
     // (The types of functions have no names.)
     if ty.tag == IrTyTag::Fn || ty.tag == IrTyTag::Closure {
         return Option::none();

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Language
+
+- Functions can return [`impl` types](./docs/lang_guide.md#impl-return-types), e.g. `fn adder(n: i32) -> impl Fn(i32) -> i32`. The type is inferred from the body, and the protocols are checked. This allows functions to return closures.
+- `for` loops accept `dyn` pointers to iterators, e.g. `&mut dyn Iterator<Self, i32>`.
+
 ### Compiler
 
 - `std::mem::read_volatile` and `write_volatile` are compiled to volatile loads and stores. Previously, `aluminac` compiled them to ordinary ones, which could be removed, merged, or evaluated at compile time.

@@ -1,0 +1,66 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// `impl Proto` as a return type: closures, methods, generics, recursion, and naming the type.
+use std::iter::{Iterator, Iterable};
+use std::cmp::{Equatable, Comparable};
+use std::collections::Vector;
+use std::builtins::return_type_of;
+
+struct Gen<F: Fn(i32) -> Option<T>, T> { f: F, i: i32 }
+impl Gen<F: Fn(i32) -> Option<T>, T> {
+    fn next(self: &mut Gen<F, T>) -> Option<T> { self.i += 1; (self.f)(self.i - 1) }
+    mixin Iterator<Gen<F, T>, T>;
+}
+fn gen<F: Fn(i32) -> Option<T>, T>(f: F) -> Gen<F, T> { Gen { f: f, i: 0 } }
+
+fn evens(n: i32) -> impl Iterator<Self, i32> {
+    gen(|=n, i: i32| -> Option<i32> { if 2 * i < n { Option::some(2 * i) } else { Option::none() } })
+}
+fn adder(n: i32) -> impl Fn(i32) -> i32 { |=n, x: i32| -> i32 { x + n } }
+fn compose<F: Fn(i32) -> i32, G: Fn(i32) -> i32>(f: F, g: G) -> impl Fn(i32) -> i32 { |=f, =g, x: i32| -> i32 { g(f(x)) } }
+fn first_or<T>(v: &[T], other: T) -> impl (Comparable<Self> + Equatable<Self>) { if v.len() > 0 { return v[0]; } other }
+fn sum_to(n: i32) -> impl Equatable<Self> { if n == 0 { return 0; } n + sum_to(n - 1) }
+#[track_caller] fn tracked(n: i32) -> impl Fn() -> i32 { |=n| -> i32 { n } }
+
+struct Pair<T> { a: T, b: T }
+impl Pair<T> {
+    fn iter(self: &Pair<T>) -> impl Iterator<Self, T> {
+        let (a, b) = (self.a, self.b);
+        gen(|=a, =b, i: i32| -> Option<T> { if i == 0 { Option::some(a) } else if i == 1 { Option::some(b) } else { Option::none() } })
+    }
+}
+fn sum<S: Iterable<S, I, i32>, I: Iterator<I, i32>>(s: &S) -> i32 { let r = 0; for x in s.iter() { r += x; } r }
+fn total<I: Iterator<I, i32>>(it: &mut I) -> i32 { let r = 0; for x in it { r += x; } r }
+struct Holder { it: return_type_of<evens> }
+
+// In a protocol, the first `Self` of the `impl` type is the returned type.
+protocol Bag<Self, T> {
+    fn first(self: &Self) -> T;
+    fn items(self: &Self) -> impl Iterator<Self, T> { std::iter::once(self.first()) }
+}
+struct One { a: i32 }
+impl One { fn first(self: &One) -> i32 { self.a } mixin Bag<One, i32>; }
+struct Two { a: i32 }
+impl Two {
+    fn first(self: &Two) -> i32 { self.a }
+    fn items(self: &Two) -> impl Iterator<Self, i32> { self.a..self.a + 2 }
+    mixin Bag<Two, i32>;
+}
+fn sum_items<B: Bag<B, i32>>(bag: B) -> i32 { let r = 0; for x in bag.items() { r += x; } r }
+
+fn main() {
+    assert_eq!(sum_items(One { a: 3 }), 3);
+    assert_eq!(sum_items(Two { a: 3 }), 7);
+    assert_eq!(total(&evens(7)), 12);
+    assert_eq!(adder(3)(4), 7);
+    assert_eq!(compose(adder(1), adder(10))(5), 16);
+    assert_eq!(first_or(&[7, 8], 9), 7);
+    assert_eq!(sum_to(4), 10);
+    assert_eq!(tracked(4)(), 4);
+    assert_eq!(sum(&Pair { a: 5, b: 6 }), 11);
+    let h = Holder { it: evens(9) };
+    assert_eq!(total(&h.it), 20);
+    let d: &mut dyn Iterator<Self, i32> = &evens(5);
+    let r = 0;
+    for x in d { r += x; }
+    assert_eq!(r, 6);
+}

@@ -227,6 +227,7 @@ enum TyTag {
     TupleIndexOf = 15i32, // T.N in type position — Nth element of tuple type T
     EtCetera = 16i32,   // T... in a tuple or parameter list — the elements of tuple T
     Defered = 17i32,    // T::name in type position — the type of T's associated function `name`
+    Impl = 18i32,       // impl Proto, a return type — the type of the value that the body returns
 }
 
 struct _TyPointerData { inner: &Ty, is_const: bool }
@@ -261,7 +262,7 @@ impl Ty {
             return true;
         }
         switch self.tag {
-            TyTag::Pointer, TyTag::Slice, TyTag::Array, TyTag::EtCetera, TyTag::DerefOf, TyTag::Dyn,
+            TyTag::Pointer, TyTag::Slice, TyTag::Array, TyTag::EtCetera, TyTag::DerefOf, TyTag::Dyn, TyTag::Impl,
             TyTag::Defered => self.inner().any_part(pred),
             TyTag::Tuple => self.elems().iter().any(|=pred, t: &Ty| -> bool { t.any_part(pred) }),
             TyTag::FnPointer => self.ret_ty().any_part(pred)
@@ -293,7 +294,7 @@ impl Ty {
     fn id(self: &Ty) -> Id { self._data.id }
     fn inner(self: &Ty) -> &Ty {
         if self.tag == TyTag::Pointer || self.tag == TyTag::Slice || self.tag == TyTag::DerefOf
-            || self.tag == TyTag::Dyn || self.tag == TyTag::EtCetera { self._data.pointer.inner }
+            || self.tag == TyTag::Dyn || self.tag == TyTag::Impl || self.tag == TyTag::EtCetera { self._data.pointer.inner }
         else if self.tag == TyTag::Array || self.tag == TyTag::TupleIndexOf { self._data.array.inner }
         else if self.tag == TyTag::Generic { self._data.generic.inner }
         else if self.tag == TyTag::Defered { self._data.defered.inner }
@@ -390,6 +391,9 @@ impl Ty {
         // `&dyn Foo` — fat pointer with vtable. Resolves to the lang(dyn)
         // struct; inner is the protocol type.
         Ty { tag: TyTag::Dyn, _data: _TyData { pointer: _TyPointerData { inner: inner, is_const: is_const } } }
+    }
+    fn impl_ty(inner: &Ty) -> Ty {
+        Ty { tag: TyTag::Impl, _data: _TyData { pointer: _TyPointerData { inner: inner, is_const: true } } }
     }
     fn unresolved() -> Ty {
         Ty { tag: TyTag::Unresolved, _data: _TyData { builtin: BuiltinType::Void } }

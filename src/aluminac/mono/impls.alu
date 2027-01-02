@@ -1,0 +1,243 @@
+//! Functions that return an `impl P<Self, ...>` type, which is the type of the value that the body
+//! returns. Calls have that type, as if it was written in the signature.
+//!
+//! The body of a function is lowered right after its signature, so all calls know the type, except
+//! for those that are lowered with the body: recursive ones (see `known`).
+//!
+//! The protocols are checked after the body. They also are a hint for the value that is returned
+//! (see `hinted_value`), and a call infers type arguments from them, if its context expects a
+//! specific type (see `infer_from_result`).
+
+use mono::*;
+use mono::lower::Mono;
+use mono::bounds::{report_unsatisfied_bound, satisfies_bound};
+use mono::coercions::{lower_expr_adapted, lower_expr_coerced};
+use mono::infer::{Inference, has_default_type, has_no_type};
+use mono::types::{resolve_type, resolve_type_list};
+use ast::*;
+use ir::*;
+use std::option::Option;
+
+/// A function whose body is being lowered to find its return type.
+struct PendingImpl {
+    /// Its index in `ir_functions`.
+    idx: usize,
+    def: &FnDef,
+    /// Whether the body is being lowered tentatively, for the type of a later `return`.
+    is_probing: bool,
+    /// The type that was found by that.
+    found: Option<&IrTy>,
+}
+
+/// Whether the function that is being lowered has an `impl` type that is not known yet.
+fn is_unknown(m: &Mono) -> bool {
+    m.return_type as &void == m.ctx.unknown_ty as &void
+}
+
+fn current(m: &Mono) -> &mut PendingImpl {
+    &m.ctx.pending_impls[m.ctx.pending_impls.len() - 1]
+}
+
+/// Uses the type `ty` of a value that the body returns as the return type, if that is not known yet.
+fn infer(m: &mut Mono, ty: &IrTy) {
+    if !is_unknown(m) || m.tentative || ty.is_never() {
+        return;
+    }
+    m.return_type = ty;
+    let idx = current(m).idx;
+    m.ctx.ir_functions[idx].return_type = ty;
+    // A function with `#[track_caller]` also has a wrapper, for calls through a pointer.
+    if idx > 0 && m.ctx.ir_functions[idx - 1].tracked == idx + 1 {
+        m.ctx.ir_functions[idx - 1].return_type = ty;
+    }
+}
+
+/// Lowers the value of a `return`, in a function whose return type is not known yet.
+fn lower_returned(m: &mut Mono, value: &Expr) -> &IrExpr {
+    let is_weak = has_default_type(value) || has_no_type(value);
+    if m.tentative {
+        let was_incomplete = m.inference_incomplete;
+        m.inference_incomplete = false;
+        let result = hinted_value(m, value);
+        is_weak = is_weak || m.inference_incomplete;
+        m.inference_incomplete = m.inference_incomplete || was_incomplete;
+        let pending = current(m);
+        if pending.is_probing && pending.found.is_none() && !is_weak && !result.ty.is_never() {
+            pending.found = Option::some(result.ty);
+        }
+        return result;
+    }
+    if !is_weak && value.tag == ExprTag::Call {
+        m.lower_expr_tentative(value);
+        is_weak = m.tentative_incomplete;
+    }
+    if is_weak {
+        // `return Option::none();` does not have a type of its own. A later `return` can have one.
+        let ty = type_of_other_values(m);
+        if ty.is_some() {
+            infer(m, ty.unwrap());
+            return m.lower_expr_coerced(value, m.return_type);
+        }
+    }
+    let result = hinted_value(m, value);
+    infer(m, result.ty);
+    result
+}
+
+/// The type of the first value with a type of its own that the body returns.
+fn type_of_other_values(m: &mut Mono) -> Option<&IrTy> {
+    let saved_locals = m.local_defs.len();
+    current(m).is_probing = true;
+    let value = m.lower_expr_tentative(current(m).def.body.unwrap()).ty;
+    let pending = current(m);
+    pending.is_probing = false;
+    m.local_defs.truncate(saved_locals);
+    // The type of an incomplete value is `()`.
+    pending.found.or_else(|=value| -> Option<&IrTy> {
+        if value.is_never() || value.is_void() { Option::none() } else { Option::some(value) }
+    })
+}
+
+/// Lowers a value that the function returns. If the return type is not known yet, the protocols are a
+/// hint: `impl Fn(i32) -> i32` for a generic function, and `impl RangeOf<usize>` for `0..10`.
+fn hinted_value(m: &mut Mono, value: &Expr) -> &IrExpr {
+    if !is_unknown(m) {
+        return m.lower_expr_adapted(value, m.return_type);
+    }
+    if value.tag == ExprTag::Block {
+        // `lower_block` calls this function for the value of the block, after the statements in it.
+        return m.lower_expr_hinted(value, m.ctx.unknown_ty);
+    }
+    for protocol in protocols_of(m, current(m).def.return_type) {
+        if protocol.tag == TyTag::FnPointer {
+            let params = m.resolve_type_list(protocol.elems());
+            return m.lower_expr_hinted(value, m.ctx.make_fn_ptr_ty(params, m.resolve_type(protocol.ret_ty())));
+        }
+        if value.tag == ExprTag::Range && protocol.tag == TyTag::Generic && protocol.elems().len() == 1 {
+            let resolved = m.resolve_type(protocol);
+            if resolved.tag == IrTyTag::Protocol && m.ctx.is_lang_item(resolved.proto_id(), "proto_range_of") {
+                m.range_bound_hint = Option::some(m.resolve_type(protocol.elems()[0]));
+            }
+        }
+    }
+    m.lower_expr(value)
+}
+
+/// The return type `ty` of the function with the index `idx`, reported if it cannot be used here.
+///
+/// The body of a function can use the type after the first value that it returns. Functions that it
+/// calls cannot: for two functions that call each other, it would depend on which one the program
+/// calls first.
+fn known(m: &mut Mono, ty: &IrTy, idx: usize) -> &IrTy {
+    if m.ctx.pending_impls.is_empty() {
+        return ty;
+    }
+    // The index of the body, which differs for the wrapper of a function with `#[track_caller]`.
+    let tracked = m.ctx.ir_functions[idx].tracked;
+    let body_idx = if tracked != 0 { tracked - 1 } else { idx };
+    let is_pending = m.ctx.pending_impls.iter_ref().any(|=body_idx, p: &PendingImpl| -> bool { p.idx == body_idx });
+    let is_own = m.current_fn_idx == body_idx + 1;
+    if !is_pending || is_own && ty as &void != m.ctx.unknown_ty as &void {
+        return ty;
+    }
+    m.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(m.type_span,
+        std::fmt::format!("the return type of `{}` is not known here", m.ctx.ir_functions[idx].name).unwrap().as_slice()),
+        Option::some(if is_own {
+            "the function calls itself before it returns a value; return a value first, or write the type instead of `impl`"
+        } else {
+            "the functions call each other; write the return type of one of them instead of `impl`"
+        }));
+    m.ctx.never_ty
+}
+
+/// The return type of an instance of `def`.
+fn return_type_of(m: &mut Mono, def: &FnDef, type_args: &[&IrTy]) -> &IrTy {
+    if def.return_type.tag != TyTag::Impl {
+        return m.resolve_type(def.return_type);
+    }
+    let idx = m.mono_function(def, type_args);
+    known(m, m.ctx.ir_functions[idx].return_type, idx)
+}
+
+/// Checks that the type of the value that the body of `def` returns has the protocols.
+fn check(m: &mut Mono, def: &FnDef) {
+    if is_unknown(m) {
+        // The function does not return.
+        let pending = current(m);
+        m.return_type = m.ctx.never_ty;
+        m.ctx.ir_functions[pending.idx].return_type = m.ctx.never_ty;
+        return;
+    }
+    let errors = m.ctx.diag.errors.len();
+    let unsatisfied = unsatisfied_protocol(m, def.return_type, m.return_type);
+    if unsatisfied.is_some() && m.ctx.diag.errors.len() == errors {
+        m.report_unsatisfied_bound(m.return_type, unsatisfied.unwrap(), false, def.span);
+    }
+}
+
+/// The first protocol of the `impl` type `result` that `ty` does not have. Its `Self` is bound to `ty`.
+fn unsatisfied_protocol(m: &mut Mono, result: &Ty, ty: &IrTy) -> Option<&Ty> {
+    let param = as_parameter(m, result);
+    m.type_map.insert(param.id._value, ty);
+    param.bounds.iter().find(|&m, =ty, protocol: &Ty| -> bool { !m.satisfies_bound(ty, protocol) })
+}
+
+/// Infers type arguments of a call from the type `ty` that its context expects: with the result
+/// `impl Iterator<Self, T>` and the type `Range<i32>`, T is `i32`.
+fn infer_from_result(m: &mut Mono, inf: &mut Inference, result: &Ty, ty: &IrTy) {
+    // As if `fn f<T>() -> impl P<Self, T>` was `fn f<T, R: P<R, T>>() -> R`.
+    let count = inf.params.len();
+    let params = m.ctx.arena.alloc_slice::<GenericParam>(count + 1);
+    inf.params.copy_to_nonoverlapping(&params[0]);
+    params[count] = as_parameter(m, result);
+    let all = Inference::new(m, params);
+    for i in 0..count {
+        if inf.found[i] {
+            all.bind(i, inf.types[i]);
+        }
+    }
+    all.bind(count, ty);
+    mono::infer::from_bounds(m, &all, &[], &[]);
+    for i in 0..count {
+        if all.found[i] {
+            inf.bind(i, all.types[i]);
+        }
+    }
+}
+
+fn protocols_of(m: &mut Mono, ty: &Ty) -> &[&Ty] {
+    let inner = ty.inner();
+    if inner.tag == TyTag::Tuple { inner.elems() } else { m.ctx.arena.alloc_slice_copy::<&Ty>(&[inner]) }
+}
+
+/// The type `impl P<Self, ...>` as a type parameter, `T: P<T, ...>`.
+fn as_parameter(m: &mut Mono, ty: &Ty) -> GenericParam {
+    let id = m.ctx.id_gen.next_id();
+    let protocols = protocols_of(m, ty);
+    let bounds = m.ctx.arena.alloc_slice::<&Ty>(protocols.len());
+    for (i, protocol) in protocols.iter().enumerate() {
+        bounds[i] = replace_self(m, protocol, id);
+    }
+    let param = GenericParam::plain(id, "");
+    param.bounds = bounds;
+    param
+}
+
+/// `protocol` with the parameter `id` for the arguments that are `Self`.
+///
+/// In a protocol, `Self` is the type that has that protocol. The first argument is the returned type
+/// there, too: `fn items(self: &Self) -> impl Iterator<Self, T>` does not return `Self`.
+fn replace_self(m: &mut Mono, protocol: &Ty, id: Id) -> &Ty {
+    let dyn_self = m.ctx.get_lang_item("dyn_self");
+    if protocol.tag != TyTag::Generic || dyn_self.is_none() {
+        return protocol;
+    }
+    let args = m.ctx.arena.alloc_slice::<&Ty>(protocol.elems().len());
+    for (i, arg) in protocol.elems().iter().enumerate() {
+        let is_self = arg.tag == TyTag::Named && arg.id()._value == dyn_self.unwrap()
+            || i == 0 && arg.tag == TyTag::Placeholder
+                && m.ctx.proto_method_self_id.values().any(|=arg, id: usize| -> bool { id == arg.id()._value });
+        args[i] = if is_self { m.ctx.arena.alloc(Ty::placeholder(id)) as &Ty } else { arg };
+    }
+    m.ctx.arena.alloc(Ty::generic_ty(protocol.inner(), args))
+}

@@ -160,6 +160,8 @@ struct ConstEvaluator {
     ir_functions: &[IrFunction],
     /// Where in `ir_functions` a function is, by its mangled name.
     fn_indices: &HashMap<&[u8], usize>,
+    /// The index of the last function that was called and has no body, which all call frames share.
+    missing_body: &mut Option<usize>,
     // Global variable lookup (for const globals)
     ir_globals: &[IrGlobal],
     // Cached const-evaluated values for const globals
@@ -212,6 +214,7 @@ impl ConstEvaluator {
             id_gen: id_gen,
             ir_functions: ir_functions,
             fn_indices: fn_indices,
+            missing_body: arena.alloc(Option::none::<usize>()),
             ir_globals: ir_globals,
             const_values: const_values,
             return_slot: ConstValue::make_void(),
@@ -1412,7 +1415,10 @@ impl ConstEvaluator {
         let idx = self.fn_indices.get(&target_name);
         if idx.is_none() || idx.unwrap() >= self.ir_functions.len() { return Result::err(EvalError::Unsupported); }
         let f = &self.ir_functions[idx.unwrap()];
-        if f.body.is_none() { return Result::err(EvalError::Unsupported); }
+        if f.body.is_none() {
+            *self.missing_body = idx;
+            return Result::err(EvalError::Unsupported);
+        }
 
         // Evaluate arguments
         let arg_values = self.arena.alloc_slice::<ConstValue>(expr.items().len());
@@ -1448,6 +1454,7 @@ impl ConstEvaluator {
             id_gen: self.id_gen,
             ir_functions: self.ir_functions,
             fn_indices: self.fn_indices,
+            missing_body: self.missing_body,
             ir_globals: self.ir_globals,
             const_values: self.const_values,
             return_slot: ConstValue::make_void(),

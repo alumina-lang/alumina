@@ -1,0 +1,58 @@
+// ALUMINAC_FLAGS: --sysroot sysroot
+// Inference with `impl` return types: from a later `return`, from the protocols, and from the expected type.
+use std::builtins::{Any, Numeric, RangeOf, return_type_of};
+use std::iter::{Iterator, once};
+use std::range::Range;
+use std::typing::matches;
+
+struct Count<T> { value: T, left: i32 }
+impl Count<T> {
+    fn next(self: &mut Count<T>) -> Option<T> {
+        if self.left == 0 { return Option::none(); }
+        self.left -= 1;
+        Option::some(self.value)
+    }
+    mixin Iterator<Count<T>, T>;
+}
+
+fn any() -> impl Any { (1u8, "x") }
+fn nothing() -> impl Any {}
+fn never() -> impl Any { panic!("never") }
+// The first value has no type of its own.
+fn find(c: bool) -> impl Any { if c { return Option::none(); } Option::some(5u8) }
+fn number(c: i32, n: u64) -> impl Numeric { if c == 0 { return 0; } if c == 1 { return n; } 2 }
+fn pointer(c: bool, p: &i32) -> impl Any { if c { return null; } p }
+fn only_weak(c: bool) -> impl Numeric { if c { return 1; } 2 }
+fn with_closure(c: bool) -> impl Any { let f = |x: i32| -> i64 { return x as i64; }; if c { return Option::none(); } Option::some(f(1)) }
+fn in_loop() -> impl Any { for i in 0..10 { if i == 20 { return Option::none(); } if i == 3 { return Option::some(i as u16); } } Option::none() }
+// The protocol is a hint.
+fn say<T>(t: T) -> T { t }
+fn callback() -> impl Fn(u8) -> u8 { say }
+fn callback2(c: bool) -> impl Fn(u8) -> u8 { if c { return say; } say }
+fn indices() -> impl RangeOf<usize> { 0..10 }
+// Type arguments from the expected type.
+fn repeat<T>(left: i32) -> impl Iterator<Self, T> { Count { value: std::mem::zeroed::<T>(), left: left } }
+fn constant<T: Numeric>() -> impl Fn() -> T { || -> T { 7 as T } }
+fn call<F: Fn() -> u16>(f: F) -> u16 { f() }
+fn sum<I: Iterator<I, T>, T>(it: I) -> T { let r = 0 as T; for x in it { r += x; } r }
+
+fn main() {
+    assert!(matches::<return_type_of<any>, (u8, &[u8])>());
+    assert!(matches::<return_type_of<nothing>, ()>());
+    assert!(matches::<return_type_of<find>, Option<u8>>());
+    assert!(matches::<return_type_of<number>, u64>());
+    assert!(matches::<return_type_of<pointer>, &i32>());
+    assert!(matches::<return_type_of<only_weak>, i32>());
+    assert!(matches::<return_type_of<with_closure>, Option<i64>>());
+    assert!(matches::<return_type_of<in_loop>, Option<u16>>());
+    assert!(matches::<return_type_of<indices>, Range<usize>>());
+    assert_eq!(find(false).unwrap(), 5);
+    assert_eq!(number(0, 9) + number(1, 9) + number(2, 9), 11u64);
+    assert_eq!(in_loop().unwrap(), 3);
+    assert_eq!(callback()(3) + callback2(true)(4), 7);
+    let c: Count<i16> = repeat(3);
+    assert_eq!(c.next().unwrap(), 0i16);
+    let f: fn() -> u8 = constant();
+    assert_eq!(f(), 7u8);
+    assert_eq!(sum(repeat::<u8>(3)), 0u8);
+}

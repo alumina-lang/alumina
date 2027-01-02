@@ -174,6 +174,29 @@ struct LoopContext {
     has_break: bool,
 }
 
+/// The body of a function whose signature is lowered.
+struct FnBody {
+    def: &FnDef,
+    expr: Option<&Expr>,
+    params: &[IrParam],
+    /// The parameter of a function with `#[tuple_args]`.
+    tuple_param: Option<IrParam>,
+    /// Its index in `ir_functions`.
+    idx: usize,
+    /// The index of the function that has the body, which differs for `#[track_caller]`.
+    body_idx: usize,
+    is_coroutine: bool,
+    is_impl: bool,
+}
+
+/// A body that is lowered later (see `Mono::postpone_body`).
+struct PostponedBody {
+    fn_body: FnBody,
+    state: FnState,
+    type_map: HashMap<usize, &IrTy>,
+    mono_stack: Vector<MonoFrame>,
+}
+
 impl Mono {
     fn new(ctx: &mut MonoCtx) -> Mono {
         Mono {
@@ -585,6 +608,12 @@ impl Mono {
     }
 
     fn mk_call(self: &mut Mono, fn_ref: IrFnRef, args: &[&IrExpr], ret_ty: &IrTy) -> &IrExpr {
+        if !self.ctx.pending_impls.is_empty() {
+            let callee = self.ctx.fn_indices.get(&fn_ref.mangled_name);
+            if callee.is_some() {
+                ret_ty = mono::impls::known(self, ret_ty, callee.unwrap());
+            }
+        }
         let e = IrExpr::void_expr(ret_ty);
         e.tag = IrTag::Call;
         e._data.call.call_target = IrCallTarget { tag: CallKind::Direct, fn_ref: fn_ref, callee: null };
@@ -830,7 +859,8 @@ impl Mono {
         }
 
         // Resolve return type
-        self.return_type = self.resolve_type(def.return_type);
+        let is_impl = def.return_type.tag == TyTag::Impl && def.body.is_some();
+        self.return_type = if is_impl { self.ctx.unknown_ty } else { self.resolve_type(def.return_type) };
 
         // Determine mangled name. Precedence:
         // 1. #[link_name("foo")] always wins — overrides every other choice.
@@ -928,23 +958,59 @@ impl Mono {
         self.ctx.fn_cache.insert(cache_key.stored(self.ctx.arena), idx);
         self.ctx.signatures_in_progress.pop();
 
+        let fn_body = FnBody {
+            def: def,
+            expr: body_expr,
+            params: params,
+            tuple_param: tuple_param,
+            idx: idx,
+            body_idx: body_idx,
+            is_coroutine: is_coroutine,
+            is_impl: is_impl,
+        };
+        if body_expr.is_some() && !is_impl && !self.ctx.pending_impls.is_empty() {
+            self.postpone_body(fn_body, saved_fn_state, outer_type_map);
+        } else {
+            self.finish_fn(fn_body, saved_fn_state, outer_type_map);
+        }
+
+        self.current_fn_name = prev_fn_name;
+        self.ctx.pop_mono_frame();
+        if is_impl && self.ctx.pending_impls.is_empty() {
+            self.lower_postponed_bodies();
+        }
+        idx
+    }
+
+    /// Lowers the body of a function, after its signature, and returns to the state of the caller.
+    fn finish_fn(self: &mut Mono, fn_body: FnBody, saved_fn_state: FnState, outer_type_map: HashMap<usize, &IrTy>) {
+        let (def, params, idx, body_idx) = (fn_body.def, fn_body.params, fn_body.idx, fn_body.body_idx);
+        let (body_expr, tuple_param) = (fn_body.expr, fn_body.tuple_param);
+
         // Update the mono-context fingerprint so nested fns we encounter
         // while lowering the body key their cache against this mono.
         let prev_fn_idx = self.current_fn_idx;
         self.current_fn_idx = body_idx + 1;
 
         // Lower body (may recursively call mono_function)
+        if fn_body.is_impl {
+            self.ctx.pending_impls.push(mono::impls::PendingImpl { idx: body_idx, def: def, is_probing: false, found: Option::none() });
+        }
         self.fn_scope = true;
         if body_expr.is_some() {
             self.find_index_variables(body_expr.unwrap());
         }
-        let body: Option<&IrExpr> = if is_coroutine && body_expr.is_some() {
+        let body: Option<&IrExpr> = if fn_body.is_coroutine && body_expr.is_some() {
             Option::some(self.lower_coroutine(def, body_expr.unwrap(), params))
         } else {
             body_expr.map(|=self, v: &Expr| -> &IrExpr {
                 self.lower_fn_body(v)
             })
         };
+        if fn_body.is_impl {
+            mono::impls::check(self, def);
+            self.ctx.pending_impls.pop();
+        }
         if body.is_some() && tuple_param.is_some() {
             // { let tuple = (arg0, arg1, ...); body }
             let tuple = tuple_param.unwrap();
@@ -986,10 +1052,67 @@ impl Mono {
             self.caller_location = caller;
             self.ctx.ir_functions[idx].body = Option::some(call);
         }
+    }
 
-        self.current_fn_name = prev_fn_name;
-        self.ctx.pop_mono_frame();
-        idx
+    /// Keeps the body of a function for later, and returns to the state of the caller.
+    ///
+    /// While the body of a function with an `impl` return type is lowered, its return type is not
+    /// known. The bodies of other functions that it calls can call the function again, and nothing
+    /// depends on them, as their return types are written. They are lowered when all `impl` types
+    /// are known. Otherwise, whether two functions can call each other would depend on which one is
+    /// called first.
+    fn postpone_body(self: &mut Mono, fn_body: FnBody, saved_fn_state: FnState, outer_type_map: HashMap<usize, &IrTy>) {
+        let type_map = self.type_map;
+        self.type_map = outer_type_map;
+        let state = self.enter_fn(self.ctx.void_ty);
+        self.leave_fn(saved_fn_state);
+        self.ctx.postponed_bodies.push(PostponedBody {
+            fn_body: fn_body,
+            state: state,
+            type_map: type_map,
+            mono_stack: self.ctx.mono_stack.clone(),
+        });
+    }
+
+    /// Lowers the bodies that were postponed.
+    fn lower_postponed_bodies(self: &mut Mono) {
+        loop {
+            let postponed = self.ctx.postponed_bodies.pop();
+            if postponed.is_none() {
+                break;
+            }
+            self.lower_postponed(postponed.unwrap());
+        }
+    }
+
+    /// Lowers the body of the function with the index `idx`, if it was postponed. Returns whether it was.
+    fn lower_postponed_body(self: &mut Mono, idx: usize) -> bool {
+        let found = self.ctx.postponed_bodies.iter_ref().find_index(|=idx, p: &PostponedBody| -> bool {
+            p.fn_body.idx == idx || p.fn_body.body_idx == idx
+        });
+        if found.is_none() {
+            return false;
+        }
+        self.lower_postponed(self.ctx.postponed_bodies.remove(found.unwrap()));
+        true
+    }
+
+    fn lower_postponed(self: &mut Mono, postponed: PostponedBody) {
+        let (mono_stack, fn_name, span) = (self.ctx.mono_stack, self.current_fn_name, self.type_span);
+        self.ctx.mono_stack = postponed.mono_stack;
+        self.current_fn_name = postponed.fn_body.def.name;
+        self.type_span = postponed.fn_body.def.span;
+        let outer_type_map = self.type_map;
+        self.type_map = postponed.type_map;
+        let caller = self.enter_fn(self.ctx.void_ty);
+        self.leave_fn(postponed.state);
+
+        self.finish_fn(postponed.fn_body, caller, outer_type_map);
+
+        self.ctx.mono_stack.free();
+        self.ctx.mono_stack = mono_stack;
+        self.current_fn_name = fn_name;
+        self.type_span = span;
     }
 
     fn mk_void(self: &mut Mono) -> &IrExpr {
@@ -1313,7 +1436,8 @@ impl Mono {
     /// Lower the body of a function (or an anonymous one), whose value is the
     /// one it returns.
     fn lower_fn_body(self: &mut Mono, body: &Expr) -> &IrExpr {
-        let value = self.lower_expr_adapted(body, self.return_type);
+        let value = mono::impls::hinted_value(self, body);
+        mono::impls::infer(self, value.ty);
         let coerced = self.try_coerce(value, self.return_type);
         if coerced.is_some() {
             self.check_returned_pointer(body);
@@ -2238,7 +2362,11 @@ impl Mono {
         for i in 0usize..n {
             // The block's value (its last item) gets the block's hint.
             ir_stmts[i] = if i + 1 == n {
-                self.lower_expr_hinted(expr.args()[i], self.expected_type)
+                if self.expected_type == self.ctx.unknown_ty {
+                    mono::impls::hinted_value(self, expr.args()[i])
+                } else {
+                    self.lower_expr_hinted(expr.args()[i], self.expected_type)
+                }
             } else {
                 self.lower_expr(expr.args()[i])
             };

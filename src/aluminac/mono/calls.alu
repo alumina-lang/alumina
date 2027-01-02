@@ -492,6 +492,11 @@ fn rebuild_dyn(self: &mut Mono, val: &IrExpr, target: &IrTy) -> &IrExpr {
 /// (caller falls back to the historical Unreachable lowering).
 fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
                           dyn_struct_ty: &IrTy, method_name: &[u8]) -> Option<&IrExpr> {
+    self.lower_dyn_call_with(expr, expr.args(), ir_obj, dyn_struct_ty, method_name)
+}
+
+fn lower_dyn_call_with(self: &mut Mono, expr: &Expr, args: &[&Expr], ir_obj: &IrExpr,
+                       dyn_struct_ty: &IrTy, method_name: &[u8]) -> Option<&IrExpr> {
     let type_args = dyn_struct_ty.struct_ref().type_args;
     if type_args.len() < 1 {
         return Option::none();
@@ -533,8 +538,8 @@ fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
     self.trace_method(expr, proto_method);
     // (Its first parameter is the receiver.)
     let params = proto_method.params.len() - 1;
-    if expr.args().len() != params {
-        return Option::some(self.wrong_arg_count(expr.span, params, expr.args().len(), proto_method.span));
+    if args.len() != params {
+        return Option::some(self.wrong_arg_count(expr.span, params, args.len(), proto_method.span));
     }
 
     let self_ty = proto_method.params[0].ty;
@@ -542,7 +547,7 @@ fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
         let mutable = self.ctx.arena.alloc_slice_copy::<&IrTy>(type_args);
         mutable[1] = self.ctx.make_ptr_ty(type_args[1].inner(), false);
         let dyn_def = self.ctx.struct_defs.get(&dyn_struct_ty.struct_ref().id._value).unwrap();
-        self.emit_diag(diagnostics::CodeDiagnostic::type_mismatch(expr.lhs().lhs().span,
+        self.emit_diag(diagnostics::CodeDiagnostic::type_mismatch(if expr.tag == ExprTag::Call { expr.lhs().lhs().span } else { expr.span },
             self.ir_type_name(self.mono_struct(dyn_def, mutable)), self.ir_type_name(dyn_struct_ty)));
         return Option::some(self.mk_error());
     }
@@ -577,7 +582,7 @@ fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
     // Build the typed fn pointer signature for the call. proto_method
     // has self: &Self + extra params. Substitute Self → &void at the
     // type level by using void_ptr_ty for the first param.
-    let n_call_args = expr.args().len();
+    let n_call_args = args.len();
     let n_params: usize = 1usize + n_call_args;
     let typed_param_tys = self.ctx.arena.alloc_slice::<&IrTy>(n_params);
     typed_param_tys[0] = void_ptr_ty;
@@ -610,7 +615,7 @@ fn lower_dyn_method_call(self: &mut Mono, expr: &Expr, ir_obj: &IrExpr,
     call_args[0] = data_ptr;
     for ai in 0usize..n_call_args {
         let dst_idx: usize = 1usize + ai;
-        call_args[dst_idx] = self.lower_expr_coerced(expr.args()[ai], typed_param_tys[dst_idx]);
+        call_args[dst_idx] = self.lower_expr_coerced(args[ai], typed_param_tys[dst_idx]);
     }
 
     // Build IrTag::Call with an indirect call target (callee = typed_fn).

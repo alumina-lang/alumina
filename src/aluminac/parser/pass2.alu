@@ -738,8 +738,22 @@ impl Pass2 {
             return self.ctx.alloc_ty(Ty::void_ty());
         }
         let unwrapped = ret_node.unwrap();
-        let result = self.parse_type(unwrapped, scope_idx);
-        result
+        if NODE_KINDS[unwrapped.symbol() as usize] == NodeKind::ImplOf {
+            return self.parse_impl_type(node, unwrapped, scope_idx);
+        }
+        self.parse_type(unwrapped, scope_idx)
+    }
+
+    /// The return type `impl P`, or `impl (P + Q)`, of the function `function`.
+    fn parse_impl_type(self: &mut Pass2, function: Node, node: Node, scope_idx: u32) -> &Ty {
+        if child_by!(function, FieldKind::Coroutine).is_some() {
+            self.ctx.error(node, "coroutines cannot return `impl` types");
+        } else if child_by!(function, FieldKind::Body).is_none() {
+            self.ctx.error(node, "functions without a body cannot return `impl` types");
+        } else {
+            return self.ctx.alloc_ty(Ty::impl_ty(self.parse_protocols(node, scope_idx)));
+        }
+        self.ctx.alloc_ty(Ty::unresolved())
     }
 
     fn parse_type(self: &mut Pass2, node: Node, scope_idx: u32) -> &Ty {
@@ -776,6 +790,10 @@ impl Pass2 {
                 self.ctx.alloc_ty(Ty::unresolved())
             },
             NodeKind::DynOf => self.parse_dyn_type(node, scope_idx),
+            NodeKind::ImplOf => {
+                self.ctx.error(node, "`impl` types can only be the return type of a function");
+                self.ctx.alloc_ty(Ty::unresolved())
+            },
             NodeKind::SliceOf => {
                 let inner = child_by!(node, FieldKind::Inner);
                 let is_mut = !child_by!(node, FieldKind::Mut).is_none();
@@ -869,6 +887,11 @@ impl Pass2 {
         // each protocol — resolve_type's Dyn branch unpacks it
         // back into the dyn struct's Protos type-arg.
         let is_mut = !child_by!(node, FieldKind::Mut).is_none();
+        self.ctx.alloc_ty(Ty::dyn_ty(self.parse_protocols(node, scope_idx), !is_mut))
+    }
+
+    /// The protocols of a `dyn` or `impl` type: the only one, or a tuple of them.
+    fn parse_protocols(self: &mut Pass2, node: Node, scope_idx: u32) -> &Ty {
         let cursor = node.walk();
         defer cursor.free();
         let inner_tys: Vector<&Ty> = Vector::new();
@@ -879,13 +902,12 @@ impl Pass2 {
         if inner_tys.len() == 0usize {
             return self.ctx.alloc_ty(Ty::unresolved());
         }
-        let combined: &Ty = if inner_tys.len() == 1usize {
+        if inner_tys.len() == 1usize {
             inner_tys[0]
         } else {
             let elems = self.ctx.arena.alloc_slice_copy::<&Ty>(inner_tys.as_slice());
             self.ctx.alloc_ty(Ty::tuple_ty(elems))
-        };
-        self.ctx.alloc_ty(Ty::dyn_ty(combined, !is_mut))
+        }
     }
 
     fn parse_function_type(self: &mut Pass2, node: Node, scope_idx: u32) -> &Ty {
