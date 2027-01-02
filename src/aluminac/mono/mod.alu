@@ -4,6 +4,8 @@
 // This is the core of the compiler - where type inference, generic substitution,
 // and lowering all happen.
 
+#![allow(self_confusion)]
+
 use ast::*;
 use ir::*;
 use scope::*;
@@ -812,28 +814,9 @@ impl MonoCtx {
 
 
 impl MonoCtx {
-    /// The lint for `std::typing::Self` (the `Self` of a `dyn`'s protocol)
-    /// in a function's signature, which is more likely meant to be the type
-    /// being implemented.
-    fn check_self_confusion(self: &mut MonoCtx) {
-        let dyn_self = self.get_lang_item("dyn_self");
-        if dyn_self.is_none() {
-            return;
-        }
-        let is_dyn_self = |=dyn_self, ty: &Ty| -> bool {
-            let t = if ty.tag == TyTag::Pointer { ty.inner() } else { ty };
-            t.tag == TyTag::Named && t.id()._value == dyn_self.unwrap()
-        };
-        for item in self.items {
-            if item.tag != ItemTag::Function {
-                continue;
-            }
-            let def = item.fn_def();
-            if def.params.iter().any(|=is_dyn_self, p: FnParam| -> bool { is_dyn_self(p.ty) }) || is_dyn_self(def.return_type) {
-                self.diag.emit(diagnostics::CodeDiagnostic::lint(def.span, "self_confusion",
-                    "this is `std::typing::Self`, did you mean the enclosing type?"));
-            }
-        }
+    /// Whether `ty` is the placeholder for the `Self` type of a protocol.
+    fn is_self_placeholder(self: &MonoCtx, ty: &IrTy) -> bool {
+        ty.tag == IrTyTag::Struct && ty.struct_ref().id._value == self.scopes.self_placeholder._value
     }
 }
 
@@ -913,7 +896,6 @@ impl MonoCtx {
     /// Lower all that the program consists of: what is reachable from `main` (or the tests), and
     /// with `check_all` also what the program does not use, to find the errors in it.
     fn lower_program(self: &mut MonoCtx, test_mode: bool, check_all: bool) {
-        self.check_self_confusion();
         if check_all {
             self.find_method_parents();
         }

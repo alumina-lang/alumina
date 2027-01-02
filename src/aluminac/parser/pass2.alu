@@ -107,7 +107,7 @@ impl Pass2 {
             }
 
             // Parse the protocol type reference
-            let proto_ty = self.parse_type(proto_node.unwrap(), pending.type_scope_idx);
+            let proto_ty = self.with_self(self.parse_type(proto_node.unwrap(), pending.type_scope_idx), pending.self_ty);
 
             // Extract the protocol ID and type args from the type
             // It could be TyTag::Named (simple) or TyTag::Generic (with type args)
@@ -121,6 +121,15 @@ impl Pass2 {
                 proto_id_val = proto_ty.inner().id()._value;
                 has_proto_id = true;
                 mixin_ty_args = proto_ty.elems();  // e.g. [Counter, i32] from mixin IteratorExt<Counter, i32>
+            }
+
+            let params = self.ctx.scopes.protocols.get(&proto_id_val);
+            if params.is_some() {
+                let (required, count, given) = (params.unwrap().required, params.unwrap().count, mixin_ty_args.len() - 1);
+                if given < required || given > count {
+                    self.ctx.error(proto_node.unwrap(), std::fmt::format!("{} generic parameter{} expected, {} found",
+                        count, if count == 1 { "" } else { "s" }, given).unwrap().as_slice());
+                }
             }
 
             // Find the protocol's scope and copy its methods to the impl scope.
@@ -344,6 +353,10 @@ impl Pass2 {
             }
         }
 
+        if pending.impl_self.is_some() && !self.ctx.scopes.get(pending.scope_idx).items.contains(&"Self") {
+            self.ctx.scopes.add_item(pending.scope_idx, pending.impl_self.unwrap());
+        }
+
         // Parse generic parameters
         let fn_generic_params = self.parse_generic_params(node, pending.scope_idx);
 
@@ -489,7 +502,7 @@ impl Pass2 {
                         self.ctx.next_id()
                     };
 
-                    let (bounds, negative_bounds, any_bounds) = self.parse_generic_bounds(arg, scope_idx);
+                    let (bounds, negative_bounds, any_bounds) = self.parse_generic_bounds(arg, id, scope_idx);
 
                     // Parse default
                     let default_node = child_by!(arg, FieldKind::Default);
@@ -591,6 +604,10 @@ impl Pass2 {
         }
         if kind.tag == scope::NamedItemTag::GenericParam {
             uses.params.insert(kind.id()._value);
+        } else if kind.tag == scope::NamedItemTag::TypeAlias && self.ctx.scopes.self_aliases.contains(&kind.id()._value) {
+            for param in self.ctx.scopes.self_aliases.get(&kind.id()._value).unwrap().elems() {
+                uses.params.insert(param.id()._value);
+            }
         } else if uses.items.insert(kind.id()._value) {
             self.item_parts(kind, &uses.pending);
         }
@@ -667,18 +684,19 @@ impl Pass2 {
         }
     }
 
-    /// The bounds of a generic parameter (`T: A + !B`, or `T: A | B`):
+    /// The bounds of the generic parameter `param` (`T: A + !B`, or `T: A | B`), or of a protocol's `Self`:
     /// (positive bounds, negated bounds, whether any one bound suffices).
-    fn parse_generic_bounds(self: &mut Pass2, node: Node, scope_idx: u32) -> (&[&Ty], &[&Ty], bool) {
+    fn parse_generic_bounds(self: &mut Pass2, node: Node, param: Id, scope_idx: u32) -> (&[&Ty], &[&Ty], bool) {
         let positive: Vector<&Ty> = Vector::new();
         let negative: Vector<&Ty> = Vector::new();
         defer positive.free();
         defer negative.free();
 
+        let self_ty = self.ctx.alloc_ty(Ty::placeholder(param));
         let cursor = node.walk();
         defer cursor.free();
         for bound in children_by!(node, FieldKind::Bound, &cursor) {
-            let ty = self.parse_type(child_by!(bound, FieldKind::Type).unwrap(), scope_idx);
+            let ty = self.with_self(self.parse_type(child_by!(bound, FieldKind::Type).unwrap(), scope_idx), self_ty);
             if child_by!(bound, FieldKind::Negated).is_some() {
                 negative.push(ty);
             } else {
@@ -833,9 +851,7 @@ impl Pass2 {
                 let base_node = child_by!(node, FieldKind::Type);
                 let args_node = child_by!(node, FieldKind::TypeArguments);
                 if !base_node.is_none() && !args_node.is_none() {
-                    let base = self.parse_type(base_node.unwrap(), scope_idx);
-                    let type_args = self.parse_type_args(args_node.unwrap(), scope_idx);
-                    return self.ctx.alloc_ty(Ty::generic_ty(base, type_args));
+                    return self.parse_generic_type(base_node.unwrap(), args_node.unwrap(), scope_idx);
                 }
                 self.ctx.alloc_ty(Ty::unresolved())
             },
@@ -848,9 +864,7 @@ impl Pass2 {
                 let base_node = child_by!(node, FieldKind::Type);
                 let args_node = child_by!(node, FieldKind::TypeArguments);
                 if !base_node.is_none() && !args_node.is_none() {
-                    let base = self.parse_type(base_node.unwrap(), scope_idx);
-                    let type_args = self.parse_type_args(args_node.unwrap(), scope_idx);
-                    return self.ctx.alloc_ty(Ty::generic_ty(base, type_args));
+                    return self.parse_generic_type(base_node.unwrap(), args_node.unwrap(), scope_idx);
                 }
                 self.ctx.alloc_ty(Ty::unresolved())
             },
@@ -1066,8 +1080,15 @@ impl Pass2 {
     /// is its zero-sized type; constants and statics are for `underlying_type_of<X>` and
     /// `value_of::<X>()` (see `resolve_named_type`).
     fn item_type(self: &mut Pass2, item: scope::NamedItem) -> Option<&Ty> {
+        if item.kind.tag == scope::NamedItemTag::Protocol {
+            return Option::some(self.protocol_type(item.kind.id(), &[]));
+        }
+        // (Type inference does not resolve aliases.)
+        if item.kind.tag == scope::NamedItemTag::TypeAlias && self.ctx.scopes.self_aliases.contains(&item.kind.id()._value) {
+            return self.ctx.scopes.self_aliases.get(&item.kind.id()._value);
+        }
         let ty = switch item.kind.tag {
-            scope::NamedItemTag::Struct, scope::NamedItemTag::Enum, scope::NamedItemTag::Protocol, scope::NamedItemTag::TypeAlias,
+            scope::NamedItemTag::Struct, scope::NamedItemTag::Enum, scope::NamedItemTag::TypeAlias,
             scope::NamedItemTag::Function, scope::NamedItemTag::Const, scope::NamedItemTag::Static => Ty::named(item.kind.id()),
             scope::NamedItemTag::GenericParam => Ty::placeholder(item.kind.id()),
             scope::NamedItemTag::BuiltinType => Ty::builtin_ty(item.kind.builtin()),
@@ -1087,7 +1108,75 @@ impl Pass2 {
         }
     }
 
-    fn parse_type_args(self: &mut Pass2, node: Node, scope_idx: u32) -> &[&Ty] {
+    /// The protocol `id` with the arguments `args`. Its first argument is the `Self` type, which is not
+    /// written: here, it is a placeholder (see `with_self`).
+    fn protocol_type(self: &mut Pass2, id: Id, args: &[&Ty]) -> &Ty {
+        let base = self.ctx.alloc_ty(Ty::named(id));
+        if !self.ctx.scopes.protocols.contains(&id._value) {
+            return if args.is_empty() { base } else { self.ctx.alloc_ty(Ty::generic_ty(base, args)) };
+        }
+        let all = self.ctx.arena.alloc_slice::<&Ty>(args.len() + 1);
+        all[0] = self.ctx.alloc_ty(Ty::named(self.ctx.scopes.self_placeholder));
+        all[1..].copy_from_slice(args);
+        self.ctx.alloc_ty(Ty::generic_ty(base, all))
+    }
+
+    /// `protocol` with the type `ty` as its `Self`, if that is a placeholder.
+    fn with_self(self: &mut Pass2, protocol: &Ty, ty: &Ty) -> &Ty {
+        if protocol.tag != TyTag::Generic || protocol.inner().tag != TyTag::Named
+            || !self.ctx.scopes.protocols.contains(&protocol.inner().id()._value) || !self.is_self_placeholder(protocol.elems()[0]) {
+            return protocol;
+        }
+        let args = self.ctx.arena.alloc_slice_copy::<&Ty>(protocol.elems());
+        args[0] = ty;
+        self.ctx.alloc_ty(Ty::generic_ty(protocol.inner(), args))
+    }
+
+    fn is_self_placeholder(self: &Pass2, ty: &Ty) -> bool {
+        ty.tag == TyTag::Named && ty.id()._value == self.ctx.scopes.self_placeholder._value
+    }
+
+    /// The type `base<args>`, with the arguments in `args_node`.
+    fn parse_generic_type(self: &mut Pass2, base_node: Node, args_node: Node, scope_idx: u32) -> &Ty {
+        let base = self.parse_type(base_node, scope_idx);
+        if base.tag != TyTag::Generic {
+            return self.ctx.alloc_ty(Ty::generic_ty(base, self.parse_type_args(args_node, scope_idx, 0)));
+        }
+        let id = base.inner().id();
+        let params = self.ctx.scopes.protocols.get(&id._value).unwrap();
+        let count = 0usize;
+        let first: Option<Node> = Option::none();
+        let cursor = args_node.walk();
+        defer cursor.free();
+        for child in args_node.children(&cursor) {
+            if child.is_named() && !child.is_extra() {
+                first = first.or(Option::some(child));
+                count += 1;
+            }
+        }
+        if count != params.count + 1 {
+            return self.protocol_type(id, self.parse_type_args(args_node, scope_idx, 0));
+        }
+
+        // In previous versions, `Self` was a type parameter, and uses of a protocol had an argument for it.
+        let text = self.ctx.node_text(first.unwrap());
+        self.ctx.diag.emit(diagnostics::CodeDiagnostic::lint(self.ctx.make_span(args_node), "self_confusion",
+            "passing the `Self` type of a protocol as an argument is deprecated"));
+        self.ctx.diag.hint(std::fmt::format!("remove the first argument, `{}`", text).unwrap().as_slice());
+        let protocol = self.protocol_type(id, self.parse_type_args(args_node, scope_idx, 1));
+        // (`Self` was also the placeholder, except in protocols.)
+        let in_protocol = self.ctx.scopes.resolve(scope_idx, "Self").map(|&self, item: scope::NamedItem| -> bool {
+            item.kind.tag == scope::NamedItemTag::GenericParam
+                && self.ctx.scopes.protocols.values().any(|=item, p: scope::ProtocolParams| -> bool { p.self_id._value == item.kind.id()._value })
+        }).unwrap_or(false);
+        if text == "Self" && !in_protocol || text == "::Self" || text == "std::typing::Self" {
+            return protocol;
+        }
+        self.with_self(protocol, self.parse_type(first.unwrap(), scope_idx))
+    }
+
+    /// The types in `node`, without the first `skip`.
+    fn parse_type_args(self: &mut Pass2, node: Node, scope_idx: u32, skip: usize) -> &[&Ty] {
         let args: Vector<&Ty> = Vector::new();
         defer args.free();
 
@@ -1095,7 +1184,11 @@ impl Pass2 {
         defer cursor.free();
         for child in node.children(&cursor) {
             if child.is_named() && !child.is_extra() {
-                args.push(self.parse_type(child, scope_idx));
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    args.push(self.parse_type(child, scope_idx));
+                }
             }
         }
 
@@ -1333,11 +1426,32 @@ impl Pass2 {
         self.ctx.items.push(item);
     }
 
+    /// The type parameters of a protocol, starting with its `Self`.
+    fn parse_protocol_params(self: &mut Pass2, node: Node, pending: &PendingProtocol) -> &[GenericParam] {
+        let declared = self.parse_generic_params(node, pending.scope_idx);
+        let params = self.ctx.scopes.protocols.get(&pending.id._value);
+        if params.is_none() || params.unwrap().declares_self {
+            return declared;
+        }
+        let (bounds, negative_bounds, any_bounds) = self.parse_generic_bounds(node, params.unwrap().self_id, pending.scope_idx);
+        let all = self.ctx.arena.alloc_slice::<GenericParam>(declared.len() + 1);
+        all[0] = GenericParam {
+            id: params.unwrap().self_id,
+            name: "Self",
+            bounds: bounds,
+            negative_bounds: negative_bounds,
+            any_bounds: any_bounds,
+            default_ty: Option::none(),
+        };
+        all[1..].copy_from_slice(declared);
+        all
+    }
+
     fn build_protocol(self: &mut Pass2, node: Node, pending: &PendingProtocol) {
         let outer = self.ctx.enter_item(pending.scope_idx);
         defer self.ctx.leave_item(outer);
 
-        let generic_params = self.parse_generic_params(node, pending.scope_idx);
+        let generic_params = self.parse_protocol_params(node, pending);
 
         // Protocol methods are accessible via the protocol's scope.
         // We collect them by walking the node body and parsing function signatures.

@@ -5,7 +5,22 @@
 ### Language
 
 - Functions can return [`impl` types](./docs/lang_guide.md#impl-return-types), e.g. `fn adder(n: i32) -> impl Fn(i32) -> i32`. The type is inferred from the body, and the protocols are checked. This allows functions to return closures.
-- `for` loops accept `dyn` pointers to iterators, e.g. `&mut dyn Iterator<Self, i32>`.
+- `for` loops accept `dyn` pointers to iterators, e.g. `&mut dyn Iterator<i32>`.
+- `Self` is no longer a type parameter of protocols. It is always available in a protocol, and is not specified when the protocol is used:
+
+  | Before | Now |
+  | --- | --- |
+  | `protocol Foo<Self, T>` | `protocol Foo<T>` |
+  | `protocol Foo<Self: Bar<Self>>` | `protocol Foo: Bar` |
+  | `fn f<T: Foo<T>>(t: T)` | `fn f<T: Foo>(t: T)` |
+  | `impl Point { mixin Foo<Point>; }` | `impl Point { mixin Foo; }` |
+  | `impl Pair { mixin<T: Foo<T>> Foo<Pair<T>>; }` | `impl Pair<T: Foo> { mixin Foo; }` |
+  | `&dyn Foo<Self>` | `&dyn Foo` |
+  | `x is Foo<T>` | `x is Foo` |
+
+  The previous syntax is deprecated. It is still accepted, and is reported by the `self_confusion` lint.
+- In an `impl` block, `Self` is the type of the block, e.g. `fn new() -> Self`. It cannot be used outside `impl` blocks and protocols, and cannot be declared as the name of an item or a type parameter. `std::typing::Self` was removed.
+- A `mixin` with a wrong number of type arguments is an error.
 
 ### Compiler
 

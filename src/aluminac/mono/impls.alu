@@ -1,4 +1,4 @@
-//! Functions that return an `impl P<Self, ...>` type, which is the type of the value that the body
+//! Functions that return an `impl P<...>` type, which is the type of the value that the body
 //! returns. Calls have that type, as if it was written in the signature.
 //!
 //! The body of a function is lowered right after its signature, so all calls know the type, except
@@ -183,9 +183,9 @@ fn unsatisfied_protocol(m: &mut Mono, result: &Ty, ty: &IrTy) -> Option<&Ty> {
 }
 
 /// Infers type arguments of a call from the type `ty` that its context expects: with the result
-/// `impl Iterator<Self, T>` and the type `Range<i32>`, T is `i32`.
+/// `impl Iterator<T>` and the type `Range<i32>`, T is `i32`.
 fn infer_from_result(m: &mut Mono, inf: &mut Inference, result: &Ty, ty: &IrTy) {
-    // As if `fn f<T>() -> impl P<Self, T>` was `fn f<T, R: P<R, T>>() -> R`.
+    // As if `fn f<T>() -> impl P<T>` was `fn f<T, R: P<T>>() -> R`.
     let count = inf.params.len();
     let params = m.ctx.arena.alloc_slice::<GenericParam>(count + 1);
     inf.params.copy_to_nonoverlapping(&params[0]);
@@ -210,7 +210,7 @@ fn protocols_of(m: &mut Mono, ty: &Ty) -> &[&Ty] {
     if inner.tag == TyTag::Tuple { inner.elems() } else { m.ctx.arena.alloc_slice_copy::<&Ty>(&[inner]) }
 }
 
-/// The type `impl P<Self, ...>` as a type parameter, `T: P<T, ...>`.
+/// The type `impl P<...>` as a type parameter, `T: P<...>`.
 fn as_parameter(m: &mut Mono, ty: &Ty) -> GenericParam {
     let id = m.ctx.id_gen.next_id();
     let protocols = protocols_of(m, ty);
@@ -223,20 +223,14 @@ fn as_parameter(m: &mut Mono, ty: &Ty) -> GenericParam {
     param
 }
 
-/// `protocol` with the parameter `id` for the arguments that are `Self`.
-///
-/// In a protocol, `Self` is the type that has that protocol. The first argument is the returned type
-/// there, too: `fn items(self: &Self) -> impl Iterator<Self, T>` does not return `Self`.
+/// `protocol` with the parameter `id` as its `Self`.
 fn replace_self(m: &mut Mono, protocol: &Ty, id: Id) -> &Ty {
-    let dyn_self = m.ctx.get_lang_item("dyn_self");
-    if protocol.tag != TyTag::Generic || dyn_self.is_none() {
+    if protocol.tag != TyTag::Generic {
         return protocol;
     }
     let args = m.ctx.arena.alloc_slice::<&Ty>(protocol.elems().len());
     for (i, arg) in protocol.elems().iter().enumerate() {
-        let is_self = arg.tag == TyTag::Named && arg.id()._value == dyn_self.unwrap()
-            || i == 0 && arg.tag == TyTag::Placeholder
-                && m.ctx.proto_method_self_id.values().any(|=arg, id: usize| -> bool { id == arg.id()._value });
+        let is_self = i == 0 && arg.tag == TyTag::Named && arg.id()._value == m.ctx.scopes.self_placeholder._value;
         args[i] = if is_self { m.ctx.arena.alloc(Ty::placeholder(id)) as &Ty } else { arg };
     }
     m.ctx.arena.alloc(Ty::generic_ty(protocol.inner(), args))

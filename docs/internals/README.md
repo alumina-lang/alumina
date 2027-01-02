@@ -19,6 +19,8 @@ This document is an overview of the architecture of `aluminac` for contributors.
 - The source code of `aluminac` cannot use it, or a new function in the standard library, until `STAGE0_VERSION` is increased to a release that has it.
 - A breaking change in the standard library must not affect code that `aluminac` uses, as `aluminac` must compile with both versions.
 
+Release 0.2.0 requires the previous syntax of protocols, with `Self` as a type parameter. Files of `aluminac` that use protocols therefore have the attribute `#![allow(self_confusion)]`. They can be converted to the new syntax, and the support for the previous one removed, when `STAGE0_VERSION` is a later release.
+
 To use another `aluminac` as stage 0, set `STAGE0`, e.g. `make STAGE0=/path/to/aluminac`. If it is not installed with a standard library, the one in this repository is used. `STAGE0_SYSROOT` specifies another one.
 
 To bootstrap `aluminac` on a platform without a release, compile it to an object file on another platform. LLVM for the new platform is only required for linking:

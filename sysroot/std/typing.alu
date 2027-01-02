@@ -47,7 +47,7 @@ fn type_name<T>() -> &[u8] {
 /// ```
 /// ## Example
 /// ```
-/// protocol Foo<Self> { fn foo(self: &Self); }
+/// protocol Foo { fn foo(self: &Self); }
 ///
 /// struct Bar {};
 /// impl Bar {
@@ -59,8 +59,8 @@ fn type_name<T>() -> &[u8] {
 ///     fn foo(self: &Quux) { println!("Quux::foo"); }
 /// }
 ///
-/// let bar: &dyn Foo<Self> = &Bar {};
-/// let quux: &dyn Foo<Self> = &Quux {};
+/// let bar: &dyn Foo = &Bar {};
+/// let quux: &dyn Foo = &Quux {};
 ///
 /// bar.foo(); // prints "Bar::foo"
 /// quux.foo(); // prints "Quux::foo"
@@ -70,10 +70,6 @@ struct dyn<Protos, Ptr> {
     _ptr: Ptr,
     _vtable: &fn(),
 }
-
-/// A placeholder for the `Self` type in the protocol of a `dyn` object.
-#[lang(dyn_self)]
-struct Self {}
 
 
 /// Returns `true` if type T1 matches bound T2.
@@ -1100,10 +1096,10 @@ mod tests {
 
     #[test]
     fn test_dyn() {
-        let b: &mut dyn iter::Iterator<Self, i32>;
+        let b: &mut dyn iter::Iterator<i32>;
 
         b = &iter::repeat(42);
-        let a: &dyn iter::Iterator<Self, i32> = b;
+        let a: &dyn iter::Iterator<i32> = b;
         assert_eq!(a.size_hint(), Option::some(usize::max_value()));
         assert_eq!(b.size_hint(), Option::some(usize::max_value()));
         assert_eq!(b.next(), Option::some(42));
@@ -1115,18 +1111,18 @@ mod tests {
         assert_eq!(b.next(), Option::some(10));
         assert_eq!(b.next(), Option::none());
 
-        let c = a as &mut dyn iter::Iterator<Self, i32>;
+        let c = a as &mut dyn iter::Iterator<i32>;
         assert_eq!(c.next(), Option::some(42));
         assert_eq!(c.next(), Option::some(42));
         assert_eq!(c.next(), Option::some(42));
         // ...
     }
 
-    protocol Foo<Self> {
+    protocol Foo {
         fn foo(self: &Self) -> i32;
     }
 
-    protocol Bar<Self> {
+    protocol Bar {
         fn bar(self: &Self) -> i32;
     }
 
@@ -1157,8 +1153,8 @@ mod tests {
     #[test]
     fn test_dyn_multi_protocol() {
         let a = Quux {};
-        let b: &dyn (Foo<Self> + Bar<Self>) = &a;
-        let c: &dyn (Bar<Self> + Foo<Self>) = &a;
+        let b: &dyn (Foo + Bar) = &a;
+        let c: &dyn (Bar + Foo) = &a;
 
         assert_eq!(b.foo(), 42);
         assert_eq!(b.bar(), 1337);
@@ -1171,10 +1167,10 @@ mod tests {
 
     #[test]
     fn test_dyn_empty_protocol() {
-        protocol Empty<Self> {}
+        protocol Empty {}
 
         let a = 42;
-        let b: &mut dyn Empty<Self> = &a;
+        let b: &mut dyn Empty = &a;
 
         assert_eq!(b as &mut void, &a as &mut void);
     }
@@ -1182,7 +1178,7 @@ mod tests {
     #[test]
     fn test_dyn_if_coercion() {
         for cond in [true, false] {
-            let p: &dyn Foo<Self> = if cond {
+            let p: &dyn Foo = if cond {
                 &Quux {}
             } else {
                 &Frob {}
@@ -1195,7 +1191,7 @@ mod tests {
     #[test]
     fn test_dyn_if_coercion_switch() {
         for i in 0..5 {
-            let p: &dyn Foo<Self> = switch i {
+            let p: &dyn Foo = switch i {
                 0 => &Quux {},
                 1 => &Frob {},
                 2 => &Quux {},

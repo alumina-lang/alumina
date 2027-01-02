@@ -121,6 +121,8 @@ struct PendingFunction {
     impl_generic_params: &[(&[u8], Id)],
     // That block, if any, for the bounds of its parameters.
     impl_decl: Option<Node>,
+    // What `Self` is in that block.
+    impl_self: Option<NamedItem>,
 }
 
 struct PendingStruct {
@@ -173,6 +175,7 @@ struct PendingMixin {
     impl_scope_idx: u32,     // the impl block's scope
     type_scope_idx: u32,     // the scope for resolving the protocol type ref
     impl_generic_param_ids: &[Id],  // generic param IDs from the enclosing impl
+    self_ty: &Ty,                   // the type of the impl block
 }
 
 struct PendingImpl {
@@ -493,6 +496,10 @@ impl ParseContext {
         let first: Option<scope::NamedItem> = if segments[0].is_empty() { Option::none() } else { self.scopes.resolve_raw(scope_idx, segments[0]) };
         if first.is_some() && self.scopes.is_unresolved_alias(first.unwrap()) {
             self.scopes.report_unresolved_alias(first.unwrap(), self.diag);
+            return;
+        }
+        if segments[0] == "Self" && first.is_none() {
+            self.diag.emit(diagnostics::CodeDiagnostic::generic_error(span, "`Self` is only known in `impl` blocks and protocols"));
             return;
         }
         let hint = suggest::path_hint(self.scopes, scope_idx, segments.as_slice(), wanted);

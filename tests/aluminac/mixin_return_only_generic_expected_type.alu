@@ -20,11 +20,11 @@
 
 use std::builtins::{FloatingPoint, Integer};
 
-protocol Src<Self> {
+protocol Src {
     fn raw(self: &mut Self) -> u64;
 }
 
-protocol SrcExt<Self: Src<Self>> {
+protocol SrcExt: Src {
     // T only in return position, bound FloatingPoint, no other source.
     fn unit<T: FloatingPoint>(self: &mut Self) -> T {
         (self.raw() as T) / (u64::max_value() as T)
@@ -39,13 +39,13 @@ struct Fixed { v: u64 }
 impl Fixed {
     fn new(v: u64) -> Fixed { Fixed { v: v } }
     fn raw(self: &mut Fixed) -> u64 { self.v }
-    mixin Src<Fixed>;
-    mixin SrcExt<Fixed>;
+    mixin Src;
+    mixin SrcExt;
 }
 
 // Mirrors WeightedIndex::sample: the rng is a generic only bounded by
 // the base protocol Src, yet calls the SrcExt method unit().
-fn pick<R: Src<R>>(rng: &mut R, total: f64) -> f64 {
+fn pick<R: Src>(rng: &mut R, total: f64) -> f64 {
     let u: f64 = rng.unit();
     u * total
 }
@@ -66,7 +66,7 @@ fn main() -> i32 {
     if sc != 234 { return 3; }
 
     // (c) called from a generic fn bounded only by the base protocol Src
-    //     (the std/random WeightedIndex::sample<R: Rng<R>> shape).
+    //     (the std/random WeightedIndex::sample<R: Rng> shape).
     let d = Fixed::new(u64::max_value() / 2);
     let r = pick(&d, 10.0);
     if !(r > 4.9 && r < 5.1) { return 4; }

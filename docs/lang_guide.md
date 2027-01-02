@@ -280,7 +280,7 @@ Type arguments are inferred from the function arguments and the expected return 
 ```rust
 use std::iter::Iterator;
 
-fn count<T, I: Iterator<I, T>>(iter: I) -> usize {
+fn count<T, I: Iterator<T>>(iter: I) -> usize {
     let n = 0usize;
     for _ in iter { n += 1; }
     n
@@ -1111,6 +1111,28 @@ let rotated = Point::rotate_180deg::<f64>(&point);
 // Not `Point::<f64>::rotate_180deg(&point);`
 ```
 
+In an `impl` block, `Self` is the type of the block, with its type parameters. In the previous example, it is equivalent to `Point<T>`:
+
+```rust
+struct Point<T> {
+    x: T,
+    y: T,
+}
+
+impl Point<T> {
+    fn new(x: T, y: T) -> Self {
+        Self { x: x, y: y }
+    }
+
+    fn rotate_180deg(self: &Self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}
+
+let rotated = Point::new(1.0, 2.0).rotate_180deg();
+println!("{}", rotated.x); // -1.0
+```
+
 If the method has the same name as a field, the field has precedence
 
 ```rust,compile_fail
@@ -1820,10 +1842,10 @@ Protocols can be used to constrain the type parameters in generic items. Their m
 
 They are similar to [C++ concepts](https://en.cppreference.com/w/cpp/language/constraints), though much more limited.
 
-Protocols are defined with `protocol` keyword and the list of function signatures that types must implement. Protocols can be generic and by convention the first type parameter is `Self`, referring to the type that implements the protocol.
+Protocols are defined with `protocol` keyword and the list of function signatures that types must implement. In a protocol, `Self` is the type that implements the protocol.
 
 ```rust
-protocol Additive<Self> {
+protocol Additive {
     fn zero() -> Self;
     fn add(self: Self, other: Self) -> Self;
     fn sub(self: Self, other: Self) -> Self;
@@ -1833,7 +1855,7 @@ protocol Additive<Self> {
 There is no annotation needed on the types for them to satisfy a protocol. If they have the methods with appropriate signatures, they match. Items' generic type parameters can be constrained to those that implement the protocol.
 
 ```rust
-protocol Additive<Self> { /* as above */ }
+protocol Additive { /* as above */ }
 
 struct FancyInt {
     inner: i32
@@ -1857,7 +1879,7 @@ impl FancyInt {
     }
 }
 
-fn sum<T: Additive<T>>(slice: &[T]) -> T {
+fn sum<T: Additive>(slice: &[T]) -> T {
     let result = T::zero();
     for item in slice {
         result = result.add(item);
@@ -1873,7 +1895,7 @@ println!("{}", s.inner); // 6
 Protocols can provide so-called default implementations. They can be used on the types with the `mixin` keyword, but types are also free to implement them in a custom way. Directly implemented methods have precedence over ones provided by the protocol.
 
 ```rust
-protocol Random<Self> {
+protocol Random {
     fn next_u32(self: &mut Self) -> u32;
 
     fn next_u64(self: &mut Self) -> u64 {
@@ -1893,7 +1915,7 @@ impl XkcdRandom {
            // guaranteed to be random.
     }
 
-    mixin Random<XkcdRandom>;
+    mixin Random;
 }
 
 use std::fmt::hex;
@@ -1902,6 +1924,28 @@ let x = XkcdRandom {};
 
 println!("0x{}", x.next_u64().hex()); // 0x400000004
 println!("0x{}", x.next_u128().hex()); // 0x4000000040000000400000004
+```
+
+Protocols can be generic. `Self` is not one of the type parameters, and it is not specified when the protocol is used. It can be the default of a type parameter:
+
+```rust
+protocol Scale<Factor = Self> {
+    fn scale(self: &Self, by: Factor) -> Self;
+}
+
+struct Meters { value: f64 }
+
+impl Meters {
+    fn scale(self: &Self, by: f64) -> Self {
+        Self { value: self.value * by }
+    }
+}
+
+fn double<T: Scale<f64>>(x: T) -> T {
+    x.scale(2.0)
+}
+
+println!("{}", double(Meters { value: 1.5 }).value); // 3.0
 ```
 
 Protocol methods are usually not generic themselves, the type parameters come from the enclosing protocol. If the protocol contains generic methods, it can only be used as a mixin and not as a generic bound.
@@ -1938,17 +1982,37 @@ fn call2<T, F: Fn(T) -> T>(f: F, x: T) -> T {
 }
 ```
 
-Protocols can have constraints themselves. This is a common pattern to achieve protocol "inheritance", for example [`Comparable`](https://docs.alumina-lang.net/std/cmp/Comparable.html) requires that the type satisfies the [`Equatable`](https://docs.alumina-lang.net/std/cmp/Equatable.html) protocol.
+Protocols can require other protocols, which are specified after the name in the same way as the bounds of a type parameter. This is a common pattern to achieve protocol "inheritance", for example [`Comparable`](https://docs.alumina-lang.net/std/cmp/Comparable.html) requires that the type satisfies the [`Equatable`](https://docs.alumina-lang.net/std/cmp/Equatable.html) protocol.
 
 ```rust
-protocol Foo<Self> {
+protocol Foo {
     fn foo() -> Self;
 }
 
-protocol Bar<Self: Foo<Self>> {
+protocol Bar: Foo {
     fn bar() -> Self;
 }
 ```
+
+A mixin can depend on the type parameters of the type. For example, `Pair<T>` below is only `Equatable` if `T` is. The requirement is specified on a separate `impl` block:
+
+```rust
+use std::cmp::Equatable;
+
+struct Pair<T> { a: T, b: T }
+
+impl Pair<T: Equatable> {
+    fn equals(self: &Self, other: &Self) -> bool {
+        self.a == other.a && self.b == other.b
+    }
+
+    mixin Equatable;
+}
+
+assert!(Pair { a: 1, b: 2 } != Pair { a: 2, b: 1 });
+```
+
+In previous versions, `Self` was declared as the first type parameter of a protocol (`protocol Foo<Self>`), and was specified when the protocol was used (`T: Foo<T>`, `mixin Foo<Bar>`, `&dyn Foo<Self>`). This is deprecated, and is reported by the `self_confusion` lint.
 
 
 # Other topics
@@ -1984,7 +2048,7 @@ struct Point3D {
 impl Point3D {
     use std::fmt::{Formatter, Result, write};
 
-    fn fmt<F: Formatter<F>>(self: &Point3D, f: &mut F) -> Result {
+    fn fmt<F: Formatter>(self: &Point3D, f: &mut F) -> Result {
         write!(f, "({}, {}, {})", self.x, self.y, self.z)
     }
 }
@@ -2331,7 +2395,7 @@ The return type of a function can be inferred from its body. Instead of the type
 ```rust
 use std::iter::{Iterator, from_fn};
 
-fn countdown(n: &mut i32) -> impl Iterator<Self, i32> {
+fn countdown(n: &mut i32) -> impl Iterator<i32> {
     from_fn(|=n| -> Option<i32> {
         if *n == 0 {
             return Option::none();
@@ -2346,8 +2410,6 @@ for i in countdown(&n) {
     println!("{}", i);
 }
 ```
-
-`Self` is the returned type. In a function of a protocol, where `Self` is the type that implements the protocol, it is the returned type only as the first argument, e.g. `fn items(self: &Self) -> impl Iterator<Self, T>`.
 
 Builtin protocols can be used, and multiple protocols are specified as `impl (A + B)`. Every type implements `std::builtins::Any`, so the return type `impl Any` does not restrict the type. It is equivalent to `auto` in C++.
 
@@ -2399,7 +2461,7 @@ This can can be achieved by using `dyn` pointers. A `dyn` pointer is a "fat" poi
 `dyn` pointers are always paired with the protocol that the types implement, for example:
 
 ```rust
-protocol Greeter<Self> {
+protocol Greeter {
     fn greet(self: &Self);
 }
 
@@ -2420,7 +2482,7 @@ impl Hello {
 let howdy = Howdy {};
 let hello = Hello {};
 
-let dynamic: &dyn Greeter<Self> = &howdy;
+let dynamic: &dyn Greeter = &howdy;
 dynamic.greet(); // "Howdy!"
 
 dynamic = &hello;
@@ -2434,11 +2496,11 @@ Not all protocols are compatible with dynamic dispatch. Specifically, all method
 Dyn pointers can also be used with multiple protocols with the `&dyn (A + B + ...)` syntax. Currently the order of the protocols is important. `&dyn (A + B)` is not the same type as `&dyn (B + A)`.
 
 ```rust
-protocol Hello<Self> {
+protocol Hello {
     fn hello(self: &Self);
 }
 
-protocol Goodbye<Self> {
+protocol Goodbye {
     fn goodbye(self: &Self);
 }
 
@@ -2453,7 +2515,7 @@ impl Greeter {
 }
 
 let greeter = Greeter {};
-let dynamic: &dyn (Hello<Self> + Goodbye<Self>) = &greeter;
+let dynamic: &dyn (Hello + Goodbye) = &greeter;
 
 dynamic.hello(); // "Hello!"
 dynamic.goodbye(); // "Goodbye!"
@@ -2465,7 +2527,7 @@ dynamic.goodbye(); // "Goodbye!"
 use std::iter::Iterator;
 
 let range = 0..3;
-let iter: &mut dyn Iterator<Self, i32> = &range;
+let iter: &mut dyn Iterator<i32> = &range;
 for i in iter {
     println!("{}", i);
 }
@@ -2494,8 +2556,8 @@ impl FancyInt {
         self.inner.compare(&other.inner)
     }
 
-    mixin Equatable<FancyInt>;
-    mixin Comparable<FancyInt>;
+    mixin Equatable;
+    mixin Comparable;
 }
 
 assert!(FancyInt { inner: 1 } < FancyInt { inner: 2 });
@@ -2515,7 +2577,7 @@ struct Point {
 }
 
 impl Point {
-    mixin DefaultEquatable<Point>;
+    mixin DefaultEquatable;
 }
 
 struct Date {
@@ -2525,7 +2587,7 @@ struct Date {
 }
 
 impl Date {
-    mixin LexicographicComparable<Date>;
+    mixin LexicographicComparable;
 }
 
 assert!(Point { x: 1, y: 2 } == Point { x: 1, y: 2 });
@@ -2554,6 +2616,7 @@ Common lints:
  - `unused_variable` - A variable is declared but not used.
  - `unused_parameter` - A function parameter is declared but not used.
  - `unused_import` - An item is imported in a function body but not used. Unused imports in modules are not reported.
+ - `self_confusion` - The `Self` type of a protocol is declared or specified as a type parameter, which is deprecated. See [this section](#protocols-and-mixins) for more details.
  - `unresolved_import` - A star import (`use m::*;`) refers to a module that does not exist.
 
 ## Style conventions
@@ -2578,5 +2641,4 @@ Alumina follows similar naming and code formatting conventions for most items as
 Some other conventions:
 
 - Private fields and methods are prefixed with an underscore
-- `Self` is used as the first type parameter of protocols
 - Protocol names are usually adjectives. They will often have the -able suffix where applicable (e.g. `Equatable`, `Comparable`, `Cloneable`)

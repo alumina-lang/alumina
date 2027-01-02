@@ -183,6 +183,17 @@ struct MixedInMethod {
     span: Span,
 }
 
+/// The type parameters of a protocol.
+struct ProtocolParams {
+    self_id: Id,
+    /// How many there are, apart from `Self`.
+    count: usize,
+    /// How many of these have no default.
+    required: usize,
+    /// Whether `Self` is declared as the first one, which is deprecated.
+    declares_self: bool,
+}
+
 struct ScopeArena {
     scopes: std::collections::Vector<Scope>,
     // Mixin info: maps (scope_idx << 32 | fn_id) -> (protocol_id, type_args, impl_generic_ids)
@@ -205,6 +216,16 @@ struct ScopeArena {
     mixed_in: std::collections::Vector<MixedInMethod>,
     /// The functions without a body (by id).
     bodyless: std::collections::HashSet<usize>,
+    /// The protocols that have a `Self` type, i.e. all except the builtin ones.
+    protocols: HashMap<usize, ProtocolParams>,
+    /// The struct that is the placeholder for the `Self` type of a protocol where there is no type,
+    /// e.g. in `&dyn P`.
+    self_placeholder: Id,
+    /// The number of type parameters of each struct.
+    struct_param_counts: HashMap<usize, usize>,
+    /// The type alias `Self` of each `impl` block of a generic type, with the type that it refers to,
+    /// e.g. `Vector<T>`.
+    self_aliases: HashMap<usize, &ast::Ty>,
     /// Whether all modules are known (see `resolve_star_imports`).
     has_all_modules: bool,
     /// For tools that work with source code.
@@ -227,6 +248,10 @@ impl ScopeArena {
             star_imports: std::collections::Vector::new(),
             mixed_in: std::collections::Vector::new(),
             bodyless: std::collections::HashSet::new(),
+            protocols: HashMap::new(),
+            self_placeholder: Id { _value: 0 },
+            struct_param_counts: HashMap::new(),
+            self_aliases: HashMap::new(),
             has_all_modules: false,
             trace: Option::none(),
         }

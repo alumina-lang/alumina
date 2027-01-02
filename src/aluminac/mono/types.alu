@@ -558,8 +558,8 @@ fn resolve_named_type(self: &mut Mono, item_ref: ItemRef, type_args: &[&IrTy]) -
                 "recursive protocol bounds are not supported"));
             return self.ctx.make_protocol_ty(item_ref.id._value, type_args);
         }
-        // The protocol's own parameters' bounds (e.g. `F: Formatter<F>`
-        // in `Formattable<Self, F>`) must hold for the arguments.
+        // The protocol's own parameters' bounds (e.g. `F: Formatter`
+        // in `Formattable<F>`) must hold for the arguments.
         let params = def.generic_params;
         self.resolving_protocols.push((item_ref.id._value, type_args));
         defer self.resolving_protocols.pop();
@@ -571,7 +571,9 @@ fn resolve_named_type(self: &mut Mono, item_ref: ItemRef, type_args: &[&IrTy]) -
             for i in 0usize..std::cmp::min(params.len(), type_args.len()) {
                 self.type_map.insert(params[i].id._value, type_args[i]);
             }
-            self.check_generic_bounds(params, type_args, self.type_span);
+            // (If `Self` is a placeholder, its bounds are checked for the type that is used instead.)
+            let first = if self.ctx.is_self_placeholder(type_args[0]) { 1usize } else { 0usize };
+            self.check_generic_bounds(params[first..], type_args[first..], self.type_span);
             self.type_map.free();
             self.type_map = outer_type_map;
         }
@@ -1042,13 +1044,16 @@ fn check_generic_arity(self: &mut Mono, item: usize, params: &[GenericParam], ar
         required -= 1;
     }
     if given < required || given > params.len() {
+        // (The `Self` type of a protocol is not written.)
+        let hidden = if self.ctx.scopes.protocols.contains(&item) { 1usize } else { 0usize };
+        let count = params.len() - hidden;
         self.emit_diag_with_hint(diagnostics::CodeDiagnostic::generic_error(
             span,
             std::fmt::format!(
                 "{} generic parameter{} expected, {} found",
-                params.len(), if params.len() == 1 { "" } else { "s" }, given,
+                count, if count == 1 { "" } else { "s" }, given - hidden,
             ).unwrap().as_slice(),
-        ), hints::declaration(self, item, params));
+        ), hints::declaration(self, item, params[hidden..]));
     }
     args[..std::cmp::min(given, params.len())]
 }

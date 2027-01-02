@@ -20,13 +20,13 @@
 ///     fn equals(self: &Point, other: &Point) -> bool {
 ///         self.x == other.x && self.y == other.y
 ///     }
-///     mixin Equatable<Point>;
+///     mixin Equatable;
 /// }
 ///
 /// assert_eq!(Point { x: 1, y: 2 }, Point { x: 1, y: 2 });
 /// assert_ne!(Point { x: 1, y: 2 }, Point { x: 1, y: 3 });
 /// ```
-protocol Equatable<Self> {
+protocol Equatable {
     /// Returns `true` if arguments are equal, `false` otherwise
     ///
     /// See [Equatable] for details.
@@ -53,7 +53,7 @@ protocol Equatable<Self> {
 ///
 /// impl FullName {
 ///     use std::cmp::DefaultEquatable;
-///     mixin DefaultEquatable<FullName>;
+///     mixin DefaultEquatable;
 /// }
 ///
 /// assert_eq!(
@@ -65,7 +65,7 @@ protocol Equatable<Self> {
 ///     FullName { first: "John", last: "Smith" }
 /// );
 /// ```
-protocol DefaultEquatable<Self> {
+protocol DefaultEquatable {
     /// @ Equatable::equals
     fn equals(lhs: &Self, rhs: &Self) -> bool {
         let ty = typing::Type::new::<Self>();
@@ -82,7 +82,7 @@ protocol DefaultEquatable<Self> {
                     if *lhs_ptr != *rhs_ptr {
                         return false;
                     }
-                } else when *lhs_ptr is Equatable<typeof(*lhs_ptr)> {
+                } else when *lhs_ptr is Equatable {
                     if (*lhs_ptr).not_equals(rhs_ptr) {
                         return false;
                     }
@@ -158,7 +158,7 @@ enum Ordering {
 ///         self.last.compare(&other.last)
 ///     }
 ///
-///     mixin Comparable<FullName>;
+///     mixin Comparable;
 /// }
 ///
 /// assert!(FullName::new("John", "Malkovich") < FullName::new("John", "McCain"));
@@ -166,7 +166,7 @@ enum Ordering {
 /// ```
 ///
 /// See also [lex_compare] for a convenient way to implement the `compare` method.
-protocol Comparable<Self: Equatable<Self>> {
+protocol Comparable: Equatable {
     /// Compare the value
     ///
     /// See [Comparable] for details.
@@ -223,7 +223,7 @@ protocol Comparable<Self: Equatable<Self>> {
 ///
 /// impl FullName {
 ///     use std::cmp::LexicographicComparable;
-///     mixin LexicographicComparable<FullName>;
+///     mixin LexicographicComparable;
 /// }
 ///
 /// assert!(FullName { first: "John", last: "Malkovich" } < FullName { first: "John", last: "McCain" });
@@ -234,12 +234,12 @@ protocol Comparable<Self: Equatable<Self>> {
 ///
 /// impl Level {
 ///     use std::cmp::LexicographicComparable;
-///     mixin LexicographicComparable<Level>;
+///     mixin LexicographicComparable;
 /// }
 ///
 /// assert!(Level::Debug < Level::Error);
 /// ```
-protocol LexicographicComparable<Self> {
+protocol LexicographicComparable {
     /// @ Comparable::compare
     fn compare(lhs: &Self, rhs: &Self) -> Ordering {
         let ty = typing::Type::new::<Self>();
@@ -252,12 +252,12 @@ protocol LexicographicComparable<Self> {
                 let rhs_ptr = fields.(i).as_ptr(rhs);
 
                 // (What is not `Equatable` cannot be asked whether it is `Comparable`.)
-                when fields.(i).type().is_enum() && !(*lhs_ptr is Equatable<typeof(*lhs_ptr)>) {
+                when fields.(i).type().is_enum() && !(*lhs_ptr is Equatable) {
                     let cmp = internal::compare_enums(lhs_ptr, rhs_ptr);
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
-                } else when *lhs_ptr is Comparable<typeof(*lhs_ptr)> {
+                } else when *lhs_ptr is Comparable {
                     let cmp = (*lhs_ptr).compare(rhs_ptr);
                     if cmp != Ordering::Equal {
                         return cmp;
@@ -324,7 +324,7 @@ type CompareFunction<T> = Fn(&T, &T) -> Ordering;
 ///
 /// See [Comparable] for details.
 #[inline]
-fn compare<T: Comparable<T>>(a: &T, b: &T) -> Ordering {
+fn compare<T: Comparable>(a: &T, b: &T) -> Ordering {
     a.compare(b)
 }
 
@@ -343,7 +343,7 @@ fn compare<T: Comparable<T>>(a: &T, b: &T) -> Ordering {
 /// assert_eq!(arr[..], &[10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
 /// ```
 #[inline]
-fn reversed<T: Comparable<T>>(a: &T, b: &T) -> Ordering {
+fn reversed<T: Comparable>(a: &T, b: &T) -> Ordering {
     b.compare(a)
 }
 
@@ -372,7 +372,7 @@ fn reversed<T: Comparable<T>>(a: &T, b: &T) -> Ordering {
 ///         Ordering::Equal
 ///     }
 ///
-///     mixin Comparable<IPv4>;
+///     mixin Comparable;
 /// }
 /// ```
 macro lex_compare($lhs, $rhs) {
@@ -391,7 +391,7 @@ macro lex_compare($lhs, $rhs) {
 /// assert_eq!(max(1, 2), 2);
 /// ```
 #[inline]
-fn max<T: Comparable<T>>(a: T, b: T) -> T {
+fn max<T: Comparable>(a: T, b: T) -> T {
     if a < b {
         b
     } else {
@@ -407,7 +407,7 @@ fn max<T: Comparable<T>>(a: T, b: T) -> T {
 /// assert_eq!(min(1, 2), 1);
 /// ```
 #[inline]
-fn min<T: Comparable<T>>(a: T, b: T) -> T {
+fn min<T: Comparable>(a: T, b: T) -> T {
     if a < b {
         a
     } else {
@@ -448,7 +448,7 @@ fn is_sorted_by<T, F: CompareFunction<T>>(arr: &[T], f: F) -> bool {
 /// assert!(!arr[..].is_sorted_by_key(|e: &(i32, i32)| -> i32 { e.0 }));
 /// assert!(arr[..].is_sorted_by_key(|e: &(i32, i32)| -> i32 { e.1 }));
 /// ```
-fn is_sorted_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &[T], key: F) -> bool {
+fn is_sorted_by_key<T, F: Fn(&T) -> K, K: Comparable>(arr: &[T], key: F) -> bool {
     arr.is_sorted_by(|=key, a: &T, b: &T| -> Ordering { key(a).compare(&key(b)) })
 }
 
@@ -464,7 +464,7 @@ fn is_sorted_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &[T], key: F) -> b
 /// assert!(!arr1[..].is_sorted());
 /// assert!(arr2[..].is_sorted());
 /// ```
-fn is_sorted<T: Comparable<T>>(arr: &[T]) -> bool {
+fn is_sorted<T: Comparable>(arr: &[T]) -> bool {
     arr.is_sorted_by(|a: &T, b: &T| -> Ordering { a.compare(b) })
 }
 
@@ -503,7 +503,7 @@ fn sort_by<T, F: CompareFunction<T>>(arr: &mut [T], f: F) {
 ///
 /// assert_eq!(arr[..], &[10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
 /// ```
-fn sort_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &mut [T], key: F) {
+fn sort_by_key<T, F: Fn(&T) -> K, K: Comparable>(arr: &mut [T], key: F) {
     arr.sort_by(|=key, a: &T, b: &T| -> Ordering { key(a).compare(&key(b)) });
 }
 
@@ -521,7 +521,7 @@ fn sort_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &mut [T], key: F) {
 ///
 /// assert_eq!(arr[..], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 /// ```
-fn sort<T: Comparable<T>>(arr: &mut [T]) {
+fn sort<T: Comparable>(arr: &mut [T]) {
     arr.sort_by(compare::<T>);
 }
 
@@ -571,7 +571,7 @@ fn stable_sort_by<T, F: CompareFunction<T>>(arr: &mut [T], f: F) {
 ///
 /// assert_eq!(arr[..], &[10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
 /// ```
-fn stable_sort_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &mut [T], key: F) {
+fn stable_sort_by_key<T, F: Fn(&T) -> K, K: Comparable>(arr: &mut [T], key: F) {
     arr.stable_sort_by(|=key, a: &T, b: &T| -> Ordering { key(a).compare(&key(b)) });
 }
 
@@ -589,7 +589,7 @@ fn stable_sort_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &mut [T], key: F
 ///
 /// assert_eq!(arr[..], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 /// ```
-fn stable_sort<T: Comparable<T>>(arr: &mut [T]) {
+fn stable_sort<T: Comparable>(arr: &mut [T]) {
     arr.stable_sort_by(compare::<T>);
 }
 
@@ -608,7 +608,7 @@ fn stable_sort<T: Comparable<T>>(arr: &mut [T]) {
 /// assert_eq!(arr[..].binary_search(&5), Result::ok(4usize));
 /// assert_eq!(arr[..].binary_search(&11), Result::err(10usize));
 /// ```
-fn binary_search<T: Comparable<T>>(arr: &[T], needle: &T) -> Result<usize, usize> {
+fn binary_search<T: Comparable>(arr: &[T], needle: &T) -> Result<usize, usize> {
     arr.binary_search_by(|=needle, k: &T| -> Ordering { k.compare(needle) })
 }
 
@@ -665,7 +665,7 @@ fn binary_search_by<T, F: Fn(&T) -> Ordering>(arr: &[T], f: F) -> Result<usize, 
 /// assert_eq!(arr[..].binary_search_by_key(&5, |v: &(i32, i32)| -> i32 { v.0 }), Result::ok(5usize));
 /// assert_eq!(arr[..].binary_search_by_key(&11, |v: &(i32, i32)| -> i32 { v.0 }), Result::err(9usize));
 /// ```
-fn binary_search_by_key<T, F: Fn(&T) -> K, K: Comparable<K>>(arr: &[T], needle: &K, key: F) -> Result<usize, usize> {
+fn binary_search_by_key<T, F: Fn(&T) -> K, K: Comparable>(arr: &[T], needle: &K, key: F) -> Result<usize, usize> {
     arr.binary_search_by(|=needle, =key, k: &T| -> Ordering { key(k).compare(needle) })
 }
 
@@ -684,37 +684,37 @@ mod internal {
 
     #[inline(ir)]
     #[lang(operator_eq)]
-    fn operator_eq<T: Equatable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_eq<T: Equatable>(lhs: &T, rhs: &T) -> bool {
         lhs.equals(rhs)
     }
 
     #[inline(ir)]
     #[lang(operator_neq)]
-    fn operator_neq<T: Equatable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_neq<T: Equatable>(lhs: &T, rhs: &T) -> bool {
         lhs.not_equals(rhs)
     }
 
     #[inline(ir)]
     #[lang(operator_lt)]
-    fn operator_lt<T: Comparable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_lt<T: Comparable>(lhs: &T, rhs: &T) -> bool {
         lhs.less_than(rhs)
     }
 
     #[inline(ir)]
     #[lang(operator_lte)]
-    fn operator_lte<T: Comparable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_lte<T: Comparable>(lhs: &T, rhs: &T) -> bool {
         lhs.less_than_or_equal(rhs)
     }
 
     #[inline(ir)]
     #[lang(operator_gt)]
-    fn operator_gt<T: Comparable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_gt<T: Comparable>(lhs: &T, rhs: &T) -> bool {
         lhs.greater_than(rhs)
     }
 
     #[inline(ir)]
     #[lang(operator_gte)]
-    fn operator_gte<T: Comparable<T>>(lhs: &T, rhs: &T) -> bool {
+    fn operator_gte<T: Comparable>(lhs: &T, rhs: &T) -> bool {
         lhs.greater_than_or_equal(rhs)
     }
 
@@ -936,7 +936,7 @@ mod tests {
             c: Option<i32>,
         }
         impl Foo {
-            mixin DefaultEquatable<Foo>;
+            mixin DefaultEquatable;
         }
 
         struct Quux {
@@ -944,7 +944,7 @@ mod tests {
             p2: fn()
         }
         impl Quux {
-            mixin DefaultEquatable<Quux>;
+            mixin DefaultEquatable;
         }
 
         enum Bar {
@@ -954,7 +954,7 @@ mod tests {
         }
 
         impl Bar {
-            mixin DefaultEquatable<Bar>;
+            mixin DefaultEquatable;
         }
 
         assert_eq!(
@@ -991,7 +991,7 @@ mod tests {
         }
 
         impl Foo {
-            mixin LexicographicComparable<Foo>;
+            mixin LexicographicComparable;
         }
 
         assert!(Foo { a: 1, b: 1 } < Foo { a: 1, b: 2 });
@@ -1006,14 +1006,14 @@ mod tests {
     fn test_enums() {
         enum Plain { A, B }
         enum Level { Low = 1u8, High = 200u8, Mid = 100u8 }
-        impl Level { mixin LexicographicComparable<Level>; }
+        impl Level { mixin LexicographicComparable; }
 
         assert!(Level::Low < Level::High);
         assert!(!(Level::High <= Level::Mid));
         assert!(max(Level::Low, Level::Mid) == Level::Mid);
 
         struct Entry { plain: Plain, level: Level, n: i32 }
-        impl Entry { mixin LexicographicComparable<Entry>; }
+        impl Entry { mixin LexicographicComparable; }
 
         assert!(Entry { plain: Plain::A, level: Level::High, n: 1 } < Entry { plain: Plain::B, level: Level::Low, n: 0 });
         assert!(Entry { plain: Plain::A, level: Level::Low, n: 1 } < Entry { plain: Plain::A, level: Level::Mid, n: 0 });
@@ -1021,7 +1021,7 @@ mod tests {
 
         // (By value, also for enums without an `equals` of their own.)
         struct Key { plain: Plain, n: i32 }
-        impl Key { mixin DefaultEquatable<Key>; }
+        impl Key { mixin DefaultEquatable; }
         assert_eq!(Key { plain: Plain::B, n: 1 }, Key { plain: Plain::B, n: 1 });
         assert_ne!(Key { plain: Plain::B, n: 1 }, Key { plain: Plain::A, n: 1 });
     }

@@ -5,7 +5,7 @@ Issues of the compiler are listed under "aluminac". The other sections cover the
 ## aluminac
 
 - No separate or incremental compilation. Every program is compiled from source, including the parts of the standard library that it uses
-- Recursive protocol bounds (`protocol P<T: P<T>>`) are not supported
+- Recursive protocol bounds (`protocol P: Q {}` with `protocol Q: P {}`) are not supported
 - Some errors cause spurious follow-up errors, e.g. "expression is not callable" for a variable whose type could not be determined
 - Statics in a generic function are shared by all of its instances
 - On macOS, a `const` or a `#[thread_local]` static of a packed struct with a pointer at an odd offset causes a linker error. Other statics are not affected

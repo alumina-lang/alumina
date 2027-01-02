@@ -268,16 +268,16 @@ check directory_empty 1 "no Alumina source files (\`.alu\`) found in \`empty\`" 
 
 # --check: nothing is written, and code that is not used is checked too.
 cat > unused.alu <<'ALU'
-protocol Named<Self> { fn name(self: &Self) -> &[u8]; fn shout(self: &Self) -> &[u8] { self.name() } }
+protocol Named { fn name(self: &Self) -> &[u8]; fn shout(self: &Self) -> &[u8] { self.name() } }
 fn generic<T>(t: T) -> i32 { t.missing() }
 static UNUSED: i32 = "static";
 fn unused(_x: i32) -> i32 { "function" }
 fn main() {}
-protocol Nested<Self> {
+protocol Nested {
     fn id(self: &Self) -> i32;
     fn d(self: &Self) -> i32 {
         struct R { s: &Self }
-        impl R { fn w(self: &R) -> i32 { fn dd(s: &Self) -> i32 { s.id() } dd(self.s) } }
+        impl R { fn w(self: &R) -> i32 { fn dd(r: &Self) -> i32 { r.s.id() } dd(self) } }
         R { s: self }.w()
     }
 }
@@ -302,12 +302,12 @@ check check_no_output 1 "" test -e a.out
 
 # Programs without errors have none with it either.
 cat > checked.alu <<'ALU'
-protocol Shape<Self> {
+protocol Shape {
     fn area(self: &Self) -> f64;
     fn twice(self: &Self) -> f64 { fn helper(s: &Self) -> f64 { s.area() * 2.0 } helper(self) }
 }
 struct Square { a: f64 }
-impl Square { mixin Shape<Square>; fn area(self: &Square) -> f64 { self.a * self.a } }
+impl Square { mixin Shape; fn area(self: &Square) -> f64 { self.a * self.a } }
 fn size(n: usize) -> usize { if n > 10 { fill() } else { n } }
 fn fill() -> usize { let buf: [u8; size(4)]; buf.len() }
 #[export] fn exported() -> i32 { 3 }
